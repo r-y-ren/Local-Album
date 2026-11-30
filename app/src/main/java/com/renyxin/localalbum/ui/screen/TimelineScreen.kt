@@ -30,8 +30,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Share
@@ -99,6 +101,8 @@ fun PagedTimelineScreen(
     monthBuckets: List<MediaDao.MonthBucket> = emptyList(),
     enableMultiSelect: Boolean = false,
     onBatchSetFavorite: ((List<String>, Boolean) -> Unit)? = null,
+    onBatchTag: ((List<String>) -> Unit)? = null,
+    onBatchAddToAlbum: ((List<String>) -> Unit)? = null,
     onBatchTrash: ((List<String>) -> Unit)? = null,
     onBatchShare: ((List<String>) -> Unit)? = null,
     headerContent: (@androidx.compose.runtime.Composable androidx.compose.foundation.lazy.grid.LazyGridItemScope.() -> Unit)? = null,
@@ -384,6 +388,34 @@ fun PagedTimelineScreen(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Spacer(Modifier.width(8.dp))
+                        if (onBatchTag != null) {
+                            IconButton(
+                                onClick = {
+                                    onBatchTag(selectedPaths.toList())
+                                    selectedPaths = emptySet()
+                                },
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Label,
+                                    contentDescription = "批量打标",
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                )
+                            }
+                        }
+                        if (onBatchAddToAlbum != null) {
+                            IconButton(
+                                onClick = {
+                                    onBatchAddToAlbum(selectedPaths.toList())
+                                    selectedPaths = emptySet()
+                                },
+                            ) {
+                                Icon(
+                                    androidx.compose.material.icons.Icons.Default.CollectionsBookmark,
+                                    contentDescription = "加入自定义分类",
+                                    tint = MaterialTheme.colorScheme.tertiary,
+                                )
+                            }
+                        }
                         if (onBatchSetFavorite != null) {
                             IconButton(
                                 onClick = {

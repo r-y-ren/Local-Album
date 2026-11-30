@@ -71,6 +71,10 @@ class DatabaseExporterTest {
             onlyAigc: Boolean,
             onlyFavorite: Boolean,
             excludeScreenshotsAndDocs: Boolean,
+            hasTags: Boolean,
+            tagIds: List<Long>,
+            requiredTagCount: Int,
+            tagKeyword: String?,
         ): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
         override fun filteredSearchPagingSource(
@@ -83,6 +87,9 @@ class DatabaseExporterTest {
             onlyAigc: Boolean,
             onlyFavorite: Boolean,
             excludeScreenshotsAndDocs: Boolean,
+            hasTags: Boolean,
+            tagIds: List<Long>,
+            requiredTagCount: Int,
         ): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
         override suspend fun searchTopPathsByFts(ftsQuery: String, limit: Int): List<String> = emptyList()
@@ -107,6 +114,10 @@ class DatabaseExporterTest {
             onlyAigc: Boolean,
             onlyFavorite: Boolean,
             excludeScreenshotsAndDocs: Boolean,
+            hasTags: Boolean,
+            tagIds: List<Long>,
+            requiredTagCount: Int,
+            tagKeyword: String?,
         ): Int = 0
         override suspend fun filteredSearchOffset(
             mediaType: String?,
@@ -120,13 +131,21 @@ class DatabaseExporterTest {
             onlyAigc: Boolean,
             onlyFavorite: Boolean,
             excludeScreenshotsAndDocs: Boolean,
+            hasTags: Boolean,
+            tagIds: List<Long>,
+            requiredTagCount: Int,
         ): Int = 0
         override suspend fun getDistinctModels(): List<String> = emptyList()
         override suspend fun getDistinctAigcModels(): List<String> = emptyList()
+        override fun observeMediaDomainCounts(): Flow<List<MediaDao.DomainCount>> = flowOf(emptyList())
+        override fun observeAigcCount(): Flow<Int> = flowOf(0)
         override suspend fun getMonthBuckets(
             mediaDomain: String?,
             onlyAigc: Boolean,
             excludeScreenshotsAndDocs: Boolean,
+            hasTags: Boolean,
+            tagIds: List<Long>,
+            requiredTagCount: Int,
         ): List<MediaDao.MonthBucket> = emptyList()
         override suspend fun getDirectorySummaries(): List<DirectorySummary> = emptyList()
         override suspend fun getDirectorySummariesForPaths(parentPaths: List<String>): List<DirectorySummary> = emptyList()
@@ -205,6 +224,8 @@ class DatabaseExporterTest {
         override suspend fun getEntitiesByPaths(filePaths: List<String>): List<MediaEntity> =
             filePaths.mapNotNull { store[it] }
         override suspend fun getPersonNamesByFilePaths(filePaths: List<String>): List<MediaDao.FilePersonName> =
+            emptyList()
+        override suspend fun getUserTagNamesByFilePaths(filePaths: List<String>): List<MediaDao.FileUserTagName> =
             emptyList()
         override suspend fun updateQualityScore(path: String, score: Float) {}
         override suspend fun setQualityScore(path: String, score: Float) {}

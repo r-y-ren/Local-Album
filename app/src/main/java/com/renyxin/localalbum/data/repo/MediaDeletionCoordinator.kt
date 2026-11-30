@@ -106,6 +106,8 @@ class MediaDeletionCoordinator(
         database.semanticDao().deleteClusterMembersByPaths(chunk)
 
         database.mediaDao().deleteFtsEntries(chunk)
+        database.customAlbumDao().deleteMembersByFilePaths(chunk)
+        database.userTagDao().deleteRefsByFilePaths(chunk)
         database.faceDao().deleteByFilePaths(chunk)
         database.embeddingDao().deleteByFilePaths(chunk)
         com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()

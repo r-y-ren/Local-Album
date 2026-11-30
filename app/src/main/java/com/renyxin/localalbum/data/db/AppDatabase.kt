@@ -10,6 +10,7 @@ import com.renyxin.localalbum.data.db.dao.AlbumSnapshotDao
 import com.renyxin.localalbum.data.db.dao.AnalysisStateDao
 import com.renyxin.localalbum.data.db.dao.BackupStagingDao
 import com.renyxin.localalbum.data.db.dao.AnalysisTaskDao
+import com.renyxin.localalbum.data.db.dao.CustomAlbumDao
 import com.renyxin.localalbum.data.db.dao.DeletionTombstoneDao
 import com.renyxin.localalbum.data.db.dao.DuplicateMaintenanceDao
 import com.renyxin.localalbum.data.db.dao.EmbeddingDao
@@ -28,10 +29,13 @@ import com.renyxin.localalbum.data.db.dao.ScanStagingDao
 import com.renyxin.localalbum.data.db.dao.SemanticDao
 import com.renyxin.localalbum.data.db.dao.ThumbnailCacheDao
 import com.renyxin.localalbum.data.db.dao.ThumbnailTaskDao
+import com.renyxin.localalbum.data.db.dao.UserTagDao
 import com.renyxin.localalbum.data.db.entity.AlbumSnapshotDirectoryEntity
 import com.renyxin.localalbum.data.db.entity.AlbumSnapshotMetaEntity
 import com.renyxin.localalbum.data.db.entity.AnalysisStateEntity
 import com.renyxin.localalbum.data.db.entity.AnalysisTaskEntity
+import com.renyxin.localalbum.data.db.entity.CustomAlbumEntity
+import com.renyxin.localalbum.data.db.entity.CustomAlbumMediaEntity
 import com.renyxin.localalbum.data.db.entity.DeletionTombstoneEntity
 import com.renyxin.localalbum.data.db.entity.DuplicateGroupEntity
 import com.renyxin.localalbum.data.db.entity.DuplicateHashStagingEntity
@@ -53,6 +57,7 @@ import com.renyxin.localalbum.data.db.entity.MediaEmbedding
 import com.renyxin.localalbum.data.db.entity.MediaEntity
 import com.renyxin.localalbum.data.db.entity.MediaStoreReferenceEntity
 import com.renyxin.localalbum.data.db.entity.MediaFts
+import com.renyxin.localalbum.data.db.entity.MediaTagRefEntity
 import com.renyxin.localalbum.data.db.entity.PluginManifestEntity
 import com.renyxin.localalbum.data.db.entity.SemanticClusterGenerationEntity
 import com.renyxin.localalbum.data.db.entity.SemanticClusterMemberEntity
@@ -64,6 +69,7 @@ import com.renyxin.localalbum.data.db.entity.ScanStagingEntity
 import com.renyxin.localalbum.data.db.entity.ThumbnailCacheEntryEntity
 import com.renyxin.localalbum.data.db.entity.ThumbnailLaneWakeEntity
 import com.renyxin.localalbum.data.db.entity.ThumbnailTaskEntity
+import com.renyxin.localalbum.data.db.entity.UserTagEntity
 
 @Database(
     entities = [
@@ -104,12 +110,16 @@ import com.renyxin.localalbum.data.db.entity.ThumbnailTaskEntity
         LibraryPipelineEntity::class,
         HomeMediaSnapshotEntity::class,
         ThumbnailLaneWakeEntity::class,
+        CustomAlbumEntity::class,
+        CustomAlbumMediaEntity::class,
+        UserTagEntity::class,
+        MediaTagRefEntity::class,
     ],
-    version = 35,
+    version = 36,
     exportSchema = true,
 )
 /**
- * 应用主数据库（Room，schema version 35，exportSchema = true）。
+ * 应用主数据库（Room，schema version 36，exportSchema = true）。
  *
  * 单例入口见 [getDatabase]；全部 DAO 通过 abstract 访问器暴露。
  *
@@ -120,7 +130,7 @@ import com.renyxin.localalbum.data.db.entity.ThumbnailTaskEntity
  * 3. bump `@Database(version = ...)` 并重新编译生成 `app/schemas/.../{N+1}.json`；
  * 4. 验证导出的 schema JSON 与预期 diff 一致（历史版本 31/32.json 为参照）。
  *
- * companion object 中 MIGRATION_8_9 … MIGRATION_31_32 共 24 个迁移约占本文件 85%，
+ * companion object 中 MIGRATION_8_9 … MIGRATION_35_36 迁移链集中声明，
  * 为刻意保留：Room Migration 数组需静态引用，拆文件收益低且有 exportSchema 回归风险。
  */
 abstract class AppDatabase : RoomDatabase() {
@@ -146,6 +156,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun faceClusterDao(): FaceClusterDao
     abstract fun semanticDao(): SemanticDao
     abstract fun deletionTombstoneDao(): DeletionTombstoneDao
+    abstract fun customAlbumDao(): CustomAlbumDao
+    abstract fun userTagDao(): UserTagDao
 
     companion object {
         @Volatile
@@ -1255,9 +1267,84 @@ abstract class AppDatabase : RoomDatabase() {
         }
 
         /**
+         * Migration 35 → 36：新增纯索引多级自定义相册（`custom_albums`、`custom_album_media`）
+         * 与用户自定义标签体系（`user_tags`、`media_tag_refs`），Full / Lite 通用，绝不改动原文件。
+         */
+        val MIGRATION_35_36 = object : Migration(35, 36) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS custom_albums (
+                        albumId INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        parentId INTEGER,
+                        name TEXT NOT NULL,
+                        coverPath TEXT,
+                        sortOrder INTEGER NOT NULL,
+                        createdAtMs INTEGER NOT NULL,
+                        updatedAtMs INTEGER NOT NULL
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_custom_albums_parentId_sortOrder_name " +
+                        "ON custom_albums(parentId, sortOrder, name)",
+                )
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS custom_album_media (
+                        albumId INTEGER NOT NULL,
+                        filePath TEXT NOT NULL,
+                        addedAtMs INTEGER NOT NULL,
+                        PRIMARY KEY(albumId, filePath)
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_custom_album_media_filePath " +
+                        "ON custom_album_media(filePath)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_custom_album_media_albumId_addedAtMs " +
+                        "ON custom_album_media(albumId, addedAtMs)",
+                )
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS user_tags (
+                        tagId INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        name TEXT NOT NULL,
+                        normalizedName TEXT NOT NULL,
+                        colorHex TEXT,
+                        pinned INTEGER NOT NULL,
+                        createdAtMs INTEGER NOT NULL,
+                        updatedAtMs INTEGER NOT NULL
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS index_user_tags_normalizedName " +
+                        "ON user_tags(normalizedName)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_user_tags_pinned_name " +
+                        "ON user_tags(pinned, name)",
+                )
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS media_tag_refs (
+                        filePath TEXT NOT NULL,
+                        tagId INTEGER NOT NULL,
+                        createdAtMs INTEGER NOT NULL,
+                        PRIMARY KEY(filePath, tagId)
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_tag_refs_tagId_filePath " +
+                        "ON media_tag_refs(tagId, filePath)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_tag_refs_filePath " +
+                        "ON media_tag_refs(filePath)",
+                )
+            }
+        }
+
+        /**
          * 数据库单例入口（double-checked locking，进程内唯一实例，库名 `local_album_db`）。
          *
-         * 注册了 MIGRATION_8_9 至 MIGRATION_34_35 的完整迁移链；升级缺失迁移时抛异常，
+         * 注册了 MIGRATION_8_9 至 MIGRATION_35_36 的完整迁移链；升级缺失迁移时抛异常，
          * 仅降级时允许销毁重建（fallbackToDestructiveMigrationOnDowngrade）。
          *
          * @param context 任意 Context，内部取 applicationContext，持有进程级单例安全
@@ -1298,6 +1385,7 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_32_33,
                         MIGRATION_33_34,
                         MIGRATION_34_35,
+                        MIGRATION_35_36,
                     )
                     // 1.2: 仅在降级时销毁数据；升级缺失迁移时抛异常而非静默清库
                     .fallbackToDestructiveMigrationOnDowngrade()

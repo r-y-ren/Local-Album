@@ -1,16 +1,17 @@
 package com.renyxin.localalbum.ui.screens
 
 /**
- * 相册 Tab 区块（自 LocalAlbumApp.kt 纯 cut-paste 提取，行为不变）。
- *
- * 内容：树形展开 + 平铺网格双视图的相册 Tab（[AlbumsTab]）、树形视图
- * （[AlbumTreeView]/[AlbumTreeRow]）、网格卡片（[AlbumGridCard]）、
- * 2×2 封面（[AlbumCover]）及扁平化工具（[flattenAlbums]/[FlatAlbumRow]）。
+ * 相册 Tab 区块：
+ * - 支持「本地文件夹」与「自定义多级分类（纯索引虚拟相册）」两套来源；
+ * - 网格视图与树形视图均完整保留多级层次结构：网格页采用面包屑 + 逐级下钻呈现，
+ *   树形页采用可折叠目录树呈现；点击有子分类的卡片可下钻，点击叶子或“本级直属媒体”进入详情。
  */
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,26 +28,35 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.CollectionsBookmark
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -69,11 +79,20 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.renyxin.localalbum.core.model.Album
+import com.renyxin.localalbum.core.model.CustomAlbumNode
+import com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder
 import com.renyxin.localalbum.data.repo.ScanState
 import com.renyxin.localalbum.ui.EmptyStateView
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_COVER
 import com.renyxin.localalbum.ui.components.AlbumSyncStatusBanner
+import com.renyxin.localalbum.ui.components.CustomAlbumNameDialog
+import com.renyxin.localalbum.ui.components.PickTargetCustomAlbumDialog
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
+
+private enum class AlbumSourceTab(val label: String) {
+    FOLDERS("本地文件夹"),
+    CUSTOM("自定义分类"),
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -81,21 +100,117 @@ internal fun AlbumsTab(
     viewModel: AlbumViewModel,
     onNavigateToSettings: () -> Unit,
     onAlbumClick: (Album) -> Unit,
+    onCustomAlbumClick: (CustomAlbumNode) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tree by viewModel.albumTree.collectAsStateWithLifecycle()
+    val customTree by viewModel.customAlbumTree.collectAsStateWithLifecycle()
     val scanState by viewModel.scanState.collectAsStateWithLifecycle()
     val syncState by viewModel.albumSyncState.collectAsStateWithLifecycle()
 
-    // 视图模式：树形展开 / 平铺网格。进入相册详情会离开组合树，须跨导航存活。
-    var isTreeView by rememberSaveable { mutableStateOf(true) }
+    // 来源切换：本地文件夹 / 自定义多级分类；视图模式：层级网格（默认）/ 树形展开
+    var sourceTab by rememberSaveable { mutableStateOf(AlbumSourceTab.FOLDERS) }
+    var isTreeView by rememberSaveable { mutableStateOf(false) }
 
-    // 将树形结构扁平化为相册列表（用于平铺网格视图）
-    val flatAlbums = remember(tree) { flattenAlbums(tree) }
+    // 层级网格下钻栈：本地文件夹按 directoryPath 记录；自定义分类按 albumId 记录
+    var folderDrillStack by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var customDrillStack by rememberSaveable { mutableStateOf(emptyList<Long>()) }
 
-    // 只有确实没有任何已提交快照时才使用阻塞式首次构建页；
-    // 有缓存的冷启动和后台校准因 tree 非空，始终保留旧相册供用户操作。
-    if (tree.isEmpty() && scanState is ScanState.Scanning) {
+    // 自定义分类 CRUD 弹窗状态
+    var createParentId by remember { mutableStateOf<Long?>(null) }
+    var createParentName by remember { mutableStateOf<String?>(null) }
+    var showCreateCustomDialog by remember { mutableStateOf(false) }
+    var renamingNode by remember { mutableStateOf<CustomAlbumNode?>(null) }
+    var movingNode by remember { mutableStateOf<CustomAlbumNode?>(null) }
+    var deletingNode by remember { mutableStateOf<CustomAlbumNode?>(null) }
+
+    // 层级网格返回键逐级回退
+    BackHandler(enabled = !isTreeView && sourceTab == AlbumSourceTab.FOLDERS && folderDrillStack.isNotEmpty()) {
+        folderDrillStack = folderDrillStack.dropLast(1)
+    }
+    BackHandler(enabled = !isTreeView && sourceTab == AlbumSourceTab.CUSTOM && customDrillStack.isNotEmpty()) {
+        customDrillStack = customDrillStack.dropLast(1)
+    }
+
+    if (showCreateCustomDialog) {
+        CustomAlbumNameDialog(
+            title = if (createParentName != null) "新建子分类" else "新建自定义分类",
+            subtitle = if (createParentName != null) {
+                "将在「$createParentName」下创建子分类（仅索引，不移动或复制原文件）。"
+            } else {
+                "纯索引逻辑分类，可随时自由嵌套多级子分类，不改动磁盘原文件。"
+            },
+            confirmText = "创建",
+            onConfirm = { name -> viewModel.createCustomAlbum(name, parentId = createParentId) },
+            onDismiss = {
+                showCreateCustomDialog = false
+                createParentId = null
+                createParentName = null
+            },
+        )
+    }
+
+    renamingNode?.let { node ->
+        CustomAlbumNameDialog(
+            title = "重命名分类",
+            initialName = node.name,
+            confirmText = "保存",
+            onConfirm = { newName -> viewModel.renameCustomAlbum(node.albumId, newName) },
+            onDismiss = { renamingNode = null },
+        )
+    }
+
+    movingNode?.let { node ->
+        val excluded = remember(node) {
+            buildSet {
+                fun collect(n: CustomAlbumNode) {
+                    add(n.albumId)
+                    n.children.forEach(::collect)
+                }
+                collect(node)
+            }
+        }
+        PickTargetCustomAlbumDialog(
+            title = "移动「${node.name}」到…",
+            customAlbumTree = customTree,
+            excludedAlbumIds = excluded,
+            allowRootOption = true,
+            onSelect = { newParentId -> viewModel.moveCustomAlbum(node.albumId, newParentId) },
+            onDismiss = { movingNode = null },
+        )
+    }
+
+    deletingNode?.let { node ->
+        AlertDialog(
+            onDismissRequest = { deletingNode = null },
+            title = { Text("删除分类「${node.name}」？") },
+            text = {
+                Text(
+                    if (node.children.isNotEmpty()) {
+                        "将删除本分类及其 ${node.childAlbumCount} 个子分类的归类索引，不会删除磁盘上的原始照片或视频。"
+                    } else {
+                        "仅删除虚拟分类索引，不会删除磁盘上的原始照片或视频。"
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteCustomAlbum(node.albumId)
+                        if (node.albumId in customDrillStack) {
+                            customDrillStack = customDrillStack.takeWhile { it != node.albumId }
+                        }
+                        deletingNode = null
+                    },
+                ) { Text("删除分类", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingNode = null }) { Text("取消") }
+            },
+        )
+    }
+
+    if (sourceTab == AlbumSourceTab.FOLDERS && tree.isEmpty() && scanState is ScanState.Scanning) {
         Box(
             modifier = modifier.fillMaxSize(),
             contentAlignment = Alignment.Center,
@@ -109,78 +224,176 @@ internal fun AlbumsTab(
         return
     }
 
-    if (flatAlbums.isEmpty()) {
-        EmptyStateView(
-            icon = Icons.Outlined.PhotoLibrary,
-            title = "暂无本地相册",
-            description = if (scanState is ScanState.Idle) "尚未进行目录扫描，点击下方按钮开始配置与扫描。"
-            else "未在选定的扫描根目录下找到包含媒体文件的文件夹。",
-            buttonText = "前往选择扫描目录",
-            onButtonClick = onNavigateToSettings,
-            modifier = modifier,
-        )
-        return
-    }
-
     Column(modifier = modifier.fillMaxSize()) {
         AlbumSyncStatusBanner(
             state = syncState,
             onRetry = viewModel::rescan,
         )
-        // 视图切换栏
+        // 顶部来源切换（本地文件夹 / 自定义分类）+ 视图模式切换（多级网格 / 树形）
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.End,
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             FilterChip(
-                selected = isTreeView,
-                onClick = { isTreeView = true },
-                label = { Text("树形") },
+                selected = sourceTab == AlbumSourceTab.FOLDERS,
+                onClick = { sourceTab = AlbumSourceTab.FOLDERS },
+                label = { Text(AlbumSourceTab.FOLDERS.label) },
                 leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Default.AccountTree,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
+                    Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
                 },
             )
-            Spacer(Modifier.width(8.dp))
+            FilterChip(
+                selected = sourceTab == AlbumSourceTab.CUSTOM,
+                onClick = { sourceTab = AlbumSourceTab.CUSTOM },
+                label = {
+                    Text(
+                        if (customTree.isEmpty()) AlbumSourceTab.CUSTOM.label
+                        else "${AlbumSourceTab.CUSTOM.label} (${CustomAlbumTreeBuilder.flattenPreOrder(customTree).size})",
+                    )
+                },
+                leadingIcon = {
+                    Icon(Icons.Default.CollectionsBookmark, contentDescription = null, modifier = Modifier.size(16.dp))
+                },
+            )
+            Spacer(Modifier.width(4.dp))
             FilterChip(
                 selected = !isTreeView,
                 onClick = { isTreeView = false },
                 label = { Text("网格") },
                 leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Default.GridView,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
+                    Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(16.dp))
                 },
             )
+            FilterChip(
+                selected = isTreeView,
+                onClick = { isTreeView = true },
+                label = { Text("树形") },
+                leadingIcon = {
+                    Icon(Icons.Default.AccountTree, contentDescription = null, modifier = Modifier.size(16.dp))
+                },
+            )
+            if (sourceTab == AlbumSourceTab.CUSTOM) {
+                val activeCustomParent = customDrillStack.lastOrNull()
+                    ?.let { id -> CustomAlbumTreeBuilder.findPathToNode(customTree, id).lastOrNull() }
+                IconButton(
+                    onClick = {
+                        createParentId = activeCustomParent?.albumId
+                        createParentName = activeCustomParent?.name
+                        showCreateCustomDialog = true
+                    },
+                ) {
+                    Icon(
+                        Icons.Default.CreateNewFolder,
+                        contentDescription = "新建自定义分类",
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
         }
 
-        if (isTreeView) {
-            AlbumTreeView(
-                tree = tree,
-                onAlbumClick = onAlbumClick,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                items(flatAlbums, key = { it.id }) { album ->
-                    AlbumGridCard(
-                        album = album,
-                        onClick = { onAlbumClick(album) },
-                        modifier = Modifier.animateItem(),
+        when (sourceTab) {
+            AlbumSourceTab.FOLDERS -> {
+                if (tree.isEmpty()) {
+                    EmptyStateView(
+                        icon = Icons.Outlined.PhotoLibrary,
+                        title = "暂无本地相册",
+                        description = if (scanState is ScanState.Idle) "尚未进行目录扫描，点击下方按钮开始配置与扫描。"
+                        else "未在选定的扫描根目录下找到包含媒体文件的文件夹。",
+                        buttonText = "前往选择扫描目录",
+                        onButtonClick = onNavigateToSettings,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else if (isTreeView) {
+                    AlbumTreeView(
+                        tree = tree,
+                        onAlbumClick = onAlbumClick,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    HierarchicalFolderGridView(
+                        tree = tree,
+                        drillStack = folderDrillStack,
+                        onDrillStackChange = { folderDrillStack = it },
+                        onOpenAlbumDetail = onAlbumClick,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+
+            AlbumSourceTab.CUSTOM -> {
+                if (customTree.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                Icons.Default.CollectionsBookmark,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(56.dp),
+                            )
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                text = "还没有自定义多级分类",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "支持无限嵌套子分类（如「旅行 › 2026日本 › 京都」），纯索引归类，绝不移动或复制磁盘原文件。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(16.dp))
+                            FilledTonalButton(
+                                onClick = {
+                                    createParentId = null
+                                    createParentName = null
+                                    showCreateCustomDialog = true
+                                },
+                            ) {
+                                Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("新建第一个分类")
+                            }
+                        }
+                    }
+                } else if (isTreeView) {
+                    CustomAlbumTreeView(
+                        tree = customTree,
+                        onOpenAlbum = onCustomAlbumClick,
+                        onCreateChild = { parent ->
+                            createParentId = parent.albumId
+                            createParentName = parent.name
+                            showCreateCustomDialog = true
+                        },
+                        onRename = { renamingNode = it },
+                        onMove = { movingNode = it },
+                        onDelete = { deletingNode = it },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    HierarchicalCustomAlbumGridView(
+                        tree = customTree,
+                        drillStack = customDrillStack,
+                        onDrillStackChange = { customDrillStack = it },
+                        onOpenAlbum = onCustomAlbumClick,
+                        onCreateChild = { parent ->
+                            createParentId = parent?.albumId
+                            createParentName = parent?.name
+                            showCreateCustomDialog = true
+                        },
+                        onRename = { renamingNode = it },
+                        onMove = { movingNode = it },
+                        onDelete = { deletingNode = it },
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
             }
@@ -189,11 +402,274 @@ internal fun AlbumsTab(
 }
 
 /**
- * 树形展开视图：以可折叠/展开的目录树形式展示相册层级。
+ * 本地文件夹层级网格视图（面包屑 + 逐级下钻）。
  *
- * - 根节点默认展开，子节点默认折叠。
- * - 每行显示展开箭头、封面缩略图、相册名、子相册数与媒体总数。
- * - 点击有子相册的行可展开/折叠；点击行主体打开相册详情。
+ * - 顶层仅展示根节点；如果树只有一个无直属媒体的包装根，默认展开一层避免多余点击；
+ * - 点击有子目录的相册进入下一级网格；点击叶子目录直接打开媒体详情；
+ * - 当父目录既有子目录又有直属媒体时，在子目录网格上方展示「查看本目录直属 X 项」入口卡片。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun HierarchicalFolderGridView(
+    tree: List<Album>,
+    drillStack: List<String>,
+    onDrillStackChange: (List<String>) -> Unit,
+    onOpenAlbumDetail: (Album) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    // 沿 drillStack 解析面包屑节点链，遇到失效路径自动截断回退
+    val resolvedChain = remember(tree, drillStack) {
+        val chain = mutableListOf<Album>()
+        var level = tree
+        for (path in drillStack) {
+            val match = level.firstOrNull { it.directoryPath == path } ?: break
+            chain += match
+            level = match.children
+        }
+        chain
+    }
+    val currentParent = resolvedChain.lastOrNull()
+    val currentItems = currentParent?.children ?: tree
+
+    Column(modifier = modifier) {
+        if (resolvedChain.isNotEmpty()) {
+            AlbumBreadcrumbBar(
+                rootLabel = "全部文件夹",
+                crumbs = resolvedChain.map { it.name },
+                onRootClick = { onDrillStackChange(emptyList()) },
+                onCrumbClick = { index ->
+                    onDrillStackChange(resolvedChain.take(index + 1).map { it.directoryPath })
+                },
+            )
+        }
+
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (currentParent != null && currentParent.mediaCount > 0) {
+                item(span = { GridItemSpan(2) }, key = "direct-media-banner") {
+                    Surface(
+                        onClick = { onOpenAlbumDetail(currentParent) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "查看「${currentParent.name}」直属媒体",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                Text(
+                                    text = "本目录直接包含 ${currentParent.mediaCount} 项照片/视频",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                                )
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        }
+                    }
+                }
+            }
+
+            items(currentItems, key = { it.id }) { album ->
+                AlbumGridCard(
+                    album = album,
+                    onClick = {
+                        if (album.children.isNotEmpty()) {
+                            onDrillStackChange(resolvedChain.map { it.directoryPath } + album.directoryPath)
+                        } else {
+                            onOpenAlbumDetail(album)
+                        }
+                    },
+                    modifier = Modifier.animateItem(),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 自定义多级分类层级网格视图（面包屑 + 逐级下钻 + 卡片菜单管理）。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun HierarchicalCustomAlbumGridView(
+    tree: List<CustomAlbumNode>,
+    drillStack: List<Long>,
+    onDrillStackChange: (List<Long>) -> Unit,
+    onOpenAlbum: (CustomAlbumNode) -> Unit,
+    onCreateChild: (CustomAlbumNode?) -> Unit,
+    onRename: (CustomAlbumNode) -> Unit,
+    onMove: (CustomAlbumNode) -> Unit,
+    onDelete: (CustomAlbumNode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val resolvedChain = remember(tree, drillStack) {
+        val chain = mutableListOf<CustomAlbumNode>()
+        var level = tree
+        for (id in drillStack) {
+            val match = level.firstOrNull { it.albumId == id } ?: break
+            chain += match
+            level = match.children
+        }
+        chain
+    }
+    val currentParent = resolvedChain.lastOrNull()
+    val currentItems = currentParent?.children ?: tree
+
+    Column(modifier = modifier) {
+        if (resolvedChain.isNotEmpty()) {
+            AlbumBreadcrumbBar(
+                rootLabel = "全部分类",
+                crumbs = resolvedChain.map { it.name },
+                onRootClick = { onDrillStackChange(emptyList()) },
+                onCrumbClick = { index ->
+                    onDrillStackChange(resolvedChain.take(index + 1).map { it.albumId })
+                },
+            )
+        }
+
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (currentParent != null) {
+                item(span = { GridItemSpan(2) }, key = "custom-current-banner") {
+                    Surface(
+                        onClick = { onOpenAlbum(currentParent) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Default.CollectionsBookmark,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "打开「${currentParent.name}」全部媒体",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                Text(
+                                    text = "含子分类共 ${currentParent.totalMediaCount} 项 · 本级直属 ${currentParent.directMediaCount} 项",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                                )
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        }
+                    }
+                }
+            }
+
+            items(currentItems, key = { it.albumId }) { node ->
+                CustomAlbumGridCard(
+                    node = node,
+                    onClick = {
+                        if (node.children.isNotEmpty()) {
+                            onDrillStackChange(resolvedChain.map { it.albumId } + node.albumId)
+                        } else {
+                            onOpenAlbum(node)
+                        }
+                    },
+                    onOpenMedia = { onOpenAlbum(node) },
+                    onCreateChild = { onCreateChild(node) },
+                    onRename = { onRename(node) },
+                    onMove = { onMove(node) },
+                    onDelete = { onDelete(node) },
+                    modifier = Modifier.animateItem(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlbumBreadcrumbBar(
+    rootLabel: String,
+    crumbs: List<String>,
+    onRootClick: () -> Unit,
+    onCrumbClick: (Int) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = rootLabel,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(onClick = onRootClick)
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+        )
+        crumbs.forEachIndexed { idx, name ->
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.outline,
+                modifier = Modifier.size(16.dp),
+            )
+            val isLast = idx == crumbs.lastIndex
+            Text(
+                text = name,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (isLast) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(enabled = !isLast) { onCrumbClick(idx) }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
+        }
+    }
+}
+
+/**
+ * 树形展开视图：以可折叠/展开的目录树形式展示本地文件夹相册层级。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -202,7 +678,6 @@ private fun AlbumTreeView(
     onAlbumClick: (Album) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    // 展开状态映射：albumId -> 是否展开。跨导航可保存（只存展开项），返回时树不再被重置。
     val expandedIds = rememberSaveable(
         saver = listSaver<SnapshotStateMap<String, Boolean>, String>(
             save = { map -> map.filterValues { expanded -> expanded }.keys.toList() },
@@ -212,16 +687,12 @@ private fun AlbumTreeView(
         ),
     ) { mutableStateMapOf() }
 
-    // 首次加载时默认展开根节点
     LaunchedEffect(tree) {
         if (expandedIds.keys.isEmpty() && tree.isNotEmpty()) {
             tree.forEach { expandedIds[it.id] = true }
         }
     }
 
-    // 根据展开状态将树扁平化为可见行列表。
-    // expandedIds 是 SnapshotStateMap，在 Composable 主体内读取会被快照系统追踪，
-    // 任意展开状态变化都会触发重组并重新计算 visibleRows。
     val visibleRows = buildList {
         fun collect(albums: List<Album>, depth: Int) {
             albums.forEach { album ->
@@ -249,7 +720,6 @@ private fun AlbumTreeView(
                     expandedIds[row.album.id] = !(expandedIds[row.album.id] ?: false)
                 },
                 onClick = {
-                    // 有直接媒体或是叶子节点 → 打开详情；否则切换展开状态
                     if (row.album.mediaCount > 0 || row.album.isLeaf) {
                         onAlbumClick(row.album)
                     } else {
@@ -263,8 +733,127 @@ private fun AlbumTreeView(
 }
 
 /**
- * 树形视图中的单行相册：展开箭头 + 封面 + 名称 + 统计 + 右箭头。
+ * 自定义多级分类树形展开视图。
  */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun CustomAlbumTreeView(
+    tree: List<CustomAlbumNode>,
+    onOpenAlbum: (CustomAlbumNode) -> Unit,
+    onCreateChild: (CustomAlbumNode) -> Unit,
+    onRename: (CustomAlbumNode) -> Unit,
+    onMove: (CustomAlbumNode) -> Unit,
+    onDelete: (CustomAlbumNode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val expandedIds = rememberSaveable(
+        saver = listSaver<SnapshotStateMap<Long, Boolean>, Long>(
+            save = { map -> map.filterValues { it }.keys.toList() },
+            restore = { ids -> mutableStateMapOf<Long, Boolean>().apply { ids.forEach { put(it, true) } } },
+        ),
+    ) { mutableStateMapOf() }
+
+    LaunchedEffect(tree) {
+        if (expandedIds.keys.isEmpty() && tree.isNotEmpty()) {
+            tree.forEach { expandedIds[it.albumId] = true }
+        }
+    }
+
+    val visibleRows = buildList {
+        fun collect(nodes: List<CustomAlbumNode>, depth: Int) {
+            nodes.forEach { node ->
+                val expanded = expandedIds[node.albumId] ?: false
+                add(Triple(node, depth, expanded))
+                if (node.children.isNotEmpty() && expanded) {
+                    collect(node.children, depth + 1)
+                }
+            }
+        }
+        collect(tree, 0)
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        items(visibleRows, key = { it.first.albumId }) { (node, depth, isExpanded) ->
+            var menuExpanded by remember { mutableStateOf(false) }
+            val hasChildren = node.children.isNotEmpty()
+            val arrowRotation by animateFloatAsState(
+                targetValue = if (isExpanded) 0f else -90f,
+                label = "custom_arrow_rotation",
+            )
+            Surface(
+                onClick = { onOpenAlbum(node) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = (depth * 16).dp, end = 8.dp, top = 2.dp, bottom = 2.dp)
+                    .animateItem(),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                tonalElevation = 1.dp,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (hasChildren) {
+                        IconButton(onClick = { expandedIds[node.albumId] = !isExpanded }) {
+                            Icon(
+                                Icons.Default.KeyboardArrowDown,
+                                contentDescription = if (isExpanded) "折叠" else "展开",
+                                modifier = Modifier.rotate(arrowRotation),
+                            )
+                        }
+                    } else {
+                        Spacer(Modifier.width(48.dp))
+                    }
+                    AlbumPathsCover(coverPaths = node.displayCoverPaths, size = 48.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = node.name,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = if (hasChildren) {
+                                "含 ${node.childAlbumCount} 个子分类 · 共 ${node.totalMediaCount} 项"
+                            } else {
+                                "${node.totalMediaCount} 项"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box {
+                        IconButton(onClick = { menuExpanded = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "分类操作")
+                        }
+                        CustomAlbumActionMenu(
+                            expanded = menuExpanded,
+                            onDismiss = { menuExpanded = false },
+                            onOpenMedia = { onOpenAlbum(node) },
+                            onCreateChild = { onCreateChild(node) },
+                            onRename = { onRename(node) },
+                            onMove = { onMove(node) },
+                            onDelete = { onDelete(node) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun AlbumTreeRow(
     album: Album,
@@ -276,8 +865,6 @@ private fun AlbumTreeRow(
 ) {
     val hasChildren = album.children.isNotEmpty()
     val indent = (depth * 16).dp
-
-    // 展开箭头旋转动画
     val arrowRotation by animateFloatAsState(
         targetValue = if (isExpanded) 0f else -90f,
         label = "arrow_rotation",
@@ -298,7 +885,6 @@ private fun AlbumTreeRow(
                 .padding(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // 展开/折叠箭头（仅有子相册时可点击，叶子节点显示占位）
             if (hasChildren) {
                 IconButton(onClick = onToggleExpand) {
                     Icon(
@@ -311,7 +897,6 @@ private fun AlbumTreeRow(
                 Spacer(Modifier.width(48.dp))
             }
 
-            // 封面缩略图
             AlbumCover(
                 album = album,
                 size = 48.dp,
@@ -320,7 +905,6 @@ private fun AlbumTreeRow(
 
             Spacer(Modifier.width(12.dp))
 
-            // 名称 + 统计
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
@@ -353,7 +937,6 @@ private fun AlbumTreeRow(
                 )
             }
 
-            // 右箭头指示可点击进入
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = null,
@@ -363,39 +946,19 @@ private fun AlbumTreeRow(
     }
 }
 
-/**
- * 扁平化相册树为列表（用于网格视图），仅保留含媒体的相册并按媒体数倒序。
- */
-private fun flattenAlbums(tree: List<Album>): List<Album> {
-    val result = mutableListOf<Album>()
-    fun collect(albums: List<Album>) {
-        albums.forEach { album ->
-            result.add(album)
-            if (album.children.isNotEmpty()) collect(album.children)
-        }
-    }
-    collect(tree)
-    return result.filter { it.mediaCount > 0 }.sortedByDescending { it.mediaCount }
-}
-
-/**
- * 树形视图扁平化后的行数据。
- */
 private data class FlatAlbumRow(
     val album: Album,
     val depth: Int,
     val isExpanded: Boolean,
 )
 
-/**
- * 相册网格卡片：2×2 封面 + 名称 + 媒体数，对齐谷歌相册的相册卡片样式。
- */
 @Composable
 private fun AlbumGridCard(
     album: Album,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val hasChildren = album.children.isNotEmpty()
     Surface(
         onClick = onClick,
         modifier = modifier.fillMaxWidth(),
@@ -409,11 +972,42 @@ private fun AlbumGridCard(
                 .padding(8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            AlbumCover(
-                album = album,
-                size = null,
-                modifier = Modifier.fillMaxWidth().aspectRatio(1f),
-            )
+            Box(modifier = Modifier.fillMaxWidth()) {
+                AlbumCover(
+                    album = album,
+                    size = null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1f),
+                )
+                if (hasChildren) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = "${album.children.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(8.dp))
             Text(
                 text = album.name,
@@ -424,7 +1018,11 @@ private fun AlbumGridCard(
                 modifier = Modifier.fillMaxWidth(),
             )
             Text(
-                text = "${album.mediaCount} 项",
+                text = if (hasChildren) {
+                    "含 ${album.leafCount} 个子相册 · 共 ${album.totalMediaCount} 项"
+                } else {
+                    "${album.mediaCount} 项"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -435,26 +1033,200 @@ private fun AlbumGridCard(
     }
 }
 
-/**
- * 相册封面组件：自动合成 2×2 缩略图网格。
- * - 有媒体时取前 4 张路径组成 2×2 网格
- * - 不足 4 张时用已有项填充空位
- * - 无媒体时显示文件夹图标占位
- */
 @Composable
-private fun AlbumCover(
-    album: com.renyxin.localalbum.core.model.Album,
+private fun CustomAlbumGridCard(
+    node: CustomAlbumNode,
+    onClick: () -> Unit,
+    onOpenMedia: () -> Unit,
+    onCreateChild: () -> Unit,
+    onRename: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val hasChildren = node.children.isNotEmpty()
+    Surface(
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 1.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(8.dp),
+        ) {
+            Box(modifier = Modifier.fillMaxWidth()) {
+                AlbumPathsCover(
+                    coverPaths = node.displayCoverPaths,
+                    size = null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1f),
+                )
+                if (hasChildren) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = "${node.children.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+                Box(modifier = Modifier.align(Alignment.TopEnd)) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
+                        modifier = Modifier.padding(4.dp),
+                    ) {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                contentDescription = "更多",
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    CustomAlbumActionMenu(
+                        expanded = menuExpanded,
+                        onDismiss = { menuExpanded = false },
+                        onOpenMedia = onOpenMedia,
+                        onCreateChild = onCreateChild,
+                        onRename = onRename,
+                        onMove = onMove,
+                        onDelete = onDelete,
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = node.name,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                text = if (hasChildren) {
+                    "含 ${node.childAlbumCount} 个子分类 · 共 ${node.totalMediaCount} 项"
+                } else {
+                    "${node.totalMediaCount} 项"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CustomAlbumActionMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    onOpenMedia: () -> Unit,
+    onCreateChild: () -> Unit,
+    onRename: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        DropdownMenuItem(
+            text = { Text("查看全部媒体") },
+            onClick = {
+                onDismiss()
+                onOpenMedia()
+            },
+        )
+        DropdownMenuItem(
+            text = { Text("新建子分类") },
+            onClick = {
+                onDismiss()
+                onCreateChild()
+            },
+        )
+        DropdownMenuItem(
+            text = { Text("重命名") },
+            onClick = {
+                onDismiss()
+                onRename()
+            },
+        )
+        DropdownMenuItem(
+            text = { Text("移动到其他分类…") },
+            onClick = {
+                onDismiss()
+                onMove()
+            },
+        )
+        DropdownMenuItem(
+            text = { Text("删除分类", color = MaterialTheme.colorScheme.error) },
+            onClick = {
+                onDismiss()
+                onDelete()
+            },
+        )
+    }
+}
+
+/** 从相册及其子相册递归收集最多 4 张缩略图，使父级容器文件夹在网格中也能展示 2×2 合成封面。 */
+private fun collectAlbumCoverPaths(album: Album): List<String> {
+    val result = LinkedHashSet<String>(4)
+    fun visit(node: Album) {
+        if (result.size >= 4) return
+        node.coverPaths.forEach { if (result.size < 4) result += it }
+        node.children.forEach { visit(it) }
+    }
+    visit(album)
+    return result.toList()
+}
+
+@Composable
+internal fun AlbumCover(
+    album: Album,
     size: Dp? = null,
     modifier: Modifier = Modifier,
 ) {
-    val coverPaths = album.coverPaths
-    val context = androidx.compose.ui.platform.LocalContext.current
-
-    val baseModifier = if (size != null) {
-        modifier.size(size)
-    } else {
-        modifier
+    val coverPaths = remember(album.id, album.coverPaths, album.children) {
+        collectAlbumCoverPaths(album)
     }
+    AlbumPathsCover(coverPaths = coverPaths, size = size, modifier = modifier)
+}
+
+@Composable
+internal fun AlbumPathsCover(
+    coverPaths: List<String>,
+    size: Dp? = null,
+    modifier: Modifier = Modifier,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val baseModifier = if (size != null) modifier.size(size) else modifier
 
     Box(
         modifier = baseModifier
@@ -462,33 +1234,28 @@ private fun AlbumCover(
             .background(MaterialTheme.colorScheme.surfaceContainerHighest),
     ) {
         if (coverPaths.isEmpty()) {
-            // 无媒体，显示文件夹图标
             Icon(
                 imageVector = Icons.Default.Folder,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .size((size ?: 96.dp) * 0.6f),
+                    .size((size ?: 96.dp) * 0.55f),
             )
         } else if (coverPaths.size == 1) {
-            // 仅 1 张，全幅显示
             AsyncImage(
                 model = coil.request.ImageRequest.Builder(context)
                     .data(android.net.Uri.parse("file://${coverPaths[0]}"))
                     .crossfade(true)
-                    .size(128)
+                    .size(THUMB_REQUEST_SIZE_COVER)
                     .build(),
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
             )
         } else {
-            // 2×2 网格
-            Column(
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                val rows = coverPaths.chunked(2)
+            Column(modifier = Modifier.fillMaxSize()) {
+                val rows = coverPaths.take(4).chunked(2)
                 rows.forEach { rowPaths ->
                     Row(
                         modifier = Modifier
@@ -509,7 +1276,6 @@ private fun AlbumCover(
                                 contentScale = ContentScale.Crop,
                             )
                         }
-                        // 不足 2 张时填充空位
                         repeat(2 - rowPaths.size) {
                             Spacer(
                                 modifier = Modifier
@@ -520,7 +1286,6 @@ private fun AlbumCover(
                         }
                     }
                 }
-                // 不足 2 行时填充空行
                 repeat(2 - rows.size) {
                     Spacer(
                         modifier = Modifier

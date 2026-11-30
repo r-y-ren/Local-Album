@@ -26,9 +26,11 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.SelectAll
@@ -117,6 +119,9 @@ fun AlbumDetailScreen(
     onViewModeChange: (ViewMode) -> Unit = {},
     onDeleteMediaItems: (List<String>) -> Unit = {},
     onBatchSetFavorite: (List<String>, Boolean) -> Unit = { _, _ -> },
+    onBatchTag: ((List<String>) -> Unit)? = null,
+    onBatchAddToAlbum: ((List<String>) -> Unit)? = null,
+    onChildAlbumClick: ((Album) -> Unit)? = null,
     onSetCover: (String) -> Unit = {},
 ) {
     var showSortMenu by remember { mutableStateOf(false) }
@@ -223,6 +228,42 @@ fun AlbumDetailScreen(
                                 tint = if (selectedPaths.size != 1) MaterialTheme.colorScheme.outline
                                     else MaterialTheme.colorScheme.tertiary,
                             )
+                        }
+                        // 批量打标
+                        if (onBatchTag != null) {
+                            IconButton(
+                                enabled = selectedPaths.isNotEmpty(),
+                                onClick = {
+                                    onBatchTag(selectedPaths.keys.toList())
+                                    selectedPaths.clear()
+                                    isSelectionMode = false
+                                },
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Label,
+                                    contentDescription = "批量打标",
+                                    tint = if (selectedPaths.isEmpty()) MaterialTheme.colorScheme.outline
+                                        else MaterialTheme.colorScheme.secondary,
+                                )
+                            }
+                        }
+                        // 批量加入自定义分类
+                        if (onBatchAddToAlbum != null) {
+                            IconButton(
+                                enabled = selectedPaths.isNotEmpty(),
+                                onClick = {
+                                    onBatchAddToAlbum(selectedPaths.keys.toList())
+                                    selectedPaths.clear()
+                                    isSelectionMode = false
+                                },
+                            ) {
+                                Icon(
+                                    androidx.compose.material.icons.Icons.Default.CollectionsBookmark,
+                                    contentDescription = "加入自定义分类",
+                                    tint = if (selectedPaths.isEmpty()) MaterialTheme.colorScheme.outline
+                                        else MaterialTheme.colorScheme.tertiary,
+                                )
+                            }
                         }
                         // 收藏按钮
                         IconButton(onClick = {
@@ -333,7 +374,7 @@ fun AlbumDetailScreen(
                         }
                         IconButton(onClick = {
                             onViewModeChange(
-                                if (viewMode == ViewMode.GRID) ViewMode.DATE_GROUP else ViewMode.GRID,
+                                if (viewMode == ViewMode.GRID) ViewMode.DATE_GROUP else ViewMode.GRID
                             )
                         }) {
                             Icon(
@@ -366,6 +407,8 @@ fun AlbumDetailScreen(
         when (viewMode) {
             ViewMode.GRID -> MediaGrid(
                 items = pagedItems,
+                childAlbums = album.children,
+                onChildAlbumClick = onChildAlbumClick,
                 isSelectionMode = isSelectionMode,
                 selectedPaths = selectedPaths,
                 onMediaClick = clickItem,
@@ -388,13 +431,15 @@ fun AlbumDetailScreen(
 @Composable
 private fun MediaGrid(
     items: LazyPagingItems<MediaItem>,
+    childAlbums: List<Album> = emptyList(),
+    onChildAlbumClick: ((Album) -> Unit)? = null,
     isSelectionMode: Boolean,
     selectedPaths: Map<String, Boolean>,
     onMediaClick: (MediaItem) -> Unit,
     onLongClick: (MediaItem) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    if (items.itemCount == 0) {
+    if (items.itemCount == 0 && childAlbums.isEmpty()) {
         EmptyAlbumContent(modifier)
         return
     }
@@ -406,6 +451,64 @@ private fun MediaGrid(
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
+        if (childAlbums.isNotEmpty() && onChildAlbumClick != null) {
+            item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(3) }, key = "child-folders-section") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "子相册 (${childAlbums.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                    childAlbums.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            pair.forEach { child ->
+                                androidx.compose.material3.Surface(
+                                    onClick = { onChildAlbumClick(child) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    tonalElevation = 1.dp,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        AlbumCover(album = child, size = 40.dp)
+                                        Spacer(Modifier.width(8.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = child.name,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = "${child.totalMediaCount} 项",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.outline,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
         items(
             count = items.itemCount,
             key = items.itemKey { it.filePath },

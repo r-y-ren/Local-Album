@@ -56,11 +56,18 @@ interface MediaDao {
     @RawQuery(observedEntities = [MediaEntity::class])
     fun directoryPagingSource(query: SupportSQLiteQuery): PagingSource<Int, MediaEntity>
 
-    /** P1-A + Phase 8：关键词、类型、日期、机型、内容域与 AIGC 筛选全部下推 SQL，避免只过滤 Paging 当前窗口。 */
+    /** P1-A + Phase 8 + 统一标签：关键词、自定义多标签（AND/OR）、类型、日期、机型、内容域与 AIGC 筛选全部下推 SQL。 */
     @Query("""
         SELECT m.* FROM media_items m
-        INNER JOIN media_items_fts f ON m.filePath = f.filePath
-        WHERE media_items_fts MATCH :ftsQuery AND m.isTrashed = 0
+        WHERE m.isTrashed = 0
+          AND (
+              m.filePath IN (SELECT filePath FROM media_items_fts WHERE media_items_fts MATCH :ftsQuery)
+              OR (:tagKeyword IS NOT NULL AND :tagKeyword != '' AND EXISTS (
+                  SELECT 1 FROM media_tag_refs tr
+                  INNER JOIN user_tags ut ON ut.tagId = tr.tagId
+                  WHERE tr.filePath = m.filePath AND ut.normalizedName LIKE '%' || :tagKeyword || '%'
+              ))
+          )
           AND (:mediaType IS NULL OR m.mediaType = :mediaType)
           AND (:startMs IS NULL OR m.capturedAtMs >= :startMs)
           AND (:endMs IS NULL OR m.capturedAtMs <= :endMs)
@@ -70,6 +77,10 @@ interface MediaDao {
           AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
           AND (:onlyFavorite = 0 OR m.isFavorite = 1)
           AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
+          AND (:hasTags = 0 OR (
+              SELECT COUNT(DISTINCT tr2.tagId) FROM media_tag_refs tr2
+              WHERE tr2.filePath = m.filePath AND tr2.tagId IN (:tagIds)
+          ) >= :requiredTagCount)
         ORDER BY m.capturedAtMs DESC, m.filePath ASC
     """)
     fun searchPagingSource(
@@ -83,9 +94,13 @@ interface MediaDao {
         onlyAigc: Boolean = false,
         onlyFavorite: Boolean = false,
         excludeScreenshotsAndDocs: Boolean = false,
+        hasTags: Boolean = false,
+        tagIds: List<Long> = listOf(-1L),
+        requiredTagCount: Int = 1,
+        tagKeyword: String? = null,
     ): PagingSource<Int, MediaEntity>
 
-    /** 无关键词纯条件筛选 / 主页内容域时间线分页（不触发 FTS MATCH，命中复合索引）。 */
+    /** 无关键词纯条件筛选 / 主页统一标签时间线分页（不触发 FTS MATCH，命中复合与标签索引）。 */
     @Query("""
         SELECT m.* FROM media_items m
         WHERE m.isTrashed = 0
@@ -98,6 +113,10 @@ interface MediaDao {
           AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
           AND (:onlyFavorite = 0 OR m.isFavorite = 1)
           AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
+          AND (:hasTags = 0 OR (
+              SELECT COUNT(DISTINCT tr2.tagId) FROM media_tag_refs tr2
+              WHERE tr2.filePath = m.filePath AND tr2.tagId IN (:tagIds)
+          ) >= :requiredTagCount)
         ORDER BY m.capturedAtMs DESC, m.filePath ASC
     """)
     fun filteredSearchPagingSource(
@@ -110,6 +129,9 @@ interface MediaDao {
         onlyAigc: Boolean = false,
         onlyFavorite: Boolean = false,
         excludeScreenshotsAndDocs: Boolean = false,
+        hasTags: Boolean = false,
+        tagIds: List<Long> = listOf(-1L),
+        requiredTagCount: Int = 1,
     ): PagingSource<Int, MediaEntity>
 
     /** 混合检索（RRF）使用的有界 FTS4 Top-K 路径召回（上限由调用方控制）。 */
@@ -155,8 +177,15 @@ interface MediaDao {
 
     @Query("""
         SELECT COUNT(*) FROM media_items m
-        INNER JOIN media_items_fts f ON m.filePath = f.filePath
-        WHERE media_items_fts MATCH :ftsQuery AND m.isTrashed = 0
+        WHERE m.isTrashed = 0
+          AND (
+              m.filePath IN (SELECT filePath FROM media_items_fts WHERE media_items_fts MATCH :ftsQuery)
+              OR (:tagKeyword IS NOT NULL AND :tagKeyword != '' AND EXISTS (
+                  SELECT 1 FROM media_tag_refs tr
+                  INNER JOIN user_tags ut ON ut.tagId = tr.tagId
+                  WHERE tr.filePath = m.filePath AND ut.normalizedName LIKE '%' || :tagKeyword || '%'
+              ))
+          )
           AND (:mediaType IS NULL OR m.mediaType = :mediaType)
           AND (:startMs IS NULL OR m.capturedAtMs >= :startMs)
           AND (:endMs IS NULL OR m.capturedAtMs <= :endMs)
@@ -166,6 +195,10 @@ interface MediaDao {
           AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
           AND (:onlyFavorite = 0 OR m.isFavorite = 1)
           AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
+          AND (:hasTags = 0 OR (
+              SELECT COUNT(DISTINCT tr2.tagId) FROM media_tag_refs tr2
+              WHERE tr2.filePath = m.filePath AND tr2.tagId IN (:tagIds)
+          ) >= :requiredTagCount)
           AND (m.capturedAtMs > :capturedAtMs OR (m.capturedAtMs = :capturedAtMs AND m.filePath < :path))
     """)
     suspend fun searchOffset(
@@ -181,6 +214,10 @@ interface MediaDao {
         onlyAigc: Boolean = false,
         onlyFavorite: Boolean = false,
         excludeScreenshotsAndDocs: Boolean = false,
+        hasTags: Boolean = false,
+        tagIds: List<Long> = listOf(-1L),
+        requiredTagCount: Int = 1,
+        tagKeyword: String? = null,
     ): Int
 
     @Query("""
@@ -195,6 +232,10 @@ interface MediaDao {
           AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
           AND (:onlyFavorite = 0 OR m.isFavorite = 1)
           AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
+          AND (:hasTags = 0 OR (
+              SELECT COUNT(DISTINCT tr2.tagId) FROM media_tag_refs tr2
+              WHERE tr2.filePath = m.filePath AND tr2.tagId IN (:tagIds)
+          ) >= :requiredTagCount)
           AND (m.capturedAtMs > :capturedAtMs OR (m.capturedAtMs = :capturedAtMs AND m.filePath < :path))
     """)
     suspend fun filteredSearchOffset(
@@ -209,6 +250,9 @@ interface MediaDao {
         onlyAigc: Boolean = false,
         onlyFavorite: Boolean = false,
         excludeScreenshotsAndDocs: Boolean = false,
+        hasTags: Boolean = false,
+        tagIds: List<Long> = listOf(-1L),
+        requiredTagCount: Int = 1,
     ): Int
 
     /** 搜索机型选项由数据库去重，不依赖当前结果窗口。 */
@@ -219,6 +263,27 @@ interface MediaDao {
     @Query("SELECT DISTINCT aigcModel FROM media_items WHERE isTrashed = 0 AND aigcModel IS NOT NULL AND aigcModel != '' ORDER BY aigcModel LIMIT 30")
     suspend fun getDistinctAigcModels(): List<String>
 
+    /** 内容域实时聚合计数（有界 ≤ 10 行），供首页/搜索统一标签条隐藏 0 命中智能标签。 */
+    data class DomainCount(
+        val mediaDomain: String,
+        val cnt: Int,
+    )
+
+    @Query("""
+        SELECT mediaDomain, COUNT(*) AS cnt
+        FROM media_items
+        WHERE isTrashed = 0 AND mediaDomain IS NOT NULL AND mediaDomain != ''
+        GROUP BY mediaDomain
+    """)
+    fun observeMediaDomainCounts(): Flow<List<DomainCount>>
+
+    @Query("""
+        SELECT COUNT(*) FROM media_items
+        WHERE isTrashed = 0
+          AND ((aigcModel IS NOT NULL AND aigcModel != '') OR (aigcPrompt IS NOT NULL AND aigcPrompt != ''))
+    """)
+    fun observeAigcCount(): Flow<Int>
+
     /** 按月聚合计数（几十年也仅百余行，完全有界），供主页时间线右侧年月快滚定位滑块计算精确跳转索引。 */
     data class MonthBucket(
         val yearMonth: String,
@@ -226,13 +291,17 @@ interface MediaDao {
     )
 
     @Query("""
-        SELECT strftime('%Y-%m', capturedAtMs / 1000, 'unixepoch', 'localtime') AS yearMonth,
+        SELECT strftime('%Y-%m', m.capturedAtMs / 1000, 'unixepoch', 'localtime') AS yearMonth,
                COUNT(*) AS cnt
-        FROM media_items
-        WHERE isTrashed = 0
-          AND (:mediaDomain IS NULL OR mediaDomain = :mediaDomain)
-          AND (:onlyAigc = 0 OR (aigcModel IS NOT NULL AND aigcModel != '') OR (aigcPrompt IS NOT NULL AND aigcPrompt != ''))
-          AND (:excludeScreenshotsAndDocs = 0 OR mediaDomain IS NULL OR mediaDomain NOT IN ('screenshot', 'document'))
+        FROM media_items m
+        WHERE m.isTrashed = 0
+          AND (:mediaDomain IS NULL OR m.mediaDomain = :mediaDomain)
+          AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
+          AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
+          AND (:hasTags = 0 OR (
+              SELECT COUNT(DISTINCT tr2.tagId) FROM media_tag_refs tr2
+              WHERE tr2.filePath = m.filePath AND tr2.tagId IN (:tagIds)
+          ) >= :requiredTagCount)
         GROUP BY yearMonth
         ORDER BY yearMonth DESC
     """)
@@ -240,6 +309,9 @@ interface MediaDao {
         mediaDomain: String? = null,
         onlyAigc: Boolean = false,
         excludeScreenshotsAndDocs: Boolean = false,
+        hasTags: Boolean = false,
+        tagIds: List<Long> = listOf(-1L),
+        requiredTagCount: Int = 1,
     ): List<MonthBucket>
 
     /**
@@ -459,7 +531,17 @@ interface MediaDao {
     """)
     suspend fun getPersonNamesByFilePaths(filePaths: List<String>): List<FilePersonName>
 
-    /** 全量回填一批：主表读取 → 人物/AI/AIGC/OCR 展开 → 重建 FTS 行。 */
+    data class FileUserTagName(val filePath: String, val tagName: String)
+
+    @Query("""
+        SELECT r.filePath AS filePath, t.name AS tagName
+        FROM media_tag_refs r
+        INNER JOIN user_tags t ON t.tagId = r.tagId
+        WHERE r.filePath IN (:filePaths)
+    """)
+    suspend fun getUserTagNamesByFilePaths(filePaths: List<String>): List<FileUserTagName>
+
+    /** 全量回填一批：主表读取 → 人物/用户标签/AI/AIGC/OCR 展开 → 重建 FTS 行。 */
     @Transaction
     suspend fun rebuildFtsRowsFromEntities(entities: List<MediaEntity>) {
         if (entities.isEmpty()) return
@@ -469,12 +551,18 @@ interface MediaDao {
                 .groupBy({ it.filePath }, { it.personName })
                 .mapValues { (_, names) -> names.distinct().joinToString(" ") }
         }.getOrDefault(emptyMap())
+        val userTagsByPath = runCatching {
+            getUserTagNamesByFilePaths(paths)
+                .groupBy({ it.filePath }, { it.tagName })
+                .mapValues { (_, names) -> names.distinct().joinToString(" ") }
+        }.getOrDefault(emptyMap())
         deleteFtsEntries(paths)
         insertFtsAll(
             entities.map { entity ->
                 com.renyxin.localalbum.data.db.entity.indexedMediaFtsOf(
                     entity = entity,
                     personNames = personNamesByPath[entity.filePath],
+                    userTagNames = userTagsByPath[entity.filePath],
                 )
             },
         )

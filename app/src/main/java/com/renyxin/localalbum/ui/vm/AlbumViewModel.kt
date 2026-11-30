@@ -128,6 +128,46 @@ class AlbumViewModel(
     suspend fun resolvePreviewThumbnail(item: MediaItem): String? =
         repository.requestThumbnail(item, ThumbnailSpec.SIZE_PREVIEW, ThumbnailSpec.PRIORITY_VISIBLE)
 
+    val smartTagAvailability: StateFlow<com.renyxin.localalbum.core.model.SmartTagAvailability> =
+        repository.smartTagAvailability
+            .stateIn(
+                viewModelScope,
+                SharingStarted.WhileSubscribed(5_000),
+                com.renyxin.localalbum.core.model.SmartTagAvailability(),
+            )
+
+    val customAlbumTree: StateFlow<List<com.renyxin.localalbum.core.model.CustomAlbumNode>> =
+        repository.customAlbumTree
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val userTags: StateFlow<List<com.renyxin.localalbum.data.db.dao.UserTagDao.TagWithCount>> =
+        repository.userTags
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private data class CustomAlbumMediaKey(
+        val albumId: Long,
+        val includeSubAlbums: Boolean,
+        val mediaType: com.renyxin.localalbum.core.model.MediaType?,
+    )
+
+    private val customAlbumFlows =
+        android.util.LruCache<CustomAlbumMediaKey, Flow<PagingData<MediaItem>>>(8)
+
+    fun pagedCustomAlbumMedia(
+        albumId: Long,
+        includeSubAlbums: Boolean = true,
+        mediaType: com.renyxin.localalbum.core.model.MediaType? = null,
+    ): Flow<PagingData<MediaItem>> {
+        val key = CustomAlbumMediaKey(albumId, includeSubAlbums, mediaType)
+        return customAlbumFlows.get(key)
+            ?: repository.pagedCustomAlbumMedia(albumId, includeSubAlbums, mediaType)
+                .cachedIn(viewModelScope)
+                .also { customAlbumFlows.put(key, it) }
+    }
+
+    fun observeTagsForFile(filePath: String): Flow<List<com.renyxin.localalbum.data.db.entity.UserTagEntity>> =
+        repository.observeTagsForFile(filePath)
+
     suspend fun getSearchModels(): List<String> = repository.getSearchModels()
 
     suspend fun getSearchAigcModels(): List<String> = repository.getSearchAigcModels()
@@ -136,8 +176,16 @@ class AlbumViewModel(
         mediaDomain: String? = null,
         onlyAigc: Boolean = false,
         excludeScreenshotsAndDocs: Boolean = false,
+        tagIds: List<Long> = emptyList(),
+        tagMatchAll: Boolean = true,
     ): List<com.renyxin.localalbum.data.db.dao.MediaDao.MonthBucket> =
-        repository.getTimelineMonthBuckets(mediaDomain, onlyAigc, excludeScreenshotsAndDocs)
+        repository.getTimelineMonthBuckets(
+            mediaDomain = mediaDomain,
+            onlyAigc = onlyAigc,
+            excludeScreenshotsAndDocs = excludeScreenshotsAndDocs,
+            tagIds = tagIds,
+            tagMatchAll = tagMatchAll,
+        )
 
     // ---- 任务进度追踪 (Phase 5.4) ----
 
@@ -826,5 +874,112 @@ class AlbumViewModel(
      */
     fun refreshRecommendations() {
         viewModelScope.launch { repository.refreshRecommendations() }
+    }
+
+    // ---- 自定义多级虚拟相册 CRUD & 批量归类 ----
+
+    fun createCustomAlbum(name: String, parentId: Long? = null, onCreated: (Long?) -> Unit = {}) {
+        viewModelScope.launch {
+            val id = repository.createCustomAlbum(name, parentId)
+            onCreated(id)
+        }
+    }
+
+    fun renameCustomAlbum(albumId: Long, newName: String) {
+        viewModelScope.launch { repository.renameCustomAlbum(albumId, newName) }
+    }
+
+    fun moveCustomAlbum(albumId: Long, newParentId: Long?, onResult: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val ok = repository.moveCustomAlbum(albumId, newParentId)
+            onResult(ok)
+        }
+    }
+
+    fun deleteCustomAlbum(albumId: Long) {
+        viewModelScope.launch { repository.deleteCustomAlbum(albumId) }
+    }
+
+    fun addMediaToCustomAlbum(albumId: Long, filePaths: List<String>) {
+        viewModelScope.launch { repository.addMediaToCustomAlbum(albumId, filePaths) }
+    }
+
+    fun removeMediaFromCustomAlbum(
+        albumId: Long,
+        filePaths: List<String>,
+        includeSubAlbums: Boolean = false,
+    ) {
+        viewModelScope.launch { repository.removeMediaFromCustomAlbum(albumId, filePaths, includeSubAlbums) }
+    }
+
+    fun moveMediaBetweenCustomAlbums(
+        fromAlbumId: Long,
+        toAlbumId: Long,
+        filePaths: List<String>,
+        includeSubAlbums: Boolean = false,
+    ) {
+        viewModelScope.launch {
+            repository.moveMediaBetweenCustomAlbums(fromAlbumId, toAlbumId, filePaths, includeSubAlbums)
+        }
+    }
+
+    suspend fun getBatchCustomAlbumStates(
+        filePaths: List<String>,
+    ): Map<Long, com.renyxin.localalbum.core.model.BatchSelectionState> =
+        repository.getBatchCustomAlbumStates(filePaths)
+
+    fun applyBatchCustomAlbumChanges(
+        filePaths: List<String>,
+        addedAlbumIds: Set<Long>,
+        removedAlbumIds: Set<Long>,
+    ) {
+        viewModelScope.launch {
+            repository.applyBatchCustomAlbumChanges(filePaths, addedAlbumIds, removedAlbumIds)
+        }
+    }
+
+    // ---- 用户自定义标签 CRUD & 批量打标 ----
+
+    suspend fun createOrGetUserTag(
+        rawName: String,
+        colorHex: String? = null,
+        pinned: Boolean = false,
+    ): com.renyxin.localalbum.data.db.entity.UserTagEntity? =
+        repository.createOrGetUserTag(rawName, colorHex, pinned)
+
+    fun updateUserTag(
+        tagId: Long,
+        newName: String,
+        colorHex: String?,
+        pinned: Boolean,
+        onResult: (Boolean) -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            val ok = repository.updateUserTag(tagId, newName, colorHex, pinned)
+            onResult(ok)
+        }
+    }
+
+    fun setUserTagPinned(tagId: Long, pinned: Boolean) {
+        viewModelScope.launch { repository.setUserTagPinned(tagId, pinned) }
+    }
+
+    fun deleteUserTag(tagId: Long) {
+        viewModelScope.launch { repository.deleteUserTag(tagId) }
+    }
+
+    suspend fun getBatchTagStates(
+        filePaths: List<String>,
+    ): Map<Long, com.renyxin.localalbum.core.model.BatchSelectionState> =
+        repository.getBatchTagStates(filePaths)
+
+    fun applyBatchTagChanges(
+        filePaths: List<String>,
+        addedTagIds: Set<Long>,
+        removedTagIds: Set<Long>,
+    ) {
+        viewModelScope.launch {
+            repository.applyBatchTagChanges(filePaths, addedTagIds, removedTagIds)
+        }
     }
 }

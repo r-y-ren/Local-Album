@@ -18,6 +18,16 @@ class BackupContractTest {
         assertTrue("face_cluster_prototypes" in tables)
         assertTrue("semantic_index_meta" in tables)
         assertTrue("deletion_tombstones" in tables)
+        assertTrue("custom_albums" in tables)
+        assertTrue("custom_album_media" in tables)
+        assertTrue("user_tags" in tables)
+        assertTrue("media_tag_refs" in tables)
+        assertTrue(BackupContract.CAP_USER_ORGANIZATION in BackupContract.knownCapabilities)
+        assertTrue(
+            BackupContract.tables
+                .filter { it.capability == BackupContract.CAP_USER_ORGANIZATION }
+                .all { !it.required },
+        )
         assertEquals(3, BackupContract.VERSION)
     }
 

@@ -110,6 +110,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -139,9 +140,13 @@ import com.renyxin.localalbum.edition.EditionSearchContribution
 import com.renyxin.localalbum.edition.EditionUiContribution
 import com.renyxin.localalbum.data.repo.AlbumSyncState
 import com.renyxin.localalbum.data.repo.ScanState
+import com.renyxin.localalbum.ui.components.AddToCustomAlbumDialog
 import com.renyxin.localalbum.ui.components.AlbumSyncStatusBanner
 import com.renyxin.localalbum.ui.components.DirectoryPickerDialog
+import com.renyxin.localalbum.ui.components.TagManagerDialog
+import com.renyxin.localalbum.ui.components.TagPickerDialog
 import com.renyxin.localalbum.ui.screens.AlbumDetailScreen
+import com.renyxin.localalbum.ui.screens.CustomAlbumDetailScreen
 import com.renyxin.localalbum.ui.screens.MediaFilter
 import com.renyxin.localalbum.ui.screens.SortMode
 import com.renyxin.localalbum.ui.screens.ViewMode
@@ -170,6 +175,7 @@ import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import com.renyxin.localalbum.ui.vm.FaceSwapViewModel
 import com.renyxin.localalbum.ui.vm.PluginViewModel
 import com.renyxin.localalbum.ui.vm.SettingsViewModel
+import kotlinx.coroutines.launch
 
 private data class NavDestination(
     val title: String,
@@ -191,12 +197,14 @@ private val navDestinations = listOf(
 sealed interface Screen {
     data object Main : Screen
     data class AlbumDetail(val album: Album, val sourceTab: Int = 0) : Screen
+    data class CustomAlbumDetail(val albumId: Long, val albumName: String) : Screen
     data class MediaViewer(
         val initialPath: String,
         val queryContext: MediaQueryContext,
         val returnTo: Screen,
     ) : Screen
     data object Search : Screen
+    data class TagSearch(val tagId: Long) : Screen
     data object Timeline : Screen
     data object Trash : Screen
     data object FailedTasks : Screen
@@ -241,6 +249,11 @@ internal fun encodeScreen(screen: Screen): List<String>? = when (screen) {
         screen.album.directoryPath,
         screen.album.parentPath.orEmpty(),
     )
+    is Screen.CustomAlbumDetail -> listOf(
+        "custom-album",
+        screen.albumId.toString(),
+        screen.albumName,
+    )
     is Screen.MediaViewer -> buildList {
         add("viewer")
         add(screen.initialPath)
@@ -250,6 +263,7 @@ internal fun encodeScreen(screen: Screen): List<String>? = when (screen) {
         addAll(encodeScreen(screen.returnTo) ?: return null)
     }
     Screen.Search -> listOf("search")
+    is Screen.TagSearch -> listOf("tag-search", screen.tagId.toString())
     Screen.Timeline -> listOf("timeline")
     Screen.Trash -> listOf("trash")
     Screen.FailedTasks -> listOf("failed-tasks")
@@ -280,6 +294,11 @@ internal fun decodeScreen(tokens: List<String>): Screen? {
                 ),
             )
         }
+        "custom-album" -> {
+            val id = tokens.getOrNull(1)?.toLongOrNull() ?: return null
+            val name = tokens.getOrNull(2) ?: return null
+            Screen.CustomAlbumDetail(albumId = id, albumName = name)
+        }
         "viewer" -> {
             if (tokens.size < 3) return null
             val (context, next) = decodeQueryContext(tokens, from = 2) ?: return null
@@ -287,6 +306,7 @@ internal fun decodeScreen(tokens: List<String>): Screen? {
             Screen.MediaViewer(initialPath = tokens[1], queryContext = context, returnTo = returnTo)
         }
         "search" -> Screen.Search
+        "tag-search" -> tokens.getOrNull(1)?.toLongOrNull()?.let { Screen.TagSearch(it) }
         "timeline" -> Screen.Timeline
         "trash" -> Screen.Trash
         "failed-tasks" -> Screen.FailedTasks
@@ -313,8 +333,14 @@ private fun encodeQueryContext(context: MediaQueryContext): List<String>? = when
         context.query.mediaType?.name.orEmpty(),
         context.query.sort.name,
     )
+    is MediaQueryContext.CustomAlbum -> listOf(
+        "ctx-custom-album",
+        context.albumId.toString(),
+        if (context.includeSubAlbums) "1" else "0",
+        context.mediaType?.name.orEmpty(),
+    )
     is MediaQueryContext.Search -> listOf(
-        "ctx-search-v2",
+        "ctx-search-v3",
         context.query.text,
         context.query.mediaType?.name.orEmpty(),
         context.query.startMs?.toString().orEmpty(),
@@ -325,6 +351,8 @@ private fun encodeQueryContext(context: MediaQueryContext): List<String>? = when
         if (context.query.onlyAigc) "1" else "0",
         if (context.query.onlyFavorite) "1" else "0",
         if (context.query.excludeScreenshotsAndDocs) "1" else "0",
+        context.query.tagIds.joinToString(","),
+        if (context.query.tagMatchAll) "1" else "0",
     )
     is MediaQueryContext.Face -> listOf("ctx-face", context.clusterId)
     is MediaQueryContext.StablePaths -> listOf("ctx-stable", context.paths.size.toString()) + context.paths
@@ -346,6 +374,17 @@ private fun decodeQueryContext(tokens: List<String>, from: Int): Pair<MediaQuery
                 ?: DirectoryMediaSort.DATE_DESC
             MediaQueryContext.Directory(
                 DirectoryMediaQuery(directoryPath = path, mediaType = mediaType, sort = sort),
+            ) to from + 4
+        }
+        "ctx-custom-album" -> {
+            val albumId = tokens.getOrNull(from + 1)?.toLongOrNull() ?: return null
+            val includeSubAlbums = tokens.getOrNull(from + 2) != "0"
+            val mediaType = tokens.getOrNull(from + 3)?.takeIf(String::isNotBlank)
+                ?.let { runCatching { MediaType.valueOf(it) }.getOrNull() }
+            MediaQueryContext.CustomAlbum(
+                albumId = albumId,
+                includeSubAlbums = includeSubAlbums,
+                mediaType = mediaType,
             ) to from + 4
         }
         "ctx-search" -> {
@@ -380,6 +419,32 @@ private fun decodeQueryContext(tokens: List<String>, from: Int): Pair<MediaQuery
                     excludeScreenshotsAndDocs = tokens.getOrNull(from + 10) == "1",
                 ),
             ) to from + 11
+        }
+        "ctx-search-v3" -> {
+            val text = tokens.getOrNull(from + 1) ?: return null
+            val mediaType = tokens.getOrNull(from + 2)?.takeIf(String::isNotBlank)
+                ?.let { runCatching { MediaType.valueOf(it) }.getOrNull() }
+            val tagIds = tokens.getOrNull(from + 11)
+                ?.split(',')
+                ?.mapNotNull { it.trim().toLongOrNull() }
+                ?.distinct()
+                .orEmpty()
+            MediaQueryContext.Search(
+                MediaSearchQuery(
+                    text = text,
+                    mediaType = mediaType,
+                    startMs = tokens.getOrNull(from + 3)?.takeIf(String::isNotBlank)?.toLongOrNull(),
+                    endMs = tokens.getOrNull(from + 4)?.takeIf(String::isNotBlank)?.toLongOrNull(),
+                    model = tokens.getOrNull(from + 5)?.takeIf(String::isNotBlank),
+                    mediaDomain = tokens.getOrNull(from + 6)?.takeIf(String::isNotBlank),
+                    aigcModel = tokens.getOrNull(from + 7)?.takeIf(String::isNotBlank),
+                    onlyAigc = tokens.getOrNull(from + 8) == "1",
+                    onlyFavorite = tokens.getOrNull(from + 9) == "1",
+                    excludeScreenshotsAndDocs = tokens.getOrNull(from + 10) == "1",
+                    tagIds = tagIds,
+                    tagMatchAll = tokens.getOrNull(from + 12) != "0",
+                ),
+            ) to from + 13
         }
         "ctx-face" -> tokens.getOrNull(from + 1)?.let { MediaQueryContext.Face(it) to from + 2 }
         "ctx-stable" -> {
@@ -451,12 +516,22 @@ fun LocalAlbumApp(
         }
     }
     val navigationStateHolder = rememberSaveableStateHolder()
+    val appScope = rememberCoroutineScope()
     val scanState by albumViewModel.scanState.collectAsStateWithLifecycle()
     val pipelineState by albumViewModel.libraryPipelineState.collectAsStateWithLifecycle()
+    val albumTree by albumViewModel.albumTree.collectAsStateWithLifecycle()
+    val userTags by albumViewModel.userTags.collectAsStateWithLifecycle()
+    val customAlbumTree by albumViewModel.customAlbumTree.collectAsStateWithLifecycle()
+    val smartTagAvailability by albumViewModel.smartTagAvailability.collectAsStateWithLifecycle()
     val coreScanActive = pipelineState.hasStartedOrRequestedScan
     val progressScanMessage = (scanState as? ScanState.Scanning)
         ?.message
         ?.takeIf { coreScanActive }
+
+    // 跨页面共享的批量打标 / 加入自定义分类 / 标签管理弹窗状态
+    var batchTagPaths by remember { mutableStateOf<List<String>?>(null) }
+    var batchAlbumPaths by remember { mutableStateOf<List<String>?>(null) }
+    var showTagManagerDialog by remember { mutableStateOf(false) }
 
     // 手势引导：仅首次安装后展示一次，之后持久化不再弹出
     val gestureGuideShown by settingsViewModel.gestureGuideShown.collectAsStateWithLifecycle()
@@ -532,8 +607,11 @@ fun LocalAlbumApp(
         when (s) {
         is Screen.AlbumDetail -> {
             val albumStateKey = s.album.directoryPath
+            val resolvedAlbum = remember(albumTree, s.album) {
+                findAlbumByDirectoryPath(albumTree, s.album.directoryPath) ?: s.album
+            }
             AlbumDetailScreen(
-                album = s.album,
+                album = resolvedAlbum,
                 mediaPaging = albumViewModel::pagedMediaForDirectory,
                 onBack = { goBack() },
                 sortMode = albumSortModes[albumStateKey] ?: SortMode.DATE_NEWEST,
@@ -557,8 +635,38 @@ fun LocalAlbumApp(
                 onBatchSetFavorite = { paths, fav ->
                     albumViewModel.batchSetFavorite(paths, fav)
                 },
+                onBatchTag = { paths ->
+                    if (paths.isNotEmpty()) batchTagPaths = paths
+                },
+                onBatchAddToAlbum = { paths ->
+                    if (paths.isNotEmpty()) batchAlbumPaths = paths
+                },
+                onChildAlbumClick = { child ->
+                    navigateTo(Screen.AlbumDetail(child, sourceTab = s.sourceTab))
+                },
                 onSetCover = { path ->
-                    albumViewModel.updateAlbumCover(s.album.id, path)
+                    albumViewModel.updateAlbumCover(resolvedAlbum.id, path)
+                },
+            )
+        }
+
+        is Screen.CustomAlbumDetail -> {
+            CustomAlbumDetailScreen(
+                albumId = s.albumId,
+                fallbackTitle = s.albumName,
+                viewModel = albumViewModel,
+                onBack = { goBack() },
+                onOpenChildAlbum = { child ->
+                    navigateTo(Screen.CustomAlbumDetail(albumId = child.albumId, albumName = child.name))
+                },
+                onMediaClick = { item, queryContext ->
+                    navigateTo(
+                        Screen.MediaViewer(
+                            initialPath = item.filePath,
+                            queryContext = queryContext,
+                            returnTo = s,
+                        ),
+                    )
                 },
             )
         }
@@ -612,6 +720,31 @@ fun LocalAlbumApp(
                                 returnTo = s,
                             ),
                         )
+                    },
+                    observeTagsForFile = albumViewModel::observeTagsForFile,
+                    onEditTags = { path -> batchTagPaths = listOf(path) },
+                    onAddToCustomAlbum = { path -> batchAlbumPaths = listOf(path) },
+                    onRemoveTagFromFile = { path, tagId ->
+                        albumViewModel.applyBatchTagChanges(
+                            filePaths = listOf(path),
+                            addedTagIds = emptySet(),
+                            removedTagIds = setOf(tagId),
+                        )
+                    },
+                    onPromoteAiTagToUserTag = { path, tagName ->
+                        appScope.launch {
+                            val tag = albumViewModel.createOrGetUserTag(tagName)
+                            if (tag != null) {
+                                albumViewModel.applyBatchTagChanges(
+                                    filePaths = listOf(path),
+                                    addedTagIds = setOf(tag.tagId),
+                                    removedTagIds = emptySet(),
+                                )
+                            }
+                        }
+                    },
+                    onFilterByTag = { tagId ->
+                        navigateTo(Screen.TagSearch(tagId))
                     },
                 )
 
@@ -713,6 +846,12 @@ fun LocalAlbumApp(
                             )
                         )
                     },
+                    onBatchTag = { paths ->
+                        if (paths.isNotEmpty()) batchTagPaths = paths
+                    },
+                    onBatchAddToAlbum = { paths ->
+                        if (paths.isNotEmpty()) batchAlbumPaths = paths
+                    },
                     modifier = Modifier.padding(padding),
                 )
             }
@@ -791,7 +930,7 @@ fun LocalAlbumApp(
             ) { "Unregistered edition destination reached: ${s.destinationId}" }
         }
 
-        is Screen.Search -> {
+        is Screen.Search, is Screen.TagSearch -> {
             val optionalSearchMode = EditionSearchContribution.state(albumViewModel)
             var cameraModels by remember { mutableStateOf(emptyList<String>()) }
             var aigcModels by remember { mutableStateOf(emptyList<String>()) }
@@ -803,6 +942,10 @@ fun LocalAlbumApp(
                 pagedSearch = albumViewModel::pagedSearch,
                 cameraModels = cameraModels,
                 aigcModels = aigcModels,
+                userTags = userTags,
+                smartTagAvailability = smartTagAvailability,
+                initialTagId = (s as? Screen.TagSearch)?.tagId,
+                onManageTags = { showTagManagerDialog = true },
                 optionalSearchMode = optionalSearchMode,
                 onBack = { goBack() },
                 onMediaClick = { item, query, stablePaths ->
@@ -930,6 +1073,7 @@ fun LocalAlbumApp(
                                 editionFeatures = editionFeatures,
                                 navigateTo = ::navigateTo,
                                 onSwitchTab = { currentTab = it },
+                                onOpenTagManager = { showTagManagerDialog = true },
                             )
                         }
                         // Phase 5.2: 全局进度指示器浮层；设置仅隐藏 UI，不中止后台扫描/识别。
@@ -960,6 +1104,7 @@ fun LocalAlbumApp(
                             editionFeatures = editionFeatures,
                             navigateTo = ::navigateTo,
                             onSwitchTab = { currentTab = it },
+                            onOpenTagManager = { showTagManagerDialog = true },
                         )
                     }
                     // Phase 5.2: 全局进度指示器浮层；设置仅隐藏 UI，不中止后台扫描/识别。
@@ -985,6 +1130,55 @@ fun LocalAlbumApp(
         }
         }
     }
+
+    batchTagPaths?.let { targetPaths ->
+        TagPickerDialog(
+            targetFilePaths = targetPaths,
+            allTags = userTags,
+            loadInitialStates = albumViewModel::getBatchTagStates,
+            onCreateTag = { name, colorHex ->
+                albumViewModel.createOrGetUserTag(name, colorHex)
+            },
+            onApplyChanges = { added, removed ->
+                albumViewModel.applyBatchTagChanges(targetPaths, added, removed)
+            },
+            onDismiss = { batchTagPaths = null },
+        )
+    }
+
+    batchAlbumPaths?.let { targetPaths ->
+        AddToCustomAlbumDialog(
+            targetFilePaths = targetPaths,
+            customAlbumTree = customAlbumTree,
+            loadInitialStates = albumViewModel::getBatchCustomAlbumStates,
+            onCreateAlbum = { name, parentId, onCreated ->
+                albumViewModel.createCustomAlbum(name, parentId, onCreated)
+            },
+            onApplyChanges = { added, removed ->
+                albumViewModel.applyBatchCustomAlbumChanges(targetPaths, added, removed)
+            },
+            onDismiss = { batchAlbumPaths = null },
+        )
+    }
+
+    if (showTagManagerDialog) {
+        TagManagerDialog(
+            tags = userTags,
+            onCreateTag = { name, colorHex, pinned ->
+                albumViewModel.createOrGetUserTag(name, colorHex, pinned)
+            },
+            onUpdateTag = { tagId, newName, colorHex, pinned ->
+                albumViewModel.updateUserTag(tagId, newName, colorHex, pinned)
+            },
+            onTogglePin = { tagId, pinned ->
+                albumViewModel.setUserTagPinned(tagId, pinned)
+            },
+            onDeleteTag = { tagId ->
+                albumViewModel.deleteUserTag(tagId)
+            },
+            onDismiss = { showTagManagerDialog = false },
+        )
+    }
 }
 
 /**
@@ -997,8 +1191,10 @@ fun LocalAlbumApp(
 internal fun navigationStateKey(screen: Screen): String = when (screen) {
     Screen.Main -> "main"
     is Screen.AlbumDetail -> "album:${screen.album.directoryPath}"
+    is Screen.CustomAlbumDetail -> "custom-album:${screen.albumId}"
     is Screen.MediaViewer -> "viewer:${screen.initialPath}"
     Screen.Search -> "search"
+    is Screen.TagSearch -> "tag-search:${screen.tagId}"
     Screen.Timeline -> "timeline"
     Screen.Trash -> "trash"
     Screen.FailedTasks -> "failed-tasks"
@@ -1012,6 +1208,14 @@ internal fun navigationStateKey(screen: Screen): String = when (screen) {
     is Screen.Edition -> "edition:${screen.destinationId}"
     is Screen.RecommendationDetail ->
         "recommendation:${screen.recommendation.albumId}:${screen.recommendation.windowStart}"
+}
+
+private fun findAlbumByDirectoryPath(roots: List<Album>, directoryPath: String): Album? {
+    for (node in roots) {
+        if (node.directoryPath == directoryPath) return node
+        findAlbumByDirectoryPath(node.children, directoryPath)?.let { return it }
+    }
+    return null
 }
 
 /**
@@ -1032,13 +1236,14 @@ private fun currentTabContent(
     editionFeatures: EditionFeatures,
     navigateTo: (Screen) -> Unit,
     onSwitchTab: (Int) -> Unit,
+    onOpenTagManager: () -> Unit,
 ) {
     when (currentTab) {
-        // Tab 0: 照片 — 时间线 + 顶部快捷入口卡片 + 内容域/AIGC 筛选与快滚多选
+        // Tab 0: 照片 — 时间线 + 顶部快捷入口卡片 + 统一标签筛选与快滚多选
         MainTabIndex.PHOTOS -> PhotosTab(
             viewModel = albumViewModel,
             onMediaClick = { item, queryContext ->
-                // 传递时间线（或当前内容域/AIGC 筛选）查询上下文，让查看器在同一过滤集内左右滑动；
+                // 传递时间线（或当前标签筛选）查询上下文，让查看器在同一过滤集内左右滑动；
                 // initialPath 用于在分页窗口加载后精确定位用户点击的媒体。
                 navigateTo(
                     Screen.MediaViewer(
@@ -1068,6 +1273,8 @@ private fun currentTabContent(
         // Tab 1: 搜索
         MainTabIndex.SEARCH -> {
             val optionalSearchMode = EditionSearchContribution.state(albumViewModel)
+            val userTags by albumViewModel.userTags.collectAsStateWithLifecycle()
+            val smartTagAvailability by albumViewModel.smartTagAvailability.collectAsStateWithLifecycle()
             var cameraModels by remember { mutableStateOf(emptyList<String>()) }
             var aigcModels by remember { mutableStateOf(emptyList<String>()) }
             LaunchedEffect(Unit) {
@@ -1078,6 +1285,9 @@ private fun currentTabContent(
                 pagedSearch = albumViewModel::pagedSearch,
                 cameraModels = cameraModels,
                 aigcModels = aigcModels,
+                userTags = userTags,
+                smartTagAvailability = smartTagAvailability,
+                onManageTags = onOpenTagManager,
                 optionalSearchMode = optionalSearchMode,
                 onBack = { onSwitchTab(MainTabIndex.PHOTOS) },
                 onMediaClick = { item, query, stablePaths ->
@@ -1091,12 +1301,15 @@ private fun currentTabContent(
             )
         }
 
-        // Tab 2: 相册 — 网格封面卡片
+        // Tab 2: 相册 — 多级层级网格（本地文件夹 + 自定义多级虚拟相册）与树形视图
         MainTabIndex.ALBUMS -> AlbumsTab(
             viewModel = albumViewModel,
             onNavigateToSettings = { onSwitchTab(MainTabIndex.SETTINGS) },
             onAlbumClick = { album ->
                 navigateTo(Screen.AlbumDetail(album, sourceTab = MainTabIndex.ALBUMS))
+            },
+            onCustomAlbumClick = { node ->
+                navigateTo(Screen.CustomAlbumDetail(albumId = node.albumId, albumName = node.name))
             },
         )
 

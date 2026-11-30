@@ -95,6 +95,7 @@ private val SCENE_SEARCH_ALIASES: Map<String, String> = mapOf(
 fun indexedMediaFtsOf(
     entity: MediaEntity,
     personNames: String? = null,
+    userTagNames: String? = null,
 ): MediaFts {
     val domainAlias = entity.mediaDomain?.lowercase()?.let(DOMAIN_SEARCH_ALIASES::get)
     val sceneAlias = entity.sceneType?.lowercase()?.let(SCENE_SEARCH_ALIASES::get)
@@ -114,6 +115,7 @@ fun indexedMediaFtsOf(
         entity.aigcModel,
         aigcAlias,
         personNames,
+        userTagNames,
     ).map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { null }
     return indexedMediaFts(
         filePath = entity.filePath,

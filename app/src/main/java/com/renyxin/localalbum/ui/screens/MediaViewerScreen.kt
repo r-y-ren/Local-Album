@@ -83,10 +83,19 @@ import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items as rowItems
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ImageSearch
+import androidx.compose.material.icons.automirrored.filled.Label
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.InputChip
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.FileProvider
@@ -97,6 +106,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem as Media3Item
 import androidx.paging.PagingData
 import androidx.paging.compose.collectAsLazyPagingItems
@@ -107,7 +117,9 @@ import com.renyxin.localalbum.core.exif.AigcMetadataExtractor
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.exif.ExifExtractor
 import com.renyxin.localalbum.core.model.MediaType
+import com.renyxin.localalbum.data.db.entity.UserTagEntity
 import com.renyxin.localalbum.data.repo.PhotoFaceInfo
+import com.renyxin.localalbum.ui.components.TagColorDot
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -116,7 +128,9 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 
+@OptIn(ExperimentalLayoutApi::class)
 @androidx.compose.foundation.ExperimentalFoundationApi
 @Composable
 fun MediaViewerScreen(
@@ -130,6 +144,12 @@ fun MediaViewerScreen(
     onFindSimilar: (suspend (String) -> List<MediaItem>)? = null,
     loadFacesForPhoto: (suspend (String) -> List<PhotoFaceInfo>)? = null,
     onOpenMediaPath: ((String, List<String>) -> Unit)? = null,
+    observeTagsForFile: ((String) -> Flow<List<UserTagEntity>>)? = null,
+    onEditTags: ((String) -> Unit)? = null,
+    onAddToCustomAlbum: ((String) -> Unit)? = null,
+    onRemoveTagFromFile: ((filePath: String, tagId: Long) -> Unit)? = null,
+    onPromoteAiTagToUserTag: ((filePath: String, tagName: String) -> Unit)? = null,
+    onFilterByTag: ((tagId: Long) -> Unit)? = null,
 ) {
     val mediaItems = mediaPaging.collectAsLazyPagingItems()
     if (mediaItems.itemCount == 0) return
@@ -456,6 +476,91 @@ fun MediaViewerScreen(
                         }
                     }
 
+                    // ---- 统一标签与分类（自定义标签 + 智能标签） ----
+                    if (observeTagsForFile != null || onEditTags != null || onAddToCustomAlbum != null || item.aiLabels.isNotEmpty()) {
+                        val fileTagsFlow = remember(item.filePath, observeTagsForFile) {
+                            observeTagsForFile?.invoke(item.filePath) ?: flowOf(emptyList())
+                        }
+                        val fileUserTags by fileTagsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "标签与分类",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (onAddToCustomAlbum != null) {
+                                TextButton(onClick = { onAddToCustomAlbum(item.filePath) }) {
+                                    Text("加入分类")
+                                }
+                            }
+                            if (onEditTags != null) {
+                                TextButton(onClick = { onEditTags(item.filePath) }) {
+                                    Text("+ 标签")
+                                }
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            fileUserTags.forEach { tag ->
+                                InputChip(
+                                    selected = true,
+                                    onClick = {
+                                        if (onFilterByTag != null) {
+                                            showExifDialog = false
+                                            onFilterByTag(tag.tagId)
+                                        }
+                                    },
+                                    label = { Text(tag.name) },
+                                    leadingIcon = { TagColorDot(colorHex = tag.colorHex) },
+                                    trailingIcon = if (onRemoveTagFromFile != null) {
+                                        {
+                                            Icon(
+                                                Icons.Default.Close,
+                                                contentDescription = "移除标签",
+                                                modifier = Modifier
+                                                    .size(14.dp)
+                                                    .clickable { onRemoveTagFromFile(item.filePath, tag.tagId) },
+                                            )
+                                        }
+                                    } else null,
+                                )
+                            }
+                            item.aiLabels.forEach { rawLabel ->
+                                val labelText = formatSceneType(rawLabel)
+                                AssistChip(
+                                    onClick = {
+                                        if (onPromoteAiTagToUserTag != null) {
+                                            onPromoteAiTagToUserTag(item.filePath, labelText)
+                                            Toast.makeText(context, "已转为自定义标签「$labelText」", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    label = { Text(labelText) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.AutoAwesome,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    },
+                                )
+                            }
+                            if (fileUserTags.isEmpty() && item.aiLabels.isEmpty()) {
+                                Text(
+                                    "暂无标签，点右上角「+ 标签」快速添加",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.outline,
+                                )
+                            }
+                        }
+                    }
+
                     // ---- 智能分析结果 ----
                     Spacer(Modifier.height(4.dp))
                     Text("智能分析", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
@@ -486,10 +591,6 @@ fun MediaViewerScreen(
                                 else -> Color(0xFFF44336)
                             },
                         )
-                    }
-                    if (item.aiLabels.isNotEmpty()) {
-                        val formattedTags = item.aiLabels.joinToString(" · ") { formatSceneType(it) }
-                        Text("AI 标签: $formattedTags", style = MaterialTheme.typography.bodySmall)
                     }
 
                     // ---- OCR 文字识别 ----
@@ -751,6 +852,32 @@ fun MediaViewerScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
+                            if (onEditTags != null) {
+                                IconButton(
+                                    onClick = { onEditTags(currentItem.filePath) },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.Label,
+                                        contentDescription = "编辑标签",
+                                        tint = Color.White.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                            if (onAddToCustomAlbum != null) {
+                                IconButton(
+                                    onClick = { onAddToCustomAlbum(currentItem.filePath) },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Default.CollectionsBookmark,
+                                        contentDescription = "加入自定义分类",
+                                        tint = Color.White.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
                             IconButton(
                                 onClick = { showExifDialog = true },
                                 modifier = Modifier.size(32.dp),

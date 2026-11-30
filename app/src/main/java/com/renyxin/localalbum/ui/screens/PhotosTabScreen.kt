@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SwipeLeft
 import androidx.compose.material.icons.outlined.PhotoLibrary
@@ -65,39 +66,22 @@ import androidx.paging.LoadState
 import androidx.paging.compose.collectAsLazyPagingItems
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaQueryContext
+import com.renyxin.localalbum.core.model.SmartTagAvailability
+import com.renyxin.localalbum.core.model.SmartTagKey
 import com.renyxin.localalbum.data.db.dao.MediaDao
+import com.renyxin.localalbum.data.db.dao.UserTagDao
 import com.renyxin.localalbum.data.db.entity.LibraryPipelineState
 import com.renyxin.localalbum.data.repo.MediaSearchQuery
 import com.renyxin.localalbum.data.repo.ScanState
 import com.renyxin.localalbum.edition.EditionSearchContribution
 import com.renyxin.localalbum.edition.EditionUiContribution
 import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.components.AddToCustomAlbumDialog
+import com.renyxin.localalbum.ui.components.TagColorDot
+import com.renyxin.localalbum.ui.components.TagManagerDialog
+import com.renyxin.localalbum.ui.components.TagPickerDialog
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import java.io.File
-
-internal enum class HomeTimelineFilter(
-    val label: String,
-    val mediaDomain: String? = null,
-    val onlyAigc: Boolean = false,
-    val excludeScreenshotsAndDocs: Boolean = false,
-) {
-    ALL("全部"),
-    PHOTO("实拍", mediaDomain = "photo"),
-    ILLUSTRATION("插画", mediaDomain = "illustration"),
-    COMIC("漫画", mediaDomain = "comic"),
-    COSPLAY("Cosplay", mediaDomain = "cosplay"),
-    RENDER3D("3D渲染", mediaDomain = "render3d"),
-    AIGC("AIGC", onlyAigc = true),
-    HIDE_CLUTTER("隐藏截图", excludeScreenshotsAndDocs = true),
-    ;
-
-    fun toSearchQuery(): MediaSearchQuery = MediaSearchQuery(
-        text = "",
-        mediaDomain = mediaDomain,
-        onlyAigc = onlyAigc,
-        excludeScreenshotsAndDocs = excludeScreenshotsAndDocs,
-    )
-}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -115,31 +99,99 @@ internal fun PhotosTab(
     val context = LocalContext.current
     val favoriteCount by viewModel.favoriteCount.collectAsStateWithLifecycle()
     val pipelineState by viewModel.libraryPipelineState.collectAsStateWithLifecycle()
+    val userTags by viewModel.userTags.collectAsStateWithLifecycle()
+    val smartTagAvailability by viewModel.smartTagAvailability.collectAsStateWithLifecycle()
+    val customAlbumTree by viewModel.customAlbumTree.collectAsStateWithLifecycle()
 
-    var selectedFilter by rememberSaveable { mutableStateOf(HomeTimelineFilter.ALL) }
+    // 统一标签筛选态：自定义标签可多选叠加 + 可选 1 个智能标签 + 独立「隐藏截图」开关
+    var selectedUserTagIds by rememberSaveable { mutableStateOf(emptyList<Long>()) }
+    var selectedSmartTagName by rememberSaveable { mutableStateOf<String?>(null) }
+    var hideClutter by rememberSaveable { mutableStateOf(false) }
     // 0 表示自动按屏幕宽度适配，其余为手动指定的 3 / 4 / 5 / 6 列密度
     var gridColumnsPref by rememberSaveable { mutableIntStateOf(0) }
 
+    var showTagManager by remember { mutableStateOf(false) }
+    var batchTagPaths by remember { mutableStateOf<List<String>?>(null) }
+    var batchAlbumPaths by remember { mutableStateOf<List<String>?>(null) }
+
+    val selectedSmartTag = remember(selectedSmartTagName) {
+        selectedSmartTagName?.let { runCatching { SmartTagKey.valueOf(it) }.getOrNull() }
+    }
+    val validUserTagIds = remember(selectedUserTagIds, userTags) {
+        if (selectedUserTagIds.isEmpty()) emptyList()
+        else {
+            val existing = userTags.mapTo(HashSet()) { it.tagId }
+            selectedUserTagIds.filter { it in existing }
+        }
+    }
+    val hasActiveUnifiedFilter = validUserTagIds.isNotEmpty() || selectedSmartTag != null || hideClutter
+
+    val activeSearchQuery = remember(validUserTagIds, selectedSmartTag, hideClutter) {
+        MediaSearchQuery(
+            text = "",
+            mediaDomain = selectedSmartTag?.mediaDomain,
+            onlyAigc = selectedSmartTag?.onlyAigc == true,
+            excludeScreenshotsAndDocs = hideClutter,
+            tagIds = validUserTagIds,
+            tagMatchAll = true,
+        )
+    }
+
+    if (showTagManager) {
+        TagManagerDialog(
+            tags = userTags,
+            onCreateTag = { name, color, pinned -> viewModel.createOrGetUserTag(name, color, pinned) },
+            onUpdateTag = { id, name, color, pinned -> viewModel.updateUserTag(id, name, color, pinned) },
+            onTogglePin = viewModel::setUserTagPinned,
+            onDeleteTag = viewModel::deleteUserTag,
+            onDismiss = { showTagManager = false },
+        )
+    }
+
+    batchTagPaths?.let { paths ->
+        TagPickerDialog(
+            targetFilePaths = paths,
+            allTags = userTags,
+            loadInitialStates = viewModel::getBatchTagStates,
+            onCreateTag = { name, color -> viewModel.createOrGetUserTag(name, color, false) },
+            onApplyChanges = { added, removed -> viewModel.applyBatchTagChanges(paths, added, removed) },
+            onDismiss = { batchTagPaths = null },
+        )
+    }
+
+    batchAlbumPaths?.let { paths ->
+        AddToCustomAlbumDialog(
+            targetFilePaths = paths,
+            customAlbumTree = customAlbumTree,
+            loadInitialStates = viewModel::getBatchCustomAlbumStates,
+            onCreateAlbum = { name, parentId, onCreated -> viewModel.createCustomAlbum(name, parentId, onCreated) },
+            onApplyChanges = { added, removed -> viewModel.applyBatchCustomAlbumChanges(paths, added, removed) },
+            onDismiss = { batchAlbumPaths = null },
+        )
+    }
+
     // Paging 3 是时间线唯一的媒体数据源，禁止维护全库 List 镜像。
-    val pagedFlow = remember(selectedFilter) {
-        if (selectedFilter == HomeTimelineFilter.ALL) {
+    val pagedFlow = remember(hasActiveUnifiedFilter, activeSearchQuery) {
+        if (!hasActiveUnifiedFilter) {
             viewModel.pagedMedia
         } else {
-            viewModel.pagedSearch(selectedFilter.toSearchQuery())
+            viewModel.pagedSearch(activeSearchQuery)
         }
     }
     val pagedItems = pagedFlow.collectAsLazyPagingItems()
 
     var monthBuckets by remember { mutableStateOf<List<MediaDao.MonthBucket>>(emptyList()) }
-    LaunchedEffect(selectedFilter, pagedItems.itemCount) {
+    LaunchedEffect(activeSearchQuery, pagedItems.itemCount) {
         monthBuckets = viewModel.getTimelineMonthBuckets(
-            mediaDomain = selectedFilter.mediaDomain,
-            onlyAigc = selectedFilter.onlyAigc,
-            excludeScreenshotsAndDocs = selectedFilter.excludeScreenshotsAndDocs,
+            mediaDomain = activeSearchQuery.mediaDomain,
+            onlyAigc = activeSearchQuery.onlyAigc,
+            excludeScreenshotsAndDocs = activeSearchQuery.excludeScreenshotsAndDocs,
+            tagIds = activeSearchQuery.tagIds,
+            tagMatchAll = activeSearchQuery.tagMatchAll,
         )
     }
 
-    val contentMode = if (selectedFilter == HomeTimelineFilter.ALL) {
+    val contentMode = if (!hasActiveUnifiedFilter) {
         resolveHomeContentMode(
             pipelineState = pipelineState,
             itemCount = pagedItems.itemCount,
@@ -199,10 +251,29 @@ internal fun PhotosTab(
                 onNavigateToEditionDestination = onNavigateToEditionDestination,
                 onNavigateToRecommendations = onNavigateToRecommendations,
             )
-            HomeFilterAndDensityBar(
-                selectedFilter = selectedFilter,
-                onFilterSelected = { selectedFilter = it },
+            UnifiedHomeTagAndDensityBar(
+                userTags = userTags,
+                smartTagAvailability = smartTagAvailability,
+                selectedUserTagIds = validUserTagIds,
+                selectedSmartTag = selectedSmartTag,
+                hideClutter = hideClutter,
                 gridColumnsPref = gridColumnsPref,
+                onClearAll = {
+                    selectedUserTagIds = emptyList()
+                    selectedSmartTagName = null
+                    hideClutter = false
+                },
+                onToggleUserTag = { tagId ->
+                    selectedUserTagIds = if (tagId in validUserTagIds) {
+                        validUserTagIds - tagId
+                    } else {
+                        validUserTagIds + tagId
+                    }
+                },
+                onToggleSmartTag = { key ->
+                    selectedSmartTagName = if (selectedSmartTag == key) null else key.name
+                },
+                onToggleHideClutter = { hideClutter = !hideClutter },
                 onCycleGridColumns = {
                     gridColumnsPref = when (gridColumnsPref) {
                         0 -> 3
@@ -212,26 +283,39 @@ internal fun PhotosTab(
                         else -> 0
                     }
                 },
+                onOpenTagManager = { showTagManager = true },
             )
         }
     }
 
-    // 筛选分类暂时为空时仍保留顶部芯片栏，方便一键切回“全部”
-    if (selectedFilter != HomeTimelineFilter.ALL &&
+    // 筛选结果暂时为空时保留顶部统一标签条，方便一键取消或切回“全部”
+    if (hasActiveUnifiedFilter &&
         pagedItems.itemCount == 0 &&
         pagedItems.loadState.refresh !is LoadState.Loading
     ) {
+        val activeLabel = buildList {
+            val tagNameById = userTags.associate { it.tagId to it.name }
+            validUserTagIds.mapNotNull(tagNameById::get).forEach { add("#$it") }
+            selectedSmartTag?.let { add(it.label) }
+            if (hideClutter) add("隐藏截图")
+        }.joinToString(" + ")
         Column(modifier = modifier.fillMaxSize()) {
             headerBlock()
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = "「${selectedFilter.label}」分类下暂无媒体",
+                        text = "「$activeLabel」条件下暂无媒体",
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.outline,
                     )
                     Spacer(Modifier.height(8.dp))
-                    TextButton(onClick = { selectedFilter = HomeTimelineFilter.ALL }) {
+                    TextButton(
+                        onClick = {
+                            selectedUserTagIds = emptyList()
+                            selectedSmartTagName = null
+                            hideClutter = false
+                        },
+                    ) {
                         Text("查看全部照片")
                     }
                 }
@@ -240,15 +324,15 @@ internal fun PhotosTab(
         return
     }
 
-    val viewerContext = remember(selectedFilter) {
-        if (selectedFilter == HomeTimelineFilter.ALL) {
+    val viewerContext = remember(hasActiveUnifiedFilter, activeSearchQuery) {
+        if (!hasActiveUnifiedFilter) {
             MediaQueryContext.Timeline
         } else {
-            MediaQueryContext.Search(selectedFilter.toSearchQuery())
+            MediaQueryContext.Search(activeSearchQuery)
         }
     }
 
-    // 顶部快捷入口卡片 + 内容域/AIGC 芯片条 + 分页时间线网格（含快滚年月滑块与长按多选）
+    // 顶部快捷入口卡片 + 统一标签快捷条 + 分页时间线网格（含快滚年月滑块与长按多选）
     com.renyxin.localalbum.ui.screen.PagedTimelineScreen(
         pagedItems = pagedItems,
         onItemClick = { item -> onMediaClick(item, viewerContext) },
@@ -257,6 +341,8 @@ internal fun PhotosTab(
         monthBuckets = monthBuckets,
         enableMultiSelect = true,
         onBatchSetFavorite = viewModel::batchSetFavorite,
+        onBatchTag = { paths -> batchTagPaths = paths },
+        onBatchAddToAlbum = { paths -> batchAlbumPaths = paths },
         onBatchTrash = viewModel::deleteMediaItems,
         onBatchShare = { paths -> shareMultipleMediaFiles(context, paths) },
         modifier = modifier.fillMaxSize(),
@@ -265,12 +351,25 @@ internal fun PhotosTab(
 }
 
 @Composable
-private fun HomeFilterAndDensityBar(
-    selectedFilter: HomeTimelineFilter,
-    onFilterSelected: (HomeTimelineFilter) -> Unit,
+private fun UnifiedHomeTagAndDensityBar(
+    userTags: List<UserTagDao.TagWithCount>,
+    smartTagAvailability: SmartTagAvailability,
+    selectedUserTagIds: List<Long>,
+    selectedSmartTag: SmartTagKey?,
+    hideClutter: Boolean,
     gridColumnsPref: Int,
+    onClearAll: () -> Unit,
+    onToggleUserTag: (Long) -> Unit,
+    onToggleSmartTag: (SmartTagKey) -> Unit,
+    onToggleHideClutter: () -> Unit,
     onCycleGridColumns: () -> Unit,
+    onOpenTagManager: () -> Unit,
 ) {
+    val availableSmartTags = remember(smartTagAvailability) {
+        smartTagAvailability.availableHomeTags()
+    }
+    val isAllSelected = selectedUserTagIds.isEmpty() && selectedSmartTag == null && !hideClutter
+
     LazyRow(
         modifier = Modifier
             .fillMaxWidth()
@@ -279,11 +378,48 @@ private fun HomeFilterAndDensityBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        items(HomeTimelineFilter.entries, key = { it.name }) { filter ->
+        item(key = "tag-all") {
             FilterChip(
-                selected = selectedFilter == filter,
-                onClick = { onFilterSelected(filter) },
-                label = { Text(filter.label) },
+                selected = isAllSelected,
+                onClick = onClearAll,
+                label = { Text("全部") },
+            )
+        }
+        // 1. 用户自定义标签优先展示（置顶优先 + 频次排序），支持点击多选叠加
+        items(userTags, key = { "utag-${it.tagId}" }) { tag ->
+            val selected = tag.tagId in selectedUserTagIds
+            FilterChip(
+                selected = selected,
+                onClick = { onToggleUserTag(tag.tagId) },
+                label = {
+                    Text(if (tag.mediaCount > 0) "${tag.name} ${tag.mediaCount}" else tag.name)
+                },
+                leadingIcon = {
+                    TagColorDot(colorHex = tag.colorHex)
+                },
+            )
+        }
+        // 2. 智能标签（仅展示当前图库实际数量 > 0 的项，Lite 版和未扫描库零空芯片）
+        items(availableSmartTags, key = { "stag-${it.name}" }) { key ->
+            FilterChip(
+                selected = selectedSmartTag == key,
+                onClick = { onToggleSmartTag(key) },
+                label = { Text(key.label) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                    )
+                },
+            )
+        }
+        // 3. 独立开关与工具芯片：隐藏截图（可与任意标签叠加）+ 密度 + 标签管理
+        item(key = "hide-clutter") {
+            FilterChip(
+                selected = hideClutter,
+                onClick = onToggleHideClutter,
+                label = { Text("隐藏截图") },
             )
         }
         item(key = "grid-density") {
@@ -295,6 +431,20 @@ private fun HomeFilterAndDensityBar(
                     Icon(
                         imageVector = Icons.Default.GridView,
                         contentDescription = "切换网格列数",
+                        modifier = Modifier.size(16.dp),
+                    )
+                },
+            )
+        }
+        item(key = "manage-tags") {
+            FilterChip(
+                selected = false,
+                onClick = onOpenTagManager,
+                label = { Text("标签") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Label,
+                        contentDescription = "管理自定义标签",
                         modifier = Modifier.size(16.dp),
                     )
                 },

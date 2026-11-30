@@ -17,6 +17,11 @@ sealed interface MediaQueryContext {
     }
     data class Search(val query: MediaSearchQuery) : MediaQueryContext
     data class Face(val clusterId: String) : MediaQueryContext
+    data class CustomAlbum(
+        val albumId: Long,
+        val includeSubAlbums: Boolean = true,
+        val mediaType: MediaType? = null,
+    ) : MediaQueryContext
     data object Favorites : MediaQueryContext
 
     data class StablePaths private constructor(val paths: List<String>) : MediaQueryContext {

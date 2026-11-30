@@ -76,7 +76,11 @@ import coil.request.ImageRequest
 import androidx.compose.ui.platform.LocalContext
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaType
+import com.renyxin.localalbum.core.model.SmartTagAvailability
+import com.renyxin.localalbum.core.model.SmartTagKey
+import com.renyxin.localalbum.data.db.dao.UserTagDao
 import com.renyxin.localalbum.data.repo.MediaSearchQuery
+import com.renyxin.localalbum.ui.components.TagColorDot
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.delay
 import java.time.Instant
@@ -90,22 +94,16 @@ private enum class SearchFilterType(val label: String) {
     VIDEOS("视频"),
 }
 
-private val SEARCH_DOMAIN_FILTERS: List<Pair<String, String>> = listOf(
-    "photo" to "实拍",
-    "illustration" to "插画",
-    "comic" to "漫画",
-    "cosplay" to "Cosplay",
-    "render3d" to "3D渲染",
-    "screenshot" to "截图",
-    "document" to "文档",
-)
-
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SearchScreen(
     pagedSearch: (MediaSearchQuery) -> Flow<PagingData<MediaItem>>,
     cameraModels: List<String>,
     aigcModels: List<String> = emptyList(),
+    userTags: List<UserTagDao.TagWithCount> = emptyList(),
+    smartTagAvailability: SmartTagAvailability = SmartTagAvailability(),
+    initialTagId: Long? = null,
+    onManageTags: (() -> Unit)? = null,
     optionalSearchMode: OptionalSearchModeState = OptionalSearchModeState.DISABLED,
     onBack: () -> Unit,
     onMediaClick: (MediaItem, MediaSearchQuery?, List<String>?) -> Unit,
@@ -123,10 +121,27 @@ fun SearchScreen(
     var dateTo by rememberSaveable { mutableStateOf<LocalDate?>(null) }
 
     var cameraFilter by rememberSaveable { mutableStateOf<String?>(null) }
-    var domainFilter by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedSmartTagName by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedTagIds by rememberSaveable(initialTagId) {
+        mutableStateOf(if (initialTagId != null) listOf(initialTagId) else emptyList())
+    }
+    var tagMatchAll by rememberSaveable { mutableStateOf(true) }
     var aigcModelFilter by rememberSaveable { mutableStateOf<String?>(null) }
-    var onlyAigc by rememberSaveable { mutableStateOf(false) }
     var onlyFavorite by rememberSaveable { mutableStateOf(false) }
+
+    val selectedSmartTag = remember(selectedSmartTagName) {
+        selectedSmartTagName?.let { runCatching { SmartTagKey.valueOf(it) }.getOrNull() }
+    }
+    val validTagIds = remember(selectedTagIds, userTags) {
+        if (selectedTagIds.isEmpty()) emptyList()
+        else if (userTags.isEmpty()) selectedTagIds
+        else {
+            val existing = userTags.mapTo(HashSet()) { it.tagId }
+            selectedTagIds.filter { it in existing }
+        }
+    }
+    val domainFilter = selectedSmartTag?.mediaDomain
+    val onlyAigc = selectedSmartTag?.onlyAigc == true
 
     // 关键词与纯筛选由 Room Paging 直接响应；可选模式去重并防查看器返回闪白重搜。
     LaunchedEffect(query, optionalModeActive) {
@@ -177,6 +192,8 @@ fun SearchScreen(
         aigcModelFilter,
         onlyAigc,
         onlyFavorite,
+        validTagIds,
+        tagMatchAll,
     ) {
         MediaSearchQuery(
             text = query,
@@ -192,6 +209,8 @@ fun SearchScreen(
             aigcModel = aigcModelFilter,
             onlyAigc = onlyAigc,
             onlyFavorite = onlyFavorite,
+            tagIds = validTagIds,
+            tagMatchAll = tagMatchAll,
         )
     }
     val keywordItems = remember(searchQuery) { pagedSearch(searchQuery) }.collectAsLazyPagingItems()
@@ -234,25 +253,25 @@ fun SearchScreen(
         dateFrom,
         dateTo,
         cameraFilter,
-        domainFilter,
+        selectedSmartTag,
         aigcModelFilter,
-        onlyAigc,
         onlyFavorite,
+        validTagIds,
     ) {
         var count = 0
         if (typeFilter != SearchFilterType.ALL) count++
         if (dateFrom != null) count++
         if (dateTo != null) count++
         if (cameraFilter != null) count++
-        if (domainFilter != null) count++
+        if (selectedSmartTag != null) count++
         if (aigcModelFilter != null) count++
-        if (onlyAigc) count++
         if (onlyFavorite) count++
+        count += validTagIds.size
         count
     }
 
-    // 有文字输入且开启可选模式时展示可选结果；仅勾选筛选条件（无文字）时统一走 Room 分页浏览。
-    val useOptionalResults = optionalModeActive && query.isNotBlank()
+    // 有文字输入、未勾选自定义标签且开启可选模式时展示语义结果；勾选标签或纯筛选统一走 Room 分页。
+    val useOptionalResults = optionalModeActive && query.isNotBlank() && validTagIds.isEmpty()
 
     // Date picker dialogs
     if (showDateFromPicker) {
@@ -324,7 +343,7 @@ fun SearchScreen(
                                     if (optionalModeActive) {
                                         requireNotNull(optionalSearchMode.copy).activePlaceholder
                                     } else {
-                                        "搜索文件名、人物、OCR、AIGC…"
+                                        "搜索文件名、标签、人物、OCR、AIGC…"
                                     },
                                 )
                             },
@@ -421,6 +440,9 @@ fun SearchScreen(
                         enter = expandVertically(),
                         exit = shrinkVertically(),
                     ) {
+                        val availableSmartTags = remember(smartTagAvailability) {
+                            smartTagAvailability.availableSearchTags()
+                        }
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
                             tonalElevation = 1.dp,
@@ -428,12 +450,12 @@ fun SearchScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(320.dp)
+                                    .height(340.dp)
                                     .verticalScroll(rememberScrollState())
                                     .padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                // Type & quick toggles
+                                // Type & favorite toggles
                                 Text("媒体类型与属性", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     SearchFilterType.entries.forEach { ft ->
@@ -459,26 +481,70 @@ fun SearchScreen(
                                         onClick = { onlyFavorite = !onlyFavorite },
                                         label = { Text("仅收藏") },
                                     )
-                                    FilterChip(
-                                        selected = onlyAigc,
-                                        onClick = { onlyAigc = !onlyAigc },
-                                        label = { Text("仅 AIGC") },
-                                    )
                                 }
 
-                                // Content domain filter (Room v34/v35 mediaDomain)
-                                Text("内容域分类", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    FilterChip(
-                                        selected = domainFilter == null,
-                                        onClick = { domainFilter = null },
-                                        label = { Text("全部") },
+                                // 统一标签筛选区：用户自定义标签（支持多选 AND/OR）+ 有数据的智能标签（✨）
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "标签筛选（自定义 + 智能）",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f),
                                     )
-                                    SEARCH_DOMAIN_FILTERS.forEach { (domainId, label) ->
+                                    if (validTagIds.size >= 2) {
                                         FilterChip(
-                                            selected = domainFilter == domainId,
-                                            onClick = { domainFilter = if (domainFilter == domainId) null else domainId },
-                                            label = { Text(label) },
+                                            selected = tagMatchAll,
+                                            onClick = { tagMatchAll = !tagMatchAll },
+                                            label = { Text(if (tagMatchAll) "满足全部 (AND)" else "满足任一 (OR)") },
+                                        )
+                                    }
+                                    if (onManageTags != null) {
+                                        TextButton(onClick = onManageTags) {
+                                            Text("管理")
+                                        }
+                                    }
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    userTags.forEach { tag ->
+                                        val selected = tag.tagId in validTagIds
+                                        FilterChip(
+                                            selected = selected,
+                                            onClick = {
+                                                selectedTagIds = if (selected) validTagIds - tag.tagId else validTagIds + tag.tagId
+                                            },
+                                            label = {
+                                                Text(if (tag.mediaCount > 0) "${tag.name} ${tag.mediaCount}" else tag.name)
+                                            },
+                                            leadingIcon = { TagColorDot(colorHex = tag.colorHex) },
+                                        )
+                                    }
+                                    availableSmartTags.forEach { key ->
+                                        FilterChip(
+                                            selected = selectedSmartTag == key,
+                                            onClick = {
+                                                selectedSmartTagName = if (selectedSmartTag == key) null else key.name
+                                            },
+                                            label = { Text(key.label) },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Default.AutoAwesome,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                            },
+                                        )
+                                    }
+                                    if (userTags.isEmpty() && availableSmartTags.isEmpty()) {
+                                        Text(
+                                            text = "暂无自定义标签或智能标签，点击右侧「管理」即可新建标签",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.outline,
                                         )
                                     }
                                 }
@@ -582,9 +648,10 @@ fun SearchScreen(
                                             dateFrom = null
                                             dateTo = null
                                             cameraFilter = null
-                                            domainFilter = null
+                                            selectedSmartTagName = null
+                                            selectedTagIds = emptyList()
+                                            tagMatchAll = true
                                             aigcModelFilter = null
-                                            onlyAigc = false
                                             onlyFavorite = false
                                         }) {
                                             Text("重置全部过滤条件")
@@ -600,6 +667,9 @@ fun SearchScreen(
     ) { padding ->
         // 仅在既无查询词又无任何筛选条件时显示空引导页；勾选筛选条件后支持直接浏览结果。
         if (query.isBlank() && activeFilterCount == 0) {
+            val availableSmartTags = remember(smartTagAvailability) {
+                smartTagAvailability.availableSearchTags()
+            }
             Column(
                 modifier = Modifier
                     .padding(padding)
@@ -619,7 +689,7 @@ fun SearchScreen(
                     text = if (optionalModeActive) {
                         requireNotNull(optionalSearchMode.copy).emptyTitle
                     } else {
-                        "输入关键词或开启筛选条件查找媒体"
+                        "输入关键词或点选下方标签查找媒体"
                     },
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.outline,
@@ -629,40 +699,68 @@ fun SearchScreen(
                     text = if (optionalModeActive) {
                         requireNotNull(optionalSearchMode.copy).emptyDescription
                     } else {
-                        "支持多词精确交集，可按文件名、路径、拍摄设备、日期或右侧内容域筛选"
+                        "支持多词精确交集，可直接搜自定义标签名、文件名、设备、日期或组合多标签筛选"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.outline,
                     modifier = Modifier.padding(horizontal = 24.dp),
                 )
 
-                // 快速内容域直达芯片（免输入关键词一键浏览）
+                // 统一快捷标签入口（用户自定义标签优先 + 有数据的智能标签 + 视频/收藏）
                 Spacer(Modifier.height(24.dp))
-                Text(
-                    text = "按分类快速筛选",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                )
-                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "按标签快速筛选",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (onManageTags != null) {
+                        TextButton(onClick = onManageTags) {
+                            Text("管理标签")
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
                 FlowRow(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SEARCH_DOMAIN_FILTERS.forEach { (domainId, label) ->
+                    userTags.take(12).forEach { tag ->
                         AssistChip(
-                            onClick = { domainFilter = domainId },
-                            label = { Text(label) },
+                            onClick = { selectedTagIds = listOf(tag.tagId) },
+                            label = {
+                                Text(if (tag.mediaCount > 0) "${tag.name} ${tag.mediaCount}" else tag.name)
+                            },
+                            leadingIcon = { TagColorDot(colorHex = tag.colorHex) },
+                        )
+                    }
+                    availableSmartTags.forEach { key ->
+                        AssistChip(
+                            onClick = { selectedSmartTagName = key.name },
+                            label = { Text(key.label) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.AutoAwesome,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            },
                         )
                     }
                     AssistChip(
-                        onClick = { onlyAigc = true },
-                        label = { Text("AIGC") },
-                    )
-                    AssistChip(
                         onClick = { typeFilter = SearchFilterType.VIDEOS },
                         label = { Text("视频") },
+                    )
+                    AssistChip(
+                        onClick = { onlyFavorite = true },
+                        label = { Text("收藏") },
                     )
                 }
 

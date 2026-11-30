@@ -19,6 +19,7 @@ object BackupContract {
     const val CAP_FACE_CLUSTERS = "face.clusters.v1"
     const val CAP_SEMANTIC_CLUSTERS = "semantic.clusters.v1"
     const val CAP_DELETION_INTENT = "deletion.intent.v1"
+    const val CAP_USER_ORGANIZATION = "user.organization.v1"
 
     // core + space identity 是读取任何 v3 的最低能力；生产完整 profile 另由 manifest.requiredProfile
     // 强制 deletion intent 等完整表。Fake DAO 仅允许生成测试用 core profile，不用于 App UI。
@@ -28,6 +29,7 @@ object BackupContract {
         CAP_FACE_CLUSTERS,
         CAP_SEMANTIC_CLUSTERS,
         CAP_DELETION_INTENT,
+        CAP_USER_ORGANIZATION,
     )
 
     data class Table(
@@ -55,6 +57,10 @@ object BackupContract {
         Table("semantic_cluster_meta.ndjson", "semantic_cluster_meta", false, CAP_SEMANTIC_CLUSTERS, setOf("centroidBlob")),
         Table("semantic_cluster_members.ndjson", "semantic_cluster_members", false, CAP_SEMANTIC_CLUSTERS),
         Table("deletion_tombstones.ndjson", "deletion_tombstones", true, CAP_DELETION_INTENT),
+        Table("custom_albums.ndjson", "custom_albums", false, CAP_USER_ORGANIZATION),
+        Table("custom_album_media.ndjson", "custom_album_media", false, CAP_USER_ORGANIZATION),
+        Table("user_tags.ndjson", "user_tags", false, CAP_USER_ORGANIZATION),
+        Table("media_tag_refs.ndjson", "media_tag_refs", false, CAP_USER_ORGANIZATION),
     )
 
     val byEntry = tables.associateBy(Table::entry)

@@ -188,7 +188,8 @@ class DatabaseImporter(
         // 子表优先清空。排除表也在同一最终事务清理，失败会完整回滚。
         // maintenance_runs 必须在恢复声明行之前整体清空；否则同库覆盖恢复时，已有
         // FACE_PROTOTYPES 主键会与 complete backup 中的同一快照冲突。
-        listOf("media_items_fts", "faces", "media_embeddings", "analysis_state", "feature_store",
+        listOf("media_items_fts", "custom_album_media", "custom_albums", "media_tag_refs", "user_tags",
+            "faces", "media_embeddings", "analysis_state", "feature_store",
             "face_cluster_prototypes", "face_cluster_meta", "semantic_cluster_members", "semantic_cluster_meta",
             "semantic_cluster_generations", "semantic_index_meta", "plugin_manifest", "deletion_tombstones",
             "maintenance_runs", "media_items")
@@ -400,7 +401,8 @@ class DatabaseImporter(
         // 清表集合与 v3 ZIP 路径（switchGenericStaging）完全对齐：删除意图、分析检查点、
         // 聚类/重复结果同样不可跨备份继承。遗漏会导致本机 tombstone 把导入文件重新标记
         // 回收，甚至按旧 deletedAtMs 被回收站清理物理删除（审计 F-P1-2）。
-        listOf("media_items_fts", "faces", "media_embeddings", "analysis_state", "feature_store",
+        listOf("media_items_fts", "custom_album_media", "custom_albums", "media_tag_refs", "user_tags",
+            "faces", "media_embeddings", "analysis_state", "feature_store",
             "face_cluster_prototypes", "face_cluster_meta", "semantic_cluster_members", "semantic_cluster_meta",
             "semantic_cluster_generations", "semantic_index_meta", "plugin_manifest", "deletion_tombstones",
             "maintenance_runs", "media_items",
