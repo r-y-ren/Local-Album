@@ -141,11 +141,14 @@ extensions.configure<ApplicationExtension>("android") {
         resources {
             excludes += setOf(
                 "/META-INF/{AL2.0,LGPL2.1}",
-                "/META-INF/LICENSE*",
-                "/META-INF/NOTICE*",
                 "/META-INF/*.version",
                 "DebugProbesKt.bin",
                 "**/*.proto",
+            )
+            // 保留并合并第三方开源协议声明与 NOTICE，避免 Apache-2.0/MIT 归属信息被剥离
+            merges += setOf(
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
             )
         }
     }

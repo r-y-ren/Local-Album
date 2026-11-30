@@ -4,10 +4,12 @@ import android.content.Context
 import com.renyxin.localalbum.core.analysis.AiAnalysisPreferences
 import com.renyxin.localalbum.core.analysis.AiAnalysisPreferencesRuntime
 import com.renyxin.localalbum.core.analysis.OcrAnalysisScope
+import com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException
 import com.renyxin.localalbum.core.image.AnalysisBitmapResolver
 import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.pipeline.stages.FaceStage
 import com.renyxin.localalbum.core.pipeline.stages.OcrStage
+import com.renyxin.localalbum.core.pipeline.stages.SemanticStage
 import com.renyxin.localalbum.core.plugin.capability.FaceProvider
 import com.renyxin.localalbum.core.plugin.capability.OcrProvider
 import com.renyxin.localalbum.core.plugin.capability.SceneProvider
@@ -25,10 +27,14 @@ import com.renyxin.localalbum.data.db.dao.ThumbnailCacheDao
 import com.renyxin.localalbum.data.db.entity.MediaEmbedding
 import com.renyxin.localalbum.data.db.entity.MediaEntity
 import com.renyxin.localalbum.data.db.entity.ThumbnailCacheEntryEntity
+import com.renyxin.localalbum.data.repo.AlbumRepository
+import com.renyxin.localalbum.data.repo.SettingsRepository
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.mockito.Mockito
 import java.io.File
@@ -296,5 +302,206 @@ class BugbotRegressionTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `FaceStage commits finished batch and preserves unprocessed batches on thermal pause`(): Unit = runBlocking {
+        AiAnalysisPreferencesRuntime.update(AiAnalysisPreferences(skipNonPhotoFaceDetection = false))
+
+        val tempDir = Files.createTempDirectory("face_thermal_test").toFile()
+        try {
+            val batchSize = FaceStage.FACE_WRITE_BATCH_SIZE
+            val allPaths = (0 until batchSize + 3).map { idx ->
+                File(tempDir, "photo_%03d.jpg".format(idx)).apply { writeBytes(byteArrayOf(1, 2, 3)) }.absolutePath
+            }
+            val batch1 = allPaths.take(batchSize)
+            val batch2 = allPaths.drop(batchSize)
+
+            val mediaDao = Mockito.mock(MediaDao::class.java)
+            val faceDao = Mockito.mock(FaceDao::class.java)
+            val faceClusterDao = Mockito.mock(FaceClusterDao::class.java)
+
+            val deletedPaths = mutableListOf<String>()
+            val clearedPaths = mutableListOf<String>()
+            Mockito.doAnswer { inv ->
+                @Suppress("UNCHECKED_CAST")
+                deletedPaths += inv.getArgument<List<String>>(0)
+                Unit
+            }.`when`(faceDao).deleteByFilePaths(Mockito.anyList())
+            Mockito.doAnswer { inv ->
+                @Suppress("UNCHECKED_CAST")
+                clearedPaths += inv.getArgument<List<String>>(0)
+                Unit
+            }.`when`(mediaDao).clearFaceClusterId(Mockito.anyList())
+
+            val provider = object : FaceProvider {
+                override val providerId = "test:face"
+                override val displayName = "Test Face"
+                override val embeddingDim = 4
+                override suspend fun detectFaces(file: File): List<FaceProvider.DetectedFace> = emptyList()
+                override suspend fun detectFacesWithSource(file: File): FaceProvider.DetectionWithSource {
+                    if (file.absolutePath in batch2) {
+                        throw ThermalThrottlePauseException(thermalStatus = 5, cooldownSeconds = 180L)
+                    }
+                    return FaceProvider.DetectionWithSource(emptyList(), null)
+                }
+                override suspend fun release() = Unit
+            }
+
+            val stage = FaceStage(provider, mediaDao, faceDao, faceClusterDao)
+            var paused = false
+            try {
+                stage.executeEnhanced(allPaths) { _, _, _, _ -> }
+                fail("温控暂停异常应透传给上层，而非吞掉")
+            } catch (_: ThermalThrottlePauseException) {
+                paused = true
+            }
+
+            assertTrue(paused)
+            assertEquals("首批已检测完成的照片应落库替换", batch1, deletedPaths)
+            assertEquals("首批已检测完成的照片应更新主表聚类字段", batch1, clearedPaths)
+            assertTrue("温控中断的未处理批次绝不能清空旧人脸记录", batch2.none { it in deletedPaths })
+            assertTrue("温控中断的未处理批次绝不能清空旧聚类 ID", batch2.none { it in clearedPaths })
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `FaceStage does not wipe existing faces for individually failed files`(): Unit = runBlocking {
+        AiAnalysisPreferencesRuntime.update(AiAnalysisPreferences(skipNonPhotoFaceDetection = false))
+
+        val tempDir = Files.createTempDirectory("face_fail_test").toFile()
+        try {
+            val goodPath = File(tempDir, "good.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }.absolutePath
+            val brokenPath = File(tempDir, "broken.jpg").apply { writeBytes(byteArrayOf(4, 5, 6)) }.absolutePath
+
+            val mediaDao = Mockito.mock(MediaDao::class.java)
+            val faceDao = Mockito.mock(FaceDao::class.java)
+            val faceClusterDao = Mockito.mock(FaceClusterDao::class.java)
+
+            val provider = object : FaceProvider {
+                override val providerId = "test:face"
+                override val displayName = "Test Face"
+                override val embeddingDim = 4
+                override suspend fun detectFaces(file: File): List<FaceProvider.DetectedFace> = emptyList()
+                override suspend fun detectFacesWithSource(file: File): FaceProvider.DetectionWithSource {
+                    if (file.absolutePath == brokenPath) error("corrupted_image")
+                    return FaceProvider.DetectionWithSource(emptyList(), null)
+                }
+                override suspend fun release() = Unit
+            }
+
+            val stage = FaceStage(provider, mediaDao, faceDao, faceClusterDao)
+            val result = stage.executeEnhanced(listOf(goodPath, brokenPath)) { _, _, _, _ -> }
+
+            assertEquals(1, result.successCount)
+            assertEquals(1, result.failedCount)
+            assertEquals(setOf(brokenPath), result.failedPaths)
+            Mockito.verify(faceDao).deleteByFilePaths(listOf(goodPath))
+            Mockito.verify(mediaDao).clearFaceClusterId(listOf(goodPath))
+            Mockito.verify(mediaDao).syncFtsRowsFromMainTable(listOf(goodPath))
+            Mockito.verify(faceDao, Mockito.never()).deleteByFilePaths(listOf(goodPath, brokenPath))
+            Unit
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `OcrStage shouldRunSmartOcr matches word boundaries without false substring hits`() {
+        // 误伤回归用例：普通照片路径/常见标签绝不应触发智能 OCR
+        assertFalse(OcrStage.shouldRunSmartOcr("/storage/emulated/0/Pictures/Scandinavia/IMG_001.jpg", "landscape"))
+        assertFalse(OcrStage.shouldRunSmartOcr("/storage/emulated/0/DCIM/Camera/denoted_flower.jpg", "flower"))
+        assertFalse(OcrStage.shouldRunSmartOcr("/storage/emulated/0/DCIM/Camera/another.jpg", "photo"))
+        assertFalse(OcrStage.shouldRunSmartOcr("/storage/emulated/0/Pictures/RedmiNote12/IMG_001.jpg", "portrait"))
+        assertFalse(OcrStage.shouldRunSmartOcr("/storage/emulated/0/DCIM/Note20/IMG_001.jpg", "portrait"))
+        assertFalse(
+            OcrStage.shouldRunSmartOcr(
+                filePath = "/storage/emulated/0/DCIM/Camera/IMG_001.jpg",
+                sceneType = "indoor",
+                mediaDomain = "photo",
+                aiLabels = "interior design, smooth texture, facebook",
+            ),
+        )
+
+        // 正向用例：真实截图/扫描/笔记/文档/漫画路径与标签必须命中
+        assertTrue(OcrStage.shouldRunSmartOcr("/storage/emulated/0/Pictures/Screenshots/Screenshot_20260501.png", null))
+        assertTrue(OcrStage.shouldRunSmartOcr("/storage/emulated/0/Pictures/Screen_Shot/screen_shot_01.png", null))
+        assertTrue(OcrStage.shouldRunSmartOcr("/storage/emulated/0/CamScanner/scan_001.jpg", null))
+        assertTrue(OcrStage.shouldRunSmartOcr("/storage/emulated/0/Documents/scan002.jpg", null))
+        assertTrue(OcrStage.shouldRunSmartOcr("/storage/emulated/0/Pictures/Notes/page_1.jpg", null))
+        assertTrue(OcrStage.shouldRunSmartOcr("/storage/emulated/0/Pictures/Note/page_2.jpg", null))
+        assertTrue(OcrStage.shouldRunSmartOcr("/storage/emulated/0/Pictures/截屏/123.png", null))
+        assertTrue(
+            OcrStage.shouldRunSmartOcr(
+                filePath = "/storage/emulated/0/DCIM/Camera/IMG_002.jpg",
+                sceneType = "street",
+                mediaDomain = "photo",
+                aiLabels = "street sign, neon text",
+            ),
+        )
+    }
+
+    @Test
+    fun `SemanticStage persists CODEC_ID_SQ8 while keeping compatible vector spaceId`(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("semantic_codec_test").toFile()
+        try {
+            val photoPath = File(tempDir, "sample.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }.absolutePath
+            val mediaDao = Mockito.mock(MediaDao::class.java)
+            val embeddingDao = Mockito.mock(EmbeddingDao::class.java)
+
+            val inserted = mutableListOf<MediaEmbedding>()
+            Mockito.doAnswer { inv ->
+                @Suppress("UNCHECKED_CAST")
+                inserted += inv.getArgument<List<MediaEmbedding>>(0)
+                Unit
+            }.`when`(embeddingDao).insertEmbeddings(Mockito.anyList())
+
+            val provider = object : SemanticEmbedProvider {
+                override val providerId = "builtin:eva02_clip_b16"
+                override val modelId = "eva02-clip-b16-224"
+                override val modelVersion = 1
+                override val displayName = "EVA02-B16"
+                override val embeddingDim = 4
+                override suspend fun embedImage(file: File, context: SemanticEmbedProvider.ImageContext?): FloatArray =
+                    floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f)
+                override suspend fun embedText(query: String): FloatArray = floatArrayOf(1f, 0f, 0f, 0f)
+                override suspend fun release() = Unit
+            }
+
+            val stage = SemanticStage(provider, mediaDao, embeddingDao)
+            val result = stage.executeEnhanced(listOf(photoPath)) { _, _, _, _ -> }
+
+            assertEquals(1, result.successCount)
+            assertEquals(1, inserted.size)
+            val row = inserted.single()
+            assertEquals(EmbeddingCodec.CODEC_ID_SQ8, row.codecId)
+            assertEquals(SemanticVectorSpace.from(provider).spaceId, row.spaceId)
+            assertTrue("落库 BLOB 应为自描述 SQ8 量化格式", EmbeddingCodec.isQuantized(row.embeddingBlob!!))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `AlbumRepository restoreFromTrash syncs FTS rows for restored paths`(): Unit = runBlocking {
+        val settingsRepo = Mockito.mock(SettingsRepository::class.java)
+        val mediaDao = Mockito.mock(MediaDao::class.java)
+        Mockito.`when`(mediaDao.getDirectorySummaries()).thenReturn(emptyList())
+        Mockito.`when`(mediaDao.getSceneTypeStats()).thenReturn(emptyList())
+        Mockito.`when`(mediaDao.getCount()).thenReturn(0)
+        Mockito.`when`(mediaDao.getTrashedCount()).thenReturn(0)
+
+        val repo = AlbumRepository(
+            settingsRepository = settingsRepo,
+            mediaDao = mediaDao,
+        )
+        val restored = listOf("/storage/emulated/0/DCIM/old_trashed.jpg")
+        repo.restoreFromTrash(restored)
+
+        Mockito.verify(mediaDao).restoreFromTrash(restored)
+        Mockito.verify(mediaDao).syncFtsRowsFromMainTable(restored)
+        Unit
     }
 }

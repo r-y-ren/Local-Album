@@ -128,15 +128,29 @@ class OcrStage(
     }
 
     companion object {
-        private val PATH_TEXT_HINTS = listOf(
-            "screenshot", "screenshots", "screen_shot", "截屏", "截图",
-            "document", "documents", "scan", "receipt", "invoice", "note", "notes",
-            "comic", "manga", "漫画", "文档", "白板",
+        private val TOKEN_SPLIT_REGEX = Regex("[^a-z0-9]+")
+        private val PATH_SEGMENT_SPLIT_REGEX = Regex("[/\\\\.\\-\\s]+")
+        private val TRAILING_DIGITS_REGEX = Regex("\\d+$")
+
+        /** 允许紧跟数字序号的明确文本类英文词（如 `screenshot2026`、`scan001`、`receipt12`）。 */
+        private val PATH_ASCII_PREFIX_TOKENS = setOf(
+            "screenshot", "screenshots", "screen_shot",
+            "document", "documents",
+            "scan", "scans", "scanner", "camscanner",
+            "receipt", "receipts", "invoice", "invoices",
+            "comic", "comics", "manga", "whiteboard",
         )
-        private val SCENE_TEXT_HINTS = listOf(
-            "document", "screenshot", "text", "comic", "manga", "poster",
-            "book", "sign", "receipt", "whiteboard", "文档", "截图", "漫画",
+        /** 仅按整词匹配（不剥离尾部数字），避免误伤 `Note20`、`RedmiNote12`、`denoted` 等普通路径。 */
+        private val PATH_ASCII_EXACT_TOKENS = setOf("note", "notes")
+        private val PATH_CJK_HINTS = listOf("截屏", "截图", "漫画", "文档", "白板", "扫描", "发票", "票据", "笔记")
+
+        private val SCENE_ASCII_TOKENS = setOf(
+            "document", "documents", "screenshot", "screenshots", "text",
+            "comic", "comics", "manga", "poster", "posters",
+            "book", "books", "sign", "signs", "receipt", "receipts",
+            "whiteboard", "whiteboards", "invoice", "invoices",
         )
+        private val SCENE_CJK_HINTS = listOf("文档", "截图", "截屏", "漫画", "白板", "发票", "票据")
 
         internal fun shouldRunSmartOcr(
             filePath: String,
@@ -146,12 +160,35 @@ class OcrStage(
         ): Boolean {
             val domain = mediaDomain.orEmpty().lowercase()
             if (domain == "document" || domain == "screenshot" || domain == "comic") return true
-            val scene = sceneType.orEmpty().lowercase()
-            if (SCENE_TEXT_HINTS.any { scene.contains(it) }) return true
-            val labels = aiLabels.orEmpty().lowercase()
-            if (SCENE_TEXT_HINTS.any { labels.contains(it) }) return true
-            val lowerPath = filePath.lowercase()
-            return PATH_TEXT_HINTS.any { lowerPath.contains(it) }
+            if (matchesSceneOrLabelHints(sceneType)) return true
+            if (matchesSceneOrLabelHints(aiLabels)) return true
+            return matchesPathHints(filePath)
+        }
+
+        private fun matchesSceneOrLabelHints(raw: String?): Boolean {
+            if (raw.isNullOrBlank()) return false
+            val lower = raw.lowercase()
+            if (SCENE_CJK_HINTS.any { lower.contains(it) }) return true
+            return lower.split(TOKEN_SPLIT_REGEX).any { it in SCENE_ASCII_TOKENS }
+        }
+
+        private fun matchesPathHints(filePath: String): Boolean {
+            if (filePath.isBlank()) return false
+            val lower = filePath.lowercase()
+            if (PATH_CJK_HINTS.any { lower.contains(it) }) return true
+            // 保留下划线整段检查（如 `screen_shot`）
+            if (lower.split(PATH_SEGMENT_SPLIT_REGEX).any { it == "screen_shot" || it == "screen_shots" }) {
+                return true
+            }
+            for (token in lower.split(TOKEN_SPLIT_REGEX)) {
+                if (token.isEmpty()) continue
+                if (token in PATH_ASCII_EXACT_TOKENS || token in PATH_ASCII_PREFIX_TOKENS) return true
+                val alphaOnly = token.replace(TRAILING_DIGITS_REGEX, "")
+                if (alphaOnly.isNotEmpty() && alphaOnly != token && alphaOnly in PATH_ASCII_PREFIX_TOKENS) {
+                    return true
+                }
+            }
+            return false
         }
     }
 }

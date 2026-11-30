@@ -1,14 +1,12 @@
 package com.renyxin.localalbum.core.pipeline.stages
 
 import android.util.Log
+import androidx.room.withTransaction
 import com.renyxin.localalbum.core.analysis.FaceClusterer
 import com.renyxin.localalbum.core.analysis.IncrementalFaceClusterAssigner
-import com.renyxin.localalbum.core.plugin.FeatureSchema
-import com.renyxin.localalbum.core.plugin.PluginJsonCodec
 import com.renyxin.localalbum.core.plugin.capability.FaceProvider
 import com.renyxin.localalbum.core.pipeline.AnalysisStage
 import com.renyxin.localalbum.core.pipeline.EnhancedProgressCallback
-import com.renyxin.localalbum.core.pipeline.FileProcessingStatus
 import com.renyxin.localalbum.core.pipeline.ParallelFileProcessor
 import com.renyxin.localalbum.core.pipeline.StageResult
 import com.renyxin.localalbum.core.pipeline.StageType
@@ -17,23 +15,24 @@ import com.renyxin.localalbum.data.db.dao.FaceDao
 import com.renyxin.localalbum.data.db.dao.FeatureStoreDao
 import com.renyxin.localalbum.data.db.dao.MediaDao
 import com.renyxin.localalbum.data.db.entity.FaceEntity
-import com.renyxin.localalbum.data.db.entity.FeatureStoreEntity
 import java.io.File
 
 /**
- * 人脸检测与聚类阶段（Phase 2/5 重构）。
+ * 人脸检测与增量聚类阶段。
  *
- * 工作流：清除旧记录 → 逐图检测人脸 + 提取嵌入 → 双写 faces 表 + feature_store 表 → DBSCAN 聚类。
+ * 工作流：域过滤跳过非实拍图 → 分批检测人脸 + 提取嵌入 + 复用源图裁剪头像 →
+ * 批内单事务原子替换（仅清理本批成功路径的旧记录 → 写入 `faces` → 增量归类 → 同步 FTS）。
  *
- * Phase 5: 双写到 [FeatureStoreDao]（featureType="face"），
- * 为后续统一特征存储迁移做准备。
+ * 当温控暂停（[com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException]）或任务取消发生时，
+ * 已完成批次已落库生效，未处理批次的既有人脸与人物聚类保持原样不被清空。
  */
 class FaceStage(
     private val faceProvider: FaceProvider,
     private val mediaDao: MediaDao,
     private val faceDao: FaceDao,
     faceClusterDao: FaceClusterDao,
-    private val featureStoreDao: FeatureStoreDao? = null, // Phase 5: 可选注入
+    @Suppress("UNUSED_PARAMETER")
+    private val featureStoreDao: FeatureStoreDao? = null, // 保留构造兼容；已停止冗余双写
     private val database: com.renyxin.localalbum.data.db.AppDatabase? = null,
     private val faceThumbDir: File? = null,
 ) : AnalysisStage {
@@ -51,6 +50,8 @@ class FaceStage(
     companion object {
         /** SQL IN 参数安全上限。 */
         private const val DATABASE_BATCH_SIZE = 500
+        /** 分批检测与原子事务提交大小：限制温控暂停/取消时的在途范围并增量落库。 */
+        internal const val FACE_WRITE_BATCH_SIZE = 24
         private const val FACE_AVATAR_SIZE = 192
         private const val FACE_AVATAR_PADDING = 0.35f
         private val SKIPPED_NON_PHOTO_DOMAINS = setOf("illustration", "comic", "document", "screenshot")
@@ -71,8 +72,10 @@ class FaceStage(
     ): StageResult {
         val total = filePaths.size
         var faceCount = 0
-        var processed = 0
+        var clusterCount = 0
+        var noiseCount = 0
         var failed = 0
+        val failedPaths = linkedSetOf<String>()
 
         try {
             enhancedCallback(0, total, null, null)
@@ -109,65 +112,11 @@ class FaceStage(
                     ),
                 )
             }
-
-            // 1.5 仅清除即将重新检测的 targetPaths 的旧人脸记录与 faceClusterId，
-            //     避免不再含人脸的照片残留旧聚类 ID，同时保留被跳过照片的已有数据。
-            targetPaths.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
-                faceDao.deleteByFilePaths(chunk)
-                mediaDao.clearFaceClusterId(chunk)
+            if (skippedCount > 0) {
+                enhancedCallback(skippedCount, total, null, null)
             }
 
-            // 2. 并发检测人脸；并发上限与 ONNX session 池容量一致，避免提前解码后排队。
-            val allFaceEntities = mutableListOf<FaceEntity>()
-            val results = ParallelFileProcessor.mapParallel(
-                targetPaths,
-                { done, _, path, status ->
-                    enhancedCallback(skippedCount + done, total, path, status)
-                },
-                concurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
-                    .effectiveStageConcurrency(stageId, fileConcurrency),
-            ) { path ->
-                val file = File(path)
-                val detection = faceProvider.detectFacesWithSource(file)
-                val faces = detection.faces
-                val avatarPaths = if (faces.isNotEmpty() && faceThumbDir != null) {
-                    cropFaceAvatars(file, faces, faceThumbDir, detection.sourceBitmap)
-                } else {
-                    emptyList()
-                }
-                faces.mapIndexed { idx, face ->
-                    FaceEntity(
-                        filePath = path,
-                        embedding = faceClusterer.serializeEmbedding(face.embedding),
-                        boxLeft = face.box.left,
-                        boxTop = face.box.top,
-                        boxRight = face.box.right,
-                        boxBottom = face.box.bottom,
-                        detectedAtMs = System.currentTimeMillis(),
-                        thumbnailPath = avatarPaths.getOrNull(idx) ?: path,
-                    )
-                }
-            }
-            processed = skippedCount
-            for (r in results) {
-                if (r.success) {
-                    processed++
-                    r.value?.let { allFaceEntities.addAll(it) }
-                } else {
-                    failed++
-                    processed++
-                    Log.w("FaceStage", "人脸检测失败: ${r.path}", r.error)
-                }
-            }
-            enhancedCallback(processed, total, null, null)
-
-            // 3. 写入人脸记录
-            if (allFaceEntities.isNotEmpty()) {
-                faceDao.insertFaces(allFaceEntities)
-                faceCount = allFaceEntities.size
-            }
-
-            // 4. 每个窗口按保存的用户偏好构造归类器，确保首次聚类与增量匹配成组变化。
+            // 2. 构造本轮增量人物归类器（每个窗口按最新用户严格度配置生效）。
             val grouping = facePreferences.faceGroupingStrictness
             val clusterAssigner = IncrementalFaceClusterAssigner(
                 mediaDao = mediaDao,
@@ -179,18 +128,88 @@ class FaceStage(
                 matchEps = grouping.matchEps,
                 database = database,
             )
-            val assignment = if (allFaceEntities.isNotEmpty()) {
-                val res = clusterAssigner.assign(targetPaths)
-                // 新归类到已命名人物的照片立即同步 FTS（OcrStage 默认跳过人像图，必须在此处补齐同步）
-                targetPaths.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
-                    mediaDao.syncFtsRowsFromMainTable(chunk)
+
+            // 3. 分小批并发检测并在批末同一事务中「删本批成功路径旧数据 → 写新人脸 → 增量归类 → 同步 FTS」：
+            //    - 温控暂停或取消时，已完成批次保留结果，未处理批次既有人脸/聚类完好无损；
+            //    - 单图检测失败时不误删该图原有数据。
+            var completedBeforeBatch = 0
+            for (pathsInBatch in targetPaths.chunked(FACE_WRITE_BATCH_SIZE)) {
+                val batchOffset = completedBeforeBatch
+                val results = ParallelFileProcessor.mapParallel(
+                    pathsInBatch,
+                    { done, _, path, status ->
+                        enhancedCallback(skippedCount + batchOffset + done, total, path, status)
+                    },
+                    concurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
+                        .effectiveStageConcurrency(stageId, fileConcurrency),
+                ) { path ->
+                    val file = File(path)
+                    val detection = faceProvider.detectFacesWithSource(file)
+                    val faces = detection.faces
+                    val avatarPaths = if (faces.isNotEmpty() && faceThumbDir != null) {
+                        cropFaceAvatars(file, faces, faceThumbDir, detection.sourceBitmap)
+                    } else {
+                        emptyList()
+                    }
+                    faces.mapIndexed { idx, face ->
+                        FaceEntity(
+                            filePath = path,
+                            embedding = faceClusterer.serializeEmbedding(face.embedding),
+                            boxLeft = face.box.left,
+                            boxTop = face.box.top,
+                            boxRight = face.box.right,
+                            boxBottom = face.box.bottom,
+                            detectedAtMs = System.currentTimeMillis(),
+                            thumbnailPath = avatarPaths.getOrNull(idx) ?: path,
+                        )
+                    }
                 }
-                res
-            } else {
-                IncrementalFaceClusterAssigner.AssignmentResult(0, 0)
+
+                val succeededPaths = ArrayList<String>(pathsInBatch.size)
+                val batchFaceEntities = mutableListOf<FaceEntity>()
+                for (r in results) {
+                    if (r.success) {
+                        succeededPaths.add(r.path)
+                        r.value?.let { batchFaceEntities.addAll(it) }
+                    } else {
+                        failed++
+                        failedPaths.add(r.path)
+                        Log.w("FaceStage", "人脸检测失败: ${r.path}", r.error)
+                    }
+                }
+
+                if (succeededPaths.isNotEmpty()) {
+                    val commitBatch: suspend () -> IncrementalFaceClusterAssigner.AssignmentResult = {
+                        succeededPaths.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                            faceDao.deleteByFilePaths(chunk)
+                            mediaDao.clearFaceClusterId(chunk)
+                        }
+                        if (batchFaceEntities.isNotEmpty()) {
+                            faceDao.insertFaces(batchFaceEntities)
+                        }
+                        val assignment = if (batchFaceEntities.isNotEmpty()) {
+                            clusterAssigner.assign(succeededPaths)
+                        } else {
+                            IncrementalFaceClusterAssigner.AssignmentResult(0, 0)
+                        }
+                        // 新归类人物或已清空旧人物的照片立即同步 FTS（OcrStage 默认跳过人像图）
+                        succeededPaths.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                            mediaDao.syncFtsRowsFromMainTable(chunk)
+                        }
+                        assignment
+                    }
+                    val assignment = if (database != null) {
+                        database.withTransaction { commitBatch() }
+                    } else {
+                        commitBatch()
+                    }
+                    faceCount += batchFaceEntities.size
+                    clusterCount += assignment.matchedClusterCount
+                    noiseCount += assignment.pendingFaceCount
+                }
+
+                completedBeforeBatch += pathsInBatch.size
             }
-            val clusterCount = assignment.matchedClusterCount
-            val noiseCount = assignment.pendingFaceCount
 
             enhancedCallback(total, total, null, null)
 
@@ -204,7 +223,7 @@ class FaceStage(
                     "skippedNonPhoto" to skippedCount.toString(),
                     "providerId" to faceProvider.providerId,
                 ),
-                failedPaths = results.filterNot { it.success }.mapTo(linkedSetOf()) { it.path },
+                failedPaths = failedPaths,
             )
         } catch (pause: com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException) {
             throw pause
@@ -220,7 +239,7 @@ class FaceStage(
      * 为检测到的每张人脸裁剪 192×192 带 35% 留白的正方形头像并缓存到 [thumbDir]。
      * 优先直接复用 [predecodedSource]（与人脸检测同一帧，零二次解码且归一化坐标 100% 对齐）；
      * 未提供时再经 [com.renyxin.localalbum.core.image.AnalysisBitmapResolver] 按原图完整比例解码
-     * （禁用居中裁剪的 `SIZE_GRID` 回退）。
+     * （禁用居中裁剪的 `SIZE_GRID` 回退），并在结束后回收自行解码的临时位图。
      */
     private suspend fun cropFaceAvatars(
         file: File,
@@ -229,6 +248,7 @@ class FaceStage(
         predecodedSource: android.graphics.Bitmap? = null,
     ): List<String?> {
         if (faces.isEmpty()) return emptyList()
+        val ownsSource = predecodedSource == null
         val source = predecodedSource ?: com.renyxin.localalbum.core.image.AnalysisBitmapResolver.decodeForAnalysis(
             originalFile = file,
             maxDim = 1024,
@@ -236,54 +256,60 @@ class FaceStage(
             allowVideoPoster = true,
             allowCroppedGridFallback = false,
         ) ?: return List(faces.size) { null }
-        val w = source.width
-        val h = source.height
-        if (w <= 0 || h <= 0) return List(faces.size) { null }
+        return try {
+            val w = source.width
+            val h = source.height
+            if (w <= 0 || h <= 0) return List(faces.size) { null }
 
-        runCatching { thumbDir.mkdirs() }
-        val pathHash = java.security.MessageDigest.getInstance("SHA-256")
-            .digest("${file.absolutePath}|${file.lastModified()}".toByteArray())
-            .take(8)
-            .joinToString("") { "%02x".format(it) }
+            runCatching { thumbDir.mkdirs() }
+            val pathHash = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("${file.absolutePath}|${file.lastModified()}".toByteArray())
+                .take(8)
+                .joinToString("") { "%02x".format(it) }
 
-        return faces.mapIndexed { idx, face ->
-            runCatching {
-                val box = face.box
-                val isNormalized = maxOf(box.right, box.bottom) <= 1.5f
-                val left = if (isNormalized) box.left * w else box.left
-                val top = if (isNormalized) box.top * h else box.top
-                val right = if (isNormalized) box.right * w else box.right
-                val bottom = if (isNormalized) box.bottom * h else box.bottom
-                val bw = (right - left).coerceAtLeast(1f)
-                val bh = (bottom - top).coerceAtLeast(1f)
-                val side = maxOf(bw, bh) * (1f + 2f * FACE_AVATAR_PADDING)
-                val cx = (left + right) * 0.5f
-                val cy = (top + bottom) * 0.5f
+            faces.mapIndexed { idx, face ->
+                runCatching {
+                    val box = face.box
+                    val isNormalized = maxOf(box.right, box.bottom) <= 1.5f
+                    val left = if (isNormalized) box.left * w else box.left
+                    val top = if (isNormalized) box.top * h else box.top
+                    val right = if (isNormalized) box.right * w else box.right
+                    val bottom = if (isNormalized) box.bottom * h else box.bottom
+                    val bw = (right - left).coerceAtLeast(1f)
+                    val bh = (bottom - top).coerceAtLeast(1f)
+                    val side = maxOf(bw, bh) * (1f + 2f * FACE_AVATAR_PADDING)
+                    val cx = (left + right) * 0.5f
+                    val cy = (top + bottom) * 0.5f
 
-                val cropSide = side.toInt().coerceIn(16, minOf(w, h))
-                val x0 = (cx - cropSide * 0.5f).toInt().coerceIn(0, (w - cropSide).coerceAtLeast(0))
-                val y0 = (cy - cropSide * 0.5f).toInt().coerceIn(0, (h - cropSide).coerceAtLeast(0))
-                val cw = cropSide.coerceAtMost(w - x0)
-                val ch = cropSide.coerceAtMost(h - y0)
-                if (cw <= 0 || ch <= 0) return@runCatching null
+                    val cropSide = side.toInt().coerceIn(16, minOf(w, h))
+                    val x0 = (cx - cropSide * 0.5f).toInt().coerceIn(0, (w - cropSide).coerceAtLeast(0))
+                    val y0 = (cy - cropSide * 0.5f).toInt().coerceIn(0, (h - cropSide).coerceAtLeast(0))
+                    val cw = cropSide.coerceAtMost(w - x0)
+                    val ch = cropSide.coerceAtMost(h - y0)
+                    if (cw <= 0 || ch <= 0) return@runCatching null
 
-                val cropped = android.graphics.Bitmap.createBitmap(source, x0, y0, cw, ch)
-                val scaled = if (cw != FACE_AVATAR_SIZE || ch != FACE_AVATAR_SIZE) {
-                    android.graphics.Bitmap.createScaledBitmap(cropped, FACE_AVATAR_SIZE, FACE_AVATAR_SIZE, true)
-                        .also { if (cropped !== source) cropped.recycle() }
-                } else {
-                    cropped
-                }
-                val outFile = File(thumbDir, "face_${pathHash}_$idx.jpg")
-                try {
-                    outFile.outputStream().buffered().use { os ->
-                        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, os)
+                    val cropped = android.graphics.Bitmap.createBitmap(source, x0, y0, cw, ch)
+                    val scaled = if (cw != FACE_AVATAR_SIZE || ch != FACE_AVATAR_SIZE) {
+                        android.graphics.Bitmap.createScaledBitmap(cropped, FACE_AVATAR_SIZE, FACE_AVATAR_SIZE, true)
+                            .also { if (cropped !== source) cropped.recycle() }
+                    } else {
+                        cropped
                     }
-                } finally {
-                    if (scaled !== source) scaled.recycle()
-                }
-                outFile.absolutePath.takeIf { outFile.isFile && outFile.length() > 0L }
-            }.getOrNull()
+                    val outFile = File(thumbDir, "face_${pathHash}_$idx.jpg")
+                    try {
+                        outFile.outputStream().buffered().use { os ->
+                            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, os)
+                        }
+                    } finally {
+                        if (scaled !== source) scaled.recycle()
+                    }
+                    outFile.absolutePath.takeIf { outFile.isFile && outFile.length() > 0L }
+                }.getOrNull()
+            }
+        } finally {
+            if (ownsSource && !source.isRecycled) {
+                source.recycle()
+            }
         }
     }
 

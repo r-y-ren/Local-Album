@@ -22,9 +22,9 @@ import com.renyxin.localalbum.data.db.entity.MediaEmbedding
 import java.io.File
 
 /**
- * 语义嵌入阶段（Phase 2/5 重构）。
+ * 语义嵌入阶段。
  *
- * 结果双写到 [EmbeddingDao] + [FeatureStoreDao]（Phase 5）。
+ * 将图像语义向量按 SQ8 Int8 量化写入 [EmbeddingDao]（与存量 Float32 向量共享 `spaceId` 无缝混搜）。
  *
  * 若场景/OCR 已就绪则使用其结果补充 [SemanticEmbedProvider.ImageContext]；
  * 图像向量本身不依赖这些可选字段，因此允许与它们并行执行以支持扫描中搜索。
@@ -33,7 +33,8 @@ class SemanticStage(
     private val embedProvider: SemanticEmbedProvider,
     private val mediaDao: MediaDao,
     private val embeddingDao: EmbeddingDao,
-    private val featureStoreDao: FeatureStoreDao? = null, // Phase 5: 可选注入
+    @Suppress("UNUSED_PARAMETER")
+    private val featureStoreDao: FeatureStoreDao? = null, // 保留构造兼容；已停止冗余双写
     private val semanticDao: SemanticDao? = null,
     private val database: com.renyxin.localalbum.data.db.AppDatabase? = null,
 ) : AnalysisStage {
@@ -101,7 +102,7 @@ class SemanticStage(
                     MediaEmbedding(
                         filePath = path,
                         // 写入自描述 SQ8 Int8 量化 BLOB（512d 仅 524B，较 FP32 缩减约 4×，余弦误差 <0.002）；
-                        // 兼容既有 spaceId 并与存量 Float32 向量无缝混搜，旧版备份导出动态合成 CSV。
+                        // spaceId 保持兼容既有空间以便与存量 Float32 向量无缝混搜，行级 codecId 显式标记为 sq8-v1。
                         embedding = "",
                         embeddingBlob = EmbeddingCodec.encodeQuantized(vec),
                         modelVersion = embedProvider.modelVersion,
@@ -112,7 +113,7 @@ class SemanticStage(
                         dimension = space.dimension,
                         spaceId = space.spaceId,
                         generation = 1,
-                        codecId = space.codecId,
+                        codecId = EmbeddingCodec.CODEC_ID_SQ8,
                         formatVersion = space.formatVersion,
                     )
                 }

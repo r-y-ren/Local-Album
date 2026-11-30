@@ -1270,19 +1270,23 @@ class AlbumRepository(
     suspend fun restoreFromTrash(paths: List<String>) = withContext(Dispatchers.IO) {
         val distinct = paths.distinct()
         if (distinct.isEmpty()) return@withContext
-        // 显式 restore 是唯一清除删除意图的操作；canonical、删除意图与已发布主页
-        // 在同一 Room 事务提交。初始主页门禁尚未开放时，DAO 不会提前插入快照。
+        // 显式 restore 是唯一清除删除意图的操作；canonical、删除意图、FTS 索引与已发布主页
+        // 在同一 Room 事务提交，并补齐回收站期间跳过 FTS v2 回填的条目。初始主页门禁尚未开放时，DAO 不会提前插入快照。
         if (database != null) {
             database.withTransaction {
                 distinct.chunked(MediaDeletionCoordinator.CHUNK_SIZE).forEach { chunk ->
                     deletionService?.restore(chunk)
                     mediaDao.restoreFromTrash(chunk)
+                    mediaDao.syncFtsRowsFromMainTable(chunk)
                     database.homeMediaSnapshotDao().restoreFromCanonical(chunk)
                 }
             }
         } else {
             deletionService?.restore(distinct)
             mediaDao.restoreFromTrash(distinct)
+            distinct.chunked(MediaDeletionCoordinator.CHUNK_SIZE).forEach { chunk ->
+                mediaDao.syncFtsRowsFromMainTable(chunk)
+            }
         }
         loadFromDb()
     }
