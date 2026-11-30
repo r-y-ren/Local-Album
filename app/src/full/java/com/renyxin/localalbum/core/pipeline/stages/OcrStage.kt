@@ -82,11 +82,14 @@ class OcrStage(
                 extra = mapOf("textFound" to "0", "skipped" to skippedCount.toString(), "scope" to scope.name),
             )
         }
+        if (skippedCount > 0) {
+            enhancedCallback(skippedCount, filePaths.size, null, null)
+        }
         // 文件级并行 OCR 识别（推理无 DB 写锁，识别完成后按批事务落库 + FTS 同步）
         val results = ParallelFileProcessor.mapParallel(
             targetPaths,
             { processed, _, path, status ->
-                enhancedCallback(processed, targetPaths.size, path, status)
+                enhancedCallback(skippedCount + processed, filePaths.size, path, status)
             },
             concurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
                 .effectiveStageConcurrency(stageId, fileConcurrency),

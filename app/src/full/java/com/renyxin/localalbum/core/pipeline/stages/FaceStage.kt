@@ -77,14 +77,8 @@ class FaceStage(
         try {
             enhancedCallback(0, total, null, null)
 
-            // 1. 清除旧的人脸记录，并同步清空这些照片的 media_items.faceClusterId，
-            //    避免不再含人脸的照片残留旧聚类 ID（faces 表与 media_items 表不一致）
-            filePaths.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
-                faceDao.deleteByFilePaths(chunk)
-                mediaDao.clearFaceClusterId(chunk)
-            }
-
-            // 1.5 根据 mediaDomain 智能跳过非真人实拍图（插画/漫画/文档/截图），避免无效推理与误检
+            // 1. 先根据 mediaDomain 过滤非真人实拍图（插画/漫画/文档/截图）；
+            //    被跳过的照片绝不删除既有人脸记录与人物聚类 ID，避免已有命名人物与 FTS 命中被清空。
             val facePreferences = com.renyxin.localalbum.core.analysis.AiAnalysisPreferencesRuntime.current
             val targetPaths = if (facePreferences.skipNonPhotoFaceDetection) {
                 val domainByPath = LinkedHashMap<String, String?>(filePaths.size)
@@ -116,6 +110,13 @@ class FaceStage(
                 )
             }
 
+            // 1.5 仅清除即将重新检测的 targetPaths 的旧人脸记录与 faceClusterId，
+            //     避免不再含人脸的照片残留旧聚类 ID，同时保留被跳过照片的已有数据。
+            targetPaths.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                faceDao.deleteByFilePaths(chunk)
+                mediaDao.clearFaceClusterId(chunk)
+            }
+
             // 2. 并发检测人脸；并发上限与 ONNX session 池容量一致，避免提前解码后排队。
             val allFaceEntities = mutableListOf<FaceEntity>()
             val results = ParallelFileProcessor.mapParallel(
@@ -127,9 +128,10 @@ class FaceStage(
                     .effectiveStageConcurrency(stageId, fileConcurrency),
             ) { path ->
                 val file = File(path)
-                val faces = faceProvider.detectFaces(file)
+                val detection = faceProvider.detectFacesWithSource(file)
+                val faces = detection.faces
                 val avatarPaths = if (faces.isNotEmpty() && faceThumbDir != null) {
-                    cropFaceAvatars(file, faces, faceThumbDir)
+                    cropFaceAvatars(file, faces, faceThumbDir, detection.sourceBitmap)
                 } else {
                     emptyList()
                 }
@@ -216,19 +218,23 @@ class FaceStage(
 
     /**
      * 为检测到的每张人脸裁剪 192×192 带 35% 留白的正方形头像并缓存到 [thumbDir]。
-     * 复用 [com.renyxin.localalbum.core.image.AnalysisBitmapResolver] 避免整图全分辨率二次解码。
+     * 优先直接复用 [predecodedSource]（与人脸检测同一帧，零二次解码且归一化坐标 100% 对齐）；
+     * 未提供时再经 [com.renyxin.localalbum.core.image.AnalysisBitmapResolver] 按原图完整比例解码
+     * （禁用居中裁剪的 `SIZE_GRID` 回退）。
      */
     private suspend fun cropFaceAvatars(
         file: File,
         faces: List<FaceProvider.DetectedFace>,
         thumbDir: File,
+        predecodedSource: android.graphics.Bitmap? = null,
     ): List<String?> {
         if (faces.isEmpty()) return emptyList()
-        val source = com.renyxin.localalbum.core.image.AnalysisBitmapResolver.decodeForAnalysis(
+        val source = predecodedSource ?: com.renyxin.localalbum.core.image.AnalysisBitmapResolver.decodeForAnalysis(
             originalFile = file,
             maxDim = 1024,
             minAcceptableCacheDim = 512,
             allowVideoPoster = true,
+            allowCroppedGridFallback = false,
         ) ?: return List(faces.size) { null }
         val w = source.width
         val h = source.height

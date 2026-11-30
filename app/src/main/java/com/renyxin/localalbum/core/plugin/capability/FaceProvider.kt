@@ -42,6 +42,18 @@ interface FaceProvider {
      */
     suspend fun detectFaces(file: File): List<DetectedFace>
 
+    /**
+     * 检测人脸并可选返回当次已解码且完成方向校正的源位图，
+     * 供 [com.renyxin.localalbum.core.pipeline.stages.FaceStage] 直接裁剪头像，消除二次解码发热。
+     */
+    suspend fun detectFacesWithSource(file: File): DetectionWithSource =
+        DetectionWithSource(faces = detectFaces(file), sourceBitmap = null)
+
+    data class DetectionWithSource(
+        val faces: List<DetectedFace>,
+        val sourceBitmap: android.graphics.Bitmap? = null,
+    )
+
     /** 释放模型资源 */
     suspend fun release()
 

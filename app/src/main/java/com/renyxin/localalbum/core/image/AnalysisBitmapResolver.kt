@@ -33,13 +33,15 @@ object AnalysisBitmapResolver {
     }
 
     /**
-     * 解析分析用源图文件：优先返回已就绪且分辨率满足 [minAcceptableDim] 的缓存预览文件，
-     * 否则返回原文件。对视频文件，若存在已抽取的缩略图帧也可直接返回该静态帧。
+     * 解析分析用源图文件：优先返回已就绪且保留完整宽高比的 1280px `preview` 缓存文件，
+     * 否则返回原文件。仅当 [allowCroppedGridFallback] 为 true 且 [minAcceptableDim] <= 256 时
+     * （例如本身执行中心正方形裁剪的 224px 模型），才允许复用 256×256 居中裁剪的 `grid` 缩略图。
      */
     suspend fun resolveReadableImageFile(
         originalFile: File,
         minAcceptableDim: Int = 512,
         allowVideoPoster: Boolean = false,
+        allowCroppedGridFallback: Boolean = false,
     ): File {
         val mDao = mediaDao ?: return originalFile
         val cacheDao = thumbnailCacheDao ?: return originalFile
@@ -57,7 +59,7 @@ object AnalysisBitmapResolver {
             entity.fingerprintHead,
         )
 
-        // 1. 优先查 1280px preview 缓存（已带 EXIF 旋转校正，清晰度足够 Semantic / Face / Quality / Scene）
+        // 1. 优先查 1280px preview 缓存（已带 EXIF 旋转校正且保留完整宽高比，清晰度足够 Semantic / Face / Quality / Scene）
         val preview = runCatching {
             cacheDao.getReady(
                 filePath = originalFile.absolutePath,
@@ -73,8 +75,9 @@ object AnalysisBitmapResolver {
             }
         }
 
-        // 2. 低分辨率需求（如 224px Scene/CLIP 或视频关键帧兜底）允许复用 256px grid 缩略图
-        if (minAcceptableDim <= 256 || allowVideoPoster) {
+        // 2. SIZE_GRID 是 256×256 居中裁剪的方形图：仅在调用方显式声明允许裁剪回退且分辨率要求 ≤256px 时使用，
+        //    禁止静态照片在 allowVideoPoster=true 时误退化为方形裁剪图，避免人脸/头像/质量/336语义画面截断错位。
+        if (allowCroppedGridFallback && minAcceptableDim <= 256) {
             val grid = runCatching {
                 cacheDao.getReady(
                     filePath = originalFile.absolutePath,
@@ -99,17 +102,19 @@ object AnalysisBitmapResolver {
 
     private val VIDEO_EXTENSIONS = setOf("mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v", "ts", "flv", "wmv")
 
-    /** 解码分析位图：优先命中预览缓存；对视频若尚无封面缓存则安全抽取关键帧；否则按 [maxDim] 与 EXIF 方向解码原图。 */
+    /** 解码分析位图：优先命中完整比例预览缓存；对视频若尚无预览缓存则抽取完整比例关键帧；否则按 [maxDim] 与 EXIF 方向解码原图。 */
     suspend fun decodeForAnalysis(
         originalFile: File,
         maxDim: Int,
         minAcceptableCacheDim: Int = maxDim,
         allowVideoPoster: Boolean = false,
+        allowCroppedGridFallback: Boolean = false,
     ): Bitmap? {
         val resolved = resolveReadableImageFile(
             originalFile = originalFile,
             minAcceptableDim = minAcceptableCacheDim,
             allowVideoPoster = allowVideoPoster,
+            allowCroppedGridFallback = allowCroppedGridFallback,
         )
         // 缓存缩略图已由 ThumbnailWorker 校正方向；原图需校正 EXIF 旋转
         if (resolved.absolutePath != originalFile.absolutePath) {

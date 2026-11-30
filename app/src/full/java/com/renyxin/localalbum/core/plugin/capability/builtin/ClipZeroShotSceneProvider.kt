@@ -97,8 +97,9 @@ class ClipZeroShotSceneProvider(
         val anchorBundle = runCatching { getOrComputeAnchors() }.getOrNull()
         if (anchorBundle != null) {
             val (space, anchors) = anchorBundle
+            // 严格隔离向量空间：仅读取当前 CLIP spaceId 的向量；缺失时走下方 fallbackProvider，
+            // 禁止跨空间回退到其他同维度模型（如 MobileCLIP / 旧版模型）导致域分类错乱。
             val row = embeddingDao.getByFilePathInSpace(file.absolutePath, space.spaceId)
-                ?: embeddingDao.getByFilePath(file.absolutePath)
             val blob = row?.embeddingBlob
             if (blob != null) {
                 val imageVec = runCatching { EmbeddingCodec.decode(blob) }.getOrNull()

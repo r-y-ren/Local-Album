@@ -331,6 +331,7 @@ class Eva02ClipProvider(
             maxDim = (imageSize * 2).coerceAtLeast(512),
             minAcceptableCacheDim = minCacheDim,
             allowVideoPoster = true,
+            allowCroppedGridFallback = imageSize <= 224,
         ) ?: return@withContext null
         try {
             val input = preprocessImage(bitmap)

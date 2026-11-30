@@ -97,7 +97,10 @@ class InsightFaceProvider(
         )
     }
 
-    override suspend fun detectFaces(file: File): List<FaceProvider.DetectedFace> = withContext(Dispatchers.IO) {
+    override suspend fun detectFaces(file: File): List<FaceProvider.DetectedFace> =
+        detectFacesWithSource(file).faces
+
+    override suspend fun detectFacesWithSource(file: File): FaceProvider.DetectionWithSource = withContext(Dispatchers.IO) {
         // 5 关键点对齐已全部迁移至纯 Kotlin FaceAlignmentMath + Matrix/Canvas，无需拉起 OpenCV。
         // 保护完整的检测 + 特征提取事务：先只登记 det 消费者，确认检测到人脸后再按需加载 174MB 的 rec 模型。
         val consumerId = "$CONSUMER_ID_PREFIX:${System.nanoTime()}"
@@ -105,14 +108,14 @@ class InsightFaceProvider(
         var recRegistered = false
         var original: Bitmap? = null
         try {
-            original = decodeBitmap(file) ?: return@withContext emptyList()
+            original = decodeBitmap(file) ?: return@withContext FaceProvider.DetectionWithSource(emptyList(), null)
             val detResult = modelManager.ensureModelReady(DET_MODEL_ID)
-            if (detResult.isFailure) return@withContext emptyList()
+            if (detResult.isFailure) return@withContext FaceProvider.DetectionWithSource(emptyList(), null)
             val faces = modelManager.withOnnxSession(DET_MODEL_ID) { detSession ->
                 detectFacesOnnx(original, detSession)
-            } ?: return@withContext emptyList()
+            } ?: return@withContext FaceProvider.DetectionWithSource(emptyList(), null)
 
-            if (faces.isEmpty()) return@withContext emptyList()
+            if (faces.isEmpty()) return@withContext FaceProvider.DetectionWithSource(emptyList(), null)
 
             // 群像、海报或误检可能使单图人脸数异常膨胀。仅保留面积最大的有限人脸，
             // 控制 ArcFace 调用次数与临时 Bitmap/仿射矩阵的峰值内存。
@@ -126,7 +129,10 @@ class InsightFaceProvider(
             recRegistered = true
             val recResult = modelManager.ensureModelReady(REC_MODEL_ID)
             if (recResult.isFailure) {
-                return@withContext facesForRecognition.map { FaceProvider.DetectedFace(it.box, FloatArray(EMBEDDING_DIM)) }
+                return@withContext FaceProvider.DetectionWithSource(
+                    facesForRecognition.map { FaceProvider.DetectedFace(it.box, FloatArray(EMBEDDING_DIM)) },
+                    original,
+                )
             }
             val results = mutableListOf<FaceProvider.DetectedFace>()
             for (face in facesForRecognition) {
@@ -167,7 +173,7 @@ class InsightFaceProvider(
                 }
                 results.add(FaceProvider.DetectedFace(face.box, emb, face.landmarks))
             }
-            results
+            FaceProvider.DetectionWithSource(results, original)
         } finally {
             // 不显式 recycle original：避免与 ART 原生回收竞态（SIGBUS 闪退根源）。
             if (recRegistered) {
