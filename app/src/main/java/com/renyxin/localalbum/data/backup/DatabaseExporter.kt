@@ -375,6 +375,10 @@ class DatabaseExporter(
             obj.put("deletedAtMs", item.deletedAtMs)
             obj.put("isCorrupted", item.isCorrupted)
             obj.putOpt("faceClusterId", item.faceClusterId)
+            obj.putOpt("mediaDomain", item.mediaDomain)
+            obj.putOpt("aiLabels", item.aiLabels)
+            obj.putOpt("aigcPrompt", item.aigcPrompt)
+            obj.putOpt("aigcModel", item.aigcModel)
             arr.put(obj)
         }
         return arr
@@ -411,7 +415,13 @@ class DatabaseExporter(
         for (emb in embeddings) {
             val obj = JSONObject()
             obj.put("filePath", emb.filePath)
-            obj.put("embedding", emb.embedding)
+            val legacyCsv = emb.embedding.ifBlank {
+                emb.embeddingBlob?.let { blob ->
+                    com.renyxin.localalbum.core.search.EmbeddingCodec.decode(blob)
+                        ?.joinToString(",") { "%.6f".format(java.util.Locale.US, it) }
+                }.orEmpty()
+            }
+            obj.put("embedding", legacyCsv)
             // BLOB 作为 Base64 保存到文本 NDJSON；旧 JSON 读取端会忽略该字段。
             emb.embeddingBlob?.let { obj.put("embeddingBlob", android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)) }
             obj.put("modelVersion", emb.modelVersion)

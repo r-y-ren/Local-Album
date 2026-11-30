@@ -23,8 +23,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -40,12 +42,16 @@ import com.renyxin.localalbum.core.concurrent.AnalysisDeviceCapabilityDetector
 import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingMode
 import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingResolver
 import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
+import com.renyxin.localalbum.data.worker.AnalysisResumePrefs
+import com.renyxin.localalbum.data.worker.AnalysisWorker
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AnalysisPerformanceScreen(
     selectedMode: AnalysisSchedulingMode,
     onModeSelected: (AnalysisSchedulingMode) -> Unit,
+    analyzeOnlyWhenCharging: Boolean = true,
+    onAnalyzeOnlyWhenChargingChanged: (Boolean) -> Unit = {},
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -53,6 +59,9 @@ fun AnalysisPerformanceScreen(
     val recommended = remember(capabilities) { AnalysisSchedulingResolver.recommend(capabilities) }
     var pendingMode by remember { mutableStateOf(selectedMode) }
     var savedMode by remember { mutableStateOf(selectedMode) }
+    var unpluggedOverrideActive by remember {
+        mutableStateOf(AnalysisResumePrefs.hasActiveUnpluggedOverride(context))
+    }
     val effectiveProfile = remember(pendingMode, capabilities) {
         AnalysisSchedulingResolver.resolve(pendingMode, capabilities)
     }
@@ -109,6 +118,64 @@ fun AnalysisPerformanceScreen(
                 ) {
                     Column(Modifier.padding(vertical = 8.dp)) {
                         Text(
+                            "温控与功耗保护",
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        ListItem(
+                            headlineContent = { Text("仅充电时自动运行 AI 分析") },
+                            supportingContent = {
+                                Text("默认开启，避免日常使用手机时后台跑重模型发热掉电；主动温控会在设备升温时自动降速或暂停散热。")
+                            },
+                            trailingContent = {
+                                Switch(
+                                    checked = analyzeOnlyWhenCharging,
+                                    onCheckedChange = { checked ->
+                                        onAnalyzeOnlyWhenChargingChanged(checked)
+                                        AnalysisWorker.refreshChargingConstraint(context, checked)
+                                        if (!checked) unpluggedOverrideActive = false
+                                    },
+                                )
+                            },
+                            colors = ListItemDefaults.colors(
+                                containerColor = androidx.compose.ui.graphics.Color.Transparent,
+                            ),
+                        )
+                        if (analyzeOnlyWhenCharging) {
+                            OutlinedButton(
+                                onClick = {
+                                    AnalysisWorker.enqueueImmediateUnplugged(context)
+                                    unpluggedOverrideActive = true
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Text(
+                                    if (unpluggedOverrideActive) {
+                                        "已开启 2 小时免充电后台分析（点击刷新）"
+                                    } else {
+                                        "立即在后台分析（忽略本次充电限制）"
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ),
+                ) {
+                    Column(Modifier.padding(vertical = 8.dp)) {
+                        Text(
                             "调度模式",
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                             style = MaterialTheme.typography.titleMedium,
@@ -148,7 +215,7 @@ fun AnalysisPerformanceScreen(
                         Text("主页缩略图并发：${effectiveProfile.thumbnailConcurrency} 路")
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            "语义分析与 OCR 始终保持单路执行；系统内存紧张或严重发热时，主页缩略图会自动降到 1 路。修改从下一次后台缩略图任务泵或分析窗口生效，不会重置现有任务。",
+                            "语义分析与 OCR 始终保持单路执行；系统内存紧张或严重发热时，后台分析会自动插入散热冷却间隔并降至单路。修改从下一次后台缩略图任务泵或分析窗口生效，不会重置现有任务。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

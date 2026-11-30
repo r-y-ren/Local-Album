@@ -136,7 +136,8 @@ class MobileCLIPProvider(
                 return FloatArray(EMBEDDING_DIM)
             }
 
-            val tokenIds = tokenize(query)
+            val effectiveQuery = com.renyxin.localalbum.core.search.BilingualQueryBridge.toClipPrompt(query)
+            val tokenIds = tokenize(effectiveQuery)
             val inputArray = Array(1) { IntArray(MAX_TEXT_LENGTH) { tokenIds.getOrElse(it) { 0 } } }
             val outputArray = Array(1) { FloatArray(EMBEDDING_DIM) }
             modelManager.withInterpreter(TEXT_MODEL_ID) { interpreter ->

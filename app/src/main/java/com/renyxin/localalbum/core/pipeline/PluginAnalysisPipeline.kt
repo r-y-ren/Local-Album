@@ -3,6 +3,7 @@ package com.renyxin.localalbum.core.pipeline
 import android.os.Debug
 import android.util.Log
 import com.renyxin.localalbum.core.concurrent.InferenceMetrics
+import com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -217,6 +218,7 @@ class PluginAnalysisPipeline(
         totalStages: Int,
         targetPaths: List<String>,
         results: MutableMap<String, StageResult>,
+        releaseResourcesAfterRun: Boolean = true,
     ) {
         val stageStart = System.currentTimeMillis()
         val startPssKb = currentPssKb()
@@ -235,6 +237,8 @@ class PluginAnalysisPipeline(
         )
         progressManager.onStageStart(stage.stageId, stage.displayName, targetPaths.size)
 
+        var shouldForceRelease = false
+        val completedPaths = java.util.Collections.synchronizedSet(HashSet<String>())
         try {
             // 断点续跑只查询当前调用批次，禁止为一个 250 条批次加载该阶段数万条历史路径。
             // chunked 同时保护未来调用方传入较大批次时不超过 SQLite IN 参数上限。
@@ -247,7 +251,6 @@ class PluginAnalysisPipeline(
             }
             val pendingPaths = if (donePaths.isEmpty()) targetPaths else targetPaths - donePaths
             val skippedCount = targetPaths.size - pendingPaths.size
-            val completedPaths = java.util.Collections.synchronizedSet(HashSet<String>())
             val observedFailedPaths = java.util.Collections.synchronizedSet(HashSet<String>())
             // ParallelFileProcessor 的多个 worker 会并发回调。AtomicInteger 自增顺序与
             // 回调实际执行顺序不同，直接转发会让 SharedFlow 及通知 UI 收到倒退的数字。
@@ -304,22 +307,7 @@ class PluginAnalysisPipeline(
             completedPaths.removeAll(stageResult.failedPaths)
 
             // 落库本次成功的 done 状态（仅缓存型阶段，批量事务规避 999 变量上限）
-            if (stage.isCacheable && analysisStateDao != null && completedPaths.isNotEmpty()) {
-                val now = System.currentTimeMillis()
-                completedPaths.toList().chunked(ANALYSIS_STATE_BATCH_SIZE).forEach { chunk ->
-                    analysisStateDao.upsertAll(
-                        chunk.map {
-                            AnalysisStateEntity(
-                                filePath = it,
-                                stageId = stage.stageId,
-                                status = AnalysisStateEntity.STATUS_DONE,
-                                modelVersion = stage.modelVersion,
-                                updatedAtMs = now,
-                            )
-                        },
-                    )
-                }
-            }
+            persistDonePaths(stage, completedPaths)
 
             results[stage.stageId] = stageResult
 
@@ -350,12 +338,19 @@ class PluginAnalysisPipeline(
             )
             progressManager.onStageComplete(stage.stageId, stageResult.successCount, stageResult.failedCount)
         } catch (e: Throwable) {
-            // 结构化并发：CancellationException 表示协程被取消（用户取消扫描 / 父作用域取消），
-            // 必须重新抛出，不能当作阶段业务错误上报，否则会吞掉取消信号并误报"阶段失败: unknown"。
-            if (e is CancellationException) throw e
+            // 结构化并发：CancellationException 与主动温控暂停均不得当作阶段业务错误上报。
+            // 发生中断时先落盘已完成的断点记录并强制释放本阶段模型资源。
+            if (e is CancellationException || e is ThermalThrottlePauseException) {
+                shouldForceRelease = true
+                if (e is ThermalThrottlePauseException) {
+                    runCatching { persistDonePaths(stage, completedPaths) }
+                }
+                throw e
+            }
             // 捕获 Throwable（含 OOM 等 Error）而非仅 Exception：避免单阶段抛出 Error 时
             // 冒泡到 runFullScan 的 coroutineScope 触发同层取消级联，连累其他无关阶段
             // （如 face/scene/ocr 的 MODEL 类型 Provider 加载大模型 OOM 时连累 quality）。
+            shouldForceRelease = true
             val errorMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
             Log.w(TAG, "[${stage.stageId}] 阶段执行异常", e)
             results[stage.stageId] = StageResult(
@@ -378,8 +373,36 @@ class PluginAnalysisPipeline(
             )
             progressManager.onStageError(stage.stageId, errorMsg)
         } finally {
-            runCatching { releaseStageResources(stage.stageId) }
-                .onFailure { error -> Log.w(TAG, "[${stage.stageId}] 阶段资源释放失败", error) }
+            if (releaseResourcesAfterRun || shouldForceRelease) {
+                runCatching { releaseStageResources(stage.stageId) }
+                    .onFailure { error -> Log.w(TAG, "[${stage.stageId}] 阶段资源释放失败", error) }
+            }
+        }
+    }
+
+    private suspend fun persistDonePaths(stage: AnalysisStage, completedPaths: Set<String>) {
+        if (!stage.isCacheable || analysisStateDao == null || completedPaths.isEmpty()) return
+        val now = System.currentTimeMillis()
+        completedPaths.toList().chunked(ANALYSIS_STATE_BATCH_SIZE).forEach { chunk ->
+            analysisStateDao.upsertAll(
+                chunk.map {
+                    AnalysisStateEntity(
+                        filePath = it,
+                        stageId = stage.stageId,
+                        status = AnalysisStateEntity.STATUS_DONE,
+                        modelVersion = stage.modelVersion,
+                        updatedAtMs = now,
+                    )
+                },
+            )
+        }
+    }
+
+    /** 显式释放指定 taskScope 对应全部阶段的模型与会话资源（切换 Stage 或收尾时调用）。 */
+    suspend fun releaseStagesForScope(taskScope: String) {
+        requiredStageIdsForTaskScope(taskScope).forEach { stageId ->
+            runCatching { releaseStageResources(stageId) }
+                .onFailure { error -> Log.w(TAG, "[$stageId] 显式释放阶段资源失败", error) }
         }
     }
 
@@ -447,6 +470,7 @@ class PluginAnalysisPipeline(
         taskScope: String,
         incrementalPaths: List<String>,
         allPaths: List<String>,
+        releaseResourcesAfterRun: Boolean = true,
     ): Map<String, StageResult> {
         val requiredStageIds = requiredStageIdsForTaskScope(taskScope)
         require(requiredStageIds.isNotEmpty()) { "Unknown analysis task scope: $taskScope" }
@@ -454,6 +478,7 @@ class PluginAnalysisPipeline(
             incrementalPaths = incrementalPaths,
             allPaths = allPaths,
             executionStages = sortedStages.filter { it.stageId in requiredStageIds },
+            releaseResourcesAfterRun = releaseResourcesAfterRun,
         )
     }
 
@@ -461,6 +486,7 @@ class PluginAnalysisPipeline(
         incrementalPaths: List<String>,
         allPaths: List<String>,
         executionStages: List<AnalysisStage>,
+        releaseResourcesAfterRun: Boolean = true,
     ): Map<String, StageResult> {
         if (incrementalPaths.isEmpty()) {
             Log.i(TAG, "增量文件列表为空，跳过扫描")
@@ -487,6 +513,7 @@ class PluginAnalysisPipeline(
             allPaths = allPaths,
             results = results,
             executionStages = executionStages,
+            releaseResourcesAfterRun = releaseResourcesAfterRun,
         )
 
         // 通知 ProgressManager 管道完成
@@ -509,6 +536,7 @@ class PluginAnalysisPipeline(
         allPaths: List<String>,
         results: MutableMap<String, StageResult>,
         executionStages: List<AnalysisStage> = sortedStages,
+        releaseResourcesAfterRun: Boolean = true,
     ) = coroutineScope {
         val indexedStages = executionStages.withIndex().associateBy { it.value.stageId }
         val face = indexedStages[AnalysisStage.STAGE_FACE]
@@ -531,13 +559,27 @@ class PluginAnalysisPipeline(
                     listOf(requireNotNull(face), requireNotNull(quality)).map { indexed ->
                         async {
                             val targetPaths = if (indexed.value.isCacheable) incrementalPaths else allPaths
-                            runStage(indexed.value, indexed.index, executionStages.size, targetPaths, results)
+                            runStage(
+                                stage = indexed.value,
+                                stageIdx = indexed.index,
+                                totalStages = executionStages.size,
+                                targetPaths = targetPaths,
+                                results = results,
+                                releaseResourcesAfterRun = releaseResourcesAfterRun,
+                            )
                         }
                     }.awaitAll()
                 }
             } else {
                 val targetPaths = if (stage.isCacheable) incrementalPaths else allPaths
-                runStage(stage, stageIdx, executionStages.size, targetPaths, results)
+                runStage(
+                    stage = stage,
+                    stageIdx = stageIdx,
+                    totalStages = executionStages.size,
+                    targetPaths = targetPaths,
+                    results = results,
+                    releaseResourcesAfterRun = releaseResourcesAfterRun,
+                )
             }
         }
     }

@@ -56,7 +56,7 @@ interface MediaDao {
     @RawQuery(observedEntities = [MediaEntity::class])
     fun directoryPagingSource(query: SupportSQLiteQuery): PagingSource<Int, MediaEntity>
 
-    /** P1-A：关键词、类型、日期与机型全部在 SQL 中过滤，避免只过滤 Paging 当前窗口。 */
+    /** P1-A + Phase 8：关键词、类型、日期、机型、内容域与 AIGC 筛选全部下推 SQL，避免只过滤 Paging 当前窗口。 */
     @Query("""
         SELECT m.* FROM media_items m
         INNER JOIN media_items_fts f ON m.filePath = f.filePath
@@ -65,6 +65,11 @@ interface MediaDao {
           AND (:startMs IS NULL OR m.capturedAtMs >= :startMs)
           AND (:endMs IS NULL OR m.capturedAtMs <= :endMs)
           AND (:model IS NULL OR m.model = :model)
+          AND (:mediaDomain IS NULL OR m.mediaDomain = :mediaDomain)
+          AND (:aigcModel IS NULL OR m.aigcModel = :aigcModel)
+          AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
+          AND (:onlyFavorite = 0 OR m.isFavorite = 1)
+          AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
         ORDER BY m.capturedAtMs DESC, m.filePath ASC
     """)
     fun searchPagingSource(
@@ -73,14 +78,61 @@ interface MediaDao {
         startMs: Long?,
         endMs: Long?,
         model: String?,
+        mediaDomain: String? = null,
+        aigcModel: String? = null,
+        onlyAigc: Boolean = false,
+        onlyFavorite: Boolean = false,
+        excludeScreenshotsAndDocs: Boolean = false,
     ): PagingSource<Int, MediaEntity>
+
+    /** 无关键词纯条件筛选 / 主页内容域时间线分页（不触发 FTS MATCH，命中复合索引）。 */
+    @Query("""
+        SELECT m.* FROM media_items m
+        WHERE m.isTrashed = 0
+          AND (:mediaType IS NULL OR m.mediaType = :mediaType)
+          AND (:startMs IS NULL OR m.capturedAtMs >= :startMs)
+          AND (:endMs IS NULL OR m.capturedAtMs <= :endMs)
+          AND (:model IS NULL OR m.model = :model)
+          AND (:mediaDomain IS NULL OR m.mediaDomain = :mediaDomain)
+          AND (:aigcModel IS NULL OR m.aigcModel = :aigcModel)
+          AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
+          AND (:onlyFavorite = 0 OR m.isFavorite = 1)
+          AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
+        ORDER BY m.capturedAtMs DESC, m.filePath ASC
+    """)
+    fun filteredSearchPagingSource(
+        mediaType: String? = null,
+        startMs: Long? = null,
+        endMs: Long? = null,
+        model: String? = null,
+        mediaDomain: String? = null,
+        aigcModel: String? = null,
+        onlyAigc: Boolean = false,
+        onlyFavorite: Boolean = false,
+        excludeScreenshotsAndDocs: Boolean = false,
+    ): PagingSource<Int, MediaEntity>
+
+    /** 混合检索（RRF）使用的有界 FTS4 Top-K 路径召回（上限由调用方控制）。 */
+    @Query("""
+        SELECT m.filePath FROM media_items m
+        INNER JOIN media_items_fts f ON m.filePath = f.filePath
+        WHERE media_items_fts MATCH :ftsQuery AND m.isTrashed = 0
+        ORDER BY m.capturedAtMs DESC, m.filePath ASC
+        LIMIT :limit
+    """)
+    suspend fun searchTopPathsByFts(ftsQuery: String, limit: Int): List<String>
 
     /** P1-A：回收站不再常驻完整实体 Flow。 */
     @Query("SELECT * FROM media_items WHERE isTrashed = 1 ORDER BY deletedAtMs DESC, filePath ASC")
     fun trashPagingSource(): PagingSource<Int, MediaEntity>
 
-    /** P1-A：人物详情按媒体表分页，不再一次读取人物全部照片。 */
-    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND faceClusterId = :clusterId ORDER BY capturedAtMs DESC, filePath ASC")
+    /** P1-A + 多人合照：按 faces 表 EXISTS 过滤，使合照同时出现在每位出镜人物的相册中。 */
+    @Query("""
+        SELECT m.* FROM media_items m
+        WHERE m.isTrashed = 0
+          AND EXISTS (SELECT 1 FROM faces f WHERE f.filePath = m.filePath AND f.clusterId = :clusterId)
+        ORDER BY m.capturedAtMs DESC, m.filePath ASC
+    """)
     fun faceClusterPagingSource(clusterId: String): PagingSource<Int, MediaEntity>
 
     /** 查看器以初始媒体在稳定排序中的偏移作为 Paging initialKey。 */
@@ -93,7 +145,12 @@ interface MediaDao {
     @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND isFavorite = 1 AND (capturedAtMs > :capturedAtMs OR (capturedAtMs = :capturedAtMs AND filePath < :path))")
     suspend fun favoritesOffset(capturedAtMs: Long, path: String): Int
 
-    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND faceClusterId = :clusterId AND (capturedAtMs > :capturedAtMs OR (capturedAtMs = :capturedAtMs AND filePath < :path))")
+    @Query("""
+        SELECT COUNT(*) FROM media_items m
+        WHERE m.isTrashed = 0
+          AND EXISTS (SELECT 1 FROM faces f WHERE f.filePath = m.filePath AND f.clusterId = :clusterId)
+          AND (m.capturedAtMs > :capturedAtMs OR (m.capturedAtMs = :capturedAtMs AND m.filePath < :path))
+    """)
     suspend fun faceClusterOffset(clusterId: String, capturedAtMs: Long, path: String): Int
 
     @Query("""
@@ -104,6 +161,11 @@ interface MediaDao {
           AND (:startMs IS NULL OR m.capturedAtMs >= :startMs)
           AND (:endMs IS NULL OR m.capturedAtMs <= :endMs)
           AND (:model IS NULL OR m.model = :model)
+          AND (:mediaDomain IS NULL OR m.mediaDomain = :mediaDomain)
+          AND (:aigcModel IS NULL OR m.aigcModel = :aigcModel)
+          AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
+          AND (:onlyFavorite = 0 OR m.isFavorite = 1)
+          AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
           AND (m.capturedAtMs > :capturedAtMs OR (m.capturedAtMs = :capturedAtMs AND m.filePath < :path))
     """)
     suspend fun searchOffset(
@@ -114,11 +176,71 @@ interface MediaDao {
         model: String?,
         capturedAtMs: Long,
         path: String,
+        mediaDomain: String? = null,
+        aigcModel: String? = null,
+        onlyAigc: Boolean = false,
+        onlyFavorite: Boolean = false,
+        excludeScreenshotsAndDocs: Boolean = false,
+    ): Int
+
+    @Query("""
+        SELECT COUNT(*) FROM media_items m
+        WHERE m.isTrashed = 0
+          AND (:mediaType IS NULL OR m.mediaType = :mediaType)
+          AND (:startMs IS NULL OR m.capturedAtMs >= :startMs)
+          AND (:endMs IS NULL OR m.capturedAtMs <= :endMs)
+          AND (:model IS NULL OR m.model = :model)
+          AND (:mediaDomain IS NULL OR m.mediaDomain = :mediaDomain)
+          AND (:aigcModel IS NULL OR m.aigcModel = :aigcModel)
+          AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
+          AND (:onlyFavorite = 0 OR m.isFavorite = 1)
+          AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
+          AND (m.capturedAtMs > :capturedAtMs OR (m.capturedAtMs = :capturedAtMs AND m.filePath < :path))
+    """)
+    suspend fun filteredSearchOffset(
+        mediaType: String?,
+        startMs: Long?,
+        endMs: Long?,
+        model: String?,
+        capturedAtMs: Long,
+        path: String,
+        mediaDomain: String? = null,
+        aigcModel: String? = null,
+        onlyAigc: Boolean = false,
+        onlyFavorite: Boolean = false,
+        excludeScreenshotsAndDocs: Boolean = false,
     ): Int
 
     /** 搜索机型选项由数据库去重，不依赖当前结果窗口。 */
-    @Query("SELECT DISTINCT model FROM media_items WHERE isTrashed = 0 AND model IS NOT NULL AND model != '' ORDER BY model")
+    @Query("SELECT DISTINCT model FROM media_items WHERE isTrashed = 0 AND model IS NOT NULL AND model != '' ORDER BY model LIMIT 50")
     suspend fun getDistinctModels(): List<String>
+
+    /** 已提取的 AIGC 模型名去重列表（有界 Top-30），供搜索筛选栏展示。 */
+    @Query("SELECT DISTINCT aigcModel FROM media_items WHERE isTrashed = 0 AND aigcModel IS NOT NULL AND aigcModel != '' ORDER BY aigcModel LIMIT 30")
+    suspend fun getDistinctAigcModels(): List<String>
+
+    /** 按月聚合计数（几十年也仅百余行，完全有界），供主页时间线右侧年月快滚定位滑块计算精确跳转索引。 */
+    data class MonthBucket(
+        val yearMonth: String,
+        val cnt: Int,
+    )
+
+    @Query("""
+        SELECT strftime('%Y-%m', capturedAtMs / 1000, 'unixepoch', 'localtime') AS yearMonth,
+               COUNT(*) AS cnt
+        FROM media_items
+        WHERE isTrashed = 0
+          AND (:mediaDomain IS NULL OR mediaDomain = :mediaDomain)
+          AND (:onlyAigc = 0 OR (aigcModel IS NOT NULL AND aigcModel != '') OR (aigcPrompt IS NOT NULL AND aigcPrompt != ''))
+          AND (:excludeScreenshotsAndDocs = 0 OR mediaDomain IS NULL OR mediaDomain NOT IN ('screenshot', 'document'))
+        GROUP BY yearMonth
+        ORDER BY yearMonth DESC
+    """)
+    suspend fun getMonthBuckets(
+        mediaDomain: String? = null,
+        onlyAigc: Boolean = false,
+        excludeScreenshotsAndDocs: Boolean = false,
+    ): List<MonthBucket>
 
     /**
      * 目录摘要，仅含构建相册树所需的信息。通过相关子查询取最新封面，避免全量媒体实体。
@@ -318,15 +440,42 @@ interface MediaDao {
         rebuildFtsRowsFromEntities(getEntitiesByPaths(filePaths))
     }
 
-    /** 全量回填一批：主表读取 → CJK 展开 → 重建 FTS 行。 */
+    data class FilePersonName(val filePath: String, val personName: String)
+
+    @Query("""
+        SELECT f.filePath AS filePath,
+               COALESCE(
+                 (SELECT m.personName FROM face_cluster_meta m
+                   WHERE m.clusterId = f.clusterId AND m.personName IS NOT NULL AND m.status = 'ACTIVE'
+                   ORDER BY m.generation DESC LIMIT 1),
+                 f.personName
+               ) AS personName
+        FROM faces f
+        WHERE f.filePath IN (:filePaths)
+          AND (f.personName IS NOT NULL OR EXISTS (
+                SELECT 1 FROM face_cluster_meta m2
+                WHERE m2.clusterId = f.clusterId AND m2.personName IS NOT NULL AND m2.status = 'ACTIVE'
+              ))
+    """)
+    suspend fun getPersonNamesByFilePaths(filePaths: List<String>): List<FilePersonName>
+
+    /** 全量回填一批：主表读取 → 人物/AI/AIGC/OCR 展开 → 重建 FTS 行。 */
     @Transaction
     suspend fun rebuildFtsRowsFromEntities(entities: List<MediaEntity>) {
         if (entities.isEmpty()) return
         val paths = entities.map { it.filePath }
+        val personNamesByPath = runCatching {
+            getPersonNamesByFilePaths(paths)
+                .groupBy({ it.filePath }, { it.personName })
+                .mapValues { (_, names) -> names.distinct().joinToString(" ") }
+        }.getOrDefault(emptyMap())
         deleteFtsEntries(paths)
         insertFtsAll(
-            entities.map {
-                com.renyxin.localalbum.data.db.entity.indexedMediaFtsOf(it)
+            entities.map { entity ->
+                com.renyxin.localalbum.data.db.entity.indexedMediaFtsOf(
+                    entity = entity,
+                    personNames = personNamesByPath[entity.filePath],
+                )
             },
         )
     }
@@ -422,6 +571,52 @@ interface MediaDao {
         }
     }
 
+    data class SceneClassificationUpdate(
+        val filePath: String,
+        val sceneType: String,
+        val mediaDomain: String? = null,
+        val aiLabels: String? = null,
+    )
+
+    @Query("""
+        UPDATE media_items SET
+            sceneType = :sceneType,
+            mediaDomain = COALESCE(:mediaDomain, mediaDomain),
+            aiLabels = COALESCE(:aiLabels, aiLabels)
+        WHERE filePath = :path
+    """)
+    suspend fun setSceneClassification(
+        path: String,
+        sceneType: String,
+        mediaDomain: String?,
+        aiLabels: String?,
+    )
+
+    @Transaction
+    suspend fun setSceneClassifications(updates: List<SceneClassificationUpdate>) {
+        require(updates.size <= ENHANCEMENT_WRITE_BATCH_SIZE) {
+            "scene classification batch exceeds $ENHANCEMENT_WRITE_BATCH_SIZE rows"
+        }
+        updates.forEach { update ->
+            setSceneClassification(
+                path = update.filePath,
+                sceneType = update.sceneType,
+                mediaDomain = update.mediaDomain,
+                aiLabels = update.aiLabels,
+            )
+        }
+    }
+
+    data class FileDomainInfo(
+        val filePath: String,
+        val mediaDomain: String?,
+        val sceneType: String?,
+        val aiLabels: String?,
+    )
+
+    @Query("SELECT filePath, mediaDomain, sceneType, aiLabels FROM media_items WHERE filePath IN (:filePaths)")
+    suspend fun getFileDomainInfos(filePaths: List<String>): List<FileDomainInfo>
+
     // ---- 综合分析字段更新 ----
     // 修复：qualityScore 和 sceneType 使用 COALESCE 保护，避免调用方传入零值/空串时
     // 覆盖其他并行 Stage 已写入的有效结果（如 OcrStage 调用时不应清零 SceneStage/QualityStage 的结果）。
@@ -443,6 +638,15 @@ interface MediaDao {
      */
     @Query("UPDATE media_items SET ocrText = COALESCE(:ocrText, ocrText) WHERE filePath = :path")
     suspend fun setOcrText(path: String, ocrText: String?)
+
+    data class OcrTextUpdate(val filePath: String, val ocrText: String?)
+
+    @Transaction
+    suspend fun setOcrTexts(updates: List<OcrTextUpdate>) {
+        updates.forEach { update ->
+            setOcrText(update.filePath, update.ocrText)
+        }
+    }
 
     @Query("SELECT filePath FROM media_items WHERE isTrashed = 0 AND latitude IS NOT NULL AND longitude IS NOT NULL")
     suspend fun getGeoPaths(): List<String>

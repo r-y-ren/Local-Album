@@ -31,6 +31,7 @@ class ThumbnailWakeDispatcher(
     private val scope: CoroutineScope,
     private val processEpoch: String,
     private val now: () -> Long = System::currentTimeMillis,
+    private val awaitReady: suspend () -> Unit = {},
     private val enqueue: (String, Long, String) -> Operation = { laneId, revision, token ->
         val request = OneTimeWorkRequestBuilder<ThumbnailWorker>()
             .setInputData(
@@ -97,6 +98,7 @@ class ThumbnailWakeDispatcher(
     }
 
     private suspend fun dispatchWhenDue(laneId: String) {
+        awaitReady()
         // replay() may observe a WorkManager request already persisted before process death. Preserve
         // its exact token until its dispatch lease expires instead of turning live ENQUEUED into PENDING.
         val observed = taskDao.laneState(laneId)

@@ -60,8 +60,32 @@ class DatabaseExporterTest {
             throw NotImplementedError("Not needed for test")
         override fun directoryPagingSource(query: androidx.sqlite.db.SupportSQLiteQuery): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
-        override fun searchPagingSource(ftsQuery: String, mediaType: String?, startMs: Long?, endMs: Long?, model: String?): androidx.paging.PagingSource<Int, MediaEntity> =
+        override fun searchPagingSource(
+            ftsQuery: String,
+            mediaType: String?,
+            startMs: Long?,
+            endMs: Long?,
+            model: String?,
+            mediaDomain: String?,
+            aigcModel: String?,
+            onlyAigc: Boolean,
+            onlyFavorite: Boolean,
+            excludeScreenshotsAndDocs: Boolean,
+        ): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
+        override fun filteredSearchPagingSource(
+            mediaType: String?,
+            startMs: Long?,
+            endMs: Long?,
+            model: String?,
+            mediaDomain: String?,
+            aigcModel: String?,
+            onlyAigc: Boolean,
+            onlyFavorite: Boolean,
+            excludeScreenshotsAndDocs: Boolean,
+        ): androidx.paging.PagingSource<Int, MediaEntity> =
+            throw NotImplementedError("Not needed for test")
+        override suspend fun searchTopPathsByFts(ftsQuery: String, limit: Int): List<String> = emptyList()
         override fun trashPagingSource(): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
         override fun faceClusterPagingSource(clusterId: String): androidx.paging.PagingSource<Int, MediaEntity> =
@@ -78,8 +102,32 @@ class DatabaseExporterTest {
             model: String?,
             capturedAtMs: Long,
             path: String,
+            mediaDomain: String?,
+            aigcModel: String?,
+            onlyAigc: Boolean,
+            onlyFavorite: Boolean,
+            excludeScreenshotsAndDocs: Boolean,
+        ): Int = 0
+        override suspend fun filteredSearchOffset(
+            mediaType: String?,
+            startMs: Long?,
+            endMs: Long?,
+            model: String?,
+            capturedAtMs: Long,
+            path: String,
+            mediaDomain: String?,
+            aigcModel: String?,
+            onlyAigc: Boolean,
+            onlyFavorite: Boolean,
+            excludeScreenshotsAndDocs: Boolean,
         ): Int = 0
         override suspend fun getDistinctModels(): List<String> = emptyList()
+        override suspend fun getDistinctAigcModels(): List<String> = emptyList()
+        override suspend fun getMonthBuckets(
+            mediaDomain: String?,
+            onlyAigc: Boolean,
+            excludeScreenshotsAndDocs: Boolean,
+        ): List<MediaDao.MonthBucket> = emptyList()
         override suspend fun getDirectorySummaries(): List<DirectorySummary> = emptyList()
         override suspend fun getDirectorySummariesForPaths(parentPaths: List<String>): List<DirectorySummary> = emptyList()
         override suspend fun getCount(): Int = store.size
@@ -156,11 +204,33 @@ class DatabaseExporterTest {
         }
         override suspend fun getEntitiesByPaths(filePaths: List<String>): List<MediaEntity> =
             filePaths.mapNotNull { store[it] }
+        override suspend fun getPersonNamesByFilePaths(filePaths: List<String>): List<MediaDao.FilePersonName> =
+            emptyList()
         override suspend fun updateQualityScore(path: String, score: Float) {}
         override suspend fun setQualityScore(path: String, score: Float) {}
         override suspend fun updatePerceptualHash(path: String, hash: Long) {}
         override suspend fun getWithPerceptualHash(): List<MediaEntity> = emptyList()
         override suspend fun setSceneType(path: String, sceneType: String) {}
+        override suspend fun setSceneClassification(
+            path: String,
+            sceneType: String,
+            mediaDomain: String?,
+            aiLabels: String?,
+        ) {
+            store[path]?.let {
+                store[path] = it.copy(
+                    sceneType = sceneType,
+                    mediaDomain = mediaDomain ?: it.mediaDomain,
+                    aiLabels = aiLabels ?: it.aiLabels,
+                )
+            }
+        }
+        override suspend fun getFileDomainInfos(filePaths: List<String>): List<MediaDao.FileDomainInfo> =
+            filePaths.mapNotNull { path ->
+                store[path]?.let {
+                    MediaDao.FileDomainInfo(it.filePath, it.mediaDomain, it.sceneType, it.aiLabels)
+                }
+            }
         override suspend fun setOcrText(path: String, ocrText: String?) {}
         override suspend fun setAnalysisFields(path: String, score: Float, sceneType: String, ocrText: String?) {}
         override suspend fun getGeoPaths(): List<String> = emptyList()
@@ -226,6 +296,13 @@ class DatabaseExporterTest {
         override suspend fun getClusterIds(): List<String> = store.mapNotNull { it.clusterId }.distinct()
         override suspend fun getClusterSummaries(): List<FaceClusterSummary> = emptyList()
         override fun getClusterSummariesFlow(): Flow<List<FaceClusterSummary>> = flowOf(emptyList())
+        override fun getHiddenClusterSummariesFlow(): Flow<List<FaceClusterSummary>> = flowOf(emptyList())
+        override suspend fun getFacesForPhoto(filePath: String): List<com.renyxin.localalbum.data.db.dao.PhotoFaceRow> =
+            emptyList()
+        override suspend fun getFilePathsForCluster(clusterId: String): List<String> =
+            store.filter { it.clusterId == clusterId }.map { it.filePath }.distinct()
+        override suspend fun getRemainingClusterIdForPhoto(filePath: String): String? =
+            store.firstOrNull { it.filePath == filePath && it.clusterId != null }?.clusterId
         override fun getStatsFlow(): Flow<FaceStatsSummary> = flowOf(
             FaceStatsSummary(
                 totalFaces = store.size,
@@ -239,6 +316,8 @@ class DatabaseExporterTest {
         override suspend fun updateClusterIds(faceIds: List<Long>, clusterId: String) {}
         override suspend fun updateClusterIdsByFilePaths(filePaths: List<String>, clusterId: String) {}
         override suspend fun updateClusterId(faceId: Long, clusterId: String) {}
+        override suspend fun reassignCluster(sourceClusterId: String, targetClusterId: String) {}
+        override suspend fun removePhotoFromCluster(clusterId: String, filePath: String) {}
         override suspend fun clearAllClusterIds() {}
         override suspend fun setPersonName(clusterId: String, name: String?) {}
         override suspend fun getCount(): Int = store.size

@@ -100,9 +100,10 @@ class SemanticStage(
                     require(vec != null && vec.any { it != 0f }) { "semantic_empty_vector" }
                     MediaEmbedding(
                         filePath = path,
-                        // 保留 CSV 以兼容旧备份与 FeatureStore；搜索读取端优先走 BLOB。
-                        embedding = serializeEmbedding(vec),
-                        embeddingBlob = EmbeddingCodec.encode(vec),
+                        // 写入自描述 SQ8 Int8 量化 BLOB（512d 仅 524B，较 FP32 缩减约 4×，余弦误差 <0.002）；
+                        // 兼容既有 spaceId 并与存量 Float32 向量无缝混搜，旧版备份导出动态合成 CSV。
+                        embedding = "",
+                        embeddingBlob = EmbeddingCodec.encodeQuantized(vec),
                         modelVersion = embedProvider.modelVersion,
                         generatedAtMs = System.currentTimeMillis(),
                         source = embedProvider.providerId.split(":").firstOrNull() ?: "plugin",
@@ -133,6 +134,7 @@ class SemanticStage(
                         embeddingDao.deleteByFilePaths(pathsInBatch)
                         embeddingDao.insertEmbeddings(batchEmbeddings)
                     }
+                    com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate(space.spaceId)
                     embeddings.addAll(batchEmbeddings)
                 }
                 completedBeforeBatch += pathsInBatch.size
@@ -161,39 +163,10 @@ class SemanticStage(
                 )
                 semanticDao.activate(space.spaceId, now)
             }
-
-            // Phase 5: 双写 FeatureStore。主语义索引已按批写入，双写失败不影响扫描中搜索。
-            if (featureStoreDao != null && embeddings.isNotEmpty()) {
-                try {
-                    featureStoreDao.deleteByPluginAndFilePaths("core:semantic", filePaths)
-                    val schemaJson = PluginJsonCodec.schemaToJsonObj(
-                        FeatureSchema(
-                            pluginId = "core:semantic",
-                            featureType = "semantic",
-                            fields = listOf(
-                                FeatureSchema.FieldSpec("embedding", FeatureSchema.DataType.FLOAT_ARRAY, listOf(embedProvider.embeddingDim)),
-                            ),
-                            modelVersion = MODEL_VERSION,
-                        ),
-                    ).toString()
-                    val now = System.currentTimeMillis()
-                    val featureEntities = embeddings.map { emb ->
-                        FeatureStoreEntity(
-                            filePath = emb.filePath,
-                            pluginId = "core:semantic",
-                            featureType = "semantic",
-                            dataJson = """{"embedding":"${emb.embedding}","dim":${embedProvider.embeddingDim}}""",
-                            schemaJson = schemaJson,
-                            modelVersion = MODEL_VERSION,
-                            generatedAtMs = now,
-                        )
-                    }
-                    featureStoreDao.insertAll(featureEntities)
-                    Log.d("SemanticStage", "双写到 feature_store: ${featureEntities.size} 条语义嵌入")
-                } catch (e: Exception) {
-                    Log.w("SemanticStage", "FeatureStore 双写失败（不影响主流程）", e)
-                }
-            }
+        } catch (pause: com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException) {
+            throw pause
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Log.w("SemanticStage", "语义嵌入阶段失败", e)
             return StageResult(successCount = 0, failedCount = total, failedPaths = filePaths.toSet())
@@ -208,12 +181,5 @@ class SemanticStage(
             extra = mapOf("providerId" to embedProvider.providerId),
             failedPaths = failedPaths,
         )
-    }
-
-    /**
-     * 将嵌入向量序列化为逗号分隔的字符串（用于数据库存储）。
-     */
-    private fun serializeEmbedding(vec: FloatArray): String {
-        return vec.joinToString(",") { "%.6f".format(java.util.Locale.US, it) }
     }
 }

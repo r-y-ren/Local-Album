@@ -75,15 +75,21 @@ fun AiAnalysisPreferencesScreen(
                     ChoiceRow("最少成组人脸", listOf(1, 2, 3, 5), draft.faceMinimumGroupSize, { "$it 张" }) {
                         draft = draft.copy(faceMinimumGroupSize = it)
                     }
+                    ChoiceRow(
+                        "非真人图画过滤（插画 / 漫画 / 文档 / 截图）",
+                        listOf(true, false),
+                        draft.skipNonPhotoFaceDetection,
+                        { if (it) "智能跳过（保留照片与 Cosplay）" else "全部检测" },
+                    ) { draft = draft.copy(skipNonPhotoFaceDetection = it) }
                 }
             }
             item {
-                PreferenceCard("OCR 文字识别", "仅截图和文档模式依赖场景标签；关闭可明显缩短新媒体分析时间。") {
+                PreferenceCard("OCR 文字识别", "默认仅对文档、截图和漫画执行 OCR，大幅降低耗时与发热；任意照片仍可在大图页点「提取文字」按需识别。") {
                     ChoiceRow("分析范围", OcrAnalysisScope.entries, draft.ocrAnalysisScope, {
                         when (it) {
                             OcrAnalysisScope.ALL_MEDIA -> "所有媒体"
-                            OcrAnalysisScope.DOCUMENTS_AND_SCREENSHOTS -> "仅截图和文档"
-                            OcrAnalysisScope.DISABLED -> "关闭"
+                            OcrAnalysisScope.DOCUMENTS_AND_SCREENSHOTS -> "仅文档/截图/漫画（推荐）"
+                            OcrAnalysisScope.DISABLED -> "关闭自动识别"
                         }
                     }) { draft = draft.copy(ocrAnalysisScope = it) }
                 }

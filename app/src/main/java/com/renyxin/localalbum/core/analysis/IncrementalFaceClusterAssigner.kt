@@ -43,36 +43,33 @@ class IncrementalFaceClusterAssigner(
             val parsed = faceDao.getByFilePaths(pathBatch).mapNotNull { face ->
                 runCatching { ParsedFace(face, faceClusterer.parseEmbedding(face.embedding)) }.getOrNull()
             }
-            // 人物页的数据模型是一张照片对应一个人物簇。多人照片只使用面积最大的人脸作为
-            // 该照片的代表，随后把该文件的全部人脸统一到同一簇，避免同一图片出现在多个分类。
-            val representatives = parsed.groupBy { it.face.filePath }.values.mapNotNull { faces ->
-                faces.maxByOrNull(::faceArea)
-            }
+            if (parsed.isEmpty()) return@forEach
 
-            // 首次扫描尚无 active 原型。若把全部结果写成隐藏的 pending，人物页会在扫描中和
-            // 扫描后始终为空；先在当前有界批次内建立可见初始簇，后续维护任务再合并原型。
+            // 多人合照中每张人脸独立归类到对应人物簇，使合照同时出现在所有出镜人物的相册中；
+            // media_items.faceClusterId 则保留面积最大人脸的主聚类 ID 以保持旧索引兼容。
             if (activeGeneration == null) {
-                bootstrapVisibleClusters(representatives, matchedClusterIds)
+                bootstrapVisibleClusters(parsed, matchedClusterIds)
                 return@forEach
             }
 
-            val candidates = findCandidates(representatives)
+            val candidates = findCandidates(parsed)
+            val assignedByFaceId = LinkedHashMap<Long, String>(parsed.size)
             val unmatched = mutableListOf<ParsedFace>()
-            representatives.forEach { item ->
+            parsed.forEach { item ->
                 val candidate = candidates[item.face.faceId]
                 if (candidate == null || candidate.distance > matchEps) {
                     unmatched += item
                 } else {
-                    assignFileToCluster(item, candidate.clusterId)
+                    assignedByFaceId[item.face.faceId] = candidate.clusterId
                     updateActivePrototype(activeGeneration, candidate.clusterId, item.embedding)
                     matchedClusterIds += candidate.clusterId
                 }
             }
 
-            // 旧实现为每个未命中 active 原型的人脸直接生成 UUID，导致一次全量重分析后几乎
-            // 每张照片都成为独立人物。未命中样本必须先在当前有界批次内聚类，再把新簇原型
-            // 写入 active generation，使后续批次也能命中同一人物。
-            pendingCount += assignNewClusters(unmatched, activeGeneration, matchedClusterIds)
+            // 未命中 active 原型的人脸先在当前有界批次内聚类，再写入 active generation，
+            // 使后续批次也能命中同一人物。
+            pendingCount += assignNewClusters(unmatched, activeGeneration, assignedByFaceId, matchedClusterIds)
+            persistFaceAssignments(parsed, assignedByFaceId)
         }
         return AssignmentResult(matchedClusterIds.size, pendingCount)
     }
@@ -90,16 +87,14 @@ class IncrementalFaceClusterAssigner(
             // 单张人脸同样应在人物页可见；之后显式维护可将这些初始簇合并。
             result.noise.forEach { put(it, UUID.randomUUID().toString()) }
         }
-        parsed.forEach { item ->
-            val clusterId = clusterByFace[item.face.faceId] ?: return@forEach
-            assignFileToCluster(item, clusterId)
-            matchedClusterIds += clusterId
-        }
+        clusterByFace.values.forEach { matchedClusterIds += it }
+        persistFaceAssignments(parsed, clusterByFace)
     }
 
     private suspend fun assignNewClusters(
         unmatched: List<ParsedFace>,
         activeGeneration: Long,
+        assignedByFaceId: MutableMap<Long, String>,
         matchedClusterIds: MutableSet<String>,
     ): Int {
         if (unmatched.isEmpty()) return 0
@@ -114,26 +109,46 @@ class IncrementalFaceClusterAssigner(
         }
         unmatched.forEach { item ->
             val clusterId = clusterByFace[item.face.faceId] ?: return@forEach
-            assignFileToCluster(item, clusterId)
+            assignedByFaceId[item.face.faceId] = clusterId
             updateActivePrototype(activeGeneration, clusterId, item.embedding)
             matchedClusterIds += clusterId
         }
         return result.noiseCount
     }
 
-    private suspend fun assignFileToCluster(item: ParsedFace, clusterId: String) {
-        val path = item.face.filePath
+    private suspend fun persistFaceAssignments(
+        parsed: List<ParsedFace>,
+        clusterByFaceId: Map<Long, String>,
+    ) {
+        if (clusterByFaceId.isEmpty()) return
+        val faceIdsByCluster = LinkedHashMap<String, MutableList<Long>>()
+        parsed.forEach { item ->
+            val cid = clusterByFaceId[item.face.faceId] ?: return@forEach
+            faceIdsByCluster.getOrPut(cid) { mutableListOf() }.add(item.face.faceId)
+        }
+        // 每张照片选取面积最大的人脸对应聚类作为 media_items.faceClusterId 兼容主值
+        val primaryClusterByPath = LinkedHashMap<String, String>()
+        parsed.groupBy { it.face.filePath }.forEach { (path, faces) ->
+            val primary = faces.maxByOrNull(::faceArea) ?: return@forEach
+            val cid = clusterByFaceId[primary.face.faceId] ?: return@forEach
+            primaryClusterByPath[path] = cid
+        }
+
+        val writeBlock: suspend () -> Unit = {
+            faceIdsByCluster.forEach { (clusterId, faceIds) ->
+                faceIds.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                    faceDao.updateClusterIds(chunk, clusterId)
+                }
+            }
+            primaryClusterByPath.forEach { (path, clusterId) ->
+                mediaDao.setFaceClusterId(path, clusterId)
+            }
+        }
         val db = database
         if (db != null) {
-            // faces.clusterId 与 media_items.faceClusterId 必须同事务提交：中途进程被杀
-            // 会留下人物页与网格归属错位（审计 F-P2-3）。
-            db.withTransaction {
-                faceDao.updateClusterIdsByFilePaths(listOf(path), clusterId)
-                mediaDao.setFaceClusterId(path, clusterId)
-            }        } else {
-            // 测试专用窄构造（无 AppDatabase）保持旧行为。
-            faceDao.updateClusterIdsByFilePaths(listOf(path), clusterId)
-            mediaDao.setFaceClusterId(path, clusterId)
+            db.withTransaction { writeBlock() }
+        } else {
+            writeBlock()
         }
     }
 

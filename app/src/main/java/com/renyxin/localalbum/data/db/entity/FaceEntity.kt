@@ -25,7 +25,8 @@ import androidx.room.PrimaryKey
 @Entity(
     tableName = "faces",
     indices = [
-        Index(value = ["filePath"]),
+        // 复合索引同时覆盖按 filePath 单列查询（左前缀）与多人合照 EXISTS(filePath, clusterId) 分页
+        Index(value = ["filePath", "clusterId"]),
         Index(value = ["clusterId"]),
         Index(value = ["personName"]),
     ],

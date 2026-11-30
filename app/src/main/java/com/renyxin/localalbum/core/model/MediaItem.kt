@@ -30,11 +30,15 @@ data class MediaItem(
     val iso: String? = null,            // ISO
     val exposureTime: String? = null,   // 曝光时间
     val orientation: Int = 0,           // EXIF 方向
-    // ---- AI 标签 (后续由 TFLite 填充) ----
+    // ---- AI 标签与域分类 ----
     val aiLabels: List<String> = emptyList(),
-    val sceneType: String? = null,      // 场景分类: landscape/food/document/pet/screenshot/selfie
+    val mediaDomain: String? = null,    // 域分类: photo/illustration/cosplay/comic/render3d/screenshot/document
+    val sceneType: String? = null,      // 场景分类: landscape/food/document/pet/screenshot/selfie/illustration/cosplay...
     val qualityScore: Float = 0f,       // 质量评分 0–1
     val ocrText: String? = null,        // OCR 文本
+    // ---- AIGC 生成参数（ComfyUI / SD WebUI / NovelAI 零算力提取） ----
+    val aigcPrompt: String? = null,
+    val aigcModel: String? = null,
     // ---- 缩略图路径 ----
     val thumbnailPath: String? = null,
     // ---- 损坏标记 ----

@@ -269,11 +269,27 @@ class RecommendationEngine(
         val lat2 = b.latitude
         val lon2 = b.longitude
 
-        // 任一缺失 GPS → 视为同主题（不阻断事件聚合）
+        // 任一缺失 GPS 时，若已标注明确的媒体域或工具类场景，避免把截图/文档与实拍/插画误混为同一事件；
+        // 未分类（null）条目继续保持向后兼容，不阻断事件聚合。
         if (lat1 == null || lon1 == null || lat2 == null || lon2 == null) {
+            val d1 = a.mediaDomain?.lowercase()?.takeIf { it.isNotBlank() }
+            val d2 = b.mediaDomain?.lowercase()?.takeIf { it.isNotBlank() }
+            if (d1 != null && d2 != null && d1 != d2) return false
+
+            val s1 = a.sceneType?.lowercase()?.takeIf { it.isNotBlank() && it != "unknown" }
+            val s2 = b.sceneType?.lowercase()?.takeIf { it.isNotBlank() && it != "unknown" }
+            if (s1 != null && s2 != null) {
+                val u1 = s1 in UTILITY_SCENE_TYPES
+                val u2 = s2 in UTILITY_SCENE_TYPES
+                if (u1 != u2) return false
+            }
             return true
         }
         return haversineKm(lat1, lon1, lat2, lon2) <= eventGeoDistanceKm
+    }
+
+    companion object {
+        private val UTILITY_SCENE_TYPES = setOf("screenshot", "document", "whiteboard")
     }
 
     // ---- 评分函数（确定性，无随机因子）----

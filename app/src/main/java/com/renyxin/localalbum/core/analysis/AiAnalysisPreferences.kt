@@ -27,7 +27,8 @@ enum class OcrAnalysisScope(val persistedValue: Int) {
     ALL_MEDIA(0), DOCUMENTS_AND_SCREENSHOTS(1), DISABLED(2);
 
     companion object {
-        fun fromPersistedValue(value: Int) = entries.firstOrNull { it.persistedValue == value } ?: ALL_MEDIA
+        fun fromPersistedValue(value: Int) =
+            entries.firstOrNull { it.persistedValue == value } ?: DOCUMENTS_AND_SCREENSHOTS
     }
 }
 
@@ -57,10 +58,12 @@ enum class RecommendationPreference(val persistedValue: Int) {
 data class AiAnalysisPreferences(
     val faceGroupingStrictness: FaceGroupingStrictness = FaceGroupingStrictness.STANDARD,
     val faceMinimumGroupSize: Int = FaceClusterer.DEFAULT_MIN_PTS,
-    val ocrAnalysisScope: OcrAnalysisScope = OcrAnalysisScope.ALL_MEDIA,
+    val ocrAnalysisScope: OcrAnalysisScope = OcrAnalysisScope.DOCUMENTS_AND_SCREENSHOTS,
     val semanticSearchStrictness: SemanticSearchStrictness = SemanticSearchStrictness.STANDARD,
     val semanticSearchResultCount: Int = 50,
     val recommendationPreference: RecommendationPreference = RecommendationPreference.BALANCED,
+    /** 默认跳过插画/漫画/文档/截图等非真人照片的 InsightFace 推理（保留真人照与 Cosplay）。 */
+    val skipNonPhotoFaceDetection: Boolean = true,
 ) {
     fun normalized() = copy(
         faceMinimumGroupSize = faceMinimumGroupSize.coerceIn(1, 5),

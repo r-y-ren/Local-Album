@@ -312,18 +312,10 @@ object TensorMetadataParser {
      * 从 TorchScript 图结构中提取（该功能较为复杂，需遍历 ScriptModule 图）。
      */
     private fun parsePyTorchWithModule(modelFile: File): ParseResult {
-        // 仅加载验证，PyTorch 模块不直接暴露图结构
+        // 仅加载验证，PyTorch 模块不直接暴露图结构；Lite 版不打包 PyTorch 运行时自动走降级占位
         try {
-            NativeAiRuntime.ensureNativePrerequisite()
-            val loadedModule = org.pytorch.Module.load(modelFile.absolutePath)
-            // PyTorch 不直接暴露输入/输出张量元数据，返回降级信息
-            // 但验证了模型文件是可加载的有效 PyTorch 模型
-            Log.i(TAG, "PyTorch 模型加载成功（验证通过），使用清单中声明的张量信息")
-            // 验证完成后立即释放 native 资源，防止内存泄漏
-            try {
-                loadedModule.destroy()
-            } catch (e: Exception) {
-                Log.w(TAG, "PyTorch Module.destroy() 失败: ${e.message}")
+            if (com.renyxin.localalbum.edition.EditionPyTorchBridge.verifyModelFile(modelFile)) {
+                Log.i(TAG, "PyTorch 模型加载成功（验证通过），使用清单中声明的张量信息")
             }
         } catch (e: Exception) {
             Log.w(TAG, "PyTorch 模块加载失败，使用降级占位: ${e.message}")

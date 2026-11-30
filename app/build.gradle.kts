@@ -34,11 +34,9 @@ extensions.configure<ApplicationExtension>("android") {
             useSupportLibrary = true
         }
 
-        // Phase 2.5 质量修复：限制 so 库架构，减小 APK 体积
-        // arm64-v8a 覆盖绝大多数设备，x86_64 用于模拟器
-        ndk {
-            abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
-        }
+        // Phase 2.5 / Phase 7 体积瘦身：Debug 保留 arm64-v8a + x86_64 便于真机与模拟器调试；
+        // Release 默认仅打包 arm64-v8a（真机不再携带 x86_64 原生 .so，立减 ~45%~55% 原生库体积），
+        // 如需产出多架构独立包可传 `-PabiSplits=true` 启用 ABI 拆分。
 
         // 构建信息写入 BuildConfig，便于正式包追溯（BuildConfig.BUILD_TIME / GIT_HASH）
         buildConfigField(
@@ -72,6 +70,18 @@ extensions.configure<ApplicationExtension>("android") {
         }
     }
 
+    val enableAbiSplits = providers.gradleProperty("abiSplits").map { it.toBoolean() }.getOrElse(false)
+    if (enableAbiSplits) {
+        splits {
+            abi {
+                isEnable = true
+                reset()
+                include("arm64-v8a", "x86_64")
+                isUniversalApk = false
+            }
+        }
+    }
+
     flavorDimensions += "edition"
     productFlavors {
         create("full") {
@@ -90,6 +100,11 @@ extensions.configure<ApplicationExtension>("android") {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
             isDebuggable = true
+            if (!enableAbiSplits) {
+                ndk {
+                    abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
+                }
+            }
         }
         release {
             isMinifyEnabled = true
@@ -98,6 +113,12 @@ extensions.configure<ApplicationExtension>("android") {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (!enableAbiSplits) {
+                // 真机正式包默认仅打 arm64-v8a，避免捆绑体积庞大的 x86_64 原生推理库
+                ndk {
+                    abiFilters.add("arm64-v8a")
+                }
+            }
             // 仅在提供签名密钥时绑定，避免无密钥环境（CI）构建失败
             if (keystorePropertiesFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
@@ -118,7 +139,14 @@ extensions.configure<ApplicationExtension>("android") {
 
     packaging {
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
+                "/META-INF/*.version",
+                "DebugProbesKt.bin",
+                "**/*.proto",
+            )
         }
     }
 
@@ -157,14 +185,19 @@ extensions.configure<KspExtension>("ksp") {
 }
 
 // ── APK 输出命名 ──
-// 正式包：LocalAlbum-v0.2.2-c4-fullRelease.apk
+// 正式包：LocalAlbum-v0.2.3-c5-fullRelease.apk（启用 -PabiSplits=true 时自动附带 ABI 后缀）
 // AGP 9：旧 Variant API（AppExtension.applicationVariants + ApkVariantOutputImpl）需
 // android.enableLegacyVariantApi=true 才可用；迁移到 new API（VariantOutput.outputFileName）。
 extensions.configure<com.android.build.api.variant.ApplicationAndroidComponentsExtension>("androidComponents") {
     onVariants { variant ->
         variant.outputs.forEach { output ->
+            val abiSuffix = output.filters
+                .firstOrNull { it.filterType == com.android.build.api.variant.FilterConfiguration.FilterType.ABI }
+                ?.identifier
+                ?.let { "-$it" }
+                .orEmpty()
             output.outputFileName.set(
-                "LocalAlbum-v${output.versionName.get()}-c${output.versionCode.get()}-${variant.name}.apk"
+                "LocalAlbum-v${output.versionName.get()}-c${output.versionCode.get()}-${variant.name}${abiSuffix}.apk"
             )
         }
     }
@@ -212,8 +245,9 @@ dependencies {
     add("implementation", libs.coil.compose)
     add("implementation", libs.coil.video)
 
-    // telephoto：成熟的缩放/平移手势（质心锚定捏合、定点双击、边界回弹），查看器移植
+    // telephoto：成熟的缩放/平移手势 + 分块子采样高清大图渲染（SubSamplingImage）
     add("implementation", libs.telephoto.zoomable)
+    add("implementation", libs.telephoto.zoomable.image.coil)
 
     // Media3 for video playback
     add("implementation", libs.androidx.media3.exoplayer)
@@ -247,8 +281,8 @@ dependencies {
     // ONNX Runtime — 升级到 1.19.2 以支持 EVA02-CLIP 模型所需的 ArgMax(13) 等算子
     add("implementation", libs.onnxruntime.android)
 
-    // PyTorch Mobile Lite — 插件模型运行时（Phase 2.3，支持 .ptl 格式模型）
-    add("implementation", libs.pytorch.android.lite)
+    // PyTorch Mobile Lite — 仅 Full 版内置（支持 .ptl 扩展插件）；Lite 剥离以节省 ~20~40MB 体积
+    add("fullImplementation", libs.pytorch.android.lite)
 
     // Core Library Desugaring
     add("coreLibraryDesugaring", libs.desugar.jdk.libs)

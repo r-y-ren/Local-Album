@@ -125,6 +125,9 @@ class SemanticMaintenanceWorker(context: Context, params: WorkerParameters) : Co
                     ) == 1,
                 ) { "语义回填维护状态已改变" }
             }
+            if (converted > 0) {
+                com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
+            }
             BatchResult.CONTINUE
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled

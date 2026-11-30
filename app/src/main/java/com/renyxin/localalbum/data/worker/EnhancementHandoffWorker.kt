@@ -197,9 +197,23 @@ class EnhancementHandoffWorker(
             database.withTransaction {
                 entries.groupBy { it.scanId }.forEach { (scanId, scanEntries) ->
                     val analysis = scanEntries
-                        .filter { it.enqueueAnalysis && it.mediaType == MediaType.IMAGE.name }
+                        .filter {
+                            it.enqueueAnalysis && (
+                                it.mediaType == MediaType.IMAGE.name || it.mediaType == MediaType.VIDEO.name
+                            )
+                        }
                         .flatMap { entry ->
-                            pipeline.taskScopesForOutbox(entry.pipelineScope).map { taskScope ->
+                            val scopes = pipeline.taskScopesForOutbox(entry.pipelineScope).let { allScopes ->
+                                if (entry.mediaType == MediaType.VIDEO.name) {
+                                    allScopes.filter { scope ->
+                                        val stages = pipeline.requiredStageIdsForTaskScope(scope)
+                                        stages.any { it in VIDEO_ANALYSIS_STAGE_IDS }
+                                    }
+                                } else {
+                                    allScopes
+                                }
+                            }
+                            scopes.map { taskScope ->
                                 AnalysisTaskEntity(
                                     filePath = entry.filePath,
                                     sourceVersion = entry.sourceVersion,
@@ -261,6 +275,11 @@ class EnhancementHandoffWorker(
         private const val LEASE_DURATION_MS = 10 * 60 * 1000L
         private const val BASE_RETRY_DELAY_MS = 60_000L
         private const val MAX_ERROR_LENGTH = 80
+        private val VIDEO_ANALYSIS_STAGE_IDS = setOf(
+            com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_SEMANTIC,
+            com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_SCENE,
+            com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_FACE,
+        )
 
         /** A bounded handoff or newly admitted analysis stage appends one ordered successor. */
         internal fun appendSuccessor(context: Context) =

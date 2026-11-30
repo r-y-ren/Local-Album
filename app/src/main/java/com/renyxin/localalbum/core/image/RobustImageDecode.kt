@@ -3,6 +3,8 @@ package com.renyxin.localalbum.core.image
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
+import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.RandomAccessFile
 
@@ -29,6 +31,59 @@ object RobustImageDecode {
         }
         BitmapFactory.decodeFile(file.absolutePath, opts)?.let { return it }
         return decodeViaImageDecoder(ImageDecoder.createSource(file), maxDim)
+    }
+
+    /**
+     * 方向感知路径解码（人脸/语义等方向敏感链路）：
+     * 采样解码后读取 EXIF Orientation 并将竖拍/镜像照片转正，避免 BitmapFactory
+     * 忽略 EXIF 导致侧躺人脸漏检。ImageDecoder 兜底链本身已处理方向。
+     */
+    fun decodeFileWithExif(file: File, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = powerOfTwoSample(bounds.outWidth, bounds.outHeight, maxDim)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bitmap = BitmapFactory.decodeFile(file.absolutePath, opts)
+        if (bitmap != null) {
+            return applyExifOrientation(bitmap, file)
+        }
+        // ImageDecoder 默认自动应用 EXIF 方向，无需二次旋转
+        return decodeViaImageDecoder(ImageDecoder.createSource(file), maxDim)
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, file: File): Bitmap {
+        val orientation = runCatching {
+            ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                matrix.setRotate(180f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.setRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.setRotate(-90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(-90f)
+            else -> return bitmap
+        }
+        return runCatching {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        }.getOrDefault(bitmap)
     }
 
     /**
@@ -61,6 +116,41 @@ object RobustImageDecode {
 
         // 兜底链：2 的幂采样留 2 倍余量解码，再精确缩到目标尺寸（解码含 16-bit PNG 回退）
         val sampled = decodeFile(file, maxDim * 2) ?: return null
+        val sampledMax = maxOf(sampled.width, sampled.height)
+        if (sampledMax <= maxDim) return sampled
+        val s = maxDim.toFloat() / sampledMax
+        return Bitmap.createScaledBitmap(
+            sampled,
+            (sampled.width * s).toInt().coerceAtLeast(1),
+            (sampled.height * s).toInt().coerceAtLeast(1),
+            true,
+        )
+    }
+
+    /**
+     * 精确缩放 + EXIF 方向校正解码（OCR 专用）：
+     * ImageDecoder 主链自动处理 EXIF 方向且一步缩放；仅在回退 BitmapFactory 路径时应用 EXIF 旋转，避免重复旋转。
+     */
+    fun decodeFileScaledWithExif(file: File, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+        if (maxSide <= maxDim) return decodeFileWithExif(file, maxDim)
+
+        val scale = maxDim.toFloat() / maxSide
+        val targetW = (bounds.outWidth * scale).toInt().coerceAtLeast(1)
+        val targetH = (bounds.outHeight * scale).toInt().coerceAtLeast(1)
+
+        val viaImageDecoder = runCatching {
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, _, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.setTargetSize(targetW, targetH)
+            }.asArgb8888()
+        }.getOrNull()
+        if (viaImageDecoder != null) return viaImageDecoder
+
+        val sampled = decodeFileWithExif(file, maxDim * 2) ?: return null
         val sampledMax = maxOf(sampled.width, sampled.height)
         if (sampledMax <= maxDim) return sampled
         val s = maxDim.toFloat() / sampledMax

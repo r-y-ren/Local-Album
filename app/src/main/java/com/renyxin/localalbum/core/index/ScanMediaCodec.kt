@@ -28,6 +28,8 @@ internal object ScanMediaCodec {
         putOpt("e", item.exposureTime)
         put("o", item.orientation)
         putOpt("thumb", item.thumbnailPath)
+        putOpt("ap", item.aigcPrompt)
+        putOpt("am", item.aigcModel)
     }.toString()
 
     fun decode(json: String): MediaItem {
@@ -55,6 +57,8 @@ internal object ScanMediaCodec {
             exposureTime = value.nullableString("e"),
             orientation = value.optInt("o"),
             thumbnailPath = value.nullableString("thumb"),
+            aigcPrompt = value.nullableString("ap"),
+            aigcModel = value.nullableString("am"),
         )
     }
 
@@ -78,6 +82,8 @@ internal object ScanMediaCodec {
             exposureTime = mediaStore.exposureTime ?: fileSystem.exposureTime,
             orientation = if (mediaStore.orientation == 0) fileSystem.orientation else mediaStore.orientation,
             thumbnailPath = mediaStore.thumbnailPath ?: fileSystem.thumbnailPath,
+            aigcPrompt = mediaStore.aigcPrompt ?: fileSystem.aigcPrompt,
+            aigcModel = mediaStore.aigcModel ?: fileSystem.aigcModel,
         )
     }
 

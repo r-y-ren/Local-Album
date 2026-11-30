@@ -1,8 +1,12 @@
 package com.renyxin.localalbum.ui.screen
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,32 +14,56 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.paging.LoadState
@@ -43,13 +71,22 @@ import androidx.paging.compose.itemKey
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.renyxin.localalbum.core.model.MediaItem
+import com.renyxin.localalbum.data.db.dao.MediaDao
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+import java.time.ZoneId
+import kotlin.math.roundToInt
 
 /**
  * 分页时间线（Paging 3）。
  *
  * 旧版全量列表时间线（TimelineScreen/AdaptiveMediaGrid/YearSlider 等）与 core/timeline
  * 的 TimelineGrouper 已于 2026-10 治理删除——时间线唯一数据源是 Paging，禁止维护全库 List 镜像。
+ *
+ * Phase 9 升级：
+ * - 右侧年月快速定位滑块 + 悬浮年月胶囊气泡（仅消费 SQL 轻量聚合 [monthBuckets]，全过程有界）；
+ * - 可调网格列数（[columnsOverride] 支持 3/4/5/6 列）；
+ * - 长按多选与底部批量操作栏（收藏 / 分享 / 移入回收站）。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -58,10 +95,16 @@ fun PagedTimelineScreen(
     onItemClick: (MediaItem) -> Unit = {},
     onThumbnailWindowChanged: (visible: List<MediaItem>, prefetch: List<MediaItem>) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
+    columnsOverride: Int? = null,
+    monthBuckets: List<MediaDao.MonthBucket> = emptyList(),
+    enableMultiSelect: Boolean = false,
+    onBatchSetFavorite: ((List<String>, Boolean) -> Unit)? = null,
+    onBatchTrash: ((List<String>) -> Unit)? = null,
+    onBatchShare: ((List<String>) -> Unit)? = null,
     headerContent: (@androidx.compose.runtime.Composable androidx.compose.foundation.lazy.grid.LazyGridItemScope.() -> Unit)? = null,
 ) {
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
-    val columns = remember(screenWidthDp) {
+    val defaultColumns = remember(screenWidthDp) {
         when {
             screenWidthDp < 360 -> 3
             screenWidthDp < 600 -> 4
@@ -69,9 +112,16 @@ fun PagedTimelineScreen(
             else -> 6
         }
     }
+    val columns = (columnsOverride ?: defaultColumns).coerceIn(3, 6)
 
     val gridState = rememberLazyGridState()
+    val coroutineScope = rememberCoroutineScope()
     val headerOffset = if (headerContent == null) 0 else 1
+
+    // 多选状态（仅保存已勾选的 filePath 集合，不镜像实体）
+    var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val isSelectionMode = enableMultiSelect && selectedPaths.isNotEmpty()
+
     LaunchedEffect(gridState, pagedItems, headerOffset) {
         snapshotFlow { gridState.layoutInfo.visibleItemsInfo.map { it.index } }
             .distinctUntilChanged()
@@ -86,6 +136,52 @@ fun PagedTimelineScreen(
             }
     }
 
+    // 右侧快滚条：将按月计数折算为累积偏移区间，支持万张图毫秒级年月穿越
+    val bucketRanges = remember(monthBuckets) {
+        var acc = 0
+        monthBuckets.map { bucket ->
+            val start = acc
+            acc += bucket.cnt
+            Triple(bucket.yearMonth, start, acc)
+        }
+    }
+    val totalBucketCount = remember(bucketRanges) { bucketRanges.lastOrNull()?.third ?: 0 }
+
+    var isDraggingFastScroll by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+    var trackHeightPx by remember { mutableIntStateOf(1) }
+
+    val activeScrollFraction by remember(pagedItems.itemCount, headerOffset) {
+        derivedStateOf {
+            if (isDraggingFastScroll) {
+                dragFraction
+            } else {
+                val count = pagedItems.itemCount.coerceAtLeast(1)
+                val firstMedia = (gridState.firstVisibleItemIndex - headerOffset).coerceIn(0, count - 1)
+                (firstMedia.toFloat() / count.toFloat()).coerceIn(0f, 1f)
+            }
+        }
+    }
+
+    val floatingDateLabel by remember(bucketRanges, totalBucketCount, headerOffset) {
+        derivedStateOf {
+            if (isDraggingFastScroll && totalBucketCount > 0 && bucketRanges.isNotEmpty()) {
+                val targetIndex = (dragFraction * (totalBucketCount - 1)).roundToInt().coerceIn(0, totalBucketCount - 1)
+                val matched = bucketRanges.firstOrNull { targetIndex in it.second until it.third }
+                    ?: bucketRanges.last()
+                formatYearMonthLabel(matched.first)
+            } else {
+                val idx = (gridState.firstVisibleItemIndex - headerOffset).coerceAtLeast(0)
+                val item = if (idx < pagedItems.itemCount) pagedItems.peek(idx) else null
+                item?.capturedAt?.atZone(ZoneId.systemDefault())?.let { dt ->
+                    "${dt.year}年${dt.monthValue}月"
+                }
+            }
+        }
+    }
+
+    val showFastScrollOverlay = isDraggingFastScroll || gridState.isScrollInProgress
+
     val refreshLoadState = pagedItems.loadState.refresh
     val appendLoadState = pagedItems.loadState.append
 
@@ -95,12 +191,17 @@ fun PagedTimelineScreen(
             LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Fixed(columns),
-                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
+                contentPadding = PaddingValues(
+                    start = 2.dp,
+                    end = 2.dp,
+                    top = 2.dp,
+                    bottom = if (isSelectionMode) 84.dp else 2.dp,
+                ),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                // 可选的头部内容（占满整行），用于注入快捷入口卡片等
+                // 可选的头部内容（占满整行），用于注入快捷入口卡片、域筛选芯片等
                 if (headerContent != null) {
                     item(
                         span = { androidx.compose.foundation.lazy.grid.GridItemSpan(columns) },
@@ -114,15 +215,43 @@ fun PagedTimelineScreen(
                     key = pagedItems.itemKey { it.filePath },
                 ) { index ->
                     val mediaItem = pagedItems[index]
-                    mediaItem?.let {
+                    mediaItem?.let { item ->
+                        val isSelected = item.filePath in selectedPaths
                         Box(
                             modifier = Modifier
                                 .aspectRatio(1f)
                                 .clip(RoundedCornerShape(2.dp))
-                                .clickable { onItemClick(it) }
+                                .combinedClickable(
+                                    onClick = {
+                                        if (isSelectionMode) {
+                                            selectedPaths = if (isSelected) {
+                                                selectedPaths - item.filePath
+                                            } else {
+                                                selectedPaths + item.filePath
+                                            }
+                                        } else {
+                                            onItemClick(item)
+                                        }
+                                    },
+                                    onLongClick = if (enableMultiSelect) {
+                                        {
+                                            selectedPaths = if (isSelected) {
+                                                selectedPaths - item.filePath
+                                            } else {
+                                                selectedPaths + item.filePath
+                                            }
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                )
                                 .animateItem(),
                         ) {
-                            PagedThumbnailCell(it)
+                            PagedThumbnailCell(
+                                item = item,
+                                isSelectionMode = isSelectionMode,
+                                isSelected = isSelected,
+                            )
                         }
                     }
                 }
@@ -137,6 +266,153 @@ fun PagedTimelineScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                        }
+                    }
+                }
+            }
+
+            // 右侧年月快滚轨道与悬浮日期胶囊（条目超过 40 张时启用）
+            if (pagedItems.itemCount > 40) {
+                val thumbHeightPx = with(LocalDensity.current) { 44.dp.toPx() }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .fillMaxHeight()
+                        .width(36.dp)
+                        .padding(vertical = 24.dp)
+                        .onSizeChanged { trackHeightPx = it.height.coerceAtLeast(1) }
+                        .pointerInput(totalBucketCount, pagedItems.itemCount, headerOffset) {
+                            detectVerticalDragGestures(
+                                onDragStart = { offset ->
+                                    isDraggingFastScroll = true
+                                    dragFraction = (offset.y / trackHeightPx.toFloat()).coerceIn(0f, 1f)
+                                    val targetCount = if (totalBucketCount > 0) totalBucketCount else pagedItems.itemCount
+                                    val target = (dragFraction * (targetCount - 1)).roundToInt()
+                                        .coerceIn(0, (pagedItems.itemCount - 1).coerceAtLeast(0))
+                                    coroutineScope.launch { gridState.scrollToItem(headerOffset + target) }
+                                },
+                                onVerticalDrag = { change, _ ->
+                                    change.consume()
+                                    dragFraction = (change.position.y / trackHeightPx.toFloat()).coerceIn(0f, 1f)
+                                    val targetCount = if (totalBucketCount > 0) totalBucketCount else pagedItems.itemCount
+                                    val target = (dragFraction * (targetCount - 1)).roundToInt()
+                                        .coerceIn(0, (pagedItems.itemCount - 1).coerceAtLeast(0))
+                                    coroutineScope.launch { gridState.scrollToItem(headerOffset + target) }
+                                },
+                                onDragEnd = { isDraggingFastScroll = false },
+                                onDragCancel = { isDraggingFastScroll = false },
+                            )
+                        },
+                ) {
+                    val maxOffsetY = (trackHeightPx - thumbHeightPx).coerceAtLeast(0f)
+                    val thumbOffsetY = (activeScrollFraction * maxOffsetY).roundToInt()
+
+                    AnimatedVisibility(
+                        visible = showFastScrollOverlay,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset { IntOffset(x = 0, y = thumbOffsetY) },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .width(6.dp)
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)),
+                        )
+                    }
+                }
+
+                // 悬浮年月气泡
+                val label = floatingDateLabel
+                AnimatedVisibility(
+                    visible = showFastScrollOverlay && !label.isNullOrBlank(),
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 44.dp, top = 24.dp),
+                ) {
+                    val maxOffsetY = (trackHeightPx - thumbHeightPx).coerceAtLeast(0f)
+                    val bubbleOffsetY = (activeScrollFraction * maxOffsetY).roundToInt()
+                    Surface(
+                        color = MaterialTheme.colorScheme.inverseSurface,
+                        contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                        shape = RoundedCornerShape(18.dp),
+                        shadowElevation = 4.dp,
+                        modifier = Modifier.offset { IntOffset(x = 0, y = bubbleOffsetY) },
+                    ) {
+                        Text(
+                            text = label.orEmpty(),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+            }
+
+            // 底部多选批量操作栏
+            AnimatedVisibility(
+                visible = isSelectionMode,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(28.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shadowElevation = 6.dp,
+                    tonalElevation = 4.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        IconButton(onClick = { selectedPaths = emptySet() }) {
+                            Icon(Icons.Default.Close, contentDescription = "取消多选")
+                        }
+                        Text(
+                            text = "已选 ${selectedPaths.size} 项",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        if (onBatchSetFavorite != null) {
+                            IconButton(
+                                onClick = {
+                                    onBatchSetFavorite(selectedPaths.toList(), true)
+                                    selectedPaths = emptySet()
+                                },
+                            ) {
+                                Icon(Icons.Default.Favorite, contentDescription = "批量收藏", tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                        if (onBatchShare != null) {
+                            IconButton(
+                                onClick = {
+                                    onBatchShare(selectedPaths.toList())
+                                    selectedPaths = emptySet()
+                                },
+                            ) {
+                                Icon(Icons.Default.Share, contentDescription = "批量分享")
+                            }
+                        }
+                        if (onBatchTrash != null) {
+                            IconButton(
+                                onClick = {
+                                    onBatchTrash(selectedPaths.toList())
+                                    selectedPaths = emptySet()
+                                },
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = "批量移入回收站", tint = MaterialTheme.colorScheme.error)
+                            }
                         }
                     }
                 }
@@ -175,23 +451,64 @@ fun PagedTimelineScreen(
 }
 
 /**
- * 分页缩略图单元格（基于 [MediaItem]）。
+ * 分页缩略图单元格（基于 [MediaItem]）：remember 缓存 RGB_565 ImageRequest，移除滚动期 crossfade 抖动。
  */
 @Composable
-private fun PagedThumbnailCell(item: MediaItem, modifier: Modifier = Modifier) {
-    val uri = android.net.Uri.parse("file://${item.thumbnailPath ?: item.filePath}")
+private fun PagedThumbnailCell(
+    item: MediaItem,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val thumbPath = item.thumbnailPath ?: item.filePath
+    val imageRequest = remember(thumbPath) {
+        ImageRequest.Builder(context)
+            .data(android.net.Uri.parse("file://$thumbPath"))
+            .size(256, 256)
+            .allowRgb565(true)
+            .memoryCacheKey("grid:$thumbPath")
+            .build()
+    }
 
     Box(modifier = modifier.fillMaxSize()) {
         AsyncImage(
-            model = ImageRequest.Builder(androidx.compose.ui.platform.LocalContext.current)
-                .data(uri)
-                .crossfade(true)
-                .size(256)
-                .build(),
+            model = imageRequest,
             contentDescription = item.fileName,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.surfaceVariant),
             contentScale = ContentScale.Crop,
         )
+
+        if (isSelected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+            )
+        }
+
+        if (isSelectionMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+                    .size(22.dp)
+                    .background(
+                        if (isSelected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.35f),
+                        CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                    contentDescription = if (isSelected) "已选择" else "未选择",
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
 
         // 视频标记
         if (item.isVideo) {
@@ -222,6 +539,13 @@ private fun PagedThumbnailCell(item: MediaItem, modifier: Modifier = Modifier) {
             }
         }
     }
+}
+
+private fun formatYearMonthLabel(yearMonth: String): String {
+    val parts = yearMonth.split("-")
+    if (parts.size != 2) return yearMonth
+    val month = parts[1].toIntOrNull() ?: return yearMonth
+    return "${parts[0]}年${month}月"
 }
 
 /**

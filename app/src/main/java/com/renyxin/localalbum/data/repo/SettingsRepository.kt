@@ -21,6 +21,7 @@ data class SettingsState(
     val ignoreDirNames: List<String>,
     val themeMode: Int = 0,
     val analysisSchedulingMode: AnalysisSchedulingMode = AnalysisSchedulingMode.AUTO,
+    val analyzeOnlyWhenCharging: Boolean = true,
     val aiAnalysisPreferences: AiAnalysisPreferences = AiAnalysisPreferences(),
     val onboardingCompleted: Boolean = false,
     val showNomediaDirectories: Boolean = false,
@@ -53,6 +54,12 @@ private data class MiscSettings(
     val showNomediaDirectories: Boolean,
     val showAnalysisProgressUi: Boolean,
     val albumSortMode: Int,
+)
+
+/** [SettingsRepository.state] 的中间层之一：功耗门控与智能跳过开关。 */
+private data class PowerAndSmartSettings(
+    val skipNonPhotoFaceDetection: Boolean,
+    val analyzeOnlyWhenCharging: Boolean,
 )
 
 /**
@@ -109,7 +116,16 @@ class SettingsRepository(
                 albumSortMode = albumSortMode,
             )
         },
-    ) { basic, ai, misc ->
+        combine(
+            store.skipNonPhotoFaceDetection,
+            store.analyzeOnlyWhenCharging,
+        ) { skipNonPhotoFaceDetection, analyzeOnlyWhenCharging ->
+            PowerAndSmartSettings(
+                skipNonPhotoFaceDetection = skipNonPhotoFaceDetection,
+                analyzeOnlyWhenCharging = analyzeOnlyWhenCharging,
+            )
+        },
+    ) { basic, ai, misc, power ->
         val aiPreferences = AiAnalysisPreferences(
             faceGroupingStrictness = FaceGroupingStrictness.fromPersistedValue(ai.faceGroupingStrictness),
             faceMinimumGroupSize = ai.faceMinimumGroupSize,
@@ -117,12 +133,14 @@ class SettingsRepository(
             semanticSearchStrictness = SemanticSearchStrictness.fromPersistedValue(ai.semanticSearchStrictness),
             semanticSearchResultCount = ai.semanticSearchResultCount,
             recommendationPreference = RecommendationPreference.fromPersistedValue(misc.recommendationPreference),
+            skipNonPhotoFaceDetection = power.skipNonPhotoFaceDetection,
         ).normalized()
         SettingsState(
             scanRoots = basic.scanRoots,
             ignoreDirNames = basic.ignoreDirNames,
             themeMode = basic.themeMode,
             analysisSchedulingMode = basic.analysisSchedulingMode,
+            analyzeOnlyWhenCharging = power.analyzeOnlyWhenCharging,
             aiAnalysisPreferences = aiPreferences,
             onboardingCompleted = basic.onboardingCompleted,
             showNomediaDirectories = misc.showNomediaDirectories,
@@ -136,6 +154,8 @@ class SettingsRepository(
     suspend fun setThemeMode(mode: Int) = store.setThemeMode(mode)
     suspend fun setAnalysisSchedulingMode(mode: AnalysisSchedulingMode) =
         store.setAnalysisSchedulingMode(mode.persistedValue)
+    suspend fun setAnalyzeOnlyWhenCharging(onlyWhenCharging: Boolean) =
+        store.setAnalyzeOnlyWhenCharging(onlyWhenCharging)
     suspend fun setAiAnalysisPreferences(preferences: AiAnalysisPreferences) {
         val value = preferences.normalized()
         store.setAiAnalysisPreferences(
@@ -145,6 +165,7 @@ class SettingsRepository(
             value.semanticSearchStrictness.persistedValue,
             value.semanticSearchResultCount,
             value.recommendationPreference.persistedValue,
+            value.skipNonPhotoFaceDetection,
         )
     }
     suspend fun setOnboardingCompleted(completed: Boolean) = store.setOnboardingCompleted(completed)

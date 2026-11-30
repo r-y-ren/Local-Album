@@ -2,6 +2,8 @@ package com.renyxin.localalbum.core.pipeline
 
 import com.renyxin.localalbum.core.concurrent.InferenceDispatchers
 import com.renyxin.localalbum.core.concurrent.InferenceMetrics
+import com.renyxin.localalbum.core.concurrent.ThermalGuard
+import com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.async
@@ -71,14 +73,20 @@ object ParallelFileProcessor {
         val total = filePaths.size
         if (total == 0) return emptyList()
         val processed = AtomicInteger(0)
-        val semaphore = Semaphore(concurrency.coerceAtLeast(1))
 
         return coroutineScope {
             // 不为每个文件同时创建一个协程：一万张照片会产生一万个 Job、Continuation
             // 和捕获对象，即使 Semaphore 限制了实际推理数，仍可能在扫描开始时耗尽堆内存。
-            // 分波提交，每波最多创建 concurrency 个协程，保留原有的并发度与输入顺序。
+            // 分波提交并在波次间接入实时温控，避免持续高载引起机身发烫。
             val results = ArrayList<FileResult<T>>(total)
-            for (pathsInWave in filePaths.chunked(concurrency.coerceAtLeast(1))) {
+            var index = 0
+            while (index < total) {
+                val decision = ThermalGuard.checkAndApplyBeforeWave()
+                val effectiveWaveSize = ThermalGuard
+                    .adjustConcurrency(concurrency.coerceAtLeast(1), decision.thermalStatus)
+                val waveEnd = minOf(index + effectiveWaveSize, total)
+                val pathsInWave = filePaths.subList(index, waveEnd)
+                val semaphore = Semaphore(effectiveWaveSize)
                 val waveResults = pathsInWave.map { path ->
                     async(dispatcher) {
                         semaphore.withPermit {
@@ -100,7 +108,7 @@ object ParallelFileProcessor {
                                     enhancedCallback(done, total, path, FileProcessingStatus.COMPLETED)
                                     FileResult(path, success = true, value = value)
                                 } catch (e: Throwable) {
-                                    if (e is CancellationException) throw e
+                                    if (e is CancellationException || e is ThermalThrottlePauseException) throw e
                                     val done = processed.incrementAndGet()
                                     enhancedCallback(done, total, path, FileProcessingStatus.FAILED)
                                     FileResult(path, success = false, error = e)
@@ -110,6 +118,7 @@ object ParallelFileProcessor {
                     }
                 }.awaitAll()
                 results.addAll(waveResults)
+                index = waveEnd
             }
             results
         }

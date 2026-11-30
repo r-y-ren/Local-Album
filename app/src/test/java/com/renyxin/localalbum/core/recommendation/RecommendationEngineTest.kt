@@ -335,4 +335,32 @@ class RecommendationEngineTest {
         assertEquals(3, rec.favoriteCount)
         assertTrue(rec.avgQualityScore > 0f)
     }
+
+    @Test
+    fun `GPS-less event grouping separates incompatible media domains`() = runBlocking {
+        val baseTime = fixedNow.minus(4, ChronoUnit.DAYS)
+        val mixed = listOf(
+            MediaItem(
+                id = "p1", filePath = "/dcim/p1.jpg", fileName = "p1.jpg", type = MediaType.IMAGE,
+                capturedAt = baseTime, modifiedAt = baseTime, mediaDomain = "photo",
+            ),
+            MediaItem(
+                id = "s1", filePath = "/dcim/s1.png", fileName = "s1.png", type = MediaType.IMAGE,
+                capturedAt = baseTime.plus(10, ChronoUnit.MINUTES), modifiedAt = baseTime, mediaDomain = "screenshot",
+            ),
+            MediaItem(
+                id = "p2", filePath = "/dcim/p2.jpg", fileName = "p2.jpg", type = MediaType.IMAGE,
+                capturedAt = baseTime.plus(20, ChronoUnit.MINUTES), modifiedAt = baseTime, mediaDomain = "photo",
+            ),
+            MediaItem(
+                id = "s2", filePath = "/dcim/s2.png", fileName = "s2.png", type = MediaType.IMAGE,
+                capturedAt = baseTime.plus(30, ChronoUnit.MINUTES), modifiedAt = baseTime, mediaDomain = "screenshot",
+            ),
+        )
+        val album = Album(id = "mixed", name = "Mixed", directoryPath = "/dcim", mediaItems = mixed)
+        val output = RecommendationEngine(clock = fixedClock).generateAll(listOf(album))
+        val events = output.filter { it.category == RecommendationCategory.EVENT }
+        // Alternating photo/screenshot breaks contiguous domain runs so neither reaches 3 items
+        assertTrue("Incompatible domains must not merge into a single event", events.isEmpty())
+    }
 }

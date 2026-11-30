@@ -352,11 +352,22 @@ class CapabilityRegistryV2 {
     inline fun <reified T : Any> getActiveProvider(slotId: String): T? =
         getActiveProviderTyped(slotId, T::class)
 
+    inline fun <reified T : Any> getProvider(slotId: String, providerId: String): T? =
+        getProviderTyped(slotId, providerId, T::class)
+
     @PublishedApi
     @Suppress("UNCHECKED_CAST")
     internal fun <T : Any> getActiveProviderTyped(slotId: String, type: KClass<T>): T? {
         val entry = slots[slotId] ?: return null
         val provider = entry.providers[entry.activeProviderId.value] ?: return null
+        return if (type.isInstance(provider)) provider as T else null
+    }
+
+    @PublishedApi
+    @Suppress("UNCHECKED_CAST")
+    internal fun <T : Any> getProviderTyped(slotId: String, providerId: String, type: KClass<T>): T? {
+        val entry = slots[slotId] ?: return null
+        val provider = entry.providers[providerId] ?: return null
         return if (type.isInstance(provider)) provider as T else null
     }
 

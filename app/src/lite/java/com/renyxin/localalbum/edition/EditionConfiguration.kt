@@ -5,6 +5,7 @@ import com.renyxin.localalbum.core.pipeline.LiteScanFeaturePolicy
 import com.renyxin.localalbum.core.plugin.capability.CapabilityRegistryV2
 import com.renyxin.localalbum.core.plugin.model.ModelManager
 import com.renyxin.localalbum.core.search.KeywordSearchProfile
+import com.renyxin.localalbum.data.db.dao.EmbeddingDao
 
 /**
  * Lite 版 edition 配置（本文件仅存在于 lite 源集）。
@@ -32,6 +33,7 @@ object EditionConfiguration {
         registry: CapabilityRegistryV2,
         modelManager: ModelManager,
         appContext: Context,
+        embeddingDao: EmbeddingDao? = null,
     ) = Unit
 
     @Suppress("UNUSED_PARAMETER")

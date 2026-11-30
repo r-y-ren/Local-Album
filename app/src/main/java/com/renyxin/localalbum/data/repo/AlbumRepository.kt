@@ -142,14 +142,30 @@ data class SemanticSearchResult(
     val similarity: Float,
 )
 
-/** 数据库分页搜索上下文；所有筛选条件都参与 PagingSource 身份。 */
+/** 数据库分页搜索与时间线筛选上下文；所有筛选条件都参与 PagingSource 身份。 */
 data class MediaSearchQuery(
-    val text: String,
+    val text: String = "",
     val mediaType: MediaType? = null,
     val startMs: Long? = null,
     val endMs: Long? = null,
     val model: String? = null,
-)
+    val mediaDomain: String? = null,
+    val aigcModel: String? = null,
+    val onlyAigc: Boolean = false,
+    val onlyFavorite: Boolean = false,
+    val excludeScreenshotsAndDocs: Boolean = false,
+) {
+    val hasActiveFilters: Boolean
+        get() = mediaType != null ||
+            startMs != null ||
+            endMs != null ||
+            model != null ||
+            mediaDomain != null ||
+            aigcModel != null ||
+            onlyAigc ||
+            onlyFavorite ||
+            excludeScreenshotsAndDocs
+}
 
 /**
  * 语义搜索索引统计信息（Phase 4.1）。
@@ -176,6 +192,8 @@ enum class SemanticSearchState {
     MODEL_NOT_READY,
     /** 语义索引为空（尚未完成图片分析） */
     NO_INDEX,
+    /** 激活的视觉模型已切换，旧向量空间与当前模型不匹配，需重建语义索引 */
+    SPACE_MISMATCH,
 }
 
 private enum class ScanRequest {
@@ -198,6 +216,21 @@ private sealed interface ScanExecutionResult {
  * attempt. A failure carries the exact reserved identity so only that run can become terminal after
  * the WorkManager retry budget is exhausted.
  */
+/** 单张照片内检测到的人物展示信息（供查看器信息面板显示头像与名称）。 */
+data class PhotoFaceInfo(
+    val faceId: Long,
+    val clusterId: String?,
+    val personName: String?,
+    val avatarPath: String?,
+)
+
+/** 相似人物聚类合并建议（基于 active generation 原型余弦距离）。 */
+data class FaceMergeSuggestion(
+    val sourceClusterId: String,
+    val targetClusterId: String,
+    val similarity: Float,
+)
+
 internal sealed interface PersistedScanDrainResult {
     data object Completed : PersistedScanDrainResult
     data object Deferred : PersistedScanDrainResult
@@ -233,6 +266,8 @@ class AlbumRepository(
     private val keywordSearchProfile: KeywordSearchProfile = KeywordSearchProfile.FULL,
     private val semanticSearchEnabled: Boolean = true,
     private val semanticProviderFactory: (() -> com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider?)? = null,
+    private val ocrProviderFactory: (() -> com.renyxin.localalbum.core.plugin.capability.OcrProvider?)? = null,
+    private val faceProviderFactory: (() -> com.renyxin.localalbum.core.plugin.capability.FaceProvider?)? = null,
     private val allowFaceClusterMaintenance: Boolean = true,
     context: android.content.Context? = null,
 ) {
@@ -413,6 +448,9 @@ class AlbumRepository(
     private val _semanticSearchState = MutableStateFlow(SemanticSearchState.IDLE)
     val semanticSearchState: StateFlow<SemanticSearchState> = _semanticSearchState.asStateFlow()
 
+    private val _lastSemanticQuery = MutableStateFlow("")
+    val lastSemanticQuery: StateFlow<String> = _lastSemanticQuery.asStateFlow()
+
     private val _stats = MutableStateFlow(AlbumStats())
     val stats: StateFlow<AlbumStats> = _stats.asStateFlow()
 // ---- 收藏与轻量统计 ----
@@ -489,25 +527,63 @@ class AlbumRepository(
         pagingSourceFactory = { mediaDao.faceClusterPagingSource(clusterId) },
     ).flow.map { data -> data.map { it.toMediaItem() } }
 
-    /** P1-A：关键词和筛选全部下推 Room，而非过滤当前 Paging 窗口。 */
+    /** P1-A + Phase 8：关键词与筛选全部下推 Room；支持无关键词“纯筛选浏览”与主页内容域筛选时间线。 */
     fun pagedSearch(query: MediaSearchQuery): Flow<PagingData<MediaItem>> {
-        val fts = toFtsQuery(query.text.trim())
+        val fts = toFtsQueryOrNull(query.text.trim())
+        if (fts == null && !query.hasActiveFilters) {
+            return kotlinx.coroutines.flow.flowOf(PagingData.empty())
+        }
         return Pager(
             config = mediaPagingConfig,
             pagingSourceFactory = {
-                mediaDao.searchPagingSource(
-                    fts,
-                    query.mediaType?.name,
-                    query.startMs,
-                    query.endMs,
-                    query.model,
-                )
+                if (fts != null) {
+                    mediaDao.searchPagingSource(
+                        ftsQuery = fts,
+                        mediaType = query.mediaType?.name,
+                        startMs = query.startMs,
+                        endMs = query.endMs,
+                        model = query.model,
+                        mediaDomain = query.mediaDomain,
+                        aigcModel = query.aigcModel,
+                        onlyAigc = query.onlyAigc,
+                        onlyFavorite = query.onlyFavorite,
+                        excludeScreenshotsAndDocs = query.excludeScreenshotsAndDocs,
+                    )
+                } else {
+                    mediaDao.filteredSearchPagingSource(
+                        mediaType = query.mediaType?.name,
+                        startMs = query.startMs,
+                        endMs = query.endMs,
+                        model = query.model,
+                        mediaDomain = query.mediaDomain,
+                        aigcModel = query.aigcModel,
+                        onlyAigc = query.onlyAigc,
+                        onlyFavorite = query.onlyFavorite,
+                        excludeScreenshotsAndDocs = query.excludeScreenshotsAndDocs,
+                    )
+                }
             },
         ).flow.map { data -> data.map { it.toMediaItem() } }
     }
 
     suspend fun getSearchModels(): List<String> = withContext(Dispatchers.IO) {
         mediaDao.getDistinctModels()
+    }
+
+    suspend fun getSearchAigcModels(): List<String> = withContext(Dispatchers.IO) {
+        mediaDao.getDistinctAigcModels()
+    }
+
+    suspend fun getTimelineMonthBuckets(
+        mediaDomain: String? = null,
+        onlyAigc: Boolean = false,
+        excludeScreenshotsAndDocs: Boolean = false,
+    ): List<MediaDao.MonthBucket> = withContext(Dispatchers.IO) {
+        mediaDao.getMonthBuckets(
+            mediaDomain = mediaDomain,
+            onlyAigc = onlyAigc,
+            excludeScreenshotsAndDocs = excludeScreenshotsAndDocs,
+        )
     }
 
     /** 根据稳定导航上下文重建查看器数据，并以 initialPath 所在数据库偏移作为首屏。 */
@@ -539,10 +615,37 @@ class AlbumRepository(
                     DirectoryMediaQueryMapper.offset(context.query, initial.toDirectoryAnchor()).toRoomQuery()
                 )
                 is MediaQueryContext.Search -> with(context.query) {
-                    mediaDao.searchOffset(
-                        toFtsQuery(text.trim()), mediaType?.name, startMs, endMs, model,
-                        initial.capturedAtMs, initialPath,
-                    )
+                    val fts = toFtsQueryOrNull(text.trim())
+                    if (fts != null) {
+                        mediaDao.searchOffset(
+                            ftsQuery = fts,
+                            mediaType = mediaType?.name,
+                            startMs = startMs,
+                            endMs = endMs,
+                            model = model,
+                            capturedAtMs = initial.capturedAtMs,
+                            path = initialPath,
+                            mediaDomain = mediaDomain,
+                            aigcModel = aigcModel,
+                            onlyAigc = onlyAigc,
+                            onlyFavorite = onlyFavorite,
+                            excludeScreenshotsAndDocs = excludeScreenshotsAndDocs,
+                        )
+                    } else {
+                        mediaDao.filteredSearchOffset(
+                            mediaType = mediaType?.name,
+                            startMs = startMs,
+                            endMs = endMs,
+                            model = model,
+                            capturedAtMs = initial.capturedAtMs,
+                            path = initialPath,
+                            mediaDomain = mediaDomain,
+                            aigcModel = aigcModel,
+                            onlyAigc = onlyAigc,
+                            onlyFavorite = onlyFavorite,
+                            excludeScreenshotsAndDocs = excludeScreenshotsAndDocs,
+                        )
+                    }
                 }
                 is MediaQueryContext.Face -> mediaDao.faceClusterOffset(
                     context.clusterId, initial.capturedAtMs, initialPath
@@ -561,9 +664,33 @@ class AlbumRepository(
                 } }
                 is MediaQueryContext.Search -> { {
                     with(context.query) {
-                        mediaDao.searchPagingSource(
-                            toFtsQuery(text.trim()), mediaType?.name, startMs, endMs, model
-                        )
+                        val fts = toFtsQueryOrNull(text.trim())
+                        if (fts != null) {
+                            mediaDao.searchPagingSource(
+                                ftsQuery = fts,
+                                mediaType = mediaType?.name,
+                                startMs = startMs,
+                                endMs = endMs,
+                                model = model,
+                                mediaDomain = mediaDomain,
+                                aigcModel = aigcModel,
+                                onlyAigc = onlyAigc,
+                                onlyFavorite = onlyFavorite,
+                                excludeScreenshotsAndDocs = excludeScreenshotsAndDocs,
+                            )
+                        } else {
+                            mediaDao.filteredSearchPagingSource(
+                                mediaType = mediaType?.name,
+                                startMs = startMs,
+                                endMs = endMs,
+                                model = model,
+                                mediaDomain = mediaDomain,
+                                aigcModel = aigcModel,
+                                onlyAigc = onlyAigc,
+                                onlyFavorite = onlyFavorite,
+                                excludeScreenshotsAndDocs = excludeScreenshotsAndDocs,
+                            )
+                        }
                     }
                 } }
                 is MediaQueryContext.Face -> { { mediaDao.faceClusterPagingSource(context.clusterId) } }
@@ -1229,7 +1356,7 @@ class AlbumRepository(
 
     
     /** 用户词只在 edition 允许的 FTS 列中匹配；Lite 即使导入 OCR 数据也不会命中它。 */
-    private fun toFtsQuery(input: String): String = FtsQueryBuilder.build(input, keywordSearchProfile)
+    private fun toFtsQueryOrNull(input: String): String? = FtsQueryBuilder.buildOrNull(input, keywordSearchProfile)
 
     // ---- 语义搜索 (Phase 4.1) ----
 
@@ -1246,64 +1373,172 @@ class AlbumRepository(
             clearSemanticSearch()
             return@withContext
         }
-        if (query.isBlank()) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) {
+            _lastSemanticQuery.value = ""
             _semanticSearchResults.value = emptyList()
             _semanticSearchState.value = SemanticSearchState.IDLE
-            return@withContext
-        }
-        val searcher = buildSemanticSearcher()
-        if (searcher == null) {
-            Log.w(TAG, "SemanticSearcher 未初始化（无 embeddingDao 或 semanticProvider），无法执行语义搜索")
-            _semanticSearchResults.value = emptyList()
-            _semanticSearchState.value = SemanticSearchState.MODEL_NOT_READY
             return@withContext
         }
 
         _semanticSearchState.value = SemanticSearchState.SEARCHING
         val searchPreferences = com.renyxin.localalbum.core.analysis.AiAnalysisPreferencesRuntime.current
-        val diagnostics = searcher.searchDetailed(
-            query = query.trim(),
+
+        // 1. FTS4 有界关键词召回（命中文件名、OCR、人物名、AI 标签、AIGC 提示词与模型）
+        val ftsQuery = toFtsQueryOrNull(trimmed)
+        val keywordPaths = if (ftsQuery != null) {
+            runCatching { mediaDao.searchTopPathsByFts(ftsQuery, 100) }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        // 2. CLIP 视觉语义召回（内部经 BilingualQueryBridge 自动桥接中/英文）
+        val searcher = buildSemanticSearcher()
+        val diagnostics = searcher?.searchDetailed(
+            query = trimmed,
             topK = searchPreferences.semanticSearchResultCount,
             minSimilarity = searchPreferences.semanticSearchStrictness.minSimilarity,
         )
 
-        if (!diagnostics.queryEncoded) {
-            Log.w(TAG, "语义搜索：CLIP 查询文本编码失败（模型可能未加载），索引 ${diagnostics.indexSize} 条")
+        // 3. 倒数排名融合（RRF）：双路同时命中自动置顶；单路命中亦可平滑返回
+        val fused = com.renyxin.localalbum.core.search.HybridSearchRanker.fuse(
+            semanticHits = diagnostics?.results?.map { it.filePath to it.similarity }.orEmpty(),
+            keywordPaths = keywordPaths,
+            limit = searchPreferences.semanticSearchResultCount,
+        )
+
+        if (fused.isEmpty()) {
+            _lastSemanticQuery.value = trimmed
             _semanticSearchResults.value = emptyList()
-            _semanticSearchState.value = SemanticSearchState.MODEL_NOT_READY
-            return@withContext
-        }
-        if (diagnostics.indexSize == 0) {
-            Log.i(TAG, "语义搜索：索引为空，尚未完成图片分析")
-            _semanticSearchResults.value = emptyList()
-            _semanticSearchState.value = SemanticSearchState.NO_INDEX
-            return@withContext
-        }
-        if (diagnostics.results.isEmpty()) {
-            _semanticSearchResults.value = emptyList()
-            _semanticSearchState.value = SemanticSearchState.NO_RESULTS
+            _semanticSearchState.value = when {
+                searcher == null || (diagnostics != null && !diagnostics.queryEncoded) ->
+                    SemanticSearchState.MODEL_NOT_READY
+                diagnostics?.indexState == com.renyxin.localalbum.core.search.SemanticSearcher.IndexState.SPACE_MISMATCH ->
+                    SemanticSearchState.SPACE_MISMATCH
+                diagnostics != null && diagnostics.indexSize == 0 ->
+                    SemanticSearchState.NO_INDEX
+                else ->
+                    SemanticSearchState.NO_RESULTS
+            }
             return@withContext
         }
 
-        // 将搜索结果路径批量查询为 MediaEntity，再映射为 MediaItem
-        val paths = diagnostics.results.map { it.filePath }
-        val entities = paths.mapNotNull { mediaDao.getByFilePathLight(it) }
-        val entityMap = entities.associateBy { it.filePath }
+        // 批量查询 MediaEntity（分块 500，替代旧 N+1 逐条查询）
+        val entityMap = HashMap<String, MediaEntity>(fused.size)
+        fused.map { it.filePath }.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
+            mediaDao.getEntitiesByPaths(chunk).forEach { entity ->
+                if (!entity.isTrashed) entityMap[entity.filePath] = entity
+            }
+        }
 
-        val semanticResults = diagnostics.results.mapNotNull { sr ->
-            val entity = entityMap[sr.filePath] ?: return@mapNotNull null
+        val semanticResults = fused.mapNotNull { hit ->
+            val entity = entityMap[hit.filePath] ?: return@mapNotNull null
             SemanticSearchResult(
                 mediaItem = entity.toMediaItem(),
-                similarity = sr.similarity,
+                similarity = hit.displayScore,
             )
         }
+        _lastSemanticQuery.value = trimmed
         _semanticSearchResults.value = semanticResults
         _semanticSearchState.value = if (semanticResults.isNotEmpty()) SemanticSearchState.SUCCESS else SemanticSearchState.NO_RESULTS
     }
 
     fun clearSemanticSearch() {
+        _lastSemanticQuery.value = ""
         _semanticSearchResults.value = emptyList()
         _semanticSearchState.value = SemanticSearchState.IDLE
+    }
+
+    /**
+     * 以图搜图（找相似）：查找与 [filePath] 语义最相近的其他照片。
+     */
+    suspend fun findSimilarMedia(filePath: String, topK: Int = 30): List<MediaItem> = withContext(Dispatchers.IO) {
+        if (!semanticSearchEnabled) return@withContext emptyList()
+        val searcher = buildSemanticSearcher() ?: return@withContext emptyList()
+        val hits = runCatching {
+            searcher.findSimilar(filePath = filePath, topK = topK, excludeSelf = true)
+        }.getOrDefault(emptyList())
+        if (hits.isEmpty()) return@withContext emptyList()
+
+        val entityMap = HashMap<String, MediaEntity>(hits.size)
+        hits.map { it.filePath }.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
+            mediaDao.getEntitiesByPaths(chunk).forEach { entity ->
+                if (!entity.isTrashed) entityMap[entity.filePath] = entity
+            }
+        }
+        hits.mapNotNull { entityMap[it.filePath]?.toMediaItem() }
+    }
+
+    /**
+     * 基于已有 CLIP 语义向量检测连拍与视觉高度相似照片组（有界 keyset 分页，单次最多扫 1500 条向量）。
+     */
+    suspend fun loadSimilarPhotoGroups(
+        limitEmbeddings: Int = 1_500,
+    ): List<com.renyxin.localalbum.core.analysis.SimilarPhotoGrouper.SimilarGroup> = withContext(Dispatchers.IO) {
+        if (!semanticSearchEnabled) return@withContext emptyList()
+        val embDao = embeddingDao ?: return@withContext emptyList()
+        val space = database?.semanticDao()?.getActiveIndexMeta() ?: return@withContext emptyList()
+
+        val vectors = ArrayList<Pair<String, FloatArray>>(minOf(limitEmbeddings, 512))
+        var cursor: String? = null
+        while (vectors.size < limitEmbeddings) {
+            val page = embDao.getPagedAfterInSpace(space.spaceId, cursor, 256)
+            if (page.isEmpty()) break
+            for (row in page) {
+                val blob = row.embeddingBlob ?: continue
+                val vec = runCatching { com.renyxin.localalbum.core.search.EmbeddingCodec.decode(blob) }.getOrNull()
+                    ?: continue
+                if (vec.size == space.dimension) {
+                    vectors += row.filePath to vec
+                    if (vectors.size >= limitEmbeddings) break
+                }
+            }
+            cursor = page.last().filePath
+            if (page.size < 256) break
+        }
+        if (vectors.size < 2) return@withContext emptyList()
+
+        val entityMap = HashMap<String, MediaEntity>(vectors.size)
+        vectors.map { it.first }.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
+            mediaDao.getEntitiesByPaths(chunk).forEach { entity ->
+                if (!entity.isTrashed) entityMap[entity.filePath] = entity
+            }
+        }
+
+        val candidates = vectors.mapNotNull { (path, vec) ->
+            val entity = entityMap[path] ?: return@mapNotNull null
+            com.renyxin.localalbum.core.analysis.SimilarPhotoGrouper.Candidate(
+                filePath = path,
+                capturedAtMs = entity.capturedAtMs,
+                fileSize = entity.fileSize,
+                width = entity.width,
+                height = entity.height,
+                qualityScore = entity.qualityScore,
+                modifiedAtMs = entity.modifiedAtMs,
+                embedding = vec,
+            )
+        }
+        com.renyxin.localalbum.core.analysis.SimilarPhotoGrouper.group(candidates)
+    }
+
+    /**
+     * 查看器单图按需 OCR（"提取文字"）：在后台默认仅对文档/截图跑 OCR 时，
+     * 允许用户对任意单张图片即点即识别，并将结果写回主表与 FTS 索引。
+     */
+    suspend fun recognizeOcrOnDemand(filePath: String): String? = withContext(Dispatchers.IO) {
+        val existing = mediaDao.getByFilePathLight(filePath)?.ocrText?.takeIf { it.isNotBlank() }
+        if (existing != null) return@withContext existing
+        val provider = ocrProviderFactory?.invoke() ?: return@withContext null
+        val file = java.io.File(filePath)
+        if (!file.isFile) return@withContext null
+        val text = runCatching { provider.recognize(file).fullText.trim().take(2000) }
+            .onFailure { Log.w(TAG, "按需单图 OCR 失败: $filePath", it) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: return@withContext null
+        mediaDao.setOcrText(filePath, text)
+        mediaDao.syncFtsRowsFromMainTable(listOf(filePath))
+        text
     }
 
     
@@ -1536,6 +1771,11 @@ class AlbumRepository(
         ?.map { summaries -> summaries.map { it.toFaceCluster() } }
         ?: flowOf(emptyList())
 
+    /** 已隐藏人物聚类列表（供用户在人物页恢复显示）。 */
+    val hiddenFaceClusters: Flow<List<FaceCluster>> = faceDao?.getHiddenClusterSummariesFlow()
+        ?.map { summaries -> summaries.map { it.toFaceCluster() } }
+        ?: flowOf(emptyList())
+
     /** 人物统计与摘要观察同一张 faces 表，保证卡片和计数同步失效。 */
     val faceStats: Flow<FaceStats> = faceDao?.getStatsFlow()
         ?.map { stats ->
@@ -1547,11 +1787,146 @@ class AlbumRepository(
         }
         ?: flowOf(FaceStats())
 
-    
-    
-    /** 为聚类命名；metadata 为权威映射，同时保留 faces.personName 兼容双写。 */
+    /** 为聚类命名；metadata 为权威映射，同时保留 faces.personName 兼容双写并同步 FTS 索引。 */
     suspend fun setPersonName(clusterId: String, name: String?) = withContext(Dispatchers.IO) {
-        database?.faceClusterDao()?.setPersonName(clusterId, name) ?: faceDao?.setPersonName(clusterId, name)
+        val normalized = name?.trim()?.ifBlank { null }
+        database?.faceClusterDao()?.setPersonName(clusterId, normalized)
+            ?: faceDao?.setPersonName(clusterId, normalized)
+        val affectedPaths = faceDao?.getFilePathsForCluster(clusterId).orEmpty()
+        affectedPaths.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
+            mediaDao.syncFtsRowsFromMainTable(chunk)
+        }
+    }
+
+    /** 隐藏或取消隐藏指定人物聚类（保留数据不删除，支持随时恢复）。 */
+    suspend fun setFaceClusterHidden(clusterId: String, hidden: Boolean) = withContext(Dispatchers.IO) {
+        val status = if (hidden) {
+            com.renyxin.localalbum.data.db.entity.FaceClusterMetaEntity.STATUS_HIDDEN
+        } else {
+            com.renyxin.localalbum.data.db.entity.FaceClusterMetaEntity.STATUS_ACTIVE
+        }
+        database?.faceClusterDao()?.setClusterStatus(clusterId, status)
+    }
+
+    /**
+     * 将 [sourceClusterId] 合并入 [targetClusterId]：
+     * - 迁移所有 faces.clusterId 与 media_items.faceClusterId；
+     * - 若目标尚未命名而源已有名称，自动继承源名称；
+     * - 清理源聚类原型与元数据，并同步受影响照片的 FTS 索引。
+     */
+    suspend fun mergeFaceClusters(sourceClusterId: String, targetClusterId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            if (sourceClusterId == targetClusterId) return@withContext false
+            val fDao = faceDao ?: return@withContext false
+            val db = database ?: return@withContext false
+            val fcDao = db.faceClusterDao()
+            val affectedPaths = fDao.getFilePathsForCluster(sourceClusterId)
+            val sourceName = fcDao.latestPersonName(sourceClusterId)
+            val targetName = fcDao.latestPersonName(targetClusterId)
+
+            db.withTransaction {
+                fDao.reassignCluster(sourceClusterId, targetClusterId)
+                affectedPaths.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
+                    mediaDao.updateFaceClusterId(chunk, targetClusterId)
+                }
+                if (targetName.isNullOrBlank() && !sourceName.isNullOrBlank()) {
+                    fcDao.setPersonName(targetClusterId, sourceName)
+                } else if (!targetName.isNullOrBlank()) {
+                    fDao.setPersonName(targetClusterId, targetName)
+                }
+                fcDao.deletePrototypesForCluster(sourceClusterId)
+                fcDao.deleteMetaForCluster(sourceClusterId)
+            }
+            affectedPaths.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
+                mediaDao.syncFtsRowsFromMainTable(chunk)
+            }
+            true
+        }
+
+    /**
+     * 将指定照片从 [clusterId] 移除（用于修正单张误聚照片），并同步刷新该图的主聚类与 FTS 索引。
+     */
+    suspend fun removePhotoFromFaceCluster(clusterId: String, filePath: String) =
+        withContext(Dispatchers.IO) {
+            val fDao = faceDao ?: return@withContext
+            val db = database
+            val block: suspend () -> Unit = {
+                fDao.removePhotoFromCluster(clusterId, filePath)
+                val remaining = fDao.getRemainingClusterIdForPhoto(filePath)
+                if (remaining != null) {
+                    mediaDao.setFaceClusterId(filePath, remaining)
+                } else {
+                    mediaDao.clearFaceClusterId(listOf(filePath))
+                }
+            }
+            if (db != null) db.withTransaction { block() } else block()
+            mediaDao.syncFtsRowsFromMainTable(listOf(filePath))
+        }
+
+    /**
+     * 基于 active generation 持久原型计算相似人物合并建议（严格有界，最多读 512 个原型）。
+     */
+    suspend fun getFaceMergeSuggestions(maxDistance: Float = 0.42f): List<FaceMergeSuggestion> =
+        withContext(Dispatchers.IO) {
+            val fcDao = database?.faceClusterDao() ?: return@withContext emptyList()
+            val provider = faceProviderFactory?.invoke()
+            val providerScope = provider?.providerId ?: "builtin:face-detector"
+            val modelScope = provider?.let { "dim:${it.embeddingDim}" } ?: "builtin:face-embedding-v1"
+            val codec = com.renyxin.localalbum.core.analysis.FaceClusterer()
+
+            val prototypes = fcDao.activePrototypesAfter(
+                providerScope = providerScope,
+                modelScope = modelScope,
+                afterClusterId = "",
+                afterPrototypeIndex = -1,
+                limit = 512,
+            )
+            if (prototypes.size < 2) return@withContext emptyList()
+
+            val byCluster = LinkedHashMap<String, MutableList<FloatArray>>()
+            prototypes.forEach { proto ->
+                val vec = runCatching { codec.parseEmbedding(proto.embedding) }.getOrNull() ?: return@forEach
+                byCluster.getOrPut(proto.clusterId) { mutableListOf() }.add(vec)
+            }
+            val clusterIds = byCluster.keys.toList()
+            if (clusterIds.size < 2) return@withContext emptyList()
+
+            val suggestions = mutableListOf<FaceMergeSuggestion>()
+            for (i in clusterIds.indices) {
+                val c1 = clusterIds[i]
+                val v1s = byCluster[c1] ?: continue
+                for (j in (i + 1) until clusterIds.size) {
+                    val c2 = clusterIds[j]
+                    val v2s = byCluster[c2] ?: continue
+                    var minDist = Float.POSITIVE_INFINITY
+                    for (a in v1s) {
+                        for (b in v2s) {
+                            val d = com.renyxin.localalbum.core.analysis.FacePrototypePolicy.cosineDistance(a, b)
+                            if (d < minDist) minDist = d
+                        }
+                    }
+                    if (minDist <= maxDistance) {
+                        suggestions += FaceMergeSuggestion(
+                            sourceClusterId = c1,
+                            targetClusterId = c2,
+                            similarity = (1f - minDist).coerceIn(0f, 1f),
+                        )
+                    }
+                }
+            }
+            suggestions.sortedByDescending { it.similarity }.take(20)
+        }
+
+    /** 查询单张照片中检测到的人物列表（用于查看器信息面板显示人脸头像与名称）。 */
+    suspend fun getFacesForPhoto(filePath: String): List<PhotoFaceInfo> = withContext(Dispatchers.IO) {
+        faceDao?.getFacesForPhoto(filePath).orEmpty().map { row ->
+            PhotoFaceInfo(
+                faceId = row.faceId,
+                clusterId = row.clusterId,
+                personName = row.personName,
+                avatarPath = row.thumbnailPath,
+            )
+        }
     }
 
     /** 显式调度人物原型维护；与强制重分析完全分离。 */
@@ -1947,11 +2322,16 @@ class AlbumRepository(
         iso = iso,
         exposureTime = exposureTime,
         orientation = orientation,
+        aiLabels = aiLabels?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList(),
+        mediaDomain = mediaDomain,
         sceneType = sceneType,
+        qualityScore = qualityScore,
         thumbnailPath = thumbnailPath,
         isCorrupted = isCorrupted,
         faceClusterId = faceClusterId,
         ocrText = ocrText,
+        aigcPrompt = aigcPrompt,
+        aigcModel = aigcModel,
     )
 
     /** Home projection intentionally excludes AI fields so AI writes never invalidate timeline Paging. */

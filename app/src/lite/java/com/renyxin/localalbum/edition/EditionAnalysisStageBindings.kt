@@ -21,6 +21,7 @@ internal object EditionAnalysisStageBindings {
         semanticDao: SemanticDao?,
         capabilityRegistry: CapabilityRegistryV2,
         database: com.renyxin.localalbum.data.db.AppDatabase? = null,
+        faceThumbDir: java.io.File? = null,
     ): AnalysisStageBinding? {
         check(
             stageId != AnalysisStage.STAGE_FACE &&

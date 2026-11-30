@@ -6,8 +6,9 @@ import android.os.Bundle
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.VideoFrameDecoder
-import com.renyxin.localalbum.data.worker.DeletionRetryWorker
-import com.renyxin.localalbum.data.worker.TrashCleanupWorker
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
+import java.io.File
 
 class LocalAlbumApplication : Application(), ImageLoaderFactory {
     lateinit var container: AppContainer
@@ -18,6 +19,21 @@ class LocalAlbumApplication : Application(), ImageLoaderFactory {
 
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
+            .memoryCache {
+                MemoryCache.Builder(this)
+                    // 为网格缩略图分配 25% 进程堆内存缓存，显著减少回滑重解码
+                    .maxSizePercent(0.25)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(cacheDir, "coil_image_cache"))
+                    .maxSizeBytes(256L * 1024L * 1024L)
+                    .build()
+            }
+            // 本地网格缩略图默认优先 RGB_565（像素内存减半）；查看器大图与分块渲染自动保留原精度
+            .allowRgb565(true)
+            .respectCacheHeaders(false)
             .components {
                 add(VideoFrameDecoder.Factory())
             }
@@ -30,26 +46,13 @@ class LocalAlbumApplication : Application(), ImageLoaderFactory {
         // immediately before its first session, while interactive face swap acquires the shared
         // resource lane before loading shim -> OpenCV and its model sessions.
         container = AppContainer(this)
-        // Phase 1: 核心扫描与后台增强使用独立通知渠道。
+        // Phase 1: 核心扫描与后台增强使用独立通知渠道（轻量系统注册）。
         com.renyxin.localalbum.data.worker.ScanServiceController.ensureChannels(this)
-        // 历史重试风暴会把扫描/流水线唯一链的 WorkManager 指数退避毒化到小时级，
-        // APPEND_OR_REPLACE 又不会替换"仍在退避中"的链。启动点（本进程无运行中
-        // worker）整链取消是安全的；下方 wake() 会按持久状态即时重建。
-        com.renyxin.localalbum.data.worker.ScanWorker.resetPoisonedChain(this)
-        com.renyxin.localalbum.data.worker.LibraryPipelineWorker.resetPoisonedChain(this)
-        com.renyxin.localalbum.data.worker.AnalysisWorker.resetPoisonedChain(this)
-        TrashCleanupWorker.schedule(this)
-        DeletionRetryWorker.enqueue(this)
-        com.renyxin.localalbum.data.worker.ThumbnailCacheMaintenanceWorker.enqueue(this)
-        container.thumbnailWakeDispatcher.replay()
         // 注册 MediaStore ContentObserver，监听图片/视频变更并触发防抖增量扫描
         container.registerContentObserver()
-        // 进程重启后仅恢复 Room 中尚未确认的 changed-set，不创建伪增量全量扫描
-        container.maybeResumePendingScanChanges()
-        // 加载所有已安装的 AI 插件（Phase 2.5）
-        container.loadPlugins()
-        // Phase 1: 启动时若存在中断未完成的分析，自动续跑（跳过已完成阶段）
-        container.maybeResumeAnalysis()
+        // 将 WorkManager 清理/调度、恢复扫描队列、插件加载与一次性 FTS 升级回填移至后台 IO 协程，
+        // 避免阻塞首帧冷启动。
+        container.runPostCreateStartup()
 
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}

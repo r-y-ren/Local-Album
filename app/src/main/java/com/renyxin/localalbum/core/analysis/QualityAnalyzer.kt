@@ -1,10 +1,11 @@
 package com.renyxin.localalbum.core.analysis
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import com.renyxin.localalbum.core.image.AnalysisBitmapResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 /**
  * 图像质量评分引擎。
@@ -42,43 +43,76 @@ class QualityAnalyzer {
 
     /**
      * 分析指定图像文件的质量。
-     * 为避免 OOM，采样缩小至 512px 最大边长。
+     *
+     * 通过 [AnalysisBitmapResolver] 优先复用已解码的 1280px 预览图（或视频封面帧），
+     * 并经 `RobustImageDecode` 统一兼容 16-bit PNG / HEIF / 异常色彩空间，
+     * 避免裸 `BitmapFactory` 在高色深图上静默失败误判为 0 分模糊图。
      */
     suspend fun analyze(file: File): QualityResult = withContext(Dispatchers.IO) {
-        val options = BitmapFactory.Options().apply {
-            inJustDecodeBounds = true
-        }
-        BitmapFactory.decodeFile(file.absolutePath, options)
-        val srcWidth = options.outWidth
-        val srcHeight = options.outHeight
-        if (srcWidth <= 0 || srcHeight <= 0) {
-            return@withContext QualityResult(0f, 0f, 0f, 0f, 0f, true)
-        }
-
-        val sampleSize = calculateSampleSize(srcWidth, srcHeight, MAX_DIMENSION)
-        val opts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            // 16-bit PNG 会解码为 RGBA_F16，强制 8 位（详见 InsightFaceProvider）
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val bitmap = BitmapFactory.decodeFile(file.absolutePath, opts)
-        if (bitmap == null) {
-            return@withContext QualityResult(0f, 0f, 0f, 0f, 0f, true)
-        }
+        val bitmap = AnalysisBitmapResolver.decodeForAnalysis(
+            originalFile = file,
+            maxDim = MAX_DIMENSION,
+            minAcceptableCacheDim = MAX_DIMENSION,
+            allowVideoPoster = true,
+        ) ?: return@withContext QualityResult(0f, 0f, 0f, 0f, 0f, true)
 
         val width = bitmap.width
         val height = bitmap.height
+        if (width <= 0 || height <= 0) {
+            return@withContext QualityResult(0f, 0f, 0f, 0f, 0f, true)
+        }
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        scorePixels(pixels, width, height)
+    }
 
-        val gray = extractLuminance(pixels, width, height)
+    /**
+     * 纯像素质量评分入口（便于 JVM 单元测试直接验证）。
+     *
+     * 单遍遍历像素提取灰度并同时累加亮度一/二阶矩与 HSV 饱和度，
+     * 零装箱集合分配、零冗余拉普拉斯整图缓冲区分配。
+     */
+    internal fun scorePixels(pixels: IntArray, width: Int, height: Int): QualityResult {
+        val total = width * height
+        if (total <= 0 || pixels.size < total) {
+            return QualityResult(0f, 0f, 0f, 0f, 0f, true)
+        }
+
+        val gray = FloatArray(total)
+        var lumSum = 0.0
+        var lumSqSum = 0.0
+        var satSum = 0.0
+        val inv255 = 1f / 255f
+
+        for (i in 0 until total) {
+            val pixel = pixels[i]
+            val r = ((pixel shr 16) and 0xFF) * inv255
+            val g = ((pixel shr 8) and 0xFF) * inv255
+            val b = (pixel and 0xFF) * inv255
+
+            // Rec. 601 亮度
+            val y = 0.299f * r + 0.587f * g + 0.114f * b
+            gray[i] = y
+            lumSum += y.toDouble()
+            lumSqSum += (y * y).toDouble()
+
+            val maxVal = maxOf(r, maxOf(g, b))
+            val minVal = minOf(r, minOf(g, b))
+            if (maxVal > 0f) {
+                satSum += ((maxVal - minVal) / maxVal).toDouble()
+            }
+        }
+
+        val invTotal = 1.0 / total
+        val avgLum = (lumSum * invTotal).toFloat()
+        val lumVariance = ((lumSqSum * invTotal) - (avgLum * avgLum).toDouble()).coerceAtLeast(0.0)
+        val rmsContrast = sqrt(lumVariance).toFloat()
+        val avgSaturation = (satSum * invTotal).toFloat()
 
         val blurScore = evaluateBlur(gray, width, height)
-        val exposureScore = evaluateExposure(gray)
-        val contrastScore = evaluateContrast(gray)
-        val colorScore = evaluateColor(pixels)
-
-        bitmap.recycle()
+        val exposureScore = (1f - abs(avgLum - IDEAL_LUMINANCE) * 2f).coerceIn(0f, 1f)
+        val contrastScore = (rmsContrast / 0.3f).coerceIn(0f, 1f)
+        val colorScore = (avgSaturation / 0.5f).coerceIn(0f, 1f)
 
         val overall = (
             blurScore * BLUR_WEIGHT +
@@ -87,7 +121,7 @@ class QualityAnalyzer {
                 colorScore * COLOR_WEIGHT
             ).coerceIn(0f, 1f)
 
-        QualityResult(
+        return QualityResult(
             overall = overall,
             blurScore = blurScore,
             exposureScore = exposureScore,
@@ -97,30 +131,29 @@ class QualityAnalyzer {
         )
     }
 
-    
     // ---- 内部评分方法 ----
 
     /**
-     * 拉普拉斯方差模糊评分。
-     * 值越大越清晰。归一化映射到 0~1。
+     * 拉普拉斯方差模糊评分（流式累加，不再分配整图 FloatArray 缓冲区）。
+     * 值越大越清晰，归一化映射到 0~1。
      */
     private fun evaluateBlur(gray: FloatArray, width: Int, height: Int): Float {
-        val laplacian = FloatArray(gray.size)
-        var sum = 0f
-        var sumSq = 0f
+        if (width < 3 || height < 3) return 0f
+        var sum = 0.0
+        var sumSq = 0.0
         var count = 0
 
         for (y in 1 until height - 1) {
+            val rowOffset = y * width
             for (x in 1 until width - 1) {
-                val idx = y * width + x
+                val idx = rowOffset + x
                 val valLap = (
                     4f * gray[idx] -
                         gray[idx - 1] -
                         gray[idx + 1] -
                         gray[idx - width] -
                         gray[idx + width]
-                    )
-                laplacian[idx] = valLap
+                    ).toDouble()
                 sum += valLap
                 sumSq += valLap * valLap
                 count++
@@ -130,87 +163,10 @@ class QualityAnalyzer {
         if (count == 0) return 0f
 
         val mean = sum / count
-        val variance = (sumSq / count) - (mean * mean)
+        val variance = ((sumSq / count) - (mean * mean)).coerceAtLeast(0.0)
 
-        // 经验阈值: variance >= 100 → 非常清晰, < 10 → 极其模糊
-        return (variance / 100f).coerceIn(0f, 1f)
-    }
-
-    /**
-     * 曝光评分：基于平均亮度与中度灰的偏差。
-     */
-    private fun evaluateExposure(gray: FloatArray): Float {
-        if (gray.isEmpty()) return 0f
-        val avgLuminance = gray.average().toFloat()
-        // 理想亮度为 0.5 (中度灰)，偏离越远分数越低
-        val deviation = kotlin.math.abs(avgLuminance - IDEAL_LUMINANCE)
-        // 偏差 0 → 1.0, 偏差 1.0 → 0.0
-        return (1f - deviation * 2f).coerceIn(0f, 1f)
-    }
-
-    /**
-     * RMS 对比度评分。
-     */
-    private fun evaluateContrast(gray: FloatArray): Float {
-        if (gray.isEmpty()) return 0f
-        val mean = gray.average().toFloat()
-        val variance = gray.map { (it - mean) * (it - mean) }.average().toFloat()
-        val rmsContrast = kotlin.math.sqrt(variance)
-        // RMS 0.0 → 0分, RMS 0.3+ → 1分
-        return (rmsContrast / 0.3f).coerceIn(0f, 1f)
-    }
-
-    /**
-     * 色彩丰富度评分：基于饱和度直方图。
-     */
-    private fun evaluateColor(pixels: IntArray): Float {
-        if (pixels.isEmpty()) return 0f
-        var saturationSum = 0f
-        var count = 0
-
-        for (pixel in pixels) {
-            val r = ((pixel shr 16) and 0xFF) / 255f
-            val g = ((pixel shr 8) and 0xFF) / 255f
-            val b = (pixel and 0xFF) / 255f
-
-            val maxVal = maxOf(r, g, b)
-            val minVal = minOf(r, g, b)
-            val saturation = if (maxVal > 0f) (maxVal - minVal) / maxVal else 0f
-            saturationSum += saturation
-            count++
-        }
-
-        val avgSaturation = if (count > 0) saturationSum / count else 0f
-        // 平均饱和度 0.5+ → 满分
-        return (avgSaturation / 0.5f).coerceIn(0f, 1f)
-    }
-
-    /**
-     * 从像素数组提取亮度值 (0~1)。
-     */
-    private fun extractLuminance(pixels: IntArray, width: Int, height: Int): FloatArray {
-        val gray = FloatArray(width * height)
-        for (i in pixels.indices) {
-            val pixel = pixels[i]
-            val r = ((pixel shr 16) and 0xFF) / 255f
-            val g = ((pixel shr 8) and 0xFF) / 255f
-            val b = (pixel and 0xFF) / 255f
-            // 使用 Rec. 601 亮度公式
-            gray[i] = 0.299f * r + 0.587f * g + 0.114f * b
-        }
-        return gray
-    }
-
-    private fun calculateSampleSize(srcWidth: Int, srcHeight: Int, maxDim: Int): Int {
-        var sampleSize = 1
-        var w = srcWidth
-        var h = srcHeight
-        while (w > maxDim || h > maxDim) {
-            sampleSize *= 2
-            w /= 2
-            h /= 2
-        }
-        return sampleSize
+        // 归一化亮度 [0, 1] 下的拉普拉斯方差（等价 0..255 尺度 325，清晰图 0.5~1.0，模糊图 <0.15）
+        return (variance / 0.005).toFloat().coerceIn(0f, 1f)
     }
 
     companion object {

@@ -98,14 +98,11 @@ class InsightFaceProvider(
     }
 
     override suspend fun detectFaces(file: File): List<FaceProvider.DetectedFace> = withContext(Dispatchers.IO) {
-        // Face alignment uses OpenCV. Initialization remains lazy and happens only after a Full face
-        // stage or an admitted interactive face swap actually invokes this provider.
-        NativeAiRuntime.ensureOpenCvRuntime()
-        // 保护完整的检测 + 特征提取事务。批处理阶段结束时会调用 evictUnusedModels()；
-        // 若不登记消费者，它可能在交互式换脸刚 ensure 完模型后关闭 session，导致换脸失效。
+        // 5 关键点对齐已全部迁移至纯 Kotlin FaceAlignmentMath + Matrix/Canvas，无需拉起 OpenCV。
+        // 保护完整的检测 + 特征提取事务：先只登记 det 消费者，确认检测到人脸后再按需加载 174MB 的 rec 模型。
         val consumerId = "$CONSUMER_ID_PREFIX:${System.nanoTime()}"
         modelManager.registerConsumer(DET_MODEL_ID, consumerId)
-        modelManager.registerConsumer(REC_MODEL_ID, consumerId)
+        var recRegistered = false
         var original: Bitmap? = null
         try {
             original = decodeBitmap(file) ?: return@withContext emptyList()
@@ -115,14 +112,18 @@ class InsightFaceProvider(
                 detectFacesOnnx(original, detSession)
             } ?: return@withContext emptyList()
 
+            if (faces.isEmpty()) return@withContext emptyList()
+
             // 群像、海报或误检可能使单图人脸数异常膨胀。仅保留面积最大的有限人脸，
             // 控制 ArcFace 调用次数与临时 Bitmap/仿射矩阵的峰值内存。
             val facesForRecognition = faces
                 .sortedByDescending { face -> face.box.width() * face.box.height() }
                 .take(MAX_FACES_PER_IMAGE)
             if (facesForRecognition.size < faces.size) {
-                Log.i(TAG, "人脸识别限流: detected=${faces.size}, selected=${facesForRecognition.size}")
+                Log.d(TAG, "人脸识别限流: detected=${faces.size}, selected=${facesForRecognition.size}")
             }
+            modelManager.registerConsumer(REC_MODEL_ID, consumerId)
+            recRegistered = true
             val recResult = modelManager.ensureModelReady(REC_MODEL_ID)
             if (recResult.isFailure) {
                 return@withContext facesForRecognition.map { FaceProvider.DetectedFace(it.box, FloatArray(EMBEDDING_DIM)) }
@@ -169,7 +170,9 @@ class InsightFaceProvider(
             results
         } finally {
             // 不显式 recycle original：避免与 ART 原生回收竞态（SIGBUS 闪退根源）。
-            modelManager.unregisterConsumer(REC_MODEL_ID, consumerId)
+            if (recRegistered) {
+                modelManager.unregisterConsumer(REC_MODEL_ID, consumerId)
+            }
             modelManager.unregisterConsumer(DET_MODEL_ID, consumerId)
         }
     }
@@ -185,8 +188,8 @@ class InsightFaceProvider(
                 DET_INPUT_SIZE.toFloat() / bitmap.width,
                 DET_INPUT_SIZE.toFloat() / bitmap.height,
             )
-            val scaledW = (bitmap.width * scale).toInt()
-            val scaledH = (bitmap.height * scale).toInt()
+            val scaledW = (bitmap.width * scale).toInt().coerceAtLeast(1)
+            val scaledH = (bitmap.height * scale).toInt().coerceAtLeast(1)
             val scaled = Bitmap.createScaledBitmap(bitmap, scaledW, scaledH, true)
             val padded = Bitmap.createBitmap(DET_INPUT_SIZE, DET_INPUT_SIZE, Bitmap.Config.ARGB_8888)
             val canvas = android.graphics.Canvas(padded)
@@ -203,9 +206,9 @@ class InsightFaceProvider(
             // SCRFD det_10g 输出 9 个张量：score/bbox/kps × stride 8/16/32。
             val outputs = mutableMapOf<String, OnnxValue>()
             for (entry in result) outputs[entry.key] = entry.value
-            Log.i(TAG, "SCRFD 输出张量: ${outputs.entries.associate { it.key to it.value.info.toString() }}")
+            Log.d(TAG, "SCRFD 输出张量数=${outputs.size}")
             val faces = scrfdDecode(outputs, scale, bitmap.width, bitmap.height)
-            Log.i(TAG, "SCRFD 解码人脸数: ${faces.size}")
+            Log.d(TAG, "SCRFD 解码人脸数: ${faces.size}")
             result.close()
             faces
         } catch (e: Exception) {
@@ -358,7 +361,7 @@ class InsightFaceProvider(
                 faces.add(ScrfdDetection(RectF(x1, y1, x2, y2), score, landmarks))
             }
         }
-        Log.i(TAG, "SCRFD 解码候选人脸数: ${faces.size}")
+        Log.d(TAG, "SCRFD 解码候选人脸数: ${faces.size}")
         return nms(faces).map {
             FaceProvider.DetectedFace(it.box, FloatArray(EMBEDDING_DIM), it.landmarks)
         }
@@ -424,15 +427,14 @@ class InsightFaceProvider(
         return vec
     }
 
-    private fun decodeBitmap(file: File): Bitmap? {
-        return try {
-            BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply {
-                inSampleSize = if (file.length() > 5 * 1024 * 1024) 2 else 1
-                // 16-bit PNG（如 ComfyUI 输出）会被解码为 RGBA_F16：OpenCV bitmapToMat
-                // 断言失败，且 F16 的 SkColorInfo 生命周期在本机型上会引发原生崩溃。
-                // 强制 ARGB_8888 让 Skia 落位到 8 位。
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            })
-        } catch (_: Exception) { null }
+    private suspend fun decodeBitmap(file: File): Bitmap? {
+        // 优先复用 1280px 预览图（已做 EXIF 方向校正）；未命中时回退带 EXIF 校正的 1024px 采样解码，
+        // 避免横屏自拍/90° 旋转原图直接送入 SCRFD 导致漏检，且兼容 16-bit ComfyUI PNG。
+        return com.renyxin.localalbum.core.image.AnalysisBitmapResolver.decodeForAnalysis(
+            originalFile = file,
+            maxDim = 1024,
+            minAcceptableCacheDim = 640,
+            allowVideoPoster = true,
+        )
     }
 }

@@ -33,12 +33,14 @@ object EditionUiContribution {
     ): Boolean = when (destinationId) {
         PEOPLE_DESTINATION -> {
             val faceClusters by albumViewModel.faceClusters.collectAsStateWithLifecycle()
+            val hiddenFaceClusters by albumViewModel.hiddenFaceClusters.collectAsStateWithLifecycle()
             val faceStats by albumViewModel.faceStats.collectAsStateWithLifecycle()
             val faceProgress by albumViewModel.faceFileProgress.collectAsStateWithLifecycle()
             val isPipelineRunning by albumViewModel.isPipelineRunning.collectAsStateWithLifecycle()
 
             FacesScreen(
                 faceClusters = faceClusters,
+                hiddenFaceClusters = hiddenFaceClusters,
                 faceStats = faceStats,
                 pagedMediaForCluster = albumViewModel::pagedMediaForFaceCluster,
                 isLoading = false,
@@ -47,7 +49,11 @@ object EditionUiContribution {
                     onMediaClick(item, MediaQueryContext.Face(clusterId))
                 },
                 onSetName = albumViewModel::setPersonName,
-                onRefresh = albumViewModel::forceReanalyzeAll,
+                onSetHidden = albumViewModel::setFaceClusterHidden,
+                onMergeClusters = albumViewModel::mergeFaceClusters,
+                onRemovePhotoFromCluster = albumViewModel::removePhotoFromFaceCluster,
+                loadMergeSuggestions = albumViewModel::loadFaceMergeSuggestions,
+                onRefresh = albumViewModel::maintainFaceClusters,
                 stageFileProgress = faceProgress,
                 isPipelineRunning = isPipelineRunning,
                 showAnalysisProgressUi = showAnalysisProgressUi,

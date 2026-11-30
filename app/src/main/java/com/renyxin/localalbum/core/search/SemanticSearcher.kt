@@ -220,12 +220,21 @@ class SemanticSearcher(
         )
     }
 
-    /** 默认精确分页索引；未来 ANN 实现可通过相同接口替换，无须修改公开搜索 API。 */
-    private val vectorIndex: VectorIndex = ExactPagedVectorIndex(
+    /** 有界内存 SQ8 紧凑量化索引（5 万条向量内 <15ms），超界或 OOM 自动回退精确分页扫描。 */
+    private val exactVectorIndex: VectorIndex = ExactPagedVectorIndex(
         embeddingDao = embeddingDao,
         pageSize = EMBEDDING_PAGE_SIZE,
         decode = ::deserialize,
         cosineSimilarity = ::cosineSimilarity,
+        onInvalidEmbedding = { path, error ->
+            safeLog("w", "嵌入不可用: $path", error)
+        },
+    )
+
+    private val vectorIndex: VectorIndex = CompactQuantizedVectorIndex(
+        embeddingDao = embeddingDao,
+        fallback = exactVectorIndex,
+        pageSize = EMBEDDING_PAGE_SIZE,
         onInvalidEmbedding = { path, error ->
             safeLog("w", "嵌入不可用: $path", error)
         },

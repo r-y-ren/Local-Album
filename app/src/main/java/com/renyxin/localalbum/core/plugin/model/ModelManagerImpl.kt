@@ -162,9 +162,16 @@ class ModelManagerImpl(
      *   后续 Bitmap 操作（recycle/getInfo/allocate）随机命中已释放内存而 SIGBUS/SIGSEGV
      *   （OnePlus PLC110/Android 16，40000+ 张批量人脸识别时必现；堆损坏特征为崩溃点漂移）。
      */
-    private fun createOnnxSessionOptions(modelId: String = ""): OrtSession.SessionOptions =
+    private fun createOnnxSessionOptions(
+        modelId: String = "",
+        optLevel: OrtSession.SessionOptions.OptLevel = OrtSession.SessionOptions.OptLevel.ALL_OPT,
+        optimizedOutPath: String? = null,
+    ): OrtSession.SessionOptions =
         OrtSession.SessionOptions().apply {
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setOptimizationLevel(optLevel)
+            if (!optimizedOutPath.isNullOrBlank()) {
+                setOptimizedModelFilePath(optimizedOutPath)
+            }
             setIntraOpNumThreads(1)
             setInterOpNumThreads(1)
             // 长批次中 arena 会按历史峰值保留原生工作区；多个模型再乘以对象池大小后
@@ -193,18 +200,37 @@ class ModelManagerImpl(
                     runCatching { addXnnpack(emptyMap()) }
                         .onFailure { Log.w(TAG, "XNNPACK 启用失败，回退默认 EP: ${it.message}") }
                 } else {
-                    Log.i(TAG, "模型 $modelId 禁用 XNNPACK（XNNPACK EP 兼容性，回退默认 CPU EP）")
+                    Log.d(TAG, "模型 $modelId 禁用 XNNPACK（XNNPACK EP 兼容性，回退默认 CPU EP）")
                 }
             }
         }
 
-    private fun createOnnxSession(modelPath: String, modelId: String): OrtSession = try {
-        ortEnv.createSession(modelPath, createOnnxSessionOptions(modelId))
-    } catch (error: Throwable) {
-        if (onnxPolicy(modelId).effectiveBackend != AccelerationBackend.ONNX_NNAPI) throw error
-        Log.w(TAG, "ONNX NNAPI 初始化失败，熔断并回退 CPU: $modelId", error)
-        AccelerationPolicyRegistry.disableOnnxNnapi(context, modelId)
-        ortEnv.createSession(modelPath, createOnnxSessionOptions(modelId))
+    private fun createOnnxSession(modelPath: String, modelId: String): OrtSession {
+        val useNnapi = onnxPolicy(modelId).effectiveBackend == AccelerationBackend.ONNX_NNAPI
+        if (!useNnapi) {
+            return com.renyxin.localalbum.core.concurrent.OnnxOptimizationCache.createCachedSession(
+                context = context,
+                env = ortEnv,
+                cacheKey = "mm_${modelId}_cpu",
+                sourcePath = modelPath,
+            ) { optLevel, outPath ->
+                createOnnxSessionOptions(modelId, optLevel, outPath)
+            }
+        }
+        return try {
+            ortEnv.createSession(modelPath, createOnnxSessionOptions(modelId))
+        } catch (error: Throwable) {
+            Log.w(TAG, "ONNX NNAPI 初始化失败，熔断并回退 CPU: $modelId", error)
+            AccelerationPolicyRegistry.disableOnnxNnapi(context, modelId)
+            com.renyxin.localalbum.core.concurrent.OnnxOptimizationCache.createCachedSession(
+                context = context,
+                env = ortEnv,
+                cacheKey = "mm_${modelId}_cpu",
+                sourcePath = modelPath,
+            ) { optLevel, outPath ->
+                createOnnxSessionOptions(modelId, optLevel, outPath)
+            }
+        }
     }
 
     /**

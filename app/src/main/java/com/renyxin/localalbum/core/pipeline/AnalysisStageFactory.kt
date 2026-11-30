@@ -38,6 +38,7 @@ class AnalysisStageFactory(
     private val capabilityRegistry: CapabilityRegistryV2,
     private val semanticDao: SemanticDao? = null,
     private val database: com.renyxin.localalbum.data.db.AppDatabase? = null,
+    private val faceThumbDir: java.io.File? = null,
 ) {
     fun createPlan(
         inclusionPolicy: StageInclusionPolicy,
@@ -73,6 +74,7 @@ class AnalysisStageFactory(
             semanticDao = semanticDao,
             capabilityRegistry = capabilityRegistry,
             database = database,
+            faceThumbDir = faceThumbDir,
         )
         else -> error("Unsupported analysis stage: $stageId")
     }

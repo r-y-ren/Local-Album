@@ -220,13 +220,12 @@ object ImageNetLabels {
         val label = LABELS[index]
 
         return when {
-            // 自然风景
-            label in setOf("lakeside", "seashore", "valley", "cliff", "sandbar", "promontory",
-                "alp", "volcano", "coral reef", "geyser", "hay") -> "nature"
-            // 海滩
+            // 海滩（必须在通用自然风景前匹配，否则 seashore/sandbar 不可达）
             label in setOf("seashore", "sandbar", "beach wagon") -> "beach"
-            // 山
+            // 山峰（必须在通用自然风景前匹配，否则 alp/volcano/cliff 不可达）
             label in setOf("alp", "volcano", "cliff") -> "mountain"
+            // 自然风景（统一为 landscape 以对齐 SceneThemeRecommender 与 CLIP 零样本词表）
+            label in setOf("lakeside", "valley", "promontory", "coral reef", "geyser", "hay") -> "landscape"
             // 花
             label in setOf("daisy", "yellow lady's slipper", "corn poppy", "rose", "sunflower") -> "flower"
             label.contains("flower") || label in listOf("rapeseed", "cardoon") -> "flower"
@@ -237,14 +236,14 @@ object ImageNetLabels {
                 "hot pot", "meat loaf", "potpie") -> "food"
             label in listOf("strawberry", "pineapple", "lemon", "fig", "jackfruit",
                 "custard apple", "pomegranate", "Granny Smith") -> "food"
-            // 动物
+            // 动物/宠物
             label in setOf("tabby", "tiger cat", "Persian cat", "Siamese cat",
                 "Egyptian cat", "cougar", "lynx", "leopard", "snow leopard",
-                "jaguar", "lion", "tiger", "cheetah") -> "animal"
-            anyDog(label) -> "animal"
+                "jaguar", "lion", "tiger", "cheetah") -> "pet"
+            anyDog(label) -> "pet"
             label in setOf("koala", "giant panda", "lesser panda", "red panda",
                 "brown bear", "American black bear", "ice bear", "sloth bear",
-                "orangutan", "gorilla", "chimpanzee", "monkey", "baboon") -> "animal"
+                "orangutan", "gorilla", "chimpanzee", "monkey", "baboon") -> "pet"
             // 建筑
             label in setOf("castle", "palace", "monastery", "church", "mosque",
                 "triumphal arch", "stupa", "dome", "altar", "library",
@@ -254,9 +253,9 @@ object ImageNetLabels {
                 "space shuttle", "passenger car", "sports car", "convertible", "jeep",
                 "limousine", "minivan", "pickup", "school bus", "trolleybus",
                 "bullet train", "steam locomotive", "electric locomotive", "submarine",
-                "container ship", "aircraft carrier") -> "vehicle"
-            // 人物
-            label in setOf("groom", "ballplayer", "scuba diver") -> "people"
+                "container ship") -> "vehicle"
+            // 人物/人像
+            label in setOf("groom", "ballplayer", "scuba diver") -> "portrait"
             // 夜景/日落
             label in setOf("sundial", "fire screen", "candle", "torch", "spotlight") -> "night"
             // 水

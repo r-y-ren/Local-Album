@@ -907,8 +907,7 @@ class HybridIndexer(
             val entities = changedUpserts.map { it.entity }
             if (entities.isNotEmpty()) {
                 mediaDao.insertAll(entities)
-                mediaDao.deleteFtsEntries(entities.map { it.filePath })
-                mediaDao.insertFtsAll(entities.map { indexedMediaFtsOf(it) })
+                mediaDao.rebuildFtsRowsFromEntities(entities)
                 enqueueEnhancementOutbox(entities, scanId, now)
             }
             val references = upserts.map { upsert ->
@@ -957,6 +956,10 @@ class HybridIndexer(
                 isTrashed = existing.isTrashed,
                 thumbnailPath = if (clearRegenerable) null else existing.thumbnailPath,
                 sceneType = if (clearRegenerable) null else existing.sceneType,
+                mediaDomain = if (clearRegenerable) null else existing.mediaDomain,
+                aiLabels = if (clearRegenerable) null else existing.aiLabels,
+                aigcPrompt = fresh.aigcPrompt ?: if (clearRegenerable) null else existing.aigcPrompt,
+                aigcModel = fresh.aigcModel ?: if (clearRegenerable) null else existing.aigcModel,
                 perceptualHash = if (clearRegenerable) 0L else existing.perceptualHash,
                 ocrText = if (clearRegenerable) null else existing.ocrText,
                 qualityScore = if (clearRegenerable) 0f else existing.qualityScore,
@@ -1233,11 +1236,11 @@ class HybridIndexer(
                 analysisStateDao?.deleteByPaths(invalidated)
                 faceDao?.deleteByFilePaths(invalidated)
                 embeddingDao?.deleteByFilePaths(invalidated)
+                com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
                 featureStoreDao?.deleteByFilePaths(invalidated)
             }
             mediaDao.insertAll(upserts)
-            mediaDao.deleteFtsEntries(upserts.map { it.filePath })
-            mediaDao.insertFtsAll(upserts.map { indexedMediaFtsOf(it) })
+            mediaDao.rebuildFtsRowsFromEntities(upserts)
             enqueueEnhancementOutbox(changed, scanId, now)
         }
         if (database != null) database.withTransaction { commit() } else commit()
@@ -1358,7 +1361,9 @@ class HybridIndexer(
                     sourceVersion = sourceVersion(entity),
                     mediaType = entity.mediaType.name,
                     pipelineScope = scope,
-                    enqueueAnalysis = analysisEnabled && entity.mediaType == MediaType.IMAGE,
+                    enqueueAnalysis = analysisEnabled && (
+                        entity.mediaType == MediaType.IMAGE || entity.mediaType == MediaType.VIDEO
+                    ),
                     enqueueThumbnail = true,
                     parentPath = entity.parentPath,
                     createdAt = now,
@@ -1530,6 +1535,10 @@ class HybridIndexer(
             deletedAtMs = if (isTrashed) modifiedAtMs else 0L,
             isCorrupted = isCorrupted,
             faceClusterId = null,
+            mediaDomain = mediaDomain,
+            aiLabels = aiLabels.takeIf { it.isNotEmpty() }?.joinToString(","),
+            aigcPrompt = aigcPrompt,
+            aigcModel = aigcModel,
         )
     }
 }

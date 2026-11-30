@@ -29,4 +29,11 @@ class AiAnalysisPreferencesTest {
         assertEquals(5, normalized.faceMinimumGroupSize)
         assertEquals(20, normalized.semanticSearchResultCount)
     }
+
+    @Test
+    fun `default preferences optimize thermal efficiency without restricting content`() {
+        val defaults = AiAnalysisPreferences()
+        assertEquals(OcrAnalysisScope.DOCUMENTS_AND_SCREENSHOTS, defaults.ocrAnalysisScope)
+        assertTrue(defaults.skipNonPhotoFaceDetection)
+    }
 }

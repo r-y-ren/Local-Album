@@ -83,18 +83,22 @@ interface FaceDao {
     suspend fun getClusterIds(): List<String>
 
     /**
-     * 查询每个聚类的代表信息（clusterId + 去重后的照片数量 + 代表缩略图路径）。
-     * 一个文件可能检测到多张同一人物的人脸，界面展示的是照片而非人脸框，
-     * 因此必须使用 COUNT(DISTINCT filePath)，使卡片数量与详情相册一致。
+     * 查询每个可见聚类的代表信息（clusterId + 去重后的照片数量 + 最佳人脸头像路径）。
+     * - 优先选取已裁剪人脸头像且人脸框面积最大的代表图（避免全身远景糊脸）；
+     * - 自动过滤状态为 HIDDEN 的已隐藏人物。
      */
     @Query("""
         SELECT clusterId, COUNT(DISTINCT filePath) AS faceCount,
                (SELECT thumbnailPath FROM faces f2
                  WHERE f2.clusterId = f1.clusterId
-                 ORDER BY f2.detectedAtMs ASC LIMIT 1) AS representativeThumb,
+                 ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
+                          (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
+                          f2.detectedAtMs DESC LIMIT 1) AS representativeThumb,
                (SELECT filePath FROM faces f2
                  WHERE f2.clusterId = f1.clusterId
-                 ORDER BY f2.detectedAtMs ASC LIMIT 1) AS representativeFilePath,
+                 ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
+                          (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
+                          f2.detectedAtMs DESC LIMIT 1) AS representativeFilePath,
                COALESCE(
                  (SELECT personName FROM face_cluster_meta meta
                    WHERE meta.clusterId = f1.clusterId AND meta.personName IS NOT NULL
@@ -105,22 +109,32 @@ interface FaceDao {
                ) AS personName
         FROM faces f1
         WHERE clusterId IS NOT NULL AND clusterId NOT LIKE 'pending:%'
+          AND NOT EXISTS (
+            SELECT 1 FROM face_cluster_meta hm
+            WHERE hm.clusterId = f1.clusterId
+              AND hm.status = 'HIDDEN'
+              AND hm.generation = (SELECT MAX(m2.generation) FROM face_cluster_meta m2 WHERE m2.clusterId = f1.clusterId)
+          )
         GROUP BY clusterId
         ORDER BY faceCount DESC
     """)
     suspend fun getClusterSummaries(): List<FaceClusterSummary>
 
     /**
-     * 查询每个聚类的代表信息（Flow 版本，用于 UI 实时更新）。
+     * 查询每个可见聚类的代表信息（Flow 版本，用于 UI 实时更新）。
      */
     @Query("""
         SELECT clusterId, COUNT(DISTINCT filePath) AS faceCount,
                (SELECT thumbnailPath FROM faces f2
                  WHERE f2.clusterId = f1.clusterId
-                 ORDER BY f2.detectedAtMs ASC LIMIT 1) AS representativeThumb,
+                 ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
+                          (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
+                          f2.detectedAtMs DESC LIMIT 1) AS representativeThumb,
                (SELECT filePath FROM faces f2
                  WHERE f2.clusterId = f1.clusterId
-                 ORDER BY f2.detectedAtMs ASC LIMIT 1) AS representativeFilePath,
+                 ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
+                          (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
+                          f2.detectedAtMs DESC LIMIT 1) AS representativeFilePath,
                COALESCE(
                  (SELECT personName FROM face_cluster_meta meta
                    WHERE meta.clusterId = f1.clusterId AND meta.personName IS NOT NULL
@@ -131,10 +145,73 @@ interface FaceDao {
                ) AS personName
         FROM faces f1
         WHERE clusterId IS NOT NULL AND clusterId NOT LIKE 'pending:%'
+          AND NOT EXISTS (
+            SELECT 1 FROM face_cluster_meta hm
+            WHERE hm.clusterId = f1.clusterId
+              AND hm.status = 'HIDDEN'
+              AND hm.generation = (SELECT MAX(m2.generation) FROM face_cluster_meta m2 WHERE m2.clusterId = f1.clusterId)
+          )
         GROUP BY clusterId
         ORDER BY faceCount DESC
     """)
     fun getClusterSummariesFlow(): Flow<List<FaceClusterSummary>>
+
+    /** 查询已隐藏人物聚类列表（供用户在人物页恢复显示）。 */
+    @Query("""
+        SELECT clusterId, COUNT(DISTINCT filePath) AS faceCount,
+               (SELECT thumbnailPath FROM faces f2
+                 WHERE f2.clusterId = f1.clusterId
+                 ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
+                          (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC LIMIT 1) AS representativeThumb,
+               (SELECT filePath FROM faces f2
+                 WHERE f2.clusterId = f1.clusterId
+                 ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
+                          (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC LIMIT 1) AS representativeFilePath,
+               COALESCE(
+                 (SELECT personName FROM face_cluster_meta meta
+                   WHERE meta.clusterId = f1.clusterId AND meta.personName IS NOT NULL
+                   ORDER BY meta.generation DESC LIMIT 1),
+                 (SELECT personName FROM faces f3
+                   WHERE f3.clusterId = f1.clusterId AND f3.personName IS NOT NULL
+                   LIMIT 1)
+               ) AS personName
+        FROM faces f1
+        WHERE clusterId IS NOT NULL AND clusterId NOT LIKE 'pending:%'
+          AND EXISTS (
+            SELECT 1 FROM face_cluster_meta hm
+            WHERE hm.clusterId = f1.clusterId
+              AND hm.status = 'HIDDEN'
+              AND hm.generation = (SELECT MAX(m2.generation) FROM face_cluster_meta m2 WHERE m2.clusterId = f1.clusterId)
+          )
+        GROUP BY clusterId
+        ORDER BY faceCount DESC
+    """)
+    fun getHiddenClusterSummariesFlow(): Flow<List<FaceClusterSummary>>
+
+    /** 查询单张照片中检测到的所有人物（用于查看器信息面板显示人物头像与姓名）。 */
+    @Query("""
+        SELECT f.faceId, f.clusterId, f.thumbnailPath, f.boxLeft, f.boxTop, f.boxRight, f.boxBottom,
+               COALESCE(
+                 (SELECT meta.personName FROM face_cluster_meta meta
+                   WHERE meta.clusterId = f.clusterId AND meta.personName IS NOT NULL
+                   ORDER BY meta.generation DESC LIMIT 1),
+                 f.personName
+               ) AS personName
+        FROM faces f
+        WHERE f.filePath = :filePath
+        ORDER BY (f.boxRight - f.boxLeft) * (f.boxBottom - f.boxTop) DESC
+    """)
+    suspend fun getFacesForPhoto(filePath: String): List<PhotoFaceRow>
+
+    @Query("SELECT DISTINCT filePath FROM faces WHERE clusterId = :clusterId")
+    suspend fun getFilePathsForCluster(clusterId: String): List<String>
+
+    @Query("""
+        SELECT clusterId FROM faces
+        WHERE filePath = :filePath AND clusterId IS NOT NULL AND clusterId NOT LIKE 'pending:%'
+        ORDER BY (boxRight - boxLeft) * (boxBottom - boxTop) DESC LIMIT 1
+    """)
+    suspend fun getRemainingClusterIdForPhoto(filePath: String): String?
 
     /** 单行聚合统计；faces 表任意批次提交后由 Room 自动重新发射。 */
     @Query("""
@@ -160,6 +237,12 @@ interface FaceDao {
 
     @Query("UPDATE faces SET clusterId = :clusterId WHERE faceId = :faceId")
     suspend fun updateClusterId(faceId: Long, clusterId: String)
+
+    @Query("UPDATE faces SET clusterId = :targetClusterId WHERE clusterId = :sourceClusterId")
+    suspend fun reassignCluster(sourceClusterId: String, targetClusterId: String)
+
+    @Query("UPDATE faces SET clusterId = NULL WHERE clusterId = :clusterId AND filePath = :filePath")
+    suspend fun removePhotoFromCluster(clusterId: String, filePath: String)
 
     @Query("UPDATE faces SET clusterId = NULL")
     suspend fun clearAllClusterIds()
@@ -193,4 +276,16 @@ data class FaceStatsSummary(
     val totalFaces: Int,
     val clusteredFaces: Int,
     val clusterCount: Int,
+)
+
+/** 单张照片内检测到的人物展示行（供查看器信息面板展示）。 */
+data class PhotoFaceRow(
+    val faceId: Long,
+    val clusterId: String?,
+    val thumbnailPath: String?,
+    val boxLeft: Float,
+    val boxTop: Float,
+    val boxRight: Float,
+    val boxBottom: Float,
+    val personName: String?,
 )

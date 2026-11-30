@@ -63,9 +63,19 @@ class SettingsStore internal constructor(
         prefs[KEY_FACE_MINIMUM_GROUP_SIZE] ?: 2
     }
 
-    /** OCR 分析范围：0=关闭（默认），1=仅新图，2=全部。写入时 coerceIn(0, 2)。 */
+    /** OCR 分析范围：0=所有媒体，1=仅截图和文档（默认），2=关闭。写入时 coerceIn(0, 2)。 */
     val ocrAnalysisScope: Flow<Int> = store.data.map { prefs ->
-        prefs[KEY_OCR_ANALYSIS_SCOPE] ?: 0
+        prefs[KEY_OCR_ANALYSIS_SCOPE] ?: 1
+    }
+
+    /** 非真人照片（插画/漫画/文档/截图）是否跳过 InsightFace 人脸识别。默认 true。 */
+    val skipNonPhotoFaceDetection: Flow<Boolean> = store.data.map { prefs ->
+        prefs[KEY_SKIP_NON_PHOTO_FACE_DETECTION] ?: true
+    }
+
+    /** 后台 AI 分析是否默认仅在充电时自动执行（降低日常使用发热与耗电）。默认 true。 */
+    val analyzeOnlyWhenCharging: Flow<Boolean> = store.data.map { prefs ->
+        prefs[KEY_ANALYZE_ONLY_WHEN_CHARGING] ?: true
     }
 
     /** 语义搜索严格度：0=宽松，1=标准（默认），2=严格。写入时 coerceIn(0, 2)。 */
@@ -149,6 +159,12 @@ class SettingsStore internal constructor(
         }
     }
 
+    suspend fun setAnalyzeOnlyWhenCharging(onlyWhenCharging: Boolean) {
+        store.edit { prefs ->
+            prefs[KEY_ANALYZE_ONLY_WHEN_CHARGING] = onlyWhenCharging
+        }
+    }
+
     suspend fun setAiAnalysisPreferences(
         faceGroupingStrictness: Int,
         faceMinimumGroupSize: Int,
@@ -156,6 +172,7 @@ class SettingsStore internal constructor(
         semanticSearchStrictness: Int,
         semanticSearchResultCount: Int,
         recommendationPreference: Int,
+        skipNonPhotoFaceDetection: Boolean = true,
     ) {
         store.edit { prefs ->
             prefs[KEY_FACE_GROUPING_STRICTNESS] = faceGroupingStrictness.coerceIn(0, 2)
@@ -164,6 +181,7 @@ class SettingsStore internal constructor(
             prefs[KEY_SEMANTIC_SEARCH_STRICTNESS] = semanticSearchStrictness.coerceIn(0, 2)
             prefs[KEY_SEMANTIC_SEARCH_RESULT_COUNT] = semanticSearchResultCount.coerceIn(20, 100)
             prefs[KEY_RECOMMENDATION_PREFERENCE] = recommendationPreference.coerceIn(0, 4)
+            prefs[KEY_SKIP_NON_PHOTO_FACE_DETECTION] = skipNonPhotoFaceDetection
         }
     }
 
@@ -252,6 +270,8 @@ class SettingsStore internal constructor(
         val KEY_FACE_GROUPING_STRICTNESS = intPreferencesKey("face_grouping_strictness")
         val KEY_FACE_MINIMUM_GROUP_SIZE = intPreferencesKey("face_minimum_group_size")
         val KEY_OCR_ANALYSIS_SCOPE = intPreferencesKey("ocr_analysis_scope")
+        val KEY_SKIP_NON_PHOTO_FACE_DETECTION = booleanPreferencesKey("skip_non_photo_face_detection")
+        val KEY_ANALYZE_ONLY_WHEN_CHARGING = booleanPreferencesKey("analyze_only_when_charging")
         val KEY_SEMANTIC_SEARCH_STRICTNESS = intPreferencesKey("semantic_search_strictness")
         val KEY_SEMANTIC_SEARCH_RESULT_COUNT = intPreferencesKey("semantic_search_result_count")
         val KEY_RECOMMENDATION_PREFERENCE = intPreferencesKey("recommendation_preference")

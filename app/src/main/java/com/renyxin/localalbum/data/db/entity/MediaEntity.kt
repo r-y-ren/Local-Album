@@ -9,21 +9,17 @@ import com.renyxin.localalbum.core.model.MediaType
     tableName = "media_items",
     indices = [
         Index(value = ["capturedAtMs"]),
-        Index(value = ["parentPath"]),
-        Index(value = ["isFavorite"]),
-        Index(value = ["isTrashed"]),
-        Index(value = ["mediaType"]),
-        Index(value = ["sceneType"]),
         Index(value = ["fileSize"]),
         Index(value = ["modifiedAtMs"]),
-        Index(value = ["isCorrupted"]),
         Index(value = ["faceClusterId"]),
-        // 大图库热点查询：先过滤状态，再按时间读取分页；复合索引避免排序时扫描临时表。
+        // 大图库热点查询：先过滤状态，再按时间读取分页；复合索引同时覆盖单列左前缀，
+        // 已移除冗余的 parentPath/isFavorite/isTrashed/mediaType/sceneType/isCorrupted 单列索引。
         Index(value = ["isTrashed", "capturedAtMs"]),
         Index(value = ["isFavorite", "isTrashed", "capturedAtMs"]),
         Index(value = ["parentPath", "isTrashed", "capturedAtMs"]),
         Index(value = ["mediaType", "isTrashed", "capturedAtMs"]),
         Index(value = ["sceneType", "isTrashed", "capturedAtMs"]),
+        Index(value = ["mediaDomain", "isTrashed", "capturedAtMs"]),
         Index(value = ["scanGeneration"]),
     ],
 )
@@ -68,4 +64,9 @@ data class MediaEntity(
     val faceClusterId: String? = null,
     // ---- v17：扫描代次，用 SQL 领取未在本轮扫描出现的孤儿记录 ----
     @androidx.room.ColumnInfo(defaultValue = "0") val scanGeneration: Long = 0L,
+    // ---- v34 新增: 零样本域分类 / 多标签 / AIGC 生成参数 ----
+    val mediaDomain: String? = null,
+    val aiLabels: String? = null,
+    val aigcPrompt: String? = null,
+    val aigcModel: String? = null,
 )

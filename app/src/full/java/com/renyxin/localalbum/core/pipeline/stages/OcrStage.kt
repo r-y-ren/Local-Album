@@ -28,11 +28,8 @@ class OcrStage(
     override val stageId = "core:ocr"
     override val stageType = StageType.BUILTIN
     override val displayName = "文字识别"
-    // 修复 SIGSEGV：依赖 FaceStage 避免多个 ONNX Runtime session 并发推理。
-    // 原 Layer 0 中 FaceStage[ONNX] + OcrStage[ONNX] 同时执行 session.run 时
-    // 触发原生内存冲突（emutls/线程安全），导致段错误闪退。
-    // 串行化 ONNX 阶段后：Layer 0 = Face+Scene[TFLite]+Quality+Geo，Layer 1 = Ocr。
-    override val dependencies = listOf(AnalysisStage.STAGE_FACE)
+    // 串行化 ONNX 阶段并依赖 SceneStage：确保 DOCUMENTS_AND_SCREENSHOTS 模式能读取到最新的场景/域标签。
+    override val dependencies = listOf(AnalysisStage.STAGE_FACE, AnalysisStage.STAGE_SCENE)
     override val fileConcurrency = 1
     // 字典从 ppocr_keys_v1.txt (6623) 升级到 ppocrv5_dict.txt (18383)，bump 版本号强制重跑
     // v3: 检测/识别预处理重构（等比缩放+填充替代硬拉伸），错字率显著变化，强制全量重跑
@@ -58,29 +55,34 @@ class OcrStage(
         val targetPaths = when (scope) {
             com.renyxin.localalbum.core.analysis.OcrAnalysisScope.ALL_MEDIA -> filePaths
             com.renyxin.localalbum.core.analysis.OcrAnalysisScope.DISABLED -> emptyList()
-            com.renyxin.localalbum.core.analysis.OcrAnalysisScope.DOCUMENTS_AND_SCREENSHOTS ->
-                filePaths.filter { path ->
-                    val scene = mediaDao.getByFilePathLight(path)?.sceneType.orEmpty().lowercase()
-                    scene.contains("document") || scene.contains("screenshot") ||
-                        scene.contains("text") || scene.contains("文档") || scene.contains("截图")
+            com.renyxin.localalbum.core.analysis.OcrAnalysisScope.DOCUMENTS_AND_SCREENSHOTS -> {
+                val infoByPath = LinkedHashMap<String, MediaDao.FileDomainInfo>(filePaths.size)
+                filePaths.chunked(FTS_SYNC_BATCH_SIZE).forEach { chunk ->
+                    mediaDao.getFileDomainInfos(chunk).forEach { info ->
+                        infoByPath[info.filePath] = info
+                    }
                 }
+                filePaths.filter { path ->
+                    val info = infoByPath[path]
+                    shouldRunSmartOcr(
+                        filePath = path,
+                        sceneType = info?.sceneType,
+                        mediaDomain = info?.mediaDomain,
+                        aiLabels = info?.aiLabels,
+                    )
+                }
+            }
         }
+        val skippedCount = (filePaths.size - targetPaths.size).coerceAtLeast(0)
         if (targetPaths.isEmpty()) {
             enhancedCallback(filePaths.size, filePaths.size, null, null)
             return StageResult(
                 successCount = filePaths.size,
                 failedCount = 0,
-                extra = mapOf("textFound" to "0", "scope" to scope.name),
+                extra = mapOf("textFound" to "0", "skipped" to skippedCount.toString(), "scope" to scope.name),
             )
         }
-        // 文件级并行 OCR 识别
-        // 修复：使用 setOcrText 仅写入 ocrText 字段，避免覆盖同层并行执行的
-        // SceneStage/QualityStage 已写入的 sceneType/qualityScore（DAG Layer 0 竞态）。
-        //
-        // 并发度限制：concurrency=1，因为 PaddleOCR 检测+识别两个 ONNX 模型
-        // 在多文件并发 session.run 时与 InsightFace 的 ONNX session 产生竞态，
-        // 触发 libonnxruntime.so 内部 SIGSEGV（ARM MTE use-after-free）。
-        // 串行化 OCR 推理避免此问题，OCR 阶段耗时原本就由模型推理主导。
+        // 文件级并行 OCR 识别（推理无 DB 写锁，识别完成后按批事务落库 + FTS 同步）
         val results = ParallelFileProcessor.mapParallel(
             targetPaths,
             { processed, _, path, status ->
@@ -92,32 +94,61 @@ class OcrStage(
             val result = ocrProvider.recognize(File(path))
             // 文字密集图（文档/长截图/海报）64 区域 × 每行 20+ 字轻松超过 500 字，
             // 上限放大到 2000 保证 FTS 索引覆盖绝大部分画面文本
-            val ocrText = if (result.fullText.isNotBlank()) result.fullText.take(2000) else null
-            mediaDao.setOcrText(path, ocrText)
-            ocrText != null
+            if (result.fullText.isNotBlank()) result.fullText.take(2000) else null
         }
-        val success = results.count { it.success }
+        val updates = results.asSequence()
+            .filter { it.success }
+            .map { MediaDao.OcrTextUpdate(it.path, it.value) }
+            .toList()
+        updates.chunked(FTS_SYNC_BATCH_SIZE).forEach { batch ->
+            mediaDao.setOcrTexts(batch)
+            mediaDao.syncFtsRowsFromMainTable(batch.map { it.filePath })
+        }
+        val success = skippedCount + results.count { it.success }
         val failed = results.count { !it.success }
-        val textCount = results.count { it.success && it.value == true }
+        val textCount = results.count { it.success && !it.value.isNullOrBlank() }
         results.filter { !it.success }.forEach {
             Log.w("OcrStage", "OCR 识别失败: ${it.path}", it.error)
         }
-        // FTS4 独立表不随主表 UPDATE 传播：识别成功的行按批重建 FTS，
-        // 保证 setOcrText 写入的文本能立即被关键词搜索命中。批大小受
-        // SQLite 宿主变量上限（旧版本 999）约束取 500。
-        results.asSequence().filter { it.success }.map { it.path }
-            .chunked(FTS_SYNC_BATCH_SIZE)
-            .forEach { batch -> mediaDao.syncFtsRowsFromMainTable(batch) }
 
         return StageResult(
             successCount = success,
             failedCount = failed,
             extra = mapOf(
                 "textFound" to textCount.toString(),
+                "skipped" to skippedCount.toString(),
                 "providerId" to ocrProvider.providerId,
                 "scope" to scope.name,
             ),
             failedPaths = results.filterNot { it.success }.mapTo(linkedSetOf()) { it.path },
         )
+    }
+
+    companion object {
+        private val PATH_TEXT_HINTS = listOf(
+            "screenshot", "screenshots", "screen_shot", "截屏", "截图",
+            "document", "documents", "scan", "receipt", "invoice", "note", "notes",
+            "comic", "manga", "漫画", "文档", "白板",
+        )
+        private val SCENE_TEXT_HINTS = listOf(
+            "document", "screenshot", "text", "comic", "manga", "poster",
+            "book", "sign", "receipt", "whiteboard", "文档", "截图", "漫画",
+        )
+
+        internal fun shouldRunSmartOcr(
+            filePath: String,
+            sceneType: String?,
+            mediaDomain: String? = null,
+            aiLabels: String? = null,
+        ): Boolean {
+            val domain = mediaDomain.orEmpty().lowercase()
+            if (domain == "document" || domain == "screenshot" || domain == "comic") return true
+            val scene = sceneType.orEmpty().lowercase()
+            if (SCENE_TEXT_HINTS.any { scene.contains(it) }) return true
+            val labels = aiLabels.orEmpty().lowercase()
+            if (SCENE_TEXT_HINTS.any { labels.contains(it) }) return true
+            val lowerPath = filePath.lowercase()
+            return PATH_TEXT_HINTS.any { lowerPath.contains(it) }
+        }
     }
 }

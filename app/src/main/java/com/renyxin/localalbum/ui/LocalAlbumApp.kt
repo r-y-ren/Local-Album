@@ -314,12 +314,17 @@ private fun encodeQueryContext(context: MediaQueryContext): List<String>? = when
         context.query.sort.name,
     )
     is MediaQueryContext.Search -> listOf(
-        "ctx-search",
+        "ctx-search-v2",
         context.query.text,
         context.query.mediaType?.name.orEmpty(),
         context.query.startMs?.toString().orEmpty(),
         context.query.endMs?.toString().orEmpty(),
         context.query.model.orEmpty(),
+        context.query.mediaDomain.orEmpty(),
+        context.query.aigcModel.orEmpty(),
+        if (context.query.onlyAigc) "1" else "0",
+        if (context.query.onlyFavorite) "1" else "0",
+        if (context.query.excludeScreenshotsAndDocs) "1" else "0",
     )
     is MediaQueryContext.Face -> listOf("ctx-face", context.clusterId)
     is MediaQueryContext.StablePaths -> listOf("ctx-stable", context.paths.size.toString()) + context.paths
@@ -356,6 +361,25 @@ private fun decodeQueryContext(tokens: List<String>, from: Int): Pair<MediaQuery
                     model = tokens.getOrNull(from + 5)?.takeIf(String::isNotBlank),
                 ),
             ) to from + 6
+        }
+        "ctx-search-v2" -> {
+            val text = tokens.getOrNull(from + 1) ?: return null
+            val mediaType = tokens.getOrNull(from + 2)?.takeIf(String::isNotBlank)
+                ?.let { runCatching { MediaType.valueOf(it) }.getOrNull() }
+            MediaQueryContext.Search(
+                MediaSearchQuery(
+                    text = text,
+                    mediaType = mediaType,
+                    startMs = tokens.getOrNull(from + 3)?.takeIf(String::isNotBlank)?.toLongOrNull(),
+                    endMs = tokens.getOrNull(from + 4)?.takeIf(String::isNotBlank)?.toLongOrNull(),
+                    model = tokens.getOrNull(from + 5)?.takeIf(String::isNotBlank),
+                    mediaDomain = tokens.getOrNull(from + 6)?.takeIf(String::isNotBlank),
+                    aigcModel = tokens.getOrNull(from + 7)?.takeIf(String::isNotBlank),
+                    onlyAigc = tokens.getOrNull(from + 8) == "1",
+                    onlyFavorite = tokens.getOrNull(from + 9) == "1",
+                    excludeScreenshotsAndDocs = tokens.getOrNull(from + 10) == "1",
+                ),
+            ) to from + 11
         }
         "ctx-face" -> tokens.getOrNull(from + 1)?.let { MediaQueryContext.Face(it) to from + 2 }
         "ctx-stable" -> {
@@ -565,6 +589,30 @@ fun LocalAlbumApp(
                         albumViewModel.toggleFavorite(path)
                     },
                     resolvePreview = albumViewModel::resolvePreviewThumbnail,
+                    onRecognizeOcr = if (editionFeatures.allowsCapabilitySlot("ocr")) {
+                        albumViewModel::recognizeOcrOnDemand
+                    } else {
+                        null
+                    },
+                    onFindSimilar = if (editionFeatures.enableSemanticSearch) {
+                        { path -> albumViewModel.findSimilarMedia(path, 30) }
+                    } else {
+                        null
+                    },
+                    loadFacesForPhoto = if (editionFeatures.showPeopleAlbums) {
+                        albumViewModel::getFacesForPhoto
+                    } else {
+                        null
+                    },
+                    onOpenMediaPath = { targetPath, siblingPaths ->
+                        navigateTo(
+                            Screen.MediaViewer(
+                                initialPath = targetPath,
+                                queryContext = MediaQueryContext.StablePaths.of(siblingPaths),
+                                returnTo = s,
+                            ),
+                        )
+                    },
                 )
 
                 // 手势引导浮层（4秒后自动消失）
@@ -699,6 +747,8 @@ fun LocalAlbumApp(
             val duplicateGroups by albumViewModel.duplicateGroups.collectAsStateWithLifecycle()
             val isDuplicateLoading by albumViewModel.isDuplicateLoading.collectAsStateWithLifecycle()
             val maintenanceRun by albumViewModel.duplicateMaintenanceRun.collectAsStateWithLifecycle()
+            val similarGroups by albumViewModel.similarPhotoGroups.collectAsStateWithLifecycle()
+            val isSimilarLoading by albumViewModel.isSimilarLoading.collectAsStateWithLifecycle()
             DuplicatePhotosScreen(
                 duplicateGroups = duplicateGroups,
                 isLoading = isDuplicateLoading,
@@ -709,6 +759,13 @@ fun LocalAlbumApp(
                     albumViewModel.keepOneDeleteRest(groupId, keepPath)
                 },
                 onRefresh = { albumViewModel.loadDuplicateGroups() },
+                showSimilarTab = editionFeatures.enableSemanticSearch,
+                similarGroups = similarGroups,
+                isSimilarLoading = isSimilarLoading,
+                onLoadSimilar = { albumViewModel.loadSimilarPhotoGroups() },
+                onKeepBestDeleteSimilar = { group, keepPath ->
+                    albumViewModel.keepBestDeleteSimilar(group, keepPath)
+                },
             )
         }
 
@@ -737,10 +794,15 @@ fun LocalAlbumApp(
         is Screen.Search -> {
             val optionalSearchMode = EditionSearchContribution.state(albumViewModel)
             var cameraModels by remember { mutableStateOf(emptyList<String>()) }
-            LaunchedEffect(Unit) { cameraModels = albumViewModel.getSearchModels() }
+            var aigcModels by remember { mutableStateOf(emptyList<String>()) }
+            LaunchedEffect(Unit) {
+                cameraModels = albumViewModel.getSearchModels()
+                aigcModels = albumViewModel.getSearchAigcModels()
+            }
             SearchScreen(
                 pagedSearch = albumViewModel::pagedSearch,
                 cameraModels = cameraModels,
+                aigcModels = aigcModels,
                 optionalSearchMode = optionalSearchMode,
                 onBack = { goBack() },
                 onMediaClick = { item, query, stablePaths ->
@@ -766,6 +828,8 @@ fun LocalAlbumApp(
             AnalysisPerformanceScreen(
                 selectedMode = settingsState.analysisSchedulingMode,
                 onModeSelected = settingsViewModel::setAnalysisSchedulingMode,
+                analyzeOnlyWhenCharging = settingsState.analyzeOnlyWhenCharging,
+                onAnalyzeOnlyWhenChargingChanged = settingsViewModel::setAnalyzeOnlyWhenCharging,
                 onBack = { goBack() },
             )
         }
@@ -970,16 +1034,16 @@ private fun currentTabContent(
     onSwitchTab: (Int) -> Unit,
 ) {
     when (currentTab) {
-        // Tab 0: 照片 — 时间线 + 顶部快捷入口卡片
+        // Tab 0: 照片 — 时间线 + 顶部快捷入口卡片 + 内容域/AIGC 筛选与快滚多选
         MainTabIndex.PHOTOS -> PhotosTab(
             viewModel = albumViewModel,
-            onMediaClick = { item ->
-                // 传递时间线查询上下文，让查看器加载相邻媒体并支持左右滑动；
+            onMediaClick = { item, queryContext ->
+                // 传递时间线（或当前内容域/AIGC 筛选）查询上下文，让查看器在同一过滤集内左右滑动；
                 // initialPath 用于在分页窗口加载后精确定位用户点击的媒体。
                 navigateTo(
                     Screen.MediaViewer(
                         initialPath = item.filePath,
-                        queryContext = MediaQueryContext.Timeline,
+                        queryContext = queryContext,
                         returnTo = Screen.Timeline,
                     )
                 )
@@ -1005,10 +1069,15 @@ private fun currentTabContent(
         MainTabIndex.SEARCH -> {
             val optionalSearchMode = EditionSearchContribution.state(albumViewModel)
             var cameraModels by remember { mutableStateOf(emptyList<String>()) }
-            LaunchedEffect(Unit) { cameraModels = albumViewModel.getSearchModels() }
+            var aigcModels by remember { mutableStateOf(emptyList<String>()) }
+            LaunchedEffect(Unit) {
+                cameraModels = albumViewModel.getSearchModels()
+                aigcModels = albumViewModel.getSearchAigcModels()
+            }
             SearchScreen(
                 pagedSearch = albumViewModel::pagedSearch,
                 cameraModels = cameraModels,
+                aigcModels = aigcModels,
                 optionalSearchMode = optionalSearchMode,
                 onBack = { onSwitchTab(MainTabIndex.PHOTOS) },
                 onMediaClick = { item, query, stablePaths ->

@@ -511,12 +511,17 @@ private fun SelectableDateGroupMediaRow(
         }
         Box(modifier = Modifier.size(56.dp)) {
             val context = LocalContext.current
-            AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(item.thumbnailPath ?: item.filePath)
-                    .crossfade(true)
+            val thumbPath = item.thumbnailPath ?: item.filePath
+            val listThumbRequest = remember(thumbPath) {
+                ImageRequest.Builder(context)
+                    .data(thumbPath)
                     .size(120, 120)
-                    .build(),
+                    .allowRgb565(true)
+                    .memoryCacheKey("list:$thumbPath")
+                    .build()
+            }
+            AsyncImage(
+                model = listThumbRequest,
                 contentDescription = item.fileName,
                 modifier = Modifier
                     .fillMaxSize()
@@ -575,12 +580,17 @@ fun MediaThumbnail(
         contentAlignment = Alignment.BottomEnd,
     ) {
         val context = LocalContext.current
+        val thumbPath = item.thumbnailPath ?: item.filePath
+        val gridThumbRequest = remember(thumbPath) {
+            ImageRequest.Builder(context)
+                .data(thumbPath)
+                .size(256, 256)
+                .allowRgb565(true)
+                .memoryCacheKey("grid:$thumbPath")
+                .build()
+        }
         AsyncImage(
-            model = ImageRequest.Builder(context)
-                .data(item.thumbnailPath ?: item.filePath)
-                .crossfade(true)
-                .size(300, 300)
-                .build(),
+            model = gridThumbRequest,
             contentDescription = item.fileName,
             modifier = Modifier
                 .fillMaxSize()

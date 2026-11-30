@@ -49,6 +49,10 @@ data class ImportMediaStagingEntity(
     val isCorrupted: Boolean,
     val faceClusterId: String?,
     val scanGeneration: Long,
+    val mediaDomain: String? = null,
+    val aiLabels: String? = null,
+    val aigcPrompt: String? = null,
+    val aigcModel: String? = null,
 )
 
 @Entity(
@@ -114,6 +118,7 @@ fun MediaEntity.toImportStaging(generation: String) = ImportMediaStagingEntity(
     latitude, longitude, make, model, aperture, focalLength, iso, exposureTime, orientation,
     sceneType, thumbnailPath, fingerprintHead, perceptualHash, ocrText, qualityScore,
     deletedAtMs, isCorrupted, faceClusterId, scanGeneration,
+    mediaDomain, aiLabels, aigcPrompt, aigcModel,
 )
 
 fun FaceEntity.toImportStaging(generation: String) = ImportFaceStagingEntity(

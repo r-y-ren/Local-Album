@@ -8,8 +8,13 @@ import android.util.Log
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingMode
+import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
 import com.renyxin.localalbum.core.concurrent.InferenceDispatchers
 import com.renyxin.localalbum.core.concurrent.InferenceMetrics
+import com.renyxin.localalbum.core.concurrent.OnnxOptimizationCache
+import com.renyxin.localalbum.core.concurrent.ThermalGuard
+import com.renyxin.localalbum.core.image.AnalysisBitmapResolver
 import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
 import com.renyxin.localalbum.core.runtime.NativeAiRuntime
 import kotlinx.coroutines.Dispatchers
@@ -26,114 +31,163 @@ import java.util.EnumSet
 import java.util.concurrent.ConcurrentLinkedDeque
 
 /**
- * EVA02-CLIP-L-14 语义嵌入 Provider — 真实跨模态 CLIP 检索模型（内置）。
+ * EVA02-CLIP 模型规格定义。
  *
- * 替代原桌面级 bigG 模型（需 adb push 外部加载），
- * 改用 EVA02-CLIP-L-14（INT8 ONNX，768 维，336 分辨率），自包含单文件、体积可接受，
- * 直接内置打包进 APK assets，安装即用、无需手动推送。
+ * 保持同一无审查（Merged-2B）谱系，对真人照片与二次元插画/漫画/AIGC 均有优秀跨模态对齐能力：
+ * - [Eva02ClipProvider.SPEC_B16_224]：轻量 512 维、224 输入，推理计算量约为 L/14@336 的 1/10；
+ * - [Eva02ClipProvider.SPEC_L14_336]：既有 768 维、336 输入，保持完全向后兼容。
+ */
+data class Eva02ClipSpec(
+    val providerId: String,
+    val modelId: String,
+    val displayName: String,
+    val visualOnnx: String,
+    val textOnnx: String,
+    val imageSize: Int,
+    val embeddingDim: Int,
+    val modelVersion: Int,
+)
+
+/**
+ * EVA02-CLIP 跨模态语义嵌入 Provider — 支持 B-16(224) 与 L-14(336) 同系无审查模型。
  *
- * ## 模型布局（assets/models/eva02_clip/）
+ * 视觉编码器与文本编码器完全拆分懒加载：
+ * - 后台批量索引（[embedImage]）只加载视觉编码器，不占用文本编码器与 BPE 词表内存；
+ * - 交互式搜索/零样本锚点编码（[embedText]）只加载文本编码器与分词器，秒级响应。
  *
- * - `eva02_visual_336_int8.onnx`：视觉编码器（输入 `image` [1,3,336,336] → 输出 `image_embeddings` [1,768]）
- * - `eva02_text_int8.onnx`：文本编码器（输入 `text` [1,77] int64 → 输出 `text_embeddings` [1,768]）
- * - `vocab.json` + `merges.txt`：CLIP BPE 词表（与 open_clip/transformers 一致，复用 [ClipBpeTokenizer]）
- * - `tokenizer_config.json`：分词器配置（CLIPTokenizer，context_length=77）
- *
- * ## 加载策略
- *
- * ONNX Runtime 需通过文件路径创建 [OrtSession]，而 assets 无法直接作为 [File] 打开。
- * 故首次加载时将两个 ONNX 从 assets 复制到 `filesDir/models/eva02_clip/`，并写入版本标记文件，
- * 后续启动若标记版本匹配则跳过复制直接加载。
- *
- * ## 风险提示
- *
- * EVA02-CLIP-L-14 为移动端可承受的中量级模型（视觉编码器 24 层），int8 量化后单图推理
- * 内存峰值约数百 MB。中低端设备仍可能较慢，但相较 bigG 已大幅改善。
- *
- * @param context Android 上下文
- * @param assetDir EVA02 模型 assets 子目录
+ * 视觉单飞会话配合自适应 intra-op 线程（2~4 核）与 ONNX 优化图磁盘缓存（[OnnxOptimizationCache]），
+ * 并通过 [AnalysisBitmapResolver] 优先复用已解码的 1280px 预览图或视频封面帧。
  */
 class Eva02ClipProvider(
     private val context: Context,
     private val assetDir: String = DEFAULT_ASSET_DIR,
+    private val spec: Eva02ClipSpec = resolvePreferredSpec(context, assetDir),
 ) : SemanticEmbedProvider {
 
     companion object {
         private const val TAG = "Eva02Clip"
-        private const val DEFAULT_ASSET_DIR = "models/eva02_clip"
+        const val DEFAULT_ASSET_DIR = "models/eva02_clip"
         private const val VISUAL_ONNX = "eva02_visual_336_int8.onnx"
         private const val TEXT_ONNX = "eva02_text_int8.onnx"
 
-        /** 模型版本号，升级模型后递增以触发嵌入增量重建。
-         *  v3: 默认 Provider 切换为 EVA02-CLIP-L-14（768 维），与 bigG（1280 维）不兼容，需全量重建。
-         *  v4: 修复 Split 算子 num_outputs 属性兼容性（opset 17 不支持），强制重新复制模型文件。
-         *  v5: 修复文本模型 ArgMax INT64 输入不兼容问题（插入 Cast 节点转为 FLOAT）。 */
+        /** 模型版本号（L-14-336 保持 v5 兼容既有索引空间）。 */
         const val MODEL_VERSION = 5
 
-        // 预处理参数（EVA02-CLIP 采用标准 CLIP 归一化）
-        private const val IMAGE_SIZE = 336
+        val SPEC_L14_336 = Eva02ClipSpec(
+            providerId = "builtin:eva02_clip",
+            modelId = "eva02-clip-l14-336",
+            displayName = "EVA02-CLIP-L/14 跨模态语义检索",
+            visualOnnx = VISUAL_ONNX,
+            textOnnx = TEXT_ONNX,
+            imageSize = 336,
+            embeddingDim = 768,
+            modelVersion = MODEL_VERSION,
+        )
+
+        val SPEC_B16_224 = Eva02ClipSpec(
+            providerId = "builtin:eva02_clip_b16",
+            modelId = "eva02-clip-b16-224",
+            displayName = "EVA02-CLIP-B/16 轻量跨模态语义检索",
+            visualOnnx = "eva02_b16_visual_224_int8.onnx",
+            textOnnx = "eva02_b16_text_int8.onnx",
+            imageSize = 224,
+            embeddingDim = 512,
+            modelVersion = 1,
+        )
+
         private const val CONTEXT_LENGTH = 77
-        private const val EMBED_DIM = 768
         private val NORM_MEAN = floatArrayOf(0.48145466f, 0.4578275f, 0.40821073f)
         private val NORM_STD = floatArrayOf(0.26862954f, 0.26130258f, 0.27577711f)
+
+        /**
+         * 自动探测可用模型规格：若轻量同系无审查 B-16(224) 已放置于 `filesDir/models/eva02_clip/`
+         * 或 `assets/models/eva02_clip/` 则优先选用，否则无缝回退内置 L-14(336)。
+         */
+        fun resolvePreferredSpec(context: Context, assetDir: String = DEFAULT_ASSET_DIR): Eva02ClipSpec {
+            val workDir = File(context.filesDir, "models/eva02_clip")
+            val b16LocalReady = File(workDir, SPEC_B16_224.visualOnnx).let { it.isFile && it.length() > 0L } &&
+                File(workDir, SPEC_B16_224.textOnnx).let { it.isFile && it.length() > 0L }
+            if (b16LocalReady) return SPEC_B16_224
+            val assetList = runCatching { context.assets.list(assetDir)?.toSet() }.getOrNull().orEmpty()
+            val b16AssetReady = SPEC_B16_224.visualOnnx in assetList && SPEC_B16_224.textOnnx in assetList
+            return if (b16AssetReady) SPEC_B16_224 else SPEC_L14_336
+        }
     }
 
-    override val providerId = "builtin:eva02_clip"
-    override val modelId = "eva02-clip-l14-336"
-    override val modelVersion = MODEL_VERSION
-    override val displayName = "EVA02-CLIP 跨模态语义检索"
-    override val embeddingDim = EMBED_DIM
+    override val providerId: String = spec.providerId
+    override val modelId: String = spec.modelId
+    override val modelVersion: Int = spec.modelVersion
+    override val displayName: String = spec.displayName
+    override val embeddingDim: Int = spec.embeddingDim
+    private val imageSize: Int = spec.imageSize
 
     private val env: OrtEnvironment by lazy { NativeAiRuntime.getOrtEnvironment() }
-    private val initMutex = Mutex()
+    private val visualInitMutex = Mutex()
+    private val textInitMutex = Mutex()
+    private val textRunMutex = Mutex()
 
     @Volatile private var visualSession: OrtSession? = null
     @Volatile private var textSession: OrtSession? = null
     @Volatile private var tokenizer: ClipBpeTokenizer? = null
     @Volatile private var visualInputName: String = ""
     @Volatile private var textInputName: String = ""
-    // 修复：移除永久 loadFailed 标记，允许每次调用时重试加载。
-    // 原实现首次失败后永久放弃，导致瞬态失败（如启动时内存压力）后永远不可用。
 
-    // ---- 视觉 session 池（原生内存有界）----
-    // EVA02 visual 单个 session 的权重与工作区达到数百 MB，且 ORT/XNNPACK 工作区不会随
-    // 模型文件 mmap 完全共享。真机验证中 4 个 session 令 PSS 超过 4GB，因此固定单飞；
-    // 以吞吐换取可预测的内存上界，后续只有在逐设备内存基线通过后才允许扩大。
+    // 视觉 session 单飞（有界原生内存，内部启用多核 intra-op 并行）
     private val visualPoolSize: Int = 1
     private val visualSessionPool = ConcurrentLinkedDeque<OrtSession>()
     private val visualSemaphore = Semaphore(visualPoolSize)
     private val visualPoolMutex = Mutex()
     @Volatile private var visualModelPath: String? = null
 
-    /**
-     * 模型在 filesDir 中的工作目录（ONNX 从 assets 复制到此）。
-     */
     private val workDir: File by lazy { File(context.filesDir, "models/eva02_clip") }
 
     private val accelerationPrefs by lazy {
         context.getSharedPreferences("acceleration_policy", Context.MODE_PRIVATE)
     }
 
-    /**
-     * 真机结果：MT6991 上 EVA02 visual 的 NNAPI 单图约 2.16s，远慢于原 CPU 路径，
-     * 故默认熔断。保留探测与回退实现，待模型转换/驱动版本变化后以新实验版本复测。
-     */
     private fun isVisualNnapiEnabled(): Boolean = false
 
     private fun disableVisualNnapi() {
         accelerationPrefs.edit().putBoolean("eva02_visual_nnapi_disabled:v1", true).apply()
     }
 
-    /** 视觉模型独立尝试 NNAPI；文本编码器继续使用 CPU，避免扩大未验证的图覆盖范围。 */
-    private fun createSessionOptions(useNnapi: Boolean): OrtSession.SessionOptions {
+    private fun adaptiveIntraOpThreads(isVisual: Boolean): Int {
+        if (!isVisual) return 2.coerceAtMost(Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+        val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val thermalStatus = ThermalGuard.currentStatus()
+        if (thermalStatus >= android.os.PowerManager.THERMAL_STATUS_MODERATE) return 1
+        val base = when (AnalysisSchedulingRuntime.profile.effectiveMode) {
+            AnalysisSchedulingMode.STABILITY -> 1
+            AnalysisSchedulingMode.BALANCED -> minOf(3, (cores / 2).coerceAtLeast(2))
+            AnalysisSchedulingMode.PERFORMANCE,
+            AnalysisSchedulingMode.AUTO,
+            -> minOf(4, (cores / 2).coerceAtLeast(2))
+        }
+        return if (thermalStatus >= android.os.PowerManager.THERMAL_STATUS_LIGHT) {
+            base.coerceAtMost(2)
+        } else {
+            base
+        }
+    }
+
+    /** 视觉模型固定单飞与固定输入形状，可安全启用 memoryPattern 与 arena 避免逐图反复 malloc/free。 */
+    private fun createSessionOptions(
+        useNnapi: Boolean,
+        isVisual: Boolean,
+        optLevel: OrtSession.SessionOptions.OptLevel = OrtSession.SessionOptions.OptLevel.ALL_OPT,
+        optimizedOutPath: String? = null,
+    ): OrtSession.SessionOptions {
         return OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(1)
+            setIntraOpNumThreads(adaptiveIntraOpThreads(isVisual))
             setInterOpNumThreads(1)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            // 关闭会保留峰值工作区的 arena 与 memory pattern。EVA02 固定形状推理会因此
-            // 多一些分配开销，但能在长批次结束后把原生内存归还给系统。
-            setMemoryPatternOptimization(false)
-            setCPUArenaAllocator(false)
+            setOptimizationLevel(optLevel)
+            if (!optimizedOutPath.isNullOrBlank()) {
+                setOptimizedModelFilePath(optimizedOutPath)
+            }
+            // 视觉/文本均为固定形状单飞会话，启用固定形状内存复用显著降低 CPU 分配开销，
+            // 阶段切换时由 release() 关闭会话即可完整归还内存。
+            setMemoryPatternOptimization(true)
+            setCPUArenaAllocator(true)
             if (useNnapi) {
                 addNnapi(
                     EnumSet.of(
@@ -149,77 +203,116 @@ class Eva02ClipProvider(
         }
     }
 
-    private fun createVisualSession(path: String): OrtSession = try {
-        env.createSession(path, createSessionOptions(isVisualNnapiEnabled()))
-    } catch (error: Throwable) {
-        if (!isVisualNnapiEnabled()) throw error
-        Log.w(TAG, "EVA02 visual NNAPI 初始化失败，熔断并回退 CPU", error)
-        disableVisualNnapi()
-        env.createSession(path, createSessionOptions(false))
+    private fun createVisualSession(path: String): OrtSession {
+        if (!isVisualNnapiEnabled()) {
+            return OnnxOptimizationCache.createCachedSession(
+                context = context,
+                env = env,
+                cacheKey = "${spec.modelId}_visual_cpu",
+                sourcePath = path,
+            ) { optLevel, outPath ->
+                createSessionOptions(
+                    useNnapi = false,
+                    isVisual = true,
+                    optLevel = optLevel,
+                    optimizedOutPath = outPath,
+                )
+            }
+        }
+        return try {
+            env.createSession(path, createSessionOptions(useNnapi = true, isVisual = true))
+        } catch (error: Throwable) {
+            Log.w(TAG, "EVA02 visual NNAPI 初始化失败，熔断并回退 CPU", error)
+            disableVisualNnapi()
+            OnnxOptimizationCache.createCachedSession(
+                context = context,
+                env = env,
+                cacheKey = "${spec.modelId}_visual_cpu",
+                sourcePath = path,
+            ) { optLevel, outPath ->
+                createSessionOptions(
+                    useNnapi = false,
+                    isVisual = true,
+                    optLevel = optLevel,
+                    optimizedOutPath = outPath,
+                )
+            }
+        }
     }
 
-    /**
-     * 懒加载：首次嵌入时将 ONNX 从 assets 复制到 filesDir 并创建会话。
-     *
-     * 修复：
-     * - 移除永久 loadFailed 标记，允许每次调用重试
-     * - 不使用 XNNPACK（兼容性问题），纯 CPU 执行
-     * - catch Throwable 而非 Exception，捕获 OOM/Error
-     * - 逐步日志精确定位失败环节
-     */
-    private suspend fun ensureLoaded(): Boolean {
-        if (visualSession != null && textSession != null && tokenizer != null) return true
-        return initMutex.withLock {
-            if (visualSession != null && textSession != null && tokenizer != null) return@withLock true
+    /** 仅加载视觉编码器（用于后台索引，避免加载文本编码器与 BPE 词表）。 */
+    private suspend fun ensureVisualLoaded(): Boolean {
+        if (visualSession != null) return true
+        return visualInitMutex.withLock {
+            if (visualSession != null) return@withLock true
             try {
-                // 1. 从 assets 复制 ONNX 到 filesDir
-                Log.i(TAG, "开始加载 EVA02-CLIP 模型…")
-                val visualFile = copyAssetIfNeeded(VISUAL_ONNX)
-                val textFile = copyAssetIfNeeded(TEXT_ONNX)
-                Log.i(TAG, "模型文件就绪: visual=${visualFile.length()}B, text=${textFile.length()}B")
-
-                // 2. 分词器
-                Log.i(TAG, "初始化 BPE 分词器…")
-                val tk = ClipBpeTokenizer(context, assetDir, CONTEXT_LENGTH)
-                tokenizer = tk
-                Log.i(TAG, "分词器就绪: vocabSize=${tk.vocabSize}")
-
-                // 3. 视觉模型单独尝试 NNAPI；文本模型保持 CPU。
+                Log.i(TAG, "开始按需加载 EVA02 视觉编码器 (${spec.modelId})…")
+                val visualFile = resolveOrCopyModelFile(spec.visualOnnx)
                 visualModelPath = visualFile.absolutePath
-
-                val vs = createVisualSession(visualModelPath!!)
-                Log.i(TAG, "视觉编码器会话就绪: inputs=${vs.inputNames}")
-
-                val ts = env.createSession(textFile.absolutePath, createSessionOptions(false))
-                Log.i(TAG, "文本编码器会话就绪: inputs=${ts.inputNames}")
-
+                val vs = createVisualSession(visualFile.absolutePath)
                 visualInputName = vs.inputNames.first()
-                textInputName = ts.inputNames.first()
                 visualSession = vs
-                textSession = ts
+                visualSessionPool.clear()
                 visualSessionPool.add(vs)
-                Log.i(TAG, "EVA02-CLIP 全部会话就绪")
+                Log.i(TAG, "EVA02 视觉编码器就绪: ${spec.modelId}, size=${visualFile.length() / 1024}KB")
                 true
             } catch (e: Throwable) {
-                // 修复：catch Throwable 而非 Exception，捕获 OutOfMemoryError / UnsatisfiedLinkError 等
-                Log.e(TAG, "EVA02-CLIP 加载失败: ${e.javaClass.simpleName}: ${e.message}", e)
+                Log.e(TAG, "EVA02 视觉编码器加载失败: ${e.javaClass.simpleName}: ${e.message}", e)
+                false
+            }
+        }
+    }
+
+    /** 仅加载文本编码器与 BPE 分词器（用于语义搜索与零样本锚点编码，不加载大体积视觉模型）。 */
+    private suspend fun ensureTextLoaded(): Boolean {
+        if (textSession != null && tokenizer != null) return true
+        return textInitMutex.withLock {
+            if (textSession != null && tokenizer != null) return@withLock true
+            try {
+                Log.i(TAG, "开始按需加载 EVA02 文本编码器 (${spec.modelId})…")
+                val textFile = resolveOrCopyModelFile(spec.textOnnx)
+                val tk = tokenizer ?: ClipBpeTokenizer(context, assetDir, CONTEXT_LENGTH).also {
+                    tokenizer = it
+                }
+                val ts = OnnxOptimizationCache.createCachedSession(
+                    context = context,
+                    env = env,
+                    cacheKey = "${spec.modelId}_text_cpu",
+                    sourcePath = textFile.absolutePath,
+                ) { optLevel, outPath ->
+                    createSessionOptions(
+                        useNnapi = false,
+                        isVisual = false,
+                        optLevel = optLevel,
+                        optimizedOutPath = outPath,
+                    )
+                }
+                textInputName = ts.inputNames.first()
+                textSession = ts
+                Log.i(TAG, "EVA02 文本编码器就绪: ${spec.modelId}, vocab=${tk.vocabSize}")
+                true
+            } catch (e: Throwable) {
+                Log.e(TAG, "EVA02 文本编码器加载失败: ${e.javaClass.simpleName}: ${e.message}", e)
                 false
             }
         }
     }
 
     /**
-     * 将 assets 下的模型文件复制到 [workDir]（若不存在或版本变更）。
-     * 写入 `.copied_v{MODEL_VERSION}` 标记文件，版本升级时强制重新复制。
+     * 优先使用用户放入 `filesDir/models/eva02_clip/` 的同系模型，否则从 assets 复制并写版本标记。
      */
-    private fun copyAssetIfNeeded(assetName: String): File {
+    private fun resolveOrCopyModelFile(modelFileName: String): File {
         workDir.mkdirs()
-        val target = File(workDir, assetName)
-        // 修复：每个文件使用独立的标记文件，避免一个文件复制后创建共享标记
-        // 导致另一个文件跳过复制（使用旧版本）
-        val marker = File(workDir, ".copied_v${MODEL_VERSION}_$assetName")
+        val target = File(workDir, modelFileName)
+        val marker = File(workDir, ".copied_v${spec.modelVersion}_$modelFileName")
+        val assetExists = runCatching {
+            context.assets.list(assetDir)?.contains(modelFileName) == true
+        }.getOrDefault(false)
+        if (!assetExists && target.isFile && target.length() > 0L) {
+            return target
+        }
         if (target.exists() && target.length() > 0 && marker.exists()) return target
-        context.assets.open("$assetDir/$assetName").use { input ->
+        context.assets.open("$assetDir/$modelFileName").use { input ->
             target.outputStream().use { output -> input.copyTo(output) }
         }
         marker.createNewFile()
@@ -230,19 +323,22 @@ class Eva02ClipProvider(
         file: File,
         context: SemanticEmbedProvider.ImageContext?,
     ): FloatArray? = withContext(Dispatchers.IO) {
-        if (!ensureLoaded()) return@withContext null
-        // RobustImageDecode 内含 ImageDecoder 兜底：16-bit PNG（ComfyUI 常见输出）
-        // 在 BitmapFactory 返回 null 时仍可解码，避免误报 semantic_empty_vector。
-        val bitmap = com.renyxin.localalbum.core.image.RobustImageDecode
-            .decodeFile(file, maxDim = 768)
-            ?: return@withContext null
+        if (!ensureVisualLoaded()) return@withContext null
+        // 优先复用 ThumbnailCacheDao 中已解码并旋转校正的 1280px 预览图（对 B-16 甚至允许复用 256px grid 或视频封面帧）
+        val minCacheDim = if (imageSize <= 224) 256 else 512
+        val bitmap = AnalysisBitmapResolver.decodeForAnalysis(
+            originalFile = file,
+            maxDim = (imageSize * 2).coerceAtLeast(512),
+            minAcceptableCacheDim = minCacheDim,
+            allowVideoPoster = true,
+        ) ?: return@withContext null
         try {
             val input = preprocessImage(bitmap)
             // 视觉模型是语义扫描主瓶颈；统一记录 CPU/NNAPI 的 P50/P95 对照数据。
             withVisualSession { session ->
                 val tensor = OnnxTensor.createTensor(
                     env, input,
-                    longArrayOf(1, 3, IMAGE_SIZE.toLong(), IMAGE_SIZE.toLong()),
+                    longArrayOf(1, 3, imageSize.toLong(), imageSize.toLong()),
                 )
                 val backend = if (isVisualNnapiEnabled()) {
                     InferenceMetrics.Backend.ONNX_NNAPI
@@ -253,7 +349,7 @@ class Eva02ClipProvider(
                     session.run(mapOf(visualInputName to tensor))
                 }
                 try {
-                    val vec = extractPooledVector(result, EMBED_DIM)
+                    val vec = extractPooledVector(result, embeddingDim)
                     vec?.let { l2Normalize(it) }
                 } finally {
                     result.close()
@@ -267,9 +363,9 @@ class Eva02ClipProvider(
     }
 
     /**
-     * 从视觉 session 池获取一个独立实例执行推理（多核并行）。
-     * 池大小 [visualPoolSize]，每个 session 独立 intra-op 线程池。
-     */    private suspend fun <T> withVisualSession(block: suspend (OrtSession) -> T): T {
+     * 从视觉 session 池获取实例执行推理。
+     */
+    private suspend fun <T> withVisualSession(block: suspend (OrtSession) -> T): T {
         val path = visualModelPath ?: throw IllegalStateException("EVA02 visual 未加载")
         return visualSemaphore.withPermit {
             var reusableSession = visualSessionPool.poll() ?: visualPoolMutex.withLock {
@@ -294,55 +390,58 @@ class Eva02ClipProvider(
     private fun visualSessionRef(): OrtSession? = visualSession
 
     override suspend fun embedText(query: String): FloatArray = withContext(Dispatchers.IO) {
-        if (!ensureLoaded()) {
-            Log.e(TAG, "embedText: ensureLoaded 返回 false，模型未就绪")
-            return@withContext FloatArray(EMBED_DIM)
+        if (!ensureTextLoaded()) {
+            Log.e(TAG, "embedText: ensureTextLoaded 返回 false，文本模型未就绪")
+            return@withContext FloatArray(embeddingDim)
         }
-        Log.i(TAG, "embedText: ensureLoaded成功, textSession=${textSession != null}, tokenizer=${tokenizer != null}")
-        val session = textSession ?: return@withContext FloatArray(EMBED_DIM)
-        val tk = tokenizer ?: return@withContext FloatArray(EMBED_DIM)
-        try {
-            val ids = tk.encode(query)
-            Log.i(TAG, "embedText: query=\"$query\", ids前10=${ids.take(10).toList()}")
-            // 修复：使用 LongBuffer 明确指定 INT64 类型，避免 ByteBuffer 被误解为 UINT8
-            val longBuf = java.nio.LongBuffer.wrap(ids)
-            val tensor = OnnxTensor.createTensor(env, longBuf, longArrayOf(1, CONTEXT_LENGTH.toLong()))
-            val result = session.run(mapOf(textInputName to tensor))
-            tensor.close()
-            val vec = extractPooledVector(result, EMBED_DIM)
-            result.close()
-            if (vec == null || vec.all { it == 0f }) {
-                Log.e(TAG, "embedText: 推理返回空向量或全零向量, vec=${vec?.size}")
-                FloatArray(EMBED_DIM)
-            } else {
-                Log.i(TAG, "embedText: 成功, dim=${vec.size}, first=${vec[0]}")
-                l2Normalize(vec)
+        val session = textSession ?: return@withContext FloatArray(embeddingDim)
+        val tk = tokenizer ?: return@withContext FloatArray(embeddingDim)
+        textRunMutex.withLock {
+            try {
+                val effectiveQuery = com.renyxin.localalbum.core.search.BilingualQueryBridge.toClipPrompt(query)
+                val ids = tk.encode(effectiveQuery)
+                val longBuf = LongBuffer.wrap(ids)
+                val tensor = OnnxTensor.createTensor(env, longBuf, longArrayOf(1, CONTEXT_LENGTH.toLong()))
+                val result = session.run(mapOf(textInputName to tensor))
+                tensor.close()
+                val vec = extractPooledVector(result, embeddingDim)
+                result.close()
+                if (vec == null || vec.all { it == 0f }) {
+                    Log.e(TAG, "embedText: 推理返回空向量或全零向量, vec=${vec?.size}")
+                    FloatArray(embeddingDim)
+                } else {
+                    Log.d(TAG, "embedText: 成功 (${spec.modelId}), dim=${vec.size}, prompt=$effectiveQuery")
+                    l2Normalize(vec)
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "embedText: 文本嵌入失败: $query", e)
+                FloatArray(embeddingDim)
             }
-        } catch (e: Throwable) {
-            Log.e(TAG, "embedText: 文本嵌入失败: $query", e)
-            FloatArray(EMBED_DIM)
         }
     }
 
     override suspend fun release() {
-        // 池中包含所有视觉 session 实例（含首个），统一由池关闭，避免重复 close
-        visualSession = null
-        visualSessionPool.forEach { runCatching { it.close() } }
-        visualSessionPool.clear()
-        visualModelPath = null
-        textSession?.close()
-        textSession = null
-        tokenizer = null
+        visualInitMutex.withLock {
+            visualSession = null
+            visualSessionPool.forEach { runCatching { it.close() } }
+            visualSessionPool.clear()
+            visualModelPath = null
+        }
+        textInitMutex.withLock {
+            runCatching { textSession?.close() }
+            textSession = null
+            tokenizer = null
+        }
     }
 
-    // ---- 图像预处理：短边缩放到 336 + 中心裁剪 336，归一化，CHW ----
+    // ---- 图像预处理：短边缩放到 imageSize + 中心裁剪 imageSize，归一化，CHW ----
 
     private fun preprocessImage(bitmap: Bitmap): java.nio.FloatBuffer {
-        val cropped = centerCrop(bitmap, IMAGE_SIZE)
-        val buf = ByteBuffer.allocateDirect(IMAGE_SIZE * IMAGE_SIZE * 3 * 4)
+        val cropped = centerCrop(bitmap, imageSize)
+        val buf = ByteBuffer.allocateDirect(imageSize * imageSize * 3 * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
-        val px = IntArray(IMAGE_SIZE * IMAGE_SIZE)
-        cropped.getPixels(px, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
+        val px = IntArray(imageSize * imageSize)
+        cropped.getPixels(px, 0, imageSize, 0, 0, imageSize, imageSize)
         for (c in 0 until 3) {
             val mean = NORM_MEAN[c]
             val std = NORM_STD[c]
@@ -358,13 +457,12 @@ class Eva02ClipProvider(
     private fun centerCrop(src: Bitmap, size: Int): Bitmap {
         val w = src.width
         val h = src.height
-        // 短边缩放到 size
         val scale = size.toFloat() / minOf(w, h)
-        val sw = (w * scale).toInt().coerceAtLeast(1)
-        val sh = (h * scale).toInt().coerceAtLeast(1)
+        val sw = (w * scale).toInt().coerceAtLeast(size)
+        val sh = (h * scale).toInt().coerceAtLeast(size)
         val scaled = if (sw != w || sh != h) Bitmap.createScaledBitmap(src, sw, sh, true) else src
-        val x = (sw - size) / 2
-        val y = (sh - size) / 2
+        val x = ((sw - size) / 2).coerceAtLeast(0)
+        val y = ((sh - size) / 2).coerceAtLeast(0)
         return Bitmap.createBitmap(scaled, x, y, size, size)
     }
 

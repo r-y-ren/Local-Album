@@ -405,7 +405,7 @@ class DatabaseImporter(
             "semantic_cluster_generations", "semantic_index_meta", "plugin_manifest", "deletion_tombstones",
             "maintenance_runs", "media_items",
         ).forEach { db.execSQL("DELETE FROM $it") }
-        db.execSQL("""INSERT INTO media_items SELECT filePath,fileName,mediaType,capturedAtMs,modifiedAtMs,indexedAtMs,parentPath,fileSize,isFavorite,isTrashed,width,height,mimeType,durationMs,latitude,longitude,make,model,aperture,focalLength,iso,exposureTime,orientation,sceneType,thumbnailPath,fingerprintHead,perceptualHash,ocrText,qualityScore,deletedAtMs,isCorrupted,faceClusterId,scanGeneration FROM import_media_staging WHERE generation = ?""", arrayOf(generation))
+        db.execSQL("""INSERT INTO media_items SELECT filePath,fileName,mediaType,capturedAtMs,modifiedAtMs,indexedAtMs,parentPath,fileSize,isFavorite,isTrashed,width,height,mimeType,durationMs,latitude,longitude,make,model,aperture,focalLength,iso,exposureTime,orientation,sceneType,thumbnailPath,fingerprintHead,perceptualHash,ocrText,qualityScore,deletedAtMs,isCorrupted,faceClusterId,scanGeneration,mediaDomain,aiLabels,aigcPrompt,aigcModel FROM import_media_staging WHERE generation = ?""", arrayOf(generation))
         db.execSQL("""INSERT INTO faces(faceId,filePath,clusterId,personName,embedding,boxLeft,boxTop,boxRight,boxBottom,thumbnailPath,detectedAtMs) SELECT faceId,filePath,clusterId,personName,embedding,boxLeft,boxTop,boxRight,boxBottom,thumbnailPath,detectedAtMs FROM import_face_staging WHERE generation = ?""", arrayOf(generation))
         db.execSQL("""INSERT INTO media_embeddings(filePath,embedding,modelVersion,generatedAtMs,source,embeddingBlob,providerId,modelId,dimension,spaceId,generation,codecId,formatVersion) SELECT filePath,embedding,modelVersion,generatedAtMs,source,embeddingBlob,providerId,modelId,dimension,spaceId,vectorGeneration,codecId,formatVersion FROM import_embedding_staging WHERE generation = ?""", arrayOf(generation))
         // 导入结果默认不激活任何空间；运行时 Provider 需重新声明/建立 metadata，避免跨设备静默混用。
@@ -610,6 +610,10 @@ class DatabaseImporter(
                     deletedAtMs = obj.optLong("deletedAtMs", 0L),
                     isCorrupted = obj.optBoolean("isCorrupted", false),
                     faceClusterId = obj.optStringOrNull("faceClusterId"),
+                    mediaDomain = obj.optStringOrNull("mediaDomain"),
+                    aiLabels = obj.optStringOrNull("aiLabels"),
+                    aigcPrompt = obj.optStringOrNull("aigcPrompt"),
+                    aigcModel = obj.optStringOrNull("aigcModel"),
                 ),
             )
         }

@@ -41,6 +41,7 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
     override suspend fun doWork(): Result {
         val app = applicationContext as? LocalAlbumApplication ?: return Result.failure()
         val container = app.container
+        container.awaitThumbnailColdStartRecovery()
         val database = container.database
         val dao = database.thumbnailTaskDao()
         val laneId = inputData.getString(KEY_LANE_ID) ?: return Result.success()

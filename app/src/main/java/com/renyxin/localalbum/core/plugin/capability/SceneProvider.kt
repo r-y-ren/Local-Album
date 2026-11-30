@@ -24,6 +24,10 @@ interface SceneProvider {
     /** 支持的标签列表 */
     val labels: List<String>
 
+    /** 是否优先复用语义嵌入向量（true 时 SceneStage 将声明依赖 SemanticStage） */
+    val requiresSemanticEmbedding: Boolean
+        get() = false
+
     /**
      * 对单张图片进行场景分类。
      *
@@ -41,10 +45,14 @@ interface SceneProvider {
      * @property topLabel 最高置信度标签
      * @property confidence 最高置信度 (0~1)
      * @property allScores 所有标签的得分映射（标签名 → 得分）
+     * @property mediaDomain 粗粒度媒体域（如 photo / illustration / comic / cosplay / document / screenshot / 3d_cg）
+     * @property aiLabels 多标签语义分类结果（如 anime, sunset, beach）
      */
     data class SceneResult(
         val topLabel: String,
         val confidence: Float,
         val allScores: Map<String, Float> = emptyMap(),
+        val mediaDomain: String? = null,
+        val aiLabels: List<String> = emptyList(),
     )
 }

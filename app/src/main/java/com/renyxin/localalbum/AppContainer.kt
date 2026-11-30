@@ -108,14 +108,14 @@ class AppContainer(context: Context) {
     val editionFeatures: EditionFeatures = EditionConfiguration.features
     val database = AppDatabase.getDatabase(context)
 
-    /** 本 Application 进程唯一的租约所有者前缀；容器发布给任何 Worker 前先完成旧进程恢复。 */
+    /** 本 Application 进程唯一的租约所有者前缀；旧进程边界恢复在后台 IO 异步完成，Worker 与 Dispatcher 消费前 await。 */
     val thumbnailProcessEpoch: String = UUID.randomUUID().toString()
 
-    private val thumbnailColdStartRecovered: Unit = kotlinx.coroutines.runBlocking(Dispatchers.IO) {
-        database.thumbnailTaskDao().recoverThumbnailProcessBoundary(
-            processEpoch = thumbnailProcessEpoch,
-            now = System.currentTimeMillis(),
-        )
+    private val thumbnailColdStartRecovery = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+    /** 保证旧进程遗留缩略图租约在任何 Dispatcher/Worker 领取任务前完成回收，不阻塞主线程冷启动。 */
+    suspend fun awaitThumbnailColdStartRecovery() {
+        thumbnailColdStartRecovery.await()
     }
 
     private val settingsStore = SettingsStore(context.applicationContext)
@@ -251,6 +251,7 @@ class AppContainer(context: Context) {
             registry = this,
             modelManager = modelManager,
             appContext = appContext,
+            embeddingDao = database.embeddingDao(),
         )
     }
 
@@ -283,6 +284,7 @@ class AppContainer(context: Context) {
             capabilityRegistry = capabilityRegistry,
             semanticDao = database.semanticDao(),
             database = database,
+            faceThumbDir = java.io.File(appContext.cacheDir, "face_thumbs"),
         )
     }
 
@@ -345,6 +347,24 @@ class AppContainer(context: Context) {
     // ---- Demo 插件初始化 ----
 
     init {
+        // 后台 IO 异步完成旧进程缩略图租约回收，避免阻塞 Application.onCreate 主线程冷启动
+        appScope.launch(Dispatchers.IO) {
+            try {
+                database.thumbnailTaskDao().recoverThumbnailProcessBoundary(
+                    processEpoch = thumbnailProcessEpoch,
+                    now = System.currentTimeMillis(),
+                )
+            } catch (error: Throwable) {
+                android.util.Log.e("AppContainer", "缩略图冷启动进程边界恢复失败", error)
+            } finally {
+                thumbnailColdStartRecovery.complete(Unit)
+            }
+        }
+        // 仅绑定 Room DAO 引用以支持分析阶段复用预览缓存，不触发任何原生运行时初始化
+        com.renyxin.localalbum.core.image.AnalysisBitmapResolver.initialize(
+            mediaDao = database.mediaDao(),
+            thumbnailCacheDao = database.thumbnailCacheDao(),
+        )
         // 启动时刷新存储统计
         modelStorageManager.refresh()
         if (editionFeatures.showPluginManager) {
@@ -582,7 +602,8 @@ class AppContainer(context: Context) {
         context = appContext,
         taskDao = database.thumbnailTaskDao(),
         scope = appScope,
-        processEpoch = thumbnailProcessEpoch.also { thumbnailColdStartRecovered },
+        processEpoch = thumbnailProcessEpoch,
+        awaitReady = ::awaitThumbnailColdStartRecovery,
     )
 
     private val thumbnailScheduler = com.renyxin.localalbum.data.repo.ThumbnailScheduler(
@@ -659,6 +680,16 @@ class AppContainer(context: Context) {
         semanticSearchEnabled = editionFeatures.enableSemanticSearch,
         semanticProviderFactory = if (editionFeatures.enableSemanticSearch) {
             { capabilityRegistry.getActiveProvider<SemanticEmbedProvider>("semantic") }
+        } else {
+            null
+        },
+        ocrProviderFactory = if (editionFeatures.allowsCapabilitySlot("ocr")) {
+            { capabilityRegistry.getActiveProvider<com.renyxin.localalbum.core.plugin.capability.OcrProvider>("ocr") }
+        } else {
+            null
+        },
+        faceProviderFactory = if (editionFeatures.allowsCapabilitySlot("face")) {
+            { capabilityRegistry.getActiveProvider<FaceProvider>("face") }
         } else {
             null
         },
@@ -829,6 +860,71 @@ class AppContainer(context: Context) {
                 lastError,
             )
         }
+    }
+
+    /**
+     * 将 Application.onCreate 中的非关键启动维护任务（WorkManager 退避链重置、周期维护、
+     * 缩略图队列回放、扫描状态恢复、插件加载与一次性 FTS 编码升级回填）整体移至后台 IO 协程，
+     * 使冷启动主线程零阻塞。
+     */
+    fun runPostCreateStartup() {
+        appScope.launch(Dispatchers.IO) {
+            awaitThumbnailColdStartRecovery()
+            runCatching {
+                com.renyxin.localalbum.data.worker.ScanWorker.resetPoisonedChain(appContext)
+                com.renyxin.localalbum.data.worker.LibraryPipelineWorker.resetPoisonedChain(appContext)
+                com.renyxin.localalbum.data.worker.AnalysisWorker.resetPoisonedChain(appContext)
+                com.renyxin.localalbum.data.worker.TrashCleanupWorker.schedule(appContext)
+                com.renyxin.localalbum.data.worker.DeletionRetryWorker.enqueue(appContext)
+                com.renyxin.localalbum.data.worker.ThumbnailCacheMaintenanceWorker.enqueue(appContext)
+            }.onFailure { error ->
+                android.util.Log.w("AppContainer", "启动 WorkManager 调度初始化失败", error)
+            }
+            thumbnailWakeDispatcher.replay()
+            maybeResumePendingScanChanges()
+            loadPlugins()
+            maybeResumeAnalysis()
+            maybeBackfillFtsIndexIfNeeded()
+        }
+    }
+
+    /**
+     * 一次性幂等 FTS4 后台升级回填（版本标记 `fts_index_codec_version = 2`）：
+     * 旧库升级上来的 `media_items_fts` 缺少 CJK 二元词组展开以及 v34 域标签/AI 标签/AIGC/人物名派生文本；
+     * 按 500 条 keyset 分页在低优先级后台补齐，零全量内存加载。
+     */
+    private suspend fun maybeBackfillFtsIndexIfNeeded() {
+        val prefs = appContext.getSharedPreferences("fts_maintenance_prefs", Context.MODE_PRIVATE)
+        if (prefs.getInt(KEY_FTS_CODEC_VERSION, 0) >= CURRENT_FTS_CODEC_VERSION) return
+        runCatching {
+            val mediaDao = database.mediaDao()
+            val total = mediaDao.getCount()
+            if (total == 0) {
+                prefs.edit().putInt(KEY_FTS_CODEC_VERSION, CURRENT_FTS_CODEC_VERSION).apply()
+                return
+            }
+            var afterPath: String? = null
+            var rebuilt = 0
+            while (true) {
+                val page = mediaDao.getRecommendationPageAfter(afterPath, FTS_BACKFILL_PAGE_SIZE)
+                if (page.isEmpty()) break
+                mediaDao.rebuildFtsRowsFromEntities(page)
+                rebuilt += page.size
+                afterPath = page.last().filePath
+                if (page.size < FTS_BACKFILL_PAGE_SIZE) break
+                delay(20L)
+            }
+            prefs.edit().putInt(KEY_FTS_CODEC_VERSION, CURRENT_FTS_CODEC_VERSION).apply()
+            android.util.Log.i("AppContainer", "后台 FTS4 索引自动回填完成: rebuilt=$rebuilt (v$CURRENT_FTS_CODEC_VERSION)")
+        }.onFailure { error ->
+            android.util.Log.w("AppContainer", "后台 FTS4 自动回填将在下次启动重试", error)
+        }
+    }
+
+    companion object {
+        private const val KEY_FTS_CODEC_VERSION = "fts_index_codec_version"
+        private const val CURRENT_FTS_CODEC_VERSION = 2
+        private const val FTS_BACKFILL_PAGE_SIZE = 500
     }
 
     /**

@@ -14,6 +14,11 @@ object AnalysisResumePrefs {
     private const val PREFS_NAME = "analysis_resume"
     private const val KEY_PENDING = "analysis_pending"
     private const val KEY_USER_PAUSED = "analysis_user_paused"
+    private const val KEY_CHARGING_ONLY = "analysis_charging_only"
+    private const val KEY_FORCE_UNPLUGGED_UNTIL_MS = "analysis_force_unplugged_until_ms"
+
+    /** 点击“立即在后台分析（忽略充电限制）”后的默认豁免窗口（2 小时）。 */
+    const val DEFAULT_UNPLUGGED_OVERRIDE_MS = 2L * 60L * 60L * 1000L
 
     fun setPending(context: Context, pending: Boolean) {
         preferences(context)
@@ -34,6 +39,41 @@ object AnalysisResumePrefs {
 
     fun isUserPaused(context: Context): Boolean =
         preferences(context).getBoolean(KEY_USER_PAUSED, false)
+
+    /** 同步写入“仅充电时自动分析”开关，供 WorkManager 入队同步读取（默认 true）。 */
+    fun setAnalyzeOnlyWhenCharging(context: Context, chargingOnly: Boolean) {
+        preferences(context)
+            .edit()
+            .putBoolean(KEY_CHARGING_ONLY, chargingOnly)
+            .apply()
+    }
+
+    fun isAnalyzeOnlyWhenCharging(context: Context): Boolean =
+        preferences(context).getBoolean(KEY_CHARGING_ONLY, true)
+
+    /** 用户手动要求立即分析时，允许在 [durationMs] 内跳过充电约束。 */
+    fun grantUnpluggedRunOverride(
+        context: Context,
+        nowMs: Long = System.currentTimeMillis(),
+        durationMs: Long = DEFAULT_UNPLUGGED_OVERRIDE_MS,
+    ) {
+        preferences(context)
+            .edit()
+            .putLong(KEY_FORCE_UNPLUGGED_UNTIL_MS, nowMs + durationMs.coerceAtLeast(0L))
+            .apply()
+    }
+
+    fun clearUnpluggedRunOverride(context: Context) {
+        preferences(context)
+            .edit()
+            .remove(KEY_FORCE_UNPLUGGED_UNTIL_MS)
+            .apply()
+    }
+
+    fun hasActiveUnpluggedOverride(
+        context: Context,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = preferences(context).getLong(KEY_FORCE_UNPLUGGED_UNTIL_MS, 0L) > nowMs
 
     /**
      * Durably publishes explicit user-work admission before its Room ownership transition commits.

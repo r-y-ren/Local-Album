@@ -73,17 +73,54 @@ abstract class FaceClusterDao {
     @Query("SELECT personName FROM face_cluster_meta WHERE clusterId = :clusterId AND personName IS NOT NULL ORDER BY generation DESC LIMIT 1")
     abstract suspend fun latestPersonName(clusterId: String): String?
 
+    @Query("SELECT status FROM face_cluster_meta WHERE clusterId = :clusterId ORDER BY generation DESC LIMIT 1")
+    abstract suspend fun latestStatus(clusterId: String): String?
+
     @Query("UPDATE face_cluster_meta SET personName = :name, updatedAt = :now WHERE clusterId = :clusterId")
     protected abstract suspend fun updateNameInAllGenerations(clusterId: String, name: String?, now: Long)
 
+    @Query("UPDATE face_cluster_meta SET status = :status, updatedAt = :now WHERE clusterId = :clusterId")
+    protected abstract suspend fun updateStatusInAllGenerations(clusterId: String, status: String, now: Long): Int
+
     @Query("UPDATE faces SET personName = :name WHERE clusterId = :clusterId")
     protected abstract suspend fun updateLegacyFaceNames(clusterId: String, name: String?)
+
+    @Query("DELETE FROM face_cluster_prototypes WHERE clusterId = :clusterId")
+    abstract suspend fun deletePrototypesForCluster(clusterId: String)
+
+    @Query("DELETE FROM face_cluster_meta WHERE clusterId = :clusterId")
+    abstract suspend fun deleteMetaForCluster(clusterId: String)
 
     /** 人工名称双写稳定 metadata 与 v22 faces 兼容字段。 */
     @Transaction
     open suspend fun setPersonName(clusterId: String, name: String?, now: Long = System.currentTimeMillis()) {
         updateNameInAllGenerations(clusterId, name, now)
         updateLegacyFaceNames(clusterId, name)
+    }
+
+    /** 隐藏/恢复人物聚类；若尚无 metadata 行（首次维护前）则立即补写一条默认记录，保证即时生效。 */
+    @Transaction
+    open suspend fun setClusterStatus(
+        clusterId: String,
+        status: String,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        val updated = updateStatusInAllGenerations(clusterId, status, now)
+        if (updated == 0) {
+            val gen = activeRun()?.generation ?: 0L
+            upsertMeta(
+                FaceClusterMetaEntity(
+                    generation = gen,
+                    clusterId = clusterId,
+                    personName = latestPersonName(clusterId),
+                    status = status,
+                    providerScope = "manual",
+                    modelScope = "manual",
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+            )
+        }
     }
 
     @Query("""

@@ -27,7 +27,8 @@ class SceneStage(
     override val stageId = "core:scene"
     override val stageType = StageType.BUILTIN
     override val displayName = "场景识别"
-    override val dependencies = emptyList<String>()
+    override val dependencies: List<String> =
+        if (sceneProvider.requiresSemanticEmbedding) listOf(AnalysisStage.STAGE_SEMANTIC) else emptyList()
     override val fileConcurrency = 2
 
     override suspend fun execute(
@@ -45,8 +46,8 @@ class SceneStage(
     ): StageResult {
         val labelCounts = mutableMapOf<String, Int>()
 
-        // 与 TFLite Interpreter 池容量匹配，避免无收益的协程和 Bitmap 排队。推理与
-        // persistence 分离；每个 Worker lease 最多 250 项，因此成功结果只开启一个事务。
+        // 与 TFLite Interpreter 池容量或 CLIP 零样本向量查询匹配，避免无收益的协程和 Bitmap 排队。
+        // 推理与 persistence 分离；每个 Worker lease 最多 250 项，因此成功结果只开启一个事务。
         val results = ParallelFileProcessor.mapParallel(
             filePaths,
             enhancedCallback,
@@ -54,22 +55,34 @@ class SceneStage(
                 .effectiveStageConcurrency(stageId, fileConcurrency),
             metricOperation = "pipeline:file:$stageId",
         ) { path ->
-            sceneProvider.classify(File(path)).topLabel.lowercase()
+            sceneProvider.classify(File(path))
         }
         val updates = results.mapNotNull { result ->
-            result.value?.takeIf { result.success }?.let { label ->
-                SceneTypeUpdate(result.path, label)
+            result.value?.takeIf { result.success }?.let { classified ->
+                MediaDao.SceneClassificationUpdate(
+                    filePath = result.path,
+                    sceneType = classified.topLabel.lowercase(),
+                    mediaDomain = classified.mediaDomain?.lowercase(),
+                    aiLabels = classified.aiLabels
+                        .map { it.trim().lowercase() }
+                        .filter { it.isNotEmpty() }
+                        .distinct()
+                        .takeIf { it.isNotEmpty() }
+                        ?.joinToString(","),
+                )
             }
         }
         updates.chunked(MediaDao.ENHANCEMENT_WRITE_BATCH_SIZE).forEach { batch ->
-            mediaDao.setSceneTypes(batch)
+            mediaDao.setSceneClassifications(batch)
+            mediaDao.syncFtsRowsFromMainTable(batch.map { it.filePath })
         }
 
         val success = results.count { it.success }
         val failed = results.count { !it.success }
         for (r in results) {
             if (r.success && r.value != null) {
-                labelCounts[r.value] = (labelCounts[r.value] ?: 0) + 1
+                val top = r.value.topLabel.lowercase()
+                labelCounts[top] = (labelCounts[top] ?: 0) + 1
             } else if (!r.success) {
                 Log.w("SceneStage", "场景分类失败: ${r.path}", r.error)
             }

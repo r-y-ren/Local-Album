@@ -32,6 +32,9 @@ class SettingsViewModel(
     fun setAnalysisSchedulingMode(mode: AnalysisSchedulingMode) = viewModelScope.launch {
         repository.setAnalysisSchedulingMode(mode)
     }
+    fun setAnalyzeOnlyWhenCharging(onlyWhenCharging: Boolean) = viewModelScope.launch {
+        repository.setAnalyzeOnlyWhenCharging(onlyWhenCharging)
+    }
     fun setAiAnalysisPreferences(preferences: AiAnalysisPreferences) = viewModelScope.launch {
         val normalized = preferences.normalized()
         repository.setAiAnalysisPreferences(normalized)

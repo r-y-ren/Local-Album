@@ -7,18 +7,23 @@ import com.renyxin.localalbum.core.plugin.capability.CapabilityRegistryV2
 import com.renyxin.localalbum.core.plugin.capability.CapabilitySlot
 import com.renyxin.localalbum.core.plugin.capability.OcrProvider
 import com.renyxin.localalbum.core.plugin.capability.ProviderType
+import com.renyxin.localalbum.core.plugin.capability.SceneProvider
+import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
+import com.renyxin.localalbum.core.plugin.capability.builtin.ClipZeroShotSceneProvider
+import com.renyxin.localalbum.core.plugin.capability.builtin.HeuristicSceneProvider
 import com.renyxin.localalbum.core.plugin.capability.builtin.MlKitOcrProvider
 import com.renyxin.localalbum.core.plugin.capability.builtin.PaddleOCRProvider
 import com.renyxin.localalbum.core.plugin.model.GLMOcrProvider
 import com.renyxin.localalbum.core.plugin.model.ModelManager
 import com.renyxin.localalbum.core.search.KeywordSearchProfile
+import com.renyxin.localalbum.data.db.dao.EmbeddingDao
 
 /**
  * Full 版 edition 配置（本文件仅存在于 full 源集）。
  *
  * - [features]：full 功能开关矩阵（全能力槽位 + 语义搜索 + 插件管理）；
  * - [registerEditionCapabilityProviders]：注册 full 专属能力（OCR 槽位及 PaddleOCR /
- *   GLM-OCR / MlKit Provider）。调用时机：AppContainer 的 capabilityRegistry `apply` 块
+ *   GLM-OCR / MlKit Provider，以及复用 EVA02-CLIP 向量的零样本双域场景分类器）。调用时机：AppContainer 的 capabilityRegistry `apply` 块
  *   末尾（即 registry 构造期间，每进程一次）；重复调用同一 slotId 的 registerSlot/registerProvider
  *   由注册表内部幂等处理，但正常生命周期内不会发生二次调用；
  * - [enqueueFaceClusterMaintenance]：full 允许人脸聚类维护 Worker。
@@ -41,7 +46,25 @@ object EditionConfiguration {
         registry: CapabilityRegistryV2,
         modelManager: ModelManager,
         appContext: Context,
+        embeddingDao: EmbeddingDao? = null,
     ) = with(registry) {
+        if (embeddingDao != null && features.allowsCapabilitySlot("scene")) {
+            val fallbackScene = getProvider<SceneProvider>("scene", "model:mobilenet_v2")
+                ?: getProvider<SceneProvider>("scene", "builtin:heuristic")
+                ?: HeuristicSceneProvider()
+            registerProvider(
+                slotId = "scene",
+                providerId = ClipZeroShotSceneProvider.PROVIDER_ID,
+                provider = ClipZeroShotSceneProvider(
+                    context = appContext,
+                    embeddingDao = embeddingDao,
+                    semanticProviderFactory = { getActiveProvider<SemanticEmbedProvider>("semantic") },
+                    fallbackProvider = fallbackScene,
+                ),
+                isDefault = true,
+                providerType = ProviderType.BUILTIN,
+            )
+        }
         registerSlot(
             CapabilitySlot(
                 slotId = "ocr",

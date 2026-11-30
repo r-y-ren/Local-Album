@@ -64,11 +64,30 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import me.saket.telephoto.zoomable.coil.ZoomableAsyncImage
+import me.saket.telephoto.zoomable.rememberZoomableImageState
 import me.saket.telephoto.zoomable.rememberZoomableState
-import me.saket.telephoto.zoomable.zoomable
 import androidx.compose.ui.layout.ContentScale
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.items as rowItems
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.ImageSearch
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.FileProvider
 import java.io.File
@@ -83,9 +102,12 @@ import androidx.paging.PagingData
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.renyxin.localalbum.core.exif.AigcMetadataExtractor
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.exif.ExifExtractor
 import com.renyxin.localalbum.core.model.MediaType
+import com.renyxin.localalbum.data.repo.PhotoFaceInfo
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -104,6 +126,10 @@ fun MediaViewerScreen(
     onDeleteItem: (String) -> Unit = {},
     onToggleFavorite: (String) -> Unit = {},
     resolvePreview: suspend (MediaItem) -> String? = { null },
+    onRecognizeOcr: (suspend (String) -> String?)? = null,
+    onFindSimilar: (suspend (String) -> List<MediaItem>)? = null,
+    loadFacesForPhoto: (suspend (String) -> List<PhotoFaceInfo>)? = null,
+    onOpenMediaPath: ((String, List<String>) -> Unit)? = null,
 ) {
     val mediaItems = mediaPaging.collectAsLazyPagingItems()
     if (mediaItems.itemCount == 0) return
@@ -113,9 +139,6 @@ fun MediaViewerScreen(
         ?.let { snapshot.placeholdersBefore + it }
         ?: 0
     val pagerState = rememberPagerState(initialPage = initialIndex) { mediaItems.itemCount }
-    // 定位闭锁只在"首个多元素快照"上落位：快速首帧的单条快照（无占位符、
-    // 绝对索引未知）临时显示在第 0 页，分页窗口/完整列表到达时才是真实定位。
-    // 旧实现在单条快照上就闭锁，分页数据到达后不再定位——错停在第一张。
     var positionedOnFullSnapshot by remember(initialPath) { mutableStateOf(false) }
     LaunchedEffect(initialPath, snapshot.items, snapshot.placeholdersBefore) {
         val loadedIndex = snapshot.items.indexOfFirst { it.filePath == initialPath }
@@ -131,34 +154,30 @@ fun MediaViewerScreen(
     }
 
     var showOverlay by remember { mutableStateOf(true) }
-    // 当前页视频是否处于播放态（POSTER/ENDED 均为 false）。底部元数据栏与视频控制栏
-    // 同锚 BottomCenter，必须互斥：播放时元数据栏让位（Google Photos 范式），否则重叠。
     var videoPlaybackActive by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showExifDialog by remember { mutableStateOf(false) }
+    var showOcrDialog by remember { mutableStateOf(false) }
+    var ocrLoading by remember { mutableStateOf(false) }
+    var ocrLiveText by remember { mutableStateOf<String?>(null) }
+    var showSimilarDialog by remember { mutableStateOf(false) }
+    var similarLoading by remember { mutableStateOf(false) }
+    var similarItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     val context = LocalContext.current
 
-    // 乐观收藏状态覆盖表：点击收藏时即时翻转本地状态，
-    // 无需等待 DB 写入完成即可变色，提供即时视觉反馈。
-    // key = filePath，value = 用户最新点击后的收藏状态。
     val favoriteOverrides = remember { mutableStateMapOf<String, Boolean>() }
     val hapticFeedback = androidx.compose.ui.platform.LocalHapticFeedback.current
 
-    // --- Swipe-to-dismiss state（Google Photos 风格）---
-    // 使用 Animatable 支持拖拽时即时跟随 + 释放时弹性回弹/滑出动画
     val dismissOffset = remember { Animatable(0f) }
     val coroutineScope = rememberCoroutineScope()
 
     val screenHeight = with(LocalDensity.current) { LocalContext.current.resources.displayMetrics.heightPixels.toFloat() }
     val dismissThreshold = screenHeight * 0.2f
-
-    // 背景透明度随拖拽距离即时变化（无需动画，跟随手指）
     val bgAlpha = (1f - (abs(dismissOffset.value) / dismissThreshold)).coerceIn(0f, 1f)
 
     val currentItem = mediaItems[pagerState.currentPage]
     var resolvedPreviewPath by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(currentItem?.filePath, currentItem?.modifiedAt, currentItem?.fileSize) {
-        // 切页后先清除上一页预览，避免异步解析期间短暂显示错误照片。
         resolvedPreviewPath = null
         resolvedPreviewPath = currentItem?.let { resolvePreview(it) }
     }
@@ -186,27 +205,168 @@ fun MediaViewerScreen(
         )
     }
 
-    // EXIF info dialog
+    // Live Text OCR 对话框（支持按需单图识别、划词复制与一键复制全文）
+    if (showOcrDialog && currentItem != null) {
+        AlertDialog(
+            onDismissRequest = { showOcrDialog = false },
+            title = { Text("提取文字 (Live Text)") },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                ) {
+                    when {
+                        ocrLoading -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.padding(vertical = 12.dp),
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                Text("正在离线识别画面中的文字…", style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                        !ocrLiveText.isNullOrBlank() -> {
+                            val text = ocrLiveText!!
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                SelectionContainer {
+                                    Text(
+                                        text = text,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.padding(10.dp),
+                                    )
+                                }
+                            }
+                            val extractedLinks = remember(text) {
+                                Regex("""https?://\S+""").findAll(text).map { it.value }.distinct().take(3).toList()
+                            }
+                            if (extractedLinks.isNotEmpty()) {
+                                Text("识别到的链接", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                extractedLinks.forEach { url ->
+                                    TextButton(onClick = { copyTextToClipboard(context, "链接", url) }) {
+                                        Text(url, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
+                            Text(
+                                "未在当前图片中识别到文字。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.outline,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (!ocrLiveText.isNullOrBlank()) {
+                    TextButton(onClick = {
+                        copyTextToClipboard(context, "识别文字", ocrLiveText!!)
+                    }) { Text("复制全部") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showOcrDialog = false }) { Text("关闭") }
+            },
+        )
+    }
+
+    // 找相似（以图搜图）对话框
+    if (showSimilarDialog && currentItem != null) {
+        AlertDialog(
+            onDismissRequest = { showSimilarDialog = false },
+            title = { Text("相似照片") },
+            text = {
+                Box(modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 420.dp)) {
+                    when {
+                        similarLoading -> {
+                            Column(
+                                modifier = Modifier.align(Alignment.Center),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                CircularProgressIndicator()
+                                Spacer(Modifier.height(10.dp))
+                                Text("正在检索语义相似图片…", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        similarItems.isEmpty() -> {
+                            Text(
+                                "未找到相似照片（可能当前图片尚未建立语义向量索引）。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.align(Alignment.Center),
+                            )
+                        }
+                        else -> {
+                            val siblingPaths = remember(similarItems) { similarItems.map { it.filePath } }
+                            LazyVerticalGrid(
+                                columns = GridCells.Fixed(3),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.fillMaxWidth().height(360.dp),
+                            ) {
+                                gridItems(similarItems, key = { it.filePath }) { simItem ->
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(context)
+                                            .data(android.net.Uri.parse("file://${simItem.thumbnailPath ?: simItem.filePath}"))
+                                            .size(256)
+                                            .crossfade(true)
+                                            .build(),
+                                        contentDescription = simItem.fileName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .aspectRatio(1f)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                showSimilarDialog = false
+                                                onOpenMediaPath?.invoke(simItem.filePath, siblingPaths)
+                                            },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSimilarDialog = false }) { Text("关闭") }
+            },
+        )
+    }
+
+    // EXIF + AI + 人物 + AIGC 信息对话框
     if (showExifDialog && currentItem != null) {
         val item = currentItem
-        // 磁盘 I/O 不得在组合期主线程执行（审计 F-P2-5）：移入 LaunchedEffect + IO 调度器。
         var exifInfo by remember(item.filePath) { mutableStateOf<ExifExtractor.ExifInfo?>(null) }
+        var liveAigc by remember(item.filePath) { mutableStateOf<AigcMetadataExtractor.AigcMetadata?>(null) }
+        var photoFaces by remember(item.filePath) { mutableStateOf<List<PhotoFaceInfo>>(emptyList()) }
         LaunchedEffect(item.filePath) {
-            exifInfo = if (item.type == MediaType.IMAGE) {
+            if (item.type == MediaType.IMAGE) {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    ExifExtractor.extract(item.filePath)
+                    exifInfo = ExifExtractor.extract(item.filePath)
+                    if (item.aigcPrompt.isNullOrBlank() && item.aigcModel.isNullOrBlank()) {
+                        liveAigc = AigcMetadataExtractor.extract(item.filePath)
+                    }
                 }
             } else {
-                null
+                exifInfo = null
+                liveAigc = null
             }
+            photoFaces = loadFacesForPhoto?.let { runCatching { it(item.filePath) }.getOrDefault(emptyList()) }
+                .orEmpty()
         }
         AlertDialog(
             onDismissRequest = { showExifDialog = false },
             title = { Text("媒体信息") },
             text = {
                 Column(
-                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.heightIn(max = 500.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
                 ) {
                     // ---- 基本文件信息 ----
                     Text("基本信息", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
@@ -215,6 +375,33 @@ fun MediaViewerScreen(
                     Text("文件大小: ${item.formattedSize}", style = MaterialTheme.typography.bodySmall)
                     if (item.width > 0 && item.height > 0) {
                         Text("分辨率: ${item.width}x${item.height}", style = MaterialTheme.typography.bodySmall)
+                    }
+
+                    // ---- 画面中的人物 ----
+                    if (photoFaces.isNotEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text("画面中的人物 (${photoFaces.size})", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            rowItems(photoFaces, key = { it.faceId }) { face ->
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(context)
+                                            .data(android.net.Uri.parse("file://${face.avatarPath ?: item.filePath}"))
+                                            .size(128)
+                                            .build(),
+                                        contentDescription = face.personName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.size(44.dp).clip(CircleShape),
+                                    )
+                                    Text(
+                                        text = face.personName ?: face.clusterId?.let { "人物 ${it.take(4)}" } ?: "未分组",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     // ---- EXIF 相机参数 ----
@@ -229,17 +416,64 @@ fun MediaViewerScreen(
                         }
                     }
 
+                    // ---- AIGC 生成参数（ComfyUI / SD WebUI / NovelAI） ----
+                    val aigcModel = item.aigcModel ?: liveAigc?.compactModel
+                    val aigcPrompt = item.aigcPrompt ?: liveAigc?.compactPrompt
+                    if (!aigcModel.isNullOrBlank() || !aigcPrompt.isNullOrBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("AIGC 生成参数", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            if (!aigcPrompt.isNullOrBlank()) {
+                                TextButton(onClick = { copyTextToClipboard(context, "AIGC 提示词", aigcPrompt) }) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("复制提示词", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                        if (!aigcModel.isNullOrBlank()) {
+                            Text("模型: $aigcModel", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                        if (!aigcPrompt.isNullOrBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                SelectionContainer {
+                                    Text(
+                                        aigcPrompt,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(8.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // ---- 智能分析结果 ----
                     Spacer(Modifier.height(4.dp))
                     Text("智能分析", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    if (!item.mediaDomain.isNullOrBlank()) {
+                        Text(
+                            "媒体类别: ${formatMediaDomain(item.mediaDomain)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
                     if (item.sceneType != null) {
                         Text(
-                            "场景类型: ${formatSceneType(item.sceneType)}",
+                            "主场景: ${formatSceneType(item.sceneType)}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
                     } else {
-                        Text("场景类型: 未识别", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                        Text("主场景: 未识别", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
                     }
                     if (item.qualityScore > 0f) {
                         val scorePercent = (item.qualityScore * 100).toInt()
@@ -254,8 +488,10 @@ fun MediaViewerScreen(
                         )
                     }
                     if (item.aiLabels.isNotEmpty()) {
-                        Text("标签: ${item.aiLabels.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
+                        val formattedTags = item.aiLabels.joinToString(" · ") { formatSceneType(it) }
+                        Text("AI 标签: $formattedTags", style = MaterialTheme.typography.bodySmall)
                     }
+
                     // ---- OCR 文字识别 ----
                     Spacer(Modifier.height(4.dp))
                     Text("识别文字 (OCR)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
@@ -263,19 +499,21 @@ fun MediaViewerScreen(
                     if (!ocrText.isNullOrBlank()) {
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(8.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(
-                                ocrText,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(8.dp),
-                            )
+                            SelectionContainer {
+                                Text(
+                                    ocrText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(8.dp),
+                                )
+                            }
                         }
                     } else {
                         Text(
-                            if (item.type == MediaType.IMAGE) "未识别到文字（可能图片中无文字，或尚未完成 OCR 分析）"
+                            if (item.type == MediaType.IMAGE) "未识别到文字（可在顶栏点击提取文字图标按需识别）"
                             else "视频不支持 OCR 文字识别",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.outline,
@@ -300,12 +538,10 @@ fun MediaViewerScreen(
             .fillMaxSize()
             .background(Color.Black.copy(alpha = bgAlpha)),
     ) {
-        // 切页复位：新页若是视频会在组合后上报真实播放态
         LaunchedEffect(pagerState.currentPage) {
             videoPlaybackActive = false
         }
 
-        // Pager — each page clips to visible area
         HorizontalPager(
             state = pagerState,
             modifier = Modifier
@@ -330,7 +566,6 @@ fun MediaViewerScreen(
                     onVerticalDragEnd = {
                         coroutineScope.launch {
                             if (abs(dismissOffset.value) > dismissThreshold) {
-                                // 超过阈值 → 滑出并关闭
                                 val direction = if (dismissOffset.value > 0) 1f else -1f
                                 dismissOffset.animateTo(
                                     direction * screenHeight,
@@ -338,7 +573,6 @@ fun MediaViewerScreen(
                                 )
                                 onBack()
                             } else {
-                                // 未超过阈值 → 弹性回弹
                                 dismissOffset.animateTo(0f, spring())
                             }
                         }
@@ -352,10 +586,7 @@ fun MediaViewerScreen(
                 MediaType.VIDEO -> VideoContent(
                     filePath = item.filePath,
                     durationMs = item.durationMs,
-                    // P1-4: 仅当前可见页播放视频
                     isCurrentPage = (page == pagerState.currentPage),
-                    // chrome 统一由查看器级 showOverlay 驱动（顶栏与视频控制栏同显同隐），
-                    // 消除此前两套独立状态 3 秒后分叉的问题
                     chromeVisible = showOverlay,
                     onToggleChrome = { showOverlay = !showOverlay },
                     onChromeAutoHide = { showOverlay = false },
@@ -364,7 +595,7 @@ fun MediaViewerScreen(
             }
         }
 
-        // --- Animated share-style button row (top, above pager) ---
+        // --- Top action bar (back + AI tools + share + favorite + counter) ---
         AnimatedVisibility(
             visible = showOverlay,
             enter = fadeIn(),
@@ -387,8 +618,52 @@ fun MediaViewerScreen(
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                // Share button
                 if (currentItem != null) {
+                    // 按需提取文字（Live Text）按钮
+                    if (currentItem.type == MediaType.IMAGE && onRecognizeOcr != null) {
+                        IconButton(onClick = {
+                            showOcrDialog = true
+                            val cached = currentItem.ocrText?.takeIf { it.isNotBlank() }
+                            if (cached != null) {
+                                ocrLiveText = cached
+                                ocrLoading = false
+                            } else {
+                                ocrLiveText = null
+                                ocrLoading = true
+                                val targetPath = currentItem.filePath
+                                coroutineScope.launch {
+                                    ocrLiveText = runCatching { onRecognizeOcr(targetPath) }.getOrNull()
+                                    ocrLoading = false
+                                }
+                            }
+                        }) {
+                            Icon(
+                                Icons.Default.Description,
+                                contentDescription = "提取文字",
+                                tint = Color.White,
+                            )
+                        }
+                    }
+                    // 找相似（以图搜图）按钮
+                    if (onFindSimilar != null) {
+                        IconButton(onClick = {
+                            showSimilarDialog = true
+                            similarItems = emptyList()
+                            similarLoading = true
+                            val targetPath = currentItem.filePath
+                            coroutineScope.launch {
+                                similarItems = runCatching { onFindSimilar(targetPath) }.getOrDefault(emptyList())
+                                similarLoading = false
+                            }
+                        }) {
+                            Icon(
+                                Icons.Default.ImageSearch,
+                                contentDescription = "找相似",
+                                tint = Color.White,
+                            )
+                        }
+                    }
+                    // Share button
                     IconButton(onClick = {
                         val shareUri = runCatching {
                             FileProvider.getUriForFile(
@@ -415,14 +690,10 @@ fun MediaViewerScreen(
                         )
                     }
                     // Favorite button
-                    // 乐观更新：点击后即时翻转本地状态，星标立即变色，
-                    // 无需等待 DB 写入完成。DB 写入在后台异步进行。
                     val isFavorite = favoriteOverrides[currentItem.filePath] ?: currentItem.isFavorite
                     IconButton(onClick = {
                         hapticFeedback.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                        // 即时翻转本地覆盖状态，触发重组使星标立即变色
                         favoriteOverrides[currentItem.filePath] = !isFavorite
-                        // 后台异步写入 DB（不阻塞 UI）
                         onToggleFavorite(currentItem.filePath)
                     }) {
                         Icon(
@@ -547,11 +818,26 @@ private fun ZoomableImageContent(
     onVerticalDragEnd: () -> Unit,
     onVerticalDragCancel: () -> Unit,
 ) {
-    // telephoto（me.saket.telephoto:zoomable）接管全部缩放交互：质心锚定的捏合缩放、
-    // 双击按点击位置定点缩放、放大后平移（边界约束+回弹+惯性）、双击后单指缩放、
-    // 到达缩放上限的触感反馈。此前自研实现绕中心缩放导致双击/捏合都不在手指位置，
-    // 且平移无边界（审计后的手势治理，移植成熟方案替代）。
+    // telephoto（me.saket.telephoto:zoomable-image-coil）同时提供质心锚定捏合/定点双击缩放与
+    // 基于 BitmapRegionDecoder 的分块子采样（SubSamplingImage）：超清原图、长条漫画与 16-bit PNG
+    // 放大时按视口动态切块解码，避免整图全分辨率常驻显存导致 OOM 或模糊。
+    val context = LocalContext.current
     val zoomableState = rememberZoomableState()
+    val imageState = rememberZoomableImageState(zoomableState)
+    val originalRequest = remember(sources.originalPath) {
+        ImageRequest.Builder(context)
+            .data(File(sources.originalPath))
+            // 查看器大图禁用 RGB_565 降色，确保色彩精度与分块子采样一致性
+            .allowRgb565(false)
+            .build()
+    }
+    val previewRequest = remember(sources.previewPlaceholderPath) {
+        sources.previewPlaceholderPath?.let { path ->
+            ImageRequest.Builder(context)
+                .data(File(path))
+                .build()
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -609,29 +895,24 @@ private fun ZoomableImageContent(
                     // 未放大时应用 dismiss 偏移使图片跟随手指；放大后由 telephoto 变换接管
                     val zoomed = (zoomableState.zoomFraction ?: 0f) > 0f
                     translationY = if (!zoomed) dismissOffset else 0f
-                }
-                .zoomable(
-                    state = zoomableState,
-                    // 单击切换界面 chrome。telephoto 内部做双击消歧（单击等待超时后才触发），
-                    // 双击由其按点击位置定点缩放，二者互不抢占。
-                    onClick = { onTap() },
-                ),
+                },
         ) {
-            // 已有预览缓存时先显示为底层占位。原图解码成功后，上层图片自然覆盖它；
-            // 原图加载失败时占位仍保留，避免黑屏。
-            sources.previewPlaceholderPath?.let { previewPath ->
+            // 已有预览缓存时先显示为底层占位；待 ZoomableAsyncImage 首帧绘制后撤除占位，避免双层绘制与黑屏
+            if (previewRequest != null && !imageState.isImageDisplayed) {
                 AsyncImage(
-                    model = previewPath,
+                    model = previewRequest,
                     contentDescription = null,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Fit,
                 )
             }
-            AsyncImage(
-                model = sources.originalPath,
+            ZoomableAsyncImage(
+                model = originalRequest,
                 contentDescription = null,
+                state = imageState,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Fit,
+                onClick = { onTap() },
             )
         }
     }
@@ -952,17 +1233,66 @@ private fun formatMediaDateTime(instant: Instant): String {
 }
 
 private fun formatSceneType(sceneType: String): String {
-    return when (sceneType) {
-        "landscape" -> "风景"
-        "food" -> "美食"
-        "document" -> "文档"
-        "pet" -> "宠物"
-        "screenshot" -> "截图"
-        "selfie" -> "自拍"
-        "portrait" -> "人像"
+    return when (sceneType.lowercase()) {
+        "landscape", "nature" -> "风景"
+        "beach" -> "海滩"
+        "mountain" -> "山峰"
+        "sunset" -> "日落"
         "night" -> "夜景"
+        "city" -> "城市街景"
+        "architecture" -> "建筑"
+        "flower" -> "花卉"
+        "forest" -> "森林"
+        "snow" -> "雪景"
+        "food" -> "美食"
+        "drink" -> "饮品"
+        "pet", "animal" -> "宠物"
+        "cat" -> "猫咪"
+        "dog" -> "狗狗"
+        "selfie" -> "自拍"
+        "portrait", "people" -> "人像"
+        "group_photo" -> "合影"
         "sports" -> "运动"
+        "vehicle" -> "交通工具"
+        "indoor" -> "室内"
+        "outdoor" -> "户外"
         "macro" -> "微距"
+        "travel" -> "旅行"
+        "anime" -> "二次元"
+        "illustration" -> "插画"
+        "cosplay" -> "Cosplay"
+        "comic" -> "漫画"
+        "sketch" -> "线稿素描"
+        "watercolor" -> "水彩油画"
+        "cyberpunk" -> "赛博朋克"
+        "fantasy" -> "奇幻"
+        "mecha" -> "机甲科幻"
+        "traditional_outfit" -> "古风/汉服"
+        "figurine" -> "手办周边"
+        "wallpaper" -> "壁纸"
+        "document" -> "文档"
+        "screenshot" -> "截图"
+        "poster" -> "海报"
+        "whiteboard" -> "白板"
         else -> sceneType
     }
+}
+
+private fun formatMediaDomain(domain: String): String {
+    return when (domain.lowercase()) {
+        "photo" -> "实拍照片"
+        "illustration" -> "二次元 / 插画"
+        "comic" -> "漫画 / 分镜"
+        "cosplay" -> "Cosplay"
+        "3d_cg" -> "3D / CG"
+        "screenshot" -> "屏幕截图"
+        "document" -> "文档 / 资料"
+        else -> domain
+    }
+}
+
+private fun copyTextToClipboard(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    Toast.makeText(context, "已复制$label", Toast.LENGTH_SHORT).show()
 }

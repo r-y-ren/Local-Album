@@ -2,6 +2,7 @@ package com.renyxin.localalbum.core.search
 
 import com.renyxin.localalbum.data.db.dao.EmbeddingDao
 import com.renyxin.localalbum.data.db.entity.MediaEmbedding
+import kotlinx.coroutines.sync.withLock
 import java.util.PriorityQueue
 
 /**
@@ -97,5 +98,213 @@ class ExactPagedVectorIndex(
             afterPath = page.last().filePath
         }
         return VectorIndex.SearchResult(heap.toList().sortedByDescending { it.similarity }, scannedCount, spaceId)
+    }
+}
+
+/**
+ * 有界内存 Int8 紧凑量化向量索引（包装 [ExactPagedVectorIndex] 精确回退基线）。
+ *
+ * - 首次按 `spaceId` 查询时通过 `getPagedAfterInSpace` 分页流式构建连续 `ByteArray(N * dim)` 矩阵，
+ *   50,000 张 512 维向量仅占约 25MB 连续堆内存，余弦相似度检索从秒级 I/O 降至 ~10ms；
+ * - 超过 [maxCachedVectors] 或内存不足时自动优雅退回 [fallback] 分页流式扫描；
+ * - 每次搜索校验 `(spaceId, rowCount, invalidationVersion)`，在语义阶段写入/删除/空间切换时即时失效。
+ */
+class CompactQuantizedVectorIndex(
+    private val embeddingDao: EmbeddingDao,
+    private val fallback: VectorIndex,
+    private val pageSize: Int = ExactPagedVectorIndex.DEFAULT_PAGE_SIZE,
+    private val maxCachedVectors: Int = DEFAULT_MAX_CACHED_VECTORS,
+    private val onInvalidEmbedding: (String, Throwable?) -> Unit = { _, _ -> },
+) : VectorIndex {
+
+    companion object {
+        const val DEFAULT_MAX_CACHED_VECTORS = 50_000
+
+        private val globalVersion = java.util.concurrent.atomic.AtomicLong(0L)
+        private val spaceVersions = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        private val cacheByDao = java.util.Collections.synchronizedMap(
+            java.util.WeakHashMap<EmbeddingDao, CachedSpaceMatrix>(),
+        )
+
+        /** 语义向量发生写入、删除或回填后调用，确保下一次查询立即重建紧凑矩阵。 */
+        fun invalidate(spaceId: String? = null) {
+            val next = globalVersion.incrementAndGet()
+            if (spaceId != null) {
+                spaceVersions[spaceId] = next
+            } else {
+                spaceVersions.clear()
+                synchronized(cacheByDao) { cacheByDao.clear() }
+            }
+        }
+    }
+
+    private class CachedSpaceMatrix(
+        val spaceId: String,
+        val dbRowCount: Int,
+        val version: Long,
+        val dimension: Int,
+        val count: Int,
+        val paths: Array<String>,
+        val scales: FloatArray,
+        val matrix: ByteArray,
+    )
+
+    private val loadMutex = kotlinx.coroutines.sync.Mutex()
+
+    override suspend fun search(
+        spaceId: String,
+        queryVector: FloatArray,
+        topK: Int,
+        minSimilarity: Float,
+        excludedPath: String?,
+    ): VectorIndex.SearchResult {
+        require(spaceId.isNotBlank()) { "向量查询必须指定 spaceId" }
+        val dbCount = embeddingDao.getCountInSpace(spaceId)
+        if (dbCount <= 0) {
+            return VectorIndex.SearchResult(emptyList(), 0, spaceId)
+        }
+        if (dbCount > maxCachedVectors) {
+            return fallback.search(spaceId, queryVector, topK, minSimilarity, excludedPath)
+        }
+
+        val expectedVersion = spaceVersions[spaceId] ?: globalVersion.get()
+        val cached = getOrBuildMatrix(spaceId, dbCount, expectedVersion, queryVector.size)
+            ?: return fallback.search(spaceId, queryVector, topK, minSimilarity, excludedPath)
+
+        // 归一化查询向量，内层循环直接做 Float × Byte 点积（无额外分配，误差 < 0.002）
+        val dim = cached.dimension
+        if (dim != queryVector.size) {
+            return fallback.search(spaceId, queryVector, topK, minSimilarity, excludedPath)
+        }
+        var qNormSq = 0.0
+        for (v in queryVector) qNormSq += (v * v).toDouble()
+        val qNorm = kotlin.math.sqrt(qNormSq)
+        if (qNorm <= 1e-12) {
+            return VectorIndex.SearchResult(emptyList(), cached.dbRowCount, spaceId)
+        }
+        val invQNorm = (1.0 / qNorm).toFloat()
+        val qUnit = FloatArray(dim) { queryVector[it] * invQNorm }
+
+        val heap = PriorityQueue<VectorIndex.QueryResult>(compareBy { it.similarity })
+        val safeTopK = topK.coerceAtLeast(1)
+        val matrix = cached.matrix
+        val scales = cached.scales
+        val paths = cached.paths
+
+        for (idx in 0 until cached.count) {
+            val path = paths[idx]
+            if (path == excludedPath) continue
+            val scale = scales[idx]
+            if (scale == 0f) continue
+            val base = idx * dim
+            var dot = 0f
+            for (d in 0 until dim) {
+                dot += qUnit[d] * matrix[base + d].toInt()
+            }
+            val similarity = dot * scale
+            if (similarity < minSimilarity) continue
+            if (heap.size < safeTopK) {
+                heap += VectorIndex.QueryResult(path, similarity)
+            } else {
+                val lowest = heap.peek()
+                if (lowest != null && similarity > lowest.similarity) {
+                    heap.poll()
+                    heap += VectorIndex.QueryResult(path, similarity)
+                }
+            }
+        }
+        return VectorIndex.SearchResult(
+            results = heap.toList().sortedByDescending { it.similarity },
+            scannedCount = cached.dbRowCount,
+            spaceId = spaceId,
+        )
+    }
+
+    private suspend fun getOrBuildMatrix(
+        spaceId: String,
+        dbRowCount: Int,
+        expectedVersion: Long,
+        expectedDim: Int,
+    ): CachedSpaceMatrix? {
+        synchronized(cacheByDao) {
+            val existing = cacheByDao[embeddingDao]
+            if (existing != null &&
+                existing.spaceId == spaceId &&
+                existing.dbRowCount == dbRowCount &&
+                existing.version == expectedVersion &&
+                existing.dimension == expectedDim
+            ) {
+                return existing
+            }
+        }
+        return loadMutex.withLock {
+            synchronized(cacheByDao) {
+                val existing = cacheByDao[embeddingDao]
+                if (existing != null &&
+                    existing.spaceId == spaceId &&
+                    existing.dbRowCount == dbRowCount &&
+                    existing.version == expectedVersion &&
+                    existing.dimension == expectedDim
+                ) {
+                    return@withLock existing
+                }
+            }
+            try {
+                val paths = ArrayList<String>(dbRowCount)
+                val scales = FloatArray(dbRowCount)
+                val matrix = ByteArray(dbRowCount * expectedDim)
+                var validCount = 0
+                var scanned = 0
+                var afterPath: String? = null
+
+                while (true) {
+                    val page = embeddingDao.getPagedAfterInSpace(spaceId, afterPath, pageSize)
+                    if (page.isEmpty()) break
+                    scanned += page.size
+                    for (row in page) {
+                        val blob = row.embeddingBlob
+                        if (blob == null) {
+                            onInvalidEmbedding(row.filePath, null)
+                            continue
+                        }
+                        val quantized = try {
+                            EmbeddingCodec.decodeUnitQuantized(blob)
+                        } catch (error: Throwable) {
+                            onInvalidEmbedding(row.filePath, error)
+                            continue
+                        }
+                        if (quantized.data.size != expectedDim) {
+                            onInvalidEmbedding(row.filePath, null)
+                            continue
+                        }
+                        if (validCount >= dbRowCount) break
+                        paths.add(row.filePath)
+                        scales[validCount] = quantized.scale
+                        System.arraycopy(quantized.data, 0, matrix, validCount * expectedDim, expectedDim)
+                        validCount++
+                    }
+                    if (page.size < pageSize || validCount >= dbRowCount) break
+                    afterPath = page.last().filePath
+                }
+
+                val built = CachedSpaceMatrix(
+                    spaceId = spaceId,
+                    dbRowCount = scanned.coerceAtLeast(dbRowCount),
+                    version = expectedVersion,
+                    dimension = expectedDim,
+                    count = validCount,
+                    paths = paths.toTypedArray(),
+                    scales = if (validCount == scales.size) scales else scales.copyOf(validCount),
+                    matrix = if (validCount * expectedDim == matrix.size) matrix else matrix.copyOf(validCount * expectedDim),
+                )
+                synchronized(cacheByDao) {
+                    cacheByDao[embeddingDao] = built
+                }
+                built
+            } catch (_: OutOfMemoryError) {
+                synchronized(cacheByDao) { cacheByDao.remove(embeddingDao) }
+                null
+            }
+        }
     }
 }

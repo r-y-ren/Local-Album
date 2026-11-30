@@ -74,6 +74,8 @@ class PaddleOCRProvider(
          * 截断会系统性丢小字行；mobile 级识别单次推理 ~20ms，64 个区域仍在秒级。
          */
         private const val MAX_TEXT_REGIONS = 64
+        /** 文本行识别微批大小（按宽高比排序分桶，不支持动态 batch 时自动回退单行推理）。 */
+        private const val REC_BATCH_SIZE = 4
 
         // 检测使用 ImageNet 归一化
         private val DET_MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
@@ -137,38 +139,55 @@ class PaddleOCRProvider(
 
     override suspend fun recognize(file: File): OcrProvider.OcrResult = withContext(Dispatchers.IO) {
         val bitmap = decodeBitmap(file) ?: return@withContext OcrProvider.OcrResult("")
-        // 登记消费者：并行阶段收尾的 evictUnusedModels 不得驱逐 OCR 正在使用的 session
-        // （镜像 InsightFace 的逐次调用注册模式，审计 F-P1-3）。
+        // 先只登记检测模型，确认画面有文字框后再按需加载识别模型，避免纯风景/人像图浪费内存与加载耗时。
         val consumerId = "PaddleOCR:${System.nanoTime()}"
         modelManager.registerConsumer(DET_MODEL_ID, consumerId)
-        modelManager.registerConsumer(REC_MODEL_ID, consumerId)
+        var recRegistered = false
         try {
             val detResult = modelManager.ensureModelReady(DET_MODEL_ID)
             if (detResult.isFailure) return@withContext OcrProvider.OcrResult("OCR检测模型未就绪", averageConfidence = 0f)
-            val recResult = modelManager.ensureModelReady(REC_MODEL_ID)
-            if (recResult.isFailure) return@withContext OcrProvider.OcrResult("OCR识别模型未就绪", averageConfidence = 0f)
 
-            // 通过 session 池获取独立 session（独立 intra-op 线程池），实现多核并行
             val regions = modelManager.withOnnxSession(DET_MODEL_ID) { detSession ->
                 detectTextRegions(bitmap, detSession)
             }
             if (regions.isEmpty()) return@withContext OcrProvider.OcrResult("")
 
-            // 识别模型调用次数是 OCR 的主要成本。检测结果按阅读顺序排列后，跳过极小
-            // 噪声框，并保留面积最大的有限数量，避免海报/漫画中的碎片框拖慢整批扫描。
             val recognitionRegions = regions
                 .filter { it.w >= MIN_REC_BOX_WIDTH && it.h >= MIN_REC_BOX_HEIGHT }
                 .sortedByDescending { it.w * it.h }
                 .take(MAX_TEXT_REGIONS)
                 .sortedWith(compareBy({ it.cy }, { it.cx }))
-            val lines = mutableListOf<String>()
-            for (region in recognitionRegions) {
-                val crop = cropRegion(bitmap, region) ?: continue
-                val text = modelManager.withOnnxSession(REC_MODEL_ID) { recSession ->
-                    recognizeText(crop, recSession)
-                }
-                if (text.isNotBlank()) lines.add(text)
+            if (recognitionRegions.isEmpty()) return@withContext OcrProvider.OcrResult("")
+
+            modelManager.registerConsumer(REC_MODEL_ID, consumerId)
+            recRegistered = true
+            val recResult = modelManager.ensureModelReady(REC_MODEL_ID)
+            if (recResult.isFailure) return@withContext OcrProvider.OcrResult("OCR识别模型未就绪", averageConfidence = 0f)
+
+            // 预裁剪并按缩放后宽度排序分桶（mini-batch=4），减少 session.run 调度开销同时控制右补白浪费；
+            // 最终结果按原始阅读顺序还原。
+            data class PreparedLine(val readingIndex: Int, val resized: Bitmap, val targetW: Int)
+            val prepared = recognitionRegions.mapIndexedNotNull { index, region ->
+                val crop = cropRegion(bitmap, region) ?: return@mapIndexedNotNull null
+                val ratio = REC_IMG_H.toFloat() / crop.height
+                val targetW = (crop.width * ratio).toInt().coerceIn(1, REC_IMG_MAX_W)
+                val resized = Bitmap.createScaledBitmap(crop, targetW, REC_IMG_H, true)
+                PreparedLine(readingIndex = index, resized = resized, targetW = targetW)
             }
+            if (prepared.isEmpty()) return@withContext OcrProvider.OcrResult("")
+
+            val decodedByIndex = arrayOfNulls<String>(recognitionRegions.size)
+            val widthBuckets = prepared.sortedBy { it.targetW }.chunked(REC_BATCH_SIZE)
+            for (bucket in widthBuckets) {
+                val texts = modelManager.withOnnxSession(REC_MODEL_ID) { recSession ->
+                    recognizeTextBatch(bucket.map { it.resized }, recSession)
+                }
+                bucket.forEachIndexed { idx, item ->
+                    val text = texts.getOrNull(idx).orEmpty()
+                    if (text.isNotBlank()) decodedByIndex[item.readingIndex] = text
+                }
+            }
+            val lines = decodedByIndex.filterNotNull()
             val fullText = lines.joinToString("\n")
             OcrProvider.OcrResult(
                 fullText = fullText,
@@ -180,7 +199,9 @@ class PaddleOCRProvider(
             OcrProvider.OcrResult("")
         } finally {
             modelManager.unregisterConsumer(DET_MODEL_ID, consumerId)
-            modelManager.unregisterConsumer(REC_MODEL_ID, consumerId)
+            if (recRegistered) {
+                modelManager.unregisterConsumer(REC_MODEL_ID, consumerId)
+            }
         }
     }
 
@@ -347,15 +368,48 @@ class PaddleOCRProvider(
 
     // ---- 识别：CTC 解码 ----
 
-    private fun recognizeText(crop: Bitmap, session: OrtSession): String {
+    @Volatile
+    private var supportsDynamicRecBatch: Boolean = true
+
+    private fun recognizeTextBatch(resizedCrops: List<Bitmap>, session: OrtSession): List<String> {
+        if (resizedCrops.isEmpty()) return emptyList()
+        if (resizedCrops.size == 1 || !supportsDynamicRecBatch) {
+            return resizedCrops.map { recognizeResizedSingle(it, session) }
+        }
         val env = NativeAiRuntime.getOrtEnvironment()
         return try {
-            // 官方识别预处理：高度等比缩放到 48，宽度按行宽等比（模型宽度维度为动态，
-            // 单条推理无需填充）。原实现固定 320 宽填充，长文本行被水平压扁 2~3 倍，
-            // 字形失真是丢字/错字的直接原因；仅行宽超过 26.7:1 时才截断式压缩。
-            val ratio = REC_IMG_H.toFloat() / crop.height
-            val targetW = (crop.width * ratio).toInt().coerceIn(1, REC_IMG_MAX_W)
-            val resized = Bitmap.createScaledBitmap(crop, targetW, REC_IMG_H, true)
+            val batchSize = resizedCrops.size
+            val maxW = resizedCrops.maxOf { it.width }.coerceIn(1, REC_IMG_MAX_W)
+            val buf = preprocessRecBatch(resizedCrops, maxW)
+            val input = OnnxTensor.createTensor(
+                env,
+                buf,
+                longArrayOf(batchSize.toLong(), 3, REC_IMG_H.toLong(), maxW.toLong()),
+            )
+            val result = session.run(mapOf(session.inputNames.iterator().next() to input))
+            input.close()
+
+            val firstOutput = result.iterator().let { iterator ->
+                if (iterator.hasNext()) iterator.next() else null
+            }
+            val batchSteps = firstOutput?.value?.value?.let(::asRecognitionBatchTimeSteps)
+            result.close()
+            if (batchSteps == null || batchSteps.size != batchSize) {
+                supportsDynamicRecBatch = false
+                return resizedCrops.map { recognizeResizedSingle(it, session) }
+            }
+            batchSteps.map { ctcDecode(it) }
+        } catch (e: Throwable) {
+            Log.d(TAG, "OCR 微批推理不支持动态 batch，回退单行推理: ${e.message}")
+            supportsDynamicRecBatch = false
+            resizedCrops.map { recognizeResizedSingle(it, session) }
+        }
+    }
+
+    private fun recognizeResizedSingle(resized: Bitmap, session: OrtSession): String {
+        val env = NativeAiRuntime.getOrtEnvironment()
+        return try {
+            val targetW = resized.width.coerceIn(1, REC_IMG_MAX_W)
             val buf = preprocessRec(resized)
 
             val input = OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, REC_IMG_H.toLong(), targetW.toLong()))
@@ -392,6 +446,18 @@ class PaddleOCRProvider(
         return rows.mapOrNull { it as? FloatArray }
     }
 
+    /** 将 ONNX 识别输出严格解析为 [B, W, C] logits。 */
+    private fun asRecognitionBatchTimeSteps(value: Any): List<Array<FloatArray>>? {
+        val batch = value as? Array<*> ?: return null
+        val parsed = ArrayList<Array<FloatArray>>(batch.size)
+        for (item in batch) {
+            val rows = item as? Array<*> ?: return null
+            val steps = rows.mapOrNull { it as? FloatArray } ?: return null
+            parsed += steps
+        }
+        return parsed
+    }
+
     /** 当且仅当所有元素都是 FloatArray 时生成数组，避免部分损坏输出进入后处理。 */
     private fun Array<*>.mapOrNull(transform: (Any?) -> FloatArray?): Array<FloatArray>? {
         val mapped = ArrayList<FloatArray>(size)
@@ -399,6 +465,37 @@ class PaddleOCRProvider(
             mapped += transform(element) ?: return null
         }
         return mapped.toTypedArray()
+    }
+
+    /** 批量识别预处理：NCHW，归一化到 [-1,1]，右侧不足 maxW 部分补 0.0f（PaddleOCR 官方零填充约定）。 */
+    private fun preprocessRecBatch(bitmaps: List<Bitmap>, maxW: Int): java.nio.FloatBuffer {
+        val b = bitmaps.size
+        val h = REC_IMG_H
+        val planeSize = h * maxW
+        val sampleSize = 3 * planeSize
+        val arr = FloatArray(b * sampleSize)
+        bitmaps.forEachIndexed { batchIdx, bitmap ->
+            val w = bitmap.width.coerceAtMost(maxW)
+            val px = IntArray(w * h)
+            bitmap.getPixels(px, 0, w, 0, 0, w, h)
+            val baseOffset = batchIdx * sampleSize
+            for (c in 0 until 3) {
+                val shift = 16 - 8 * c
+                val channelOffset = baseOffset + c * planeSize
+                for (y in 0 until h) {
+                    val srcRow = y * w
+                    val dstRow = channelOffset + y * maxW
+                    for (x in 0 until w) {
+                        val raw = (px[srcRow + x] shr shift) and 0xFF
+                        arr[dstRow + x] = raw / 127.5f - 1f
+                    }
+                }
+            }
+        }
+        val buf = ByteBuffer.allocateDirect(arr.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        buf.put(arr)
+        buf.rewind()
+        return buf
     }
 
     /** 识别预处理：NCHW，归一化到 [-1,1] (x/127.5 - 1)，输入为 48×行宽 的位图 */
@@ -469,8 +566,6 @@ class PaddleOCRProvider(
     }
 
     private fun decodeBitmap(file: File): Bitmap? =
-        // RobustImageDecode 内含 ImageDecoder 兜底（16-bit PNG 等）。OCR 专用链路：
-        // 精确缩放到最长边 2048——2 的幂采样最多浪费一倍线性分辨率（1080×2400 截图
-        // 在 1280 上限下只得 540×1200）。识别 crop 取自解码后的源图，上限决定小字可读性。
-        com.renyxin.localalbum.core.image.RobustImageDecode.decodeFileScaled(file, maxDim = DECODE_MAX_DIM)
+        // 精确缩放到最长边 2048 并校正 EXIF 旋转（ImageDecoder 自动转正，BitmapFactory 兜底补转），避免重复旋转。
+        com.renyxin.localalbum.core.image.RobustImageDecode.decodeFileScaledWithExif(file, maxDim = DECODE_MAX_DIM)
 }

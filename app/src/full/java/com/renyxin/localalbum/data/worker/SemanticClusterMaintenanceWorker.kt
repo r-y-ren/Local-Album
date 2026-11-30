@@ -82,7 +82,7 @@ class SemanticClusterMaintenanceWorker(context: Context, params: WorkerParameter
             ) {
                 return@tryWithAutomaticEnhancement false
             }
-            buildAndPublish(stableSnapshot.index, reservoir.toList(), db)
+            buildAndPublish(app, stableSnapshot.index, reservoir.toList(), db)
         } ?: return Result.retry()
         return if (published) Result.success() else Result.retry()
     }
@@ -110,49 +110,105 @@ class SemanticClusterMaintenanceWorker(context: Context, params: WorkerParameter
     }
 
     private suspend fun buildAndPublish(
+        app: LocalAlbumApplication,
         index: SemanticIndexMetaEntity,
         samples: List<Sample>,
         db: com.renyxin.localalbum.data.db.AppDatabase,
     ): Boolean {
         val semanticDao = db.semanticDao()
+        val mediaDao = db.mediaDao()
         val vectors = samples.mapNotNull { sample ->
             runCatching {
                 sample.row.filePath to
                     EmbeddingCodec.decode(requireNotNull(sample.row.embeddingBlob))
             }.getOrNull()
         }.filter { it.second.size == index.dimension }.sortedBy { it.first }
+
         val generation = semanticDao.maxClusterGeneration(index.spaceId) + 1
         val now = System.currentTimeMillis()
-        val grouped = vectors
-            .groupBy { dominantBucket(it.second) }
-            .toSortedMap()
-            .entries
-            .take(MAX_CLUSTERS)
+        if (vectors.size < MIN_CLUSTER_SIZE) {
+            val generationRow = SemanticClusterGenerationEntity(
+                spaceId = index.spaceId,
+                generation = generation,
+                status = "BUILDING",
+                isActive = false,
+                sampleLimit = SAMPLE_LIMIT,
+                sampledCount = vectors.size,
+                clusterCount = 0,
+                createdAt = now,
+                completedAt = 0,
+            )
+            return semanticDao.replaceAndPublishClusters(generationRow, emptyList(), emptyList(), now)
+        }
+
+        // 批量读取样本的 qualityScore 与 sceneType（按 500 分块，无 N+1）
+        val metaByPath = HashMap<String, com.renyxin.localalbum.data.db.entity.MediaEntity>(vectors.size)
+        vectors.map { it.first }.chunked(500).forEach { chunk ->
+            mediaDao.getEntitiesByPaths(chunk).forEach { entity ->
+                metaByPath[entity.filePath] = entity
+            }
+        }
+
+        // 获取零样本双域锚点，用于给每个球面聚类质心自动命名
+        val sceneProvider = app.container.capabilityRegistry.getProvider<
+            com.renyxin.localalbum.core.plugin.capability.SceneProvider
+        >("scene", com.renyxin.localalbum.core.plugin.capability.builtin.ClipZeroShotSceneProvider.PROVIDER_ID)
+            as? com.renyxin.localalbum.core.plugin.capability.builtin.ClipZeroShotSceneProvider
+        val anchorBundle = runCatching { sceneProvider?.getOrComputeAnchors() }.getOrNull()
+        val matchingAnchors = anchorBundle?.takeIf { it.first.spaceId == index.spaceId }?.second
+
+        val targetK = com.renyxin.localalbum.core.search.SphericalKMeans.recommendedK(
+            sampleCount = vectors.size,
+            maxClusters = MAX_CLUSTERS,
+        )
+        val kMeansClusters = com.renyxin.localalbum.core.search.SphericalKMeans.cluster(
+            items = vectors,
+            k = targetK,
+        )
+
         val clusters = mutableListOf<SemanticClusterMetaEntity>()
         val members = mutableListOf<SemanticClusterMemberEntity>()
-        grouped.forEachIndexed { clusterIndex, entry ->
-            if (entry.value.size < MIN_CLUSTER_SIZE) return@forEachIndexed
-            val clusterId = "cluster-$clusterIndex-${entry.key}"
-            val centroid = FloatArray(index.dimension)
-            entry.value.forEach { (_, vector) ->
-                vector.indices.forEach { centroid[it] += vector[it] }
-            }
-            centroid.indices.forEach { centroid[it] /= entry.value.size.toFloat() }
-            val topPaths = entry.value
-                .asSequence()
-                .map { it.first }
-                .sorted()
-                .take(TOP_N)
-                .toList()
+        val usedTitleCounts = HashMap<String, Int>()
+
+        kMeansClusters.forEachIndexed { clusterIndex, cluster ->
+            if (cluster.members.size < MIN_CLUSTER_SIZE) return@forEachIndexed
+            val clusterId = "cluster-$generation-$clusterIndex"
+
+            // 按 0.6 * 余弦相似度 + 0.4 * 画面质量 挑选最具代表性且画质最佳的 Top-N 封面与成员
+            val rankedMembers = cluster.members.sortedWith(
+                compareByDescending<com.renyxin.localalbum.core.search.SphericalKMeans.Member> { member ->
+                    val quality = (metaByPath[member.id]?.qualityScore ?: 0.5f).coerceIn(0f, 1f)
+                    0.6f * member.similarity + 0.4f * quality
+                }.thenBy { it.id },
+            )
+            val topPaths = rankedMembers.take(TOP_N).map { it.id }
+
+            val rawTitle = resolveClusterTitle(
+                centroid = cluster.centroid,
+                anchors = matchingAnchors,
+                memberSceneTypes = cluster.members.mapNotNull { metaByPath[it.id]?.sceneType },
+                fallbackIndex = clusterIndex,
+            )
+            val seenCount = (usedTitleCounts[rawTitle] ?: 0) + 1
+            usedTitleCounts[rawTitle] = seenCount
+            val uniqueTitle = if (seenCount == 1) rawTitle else "$rawTitle $seenCount"
+
+            val avgQuality = rankedMembers.take(TOP_N)
+                .map { (metaByPath[it.id]?.qualityScore ?: 0.5f).toDouble() }
+                .average()
+            val cohesion = cluster.members.map { it.similarity.toDouble() }.average().coerceIn(0.0, 1.0)
+            val sizeRatio = cluster.members.size.toDouble() / vectors.size.coerceAtLeast(1)
+            val clusterScore = (0.45 * sizeRatio + 0.35 * cohesion + 0.20 * avgQuality).coerceIn(0.0, 1.0)
+
             clusters += SemanticClusterMetaEntity(
                 spaceId = index.spaceId,
                 generation = generation,
                 clusterId = clusterId,
                 status = "READY",
-                centroidBlob = EmbeddingCodec.encode(centroid),
-                memberCount = entry.value.size,
-                score = entry.value.size.toDouble() / vectors.size.coerceAtLeast(1),
-                title = "语义主题 ${clusterIndex + 1}",
+                centroidBlob = EmbeddingCodec.encode(cluster.centroid),
+                memberCount = cluster.members.size,
+                score = clusterScore,
+                title = uniqueTitle,
                 createdAt = now,
             )
             topPaths.forEachIndexed { rank, path ->
@@ -179,6 +235,31 @@ class SemanticClusterMaintenanceWorker(context: Context, params: WorkerParameter
         return semanticDao.replaceAndPublishClusters(generationRow, clusters, members, now)
     }
 
+    private fun resolveClusterTitle(
+        centroid: FloatArray,
+        anchors: Map<String, FloatArray>?,
+        memberSceneTypes: List<String>,
+        fallbackIndex: Int,
+    ): String {
+        if (!anchors.isNullOrEmpty()) {
+            val titled = com.renyxin.localalbum.core.plugin.capability.builtin.ClipZeroShotTaxonomy
+                .bestClusterTitle(centroid, anchors, fallbackIndex)
+            if (!titled.startsWith("语义主题")) return titled
+        }
+        val dominantScene = memberSceneTypes
+            .filter { it.isNotBlank() && it != "unknown" }
+            .groupingBy { it.lowercase() }
+            .eachCount()
+            .maxByOrNull { it.value }
+            ?.key
+        if (dominantScene != null) {
+            val zh = com.renyxin.localalbum.core.plugin.capability.builtin.ClipZeroShotTaxonomy
+                .displayNameZh(dominantScene)
+            return "${zh}主题"
+        }
+        return "语义主题 ${fallbackIndex + 1}"
+    }
+
     private data class Snapshot(
         val index: SemanticIndexMetaEntity,
         val exclusiveEpoch: Long,
@@ -192,8 +273,6 @@ class SemanticClusterMaintenanceWorker(context: Context, params: WorkerParameter
     }
 
     private data class Sample(val priority: Long, val row: MediaEmbedding)
-
-    private fun dominantBucket(vector: FloatArray): Int = vector.indices.maxByOrNull { vector[it] } ?: 0
 
     private fun stablePriority(path: String): Long {
         var hash = -0x340d631b7bdddcdbL

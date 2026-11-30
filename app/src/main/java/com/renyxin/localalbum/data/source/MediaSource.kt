@@ -511,6 +511,13 @@ class MediaSource(
             }
         }
 
+        // 零算力提取 PNG / WebP 的 AIGC 生成参数（遇到 IDAT 即停，单图 < 1ms）
+        val aigcMeta = if (type == MediaType.IMAGE && file.extension.lowercase() in setOf("png", "webp")) {
+            com.renyxin.localalbum.core.exif.AigcMetadataExtractor.extract(file.absolutePath)
+        } else {
+            null
+        }
+
         // 生成缩略图（仅返回已缓存路径，新文件交给 ThumbnailWorker 异步补齐）
         val thumbPath = generateThumbnail(file, type, scanCache)
 
@@ -538,6 +545,8 @@ class MediaSource(
             orientation = exifData["orientation"]?.toIntOrNull() ?: 0,
             thumbnailPath = thumbPath,
             isCorrupted = corrupted,
+            aigcPrompt = aigcMeta?.compactPrompt,
+            aigcModel = aigcMeta?.compactModel,
         )
     }
 

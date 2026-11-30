@@ -90,11 +90,22 @@ private enum class SearchFilterType(val label: String) {
     VIDEOS("视频"),
 }
 
+private val SEARCH_DOMAIN_FILTERS: List<Pair<String, String>> = listOf(
+    "photo" to "实拍",
+    "illustration" to "插画",
+    "comic" to "漫画",
+    "cosplay" to "Cosplay",
+    "render3d" to "3D渲染",
+    "screenshot" to "截图",
+    "document" to "文档",
+)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SearchScreen(
     pagedSearch: (MediaSearchQuery) -> Flow<PagingData<MediaItem>>,
     cameraModels: List<String>,
+    aigcModels: List<String> = emptyList(),
     optionalSearchMode: OptionalSearchModeState = OptionalSearchModeState.DISABLED,
     onBack: () -> Unit,
     onMediaClick: (MediaItem, MediaSearchQuery?, List<String>?) -> Unit,
@@ -112,30 +123,61 @@ fun SearchScreen(
     var dateTo by rememberSaveable { mutableStateOf<LocalDate?>(null) }
 
     var cameraFilter by rememberSaveable { mutableStateOf<String?>(null) }
+    var domainFilter by rememberSaveable { mutableStateOf<String?>(null) }
+    var aigcModelFilter by rememberSaveable { mutableStateOf<String?>(null) }
+    var onlyAigc by rememberSaveable { mutableStateOf(false) }
+    var onlyFavorite by rememberSaveable { mutableStateOf(false) }
 
-    // 关键词结果由 Paging 查询直接响应；可选模式仅在被当前 edition 启用且选中时执行回调。
+    // 关键词与纯筛选由 Room Paging 直接响应；可选模式去重并防查看器返回闪白重搜。
     LaunchedEffect(query, optionalModeActive) {
-        if (optionalModeActive && query.isNotBlank()) {
+        val trimmed = query.trim()
+        if (optionalModeActive && trimmed.isNotBlank()) {
+            val alreadyLoadedSameQuery = optionalSearchMode.lastQuery == trimmed &&
+                optionalSearchMode.status in setOf(
+                    OptionalSearchStatus.SUCCESS,
+                    OptionalSearchStatus.NO_RESULTS,
+                    OptionalSearchStatus.UNAVAILABLE,
+                    OptionalSearchStatus.SPACE_MISMATCH,
+                )
+            if (alreadyLoadedSameQuery) return@LaunchedEffect
             delay(300)
-            optionalSearchMode.onSearch(query)
+            optionalSearchMode.onSearch(trimmed)
         } else {
-            optionalSearchMode.onClear()
+            if (optionalSearchMode.lastQuery.isNotEmpty() ||
+                optionalSearchMode.status != OptionalSearchStatus.IDLE
+            ) {
+                optionalSearchMode.onClear()
+            }
         }
     }
 
-    // 可选索引会在后台按批次发布；首次查询早于首批落库时有界重试当前查询。
+    // 可选索引在后台按批次发布；仅对 NO_INDEX 做有界重试（最多 5 次），绝不对 SPACE_MISMATCH 死循环。
     LaunchedEffect(query, optionalModeActive, optionalSearchMode.status) {
+        val trimmed = query.trim()
         if (
             optionalModeActive &&
-            query.isNotBlank() &&
+            trimmed.isNotBlank() &&
             optionalSearchMode.status == OptionalSearchStatus.NO_INDEX
         ) {
-            delay(1_000L)
-            optionalSearchMode.onSearch(query)
+            repeat(5) { attempt ->
+                delay(1_500L + attempt * 500L)
+                if (optionalSearchMode.status != OptionalSearchStatus.NO_INDEX) return@LaunchedEffect
+                optionalSearchMode.onSearch(trimmed)
+            }
         }
     }
 
-    val searchQuery = remember(query, typeFilter, dateFrom, dateTo, cameraFilter) {
+    val searchQuery = remember(
+        query,
+        typeFilter,
+        dateFrom,
+        dateTo,
+        cameraFilter,
+        domainFilter,
+        aigcModelFilter,
+        onlyAigc,
+        onlyFavorite,
+    ) {
         MediaSearchQuery(
             text = query,
             mediaType = when (typeFilter) {
@@ -146,17 +188,25 @@ fun SearchScreen(
             startMs = dateFrom?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli(),
             endMs = dateTo?.plusDays(1)?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()?.minus(1),
             model = cameraFilter,
+            mediaDomain = domainFilter,
+            aigcModel = aigcModelFilter,
+            onlyAigc = onlyAigc,
+            onlyFavorite = onlyFavorite,
         )
     }
     val keywordItems = remember(searchQuery) { pagedSearch(searchQuery) }.collectAsLazyPagingItems()
 
-    // edition 可选搜索模式保持有界列表；其筛选仍可在内存执行。
+    // edition 可选搜索模式保持有界列表；其筛选在内存同步生效。
     val filteredOptionalResults = remember(
         optionalSearchMode.results,
         typeFilter,
         dateFrom,
         dateTo,
         cameraFilter,
+        domainFilter,
+        aigcModelFilter,
+        onlyAigc,
+        onlyFavorite,
     ) {
         optionalSearchMode.results.filter { result ->
             val item = result.mediaItem
@@ -171,18 +221,38 @@ fun SearchScreen(
                     (dateTo == null || !itemDate.isAfter(dateTo))
             } else true
             val cameraMatch = cameraFilter == null || item.model == cameraFilter
-            typeMatch && dateMatch && cameraMatch
+            val domainMatch = domainFilter == null || item.mediaDomain.equals(domainFilter, ignoreCase = true)
+            val aigcModelMatch = aigcModelFilter == null || item.aigcModel == aigcModelFilter
+            val aigcOnlyMatch = !onlyAigc || !item.aigcModel.isNullOrBlank() || !item.aigcPrompt.isNullOrBlank()
+            val favoriteMatch = !onlyFavorite || item.isFavorite
+            typeMatch && dateMatch && cameraMatch && domainMatch && aigcModelMatch && aigcOnlyMatch && favoriteMatch
         }
     }
 
-    val activeFilterCount = remember(typeFilter, dateFrom, dateTo, cameraFilter) {
+    val activeFilterCount = remember(
+        typeFilter,
+        dateFrom,
+        dateTo,
+        cameraFilter,
+        domainFilter,
+        aigcModelFilter,
+        onlyAigc,
+        onlyFavorite,
+    ) {
         var count = 0
         if (typeFilter != SearchFilterType.ALL) count++
         if (dateFrom != null) count++
         if (dateTo != null) count++
         if (cameraFilter != null) count++
+        if (domainFilter != null) count++
+        if (aigcModelFilter != null) count++
+        if (onlyAigc) count++
+        if (onlyFavorite) count++
         count
     }
+
+    // 有文字输入且开启可选模式时展示可选结果；仅勾选筛选条件（无文字）时统一走 Room 分页浏览。
+    val useOptionalResults = optionalModeActive && query.isNotBlank()
 
     // Date picker dialogs
     if (showDateFromPicker) {
@@ -254,7 +324,7 @@ fun SearchScreen(
                                     if (optionalModeActive) {
                                         requireNotNull(optionalSearchMode.copy).activePlaceholder
                                     } else {
-                                        "搜索图片或视频…"
+                                        "搜索文件名、人物、OCR、AIGC…"
                                     },
                                 )
                             },
@@ -287,8 +357,8 @@ fun SearchScreen(
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        val visibleCount = if (optionalModeActive) filteredOptionalResults.size else keywordItems.itemCount
-                        if (query.isNotEmpty() && visibleCount > 0) {
+                        val visibleCount = if (useOptionalResults) filteredOptionalResults.size else keywordItems.itemCount
+                        if ((query.isNotBlank() || activeFilterCount > 0) && visibleCount > 0) {
                             Text(
                                 text = "$visibleCount",
                                 style = MaterialTheme.typography.bodySmall,
@@ -333,8 +403,10 @@ fun SearchScreen(
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.outline,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
-                                Spacer(Modifier.weight(1f))
                                 Switch(
                                     checked = optionalModeActive,
                                     onCheckedChange = optionalSearchMode.onActiveChange,
@@ -356,11 +428,13 @@ fun SearchScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .height(320.dp)
+                                    .verticalScroll(rememberScrollState())
                                     .padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                // Type filter
-                                Text("媒体类型", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                // Type & quick toggles
+                                Text("媒体类型与属性", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     SearchFilterType.entries.forEach { ft ->
                                         FilterChip(
@@ -379,6 +453,52 @@ fun SearchScreen(
                                                 )
                                             },
                                         )
+                                    }
+                                    FilterChip(
+                                        selected = onlyFavorite,
+                                        onClick = { onlyFavorite = !onlyFavorite },
+                                        label = { Text("仅收藏") },
+                                    )
+                                    FilterChip(
+                                        selected = onlyAigc,
+                                        onClick = { onlyAigc = !onlyAigc },
+                                        label = { Text("仅 AIGC") },
+                                    )
+                                }
+
+                                // Content domain filter (Room v34/v35 mediaDomain)
+                                Text("内容域分类", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterChip(
+                                        selected = domainFilter == null,
+                                        onClick = { domainFilter = null },
+                                        label = { Text("全部") },
+                                    )
+                                    SEARCH_DOMAIN_FILTERS.forEach { (domainId, label) ->
+                                        FilterChip(
+                                            selected = domainFilter == domainId,
+                                            onClick = { domainFilter = if (domainFilter == domainId) null else domainId },
+                                            label = { Text(label) },
+                                        )
+                                    }
+                                }
+
+                                // AIGC model filter
+                                if (aigcModels.isNotEmpty()) {
+                                    Text("AIGC 模型", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        FilterChip(
+                                            selected = aigcModelFilter == null,
+                                            onClick = { aigcModelFilter = null },
+                                            label = { Text("全部") },
+                                        )
+                                        aigcModels.forEach { model ->
+                                            FilterChip(
+                                                selected = aigcModelFilter == model,
+                                                onClick = { aigcModelFilter = if (aigcModelFilter == model) null else model },
+                                                label = { Text(model, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                            )
+                                        }
                                     }
                                 }
 
@@ -462,6 +582,10 @@ fun SearchScreen(
                                             dateFrom = null
                                             dateTo = null
                                             cameraFilter = null
+                                            domainFilter = null
+                                            aigcModelFilter = null
+                                            onlyAigc = false
+                                            onlyFavorite = false
                                         }) {
                                             Text("重置全部过滤条件")
                                         }
@@ -474,7 +598,8 @@ fun SearchScreen(
             }
         },
     ) { padding ->
-        if (query.isBlank()) {
+        // 仅在既无查询词又无任何筛选条件时显示空引导页；勾选筛选条件后支持直接浏览结果。
+        if (query.isBlank() && activeFilterCount == 0) {
             Column(
                 modifier = Modifier
                     .padding(padding)
@@ -494,7 +619,7 @@ fun SearchScreen(
                     text = if (optionalModeActive) {
                         requireNotNull(optionalSearchMode.copy).emptyTitle
                     } else {
-                        "输入关键词搜索媒体文件"
+                        "输入关键词或开启筛选条件查找媒体"
                     },
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.outline,
@@ -504,23 +629,54 @@ fun SearchScreen(
                     text = if (optionalModeActive) {
                         requireNotNull(optionalSearchMode.copy).emptyDescription
                     } else {
-                        "支持搜索文件名、拍摄设备、日期等"
+                        "支持多词精确交集，可按文件名、路径、拍摄设备、日期或右侧内容域筛选"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.padding(horizontal = 24.dp),
                 )
+
+                // 快速内容域直达芯片（免输入关键词一键浏览）
+                Spacer(Modifier.height(24.dp))
+                Text(
+                    text = "按分类快速筛选",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                )
+                Spacer(Modifier.height(10.dp))
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SEARCH_DOMAIN_FILTERS.forEach { (domainId, label) ->
+                        AssistChip(
+                            onClick = { domainFilter = domainId },
+                            label = { Text(label) },
+                        )
+                    }
+                    AssistChip(
+                        onClick = { onlyAigc = true },
+                        label = { Text("AIGC") },
+                    )
+                    AssistChip(
+                        onClick = { typeFilter = SearchFilterType.VIDEOS },
+                        label = { Text("视频") },
+                    )
+                }
 
                 // 可选模式可由 edition 提供快捷搜索建议，Lite 不注册该入口。
                 if (optionalModeActive) {
                     val copy = requireNotNull(optionalSearchMode.copy)
-                    Spacer(Modifier.height(32.dp))
+                    Spacer(Modifier.height(24.dp))
                     Text(
                         text = copy.suggestionsTitle,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                     )
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
                     FlowRow(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -528,10 +684,8 @@ fun SearchScreen(
                     ) {
                         copy.suggestions.forEach { word ->
                             AssistChip(
-                                onClick = {
-                                    query = word
-                                    optionalSearchMode.onSearch(word)
-                                },
+                                // 仅更新 query，由 LaunchedEffect 统一防抖执行，避免点击时双重并发搜索
+                                onClick = { query = word },
                                 label = { Text(word) },
                                 leadingIcon = {
                                     Icon(
@@ -548,8 +702,24 @@ fun SearchScreen(
             return@Scaffold
         }
 
-        val noResults = if (optionalModeActive) filteredOptionalResults.isEmpty()
-            else keywordItems.itemCount == 0 && keywordItems.loadState.refresh !is androidx.paging.LoadState.Loading
+        val isKeywordLoading = !useOptionalResults &&
+            keywordItems.itemCount == 0 &&
+            keywordItems.loadState.refresh is androidx.paging.LoadState.Loading
+        if (isKeywordLoading) {
+            Box(
+                modifier = Modifier.padding(padding).fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator()
+            }
+            return@Scaffold
+        }
+
+        val noResults = if (useOptionalResults) {
+            filteredOptionalResults.isEmpty()
+        } else {
+            keywordItems.itemCount == 0 && keywordItems.loadState.refresh !is androidx.paging.LoadState.Loading
+        }
         if (noResults) {
             Box(
                 modifier = Modifier
@@ -557,9 +727,12 @@ fun SearchScreen(
                     .fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 24.dp),
+                ) {
                     if (
-                        optionalModeActive &&
+                        useOptionalResults &&
                         optionalSearchMode.status == OptionalSearchStatus.SEARCHING
                     ) {
                         CircularProgressIndicator()
@@ -572,22 +745,28 @@ fun SearchScreen(
                         return@Column
                     }
 
-                    val (titleText, subText) = if (optionalModeActive) {
+                    val (titleText, subText) = if (useOptionalResults) {
                         val copy = requireNotNull(optionalSearchMode.copy)
                         when (optionalSearchMode.status) {
                             OptionalSearchStatus.UNAVAILABLE ->
                                 copy.unavailableTitle to copy.unavailableDescription
+                            OptionalSearchStatus.SPACE_MISMATCH ->
+                                copy.spaceMismatchTitle.ifBlank { copy.noIndexTitle } to
+                                    copy.spaceMismatchDescription.ifBlank { copy.noIndexDescription }
                             OptionalSearchStatus.NO_INDEX ->
                                 copy.noIndexTitle to copy.noIndexDescription
                             OptionalSearchStatus.NO_RESULTS ->
                                 copy.noResultsTitleTemplate.replace("{query}", query) to copy.noResultsDescription
+                            OptionalSearchStatus.SUCCESS ->
+                                "当前筛选条件下无匹配结果" to
+                                    if (activeFilterCount > 0) "已启用 $activeFilterCount 个过滤条件，请尝试调整或重置" else ""
                             else ->
                                 copy.fallbackNoResultsTitleTemplate.replace("{query}", query) to
                                     copy.fallbackNoResultsDescription
                         }
                     } else {
-                        "未找到匹配 \"$query\" 的媒体" to
-                            if (activeFilterCount > 0) "当前有 $activeFilterCount 个活跃过滤条件，请尝试调整或重置" else ""
+                        val header = if (query.isNotBlank()) "未找到匹配 \"$query\" 的媒体" else "当前筛选条件下暂无媒体"
+                        header to if (activeFilterCount > 0) "当前有 $activeFilterCount 个活跃过滤条件，请尝试调整或重置" else ""
                     }
 
                     Text(
@@ -615,7 +794,7 @@ fun SearchScreen(
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            if (optionalModeActive) {
+            if (useOptionalResults) {
                 items(filteredOptionalResults, key = { it.mediaItem.id }) { result ->
                     SearchMediaThumbnail(
                         item = result.mediaItem,
@@ -662,12 +841,17 @@ private fun SearchMediaThumbnail(
         contentAlignment = Alignment.BottomEnd,
     ) {
         val context = LocalContext.current
+        val thumbPath = item.thumbnailPath ?: item.filePath
+        val thumbRequest = remember(thumbPath) {
+            ImageRequest.Builder(context)
+                .data(thumbPath)
+                .size(256, 256)
+                .allowRgb565(true)
+                .memoryCacheKey("grid:$thumbPath")
+                .build()
+        }
         AsyncImage(
-            model = ImageRequest.Builder(context)
-                .data(item.thumbnailPath ?: item.filePath)
-                .crossfade(true)
-                .size(300, 300)
-                .build(),
+            model = thumbRequest,
             contentDescription = item.fileName,
             modifier = Modifier
                 .fillMaxSize()

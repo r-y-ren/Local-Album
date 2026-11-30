@@ -105,11 +105,11 @@ import com.renyxin.localalbum.data.db.entity.ThumbnailTaskEntity
         HomeMediaSnapshotEntity::class,
         ThumbnailLaneWakeEntity::class,
     ],
-    version = 33,
+    version = 35,
     exportSchema = true,
 )
 /**
- * 应用主数据库（Room，schema version 33，exportSchema = true）。
+ * 应用主数据库（Room，schema version 35，exportSchema = true）。
  *
  * 单例入口见 [getDatabase]；全部 DAO 通过 abstract 访问器暴露。
  *
@@ -1210,9 +1210,54 @@ abstract class AppDatabase : RoomDatabase() {
         }
 
         /**
+         * Migration 33 → 34：为 media_items 与 import_media_staging 新增零样本域分类（mediaDomain）、
+         * 多标签（aiLabels）及 AIGC 生成参数（aigcPrompt/aigcModel），并为 mediaDomain 建立索引。
+         */
+        val MIGRATION_33_34 = object : Migration(33, 34) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE media_items ADD COLUMN mediaDomain TEXT")
+                db.execSQL("ALTER TABLE media_items ADD COLUMN aiLabels TEXT")
+                db.execSQL("ALTER TABLE media_items ADD COLUMN aigcPrompt TEXT")
+                db.execSQL("ALTER TABLE media_items ADD COLUMN aigcModel TEXT")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_media_items_mediaDomain ON media_items(mediaDomain)")
+                db.execSQL("ALTER TABLE import_media_staging ADD COLUMN mediaDomain TEXT")
+                db.execSQL("ALTER TABLE import_media_staging ADD COLUMN aiLabels TEXT")
+                db.execSQL("ALTER TABLE import_media_staging ADD COLUMN aigcPrompt TEXT")
+                db.execSQL("ALTER TABLE import_media_staging ADD COLUMN aigcModel TEXT")
+            }
+        }
+
+        /**
+         * Migration 34 → 35：索引瘦身与复合索引升级。
+         * - 移除 `media_items` 上已被复合索引左前缀覆盖或无热点使用的 7 个单列索引，降低大库扫描写入放大；
+         * - 新增 `media_items(mediaDomain, isTrashed, capturedAtMs)` 加速内容域筛选时间线；
+         * - 用 `faces(filePath, clusterId)` 替代单列 `faces(filePath)`，直接覆盖多人合照 EXISTS 分页查询。
+         */
+        val MIGRATION_34_35 = object : Migration(34, 35) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("DROP INDEX IF EXISTS index_media_items_parentPath")
+                db.execSQL("DROP INDEX IF EXISTS index_media_items_isFavorite")
+                db.execSQL("DROP INDEX IF EXISTS index_media_items_isTrashed")
+                db.execSQL("DROP INDEX IF EXISTS index_media_items_mediaType")
+                db.execSQL("DROP INDEX IF EXISTS index_media_items_sceneType")
+                db.execSQL("DROP INDEX IF EXISTS index_media_items_isCorrupted")
+                db.execSQL("DROP INDEX IF EXISTS index_media_items_mediaDomain")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_items_mediaDomain_isTrashed_capturedAtMs " +
+                        "ON media_items(mediaDomain, isTrashed, capturedAtMs)",
+                )
+                db.execSQL("DROP INDEX IF EXISTS index_faces_filePath")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_faces_filePath_clusterId " +
+                        "ON faces(filePath, clusterId)",
+                )
+            }
+        }
+
+        /**
          * 数据库单例入口（double-checked locking，进程内唯一实例，库名 `local_album_db`）。
          *
-         * 注册了 MIGRATION_8_9 至 MIGRATION_32_33 的完整迁移链；升级缺失迁移时抛异常，
+         * 注册了 MIGRATION_8_9 至 MIGRATION_34_35 的完整迁移链；升级缺失迁移时抛异常，
          * 仅降级时允许销毁重建（fallbackToDestructiveMigrationOnDowngrade）。
          *
          * @param context 任意 Context，内部取 applicationContext，持有进程级单例安全
@@ -1251,6 +1296,8 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_30_31,
                         MIGRATION_31_32,
                         MIGRATION_32_33,
+                        MIGRATION_33_34,
+                        MIGRATION_34_35,
                     )
                     // 1.2: 仅在降级时销毁数据；升级缺失迁移时抛异常而非静默清库
                     .fallbackToDestructiveMigrationOnDowngrade()

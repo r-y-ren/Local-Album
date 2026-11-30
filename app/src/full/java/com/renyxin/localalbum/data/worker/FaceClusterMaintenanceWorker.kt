@@ -121,6 +121,7 @@ class FaceClusterMaintenanceWorker(context: Context, params: WorkerParameters) :
                                 generation = generation,
                                 clusterId = clusterId,
                                 personName = dao.latestPersonName(clusterId) ?: face.personName,
+                                status = dao.latestStatus(clusterId) ?: FaceClusterMetaEntity.STATUS_ACTIVE,
                                 providerScope = scope.first,
                                 modelScope = scope.second,
                             ),

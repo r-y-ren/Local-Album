@@ -342,6 +342,58 @@ class PluginAnalysisPipelineTest {
         assertEquals(setOf("scene", "quality"), pipeline.requiredStageIdsForTaskScope(pipeline.pipelineScope))
     }
 
+    @Test
+    fun `releaseResourcesAfterRun false retains sessions across batches until explicitly released`() = runBlocking {
+        val released = mutableListOf<String>()
+        val stage = LambdaStage("core:semantic", "Semantic") { paths, _ ->
+            StageResult(successCount = paths.size, failedCount = 0)
+        }
+        val pipeline = PluginAnalysisPipeline(
+            stages = listOf(stage),
+            releaseStageResources = { released += it },
+        )
+        val scope = pipeline.stageTaskScopes.getValue("core:semantic")
+        pipeline.runIncrementalForTaskScope(
+            taskScope = scope,
+            incrementalPaths = listOf("/a.jpg"),
+            allPaths = listOf("/a.jpg"),
+            releaseResourcesAfterRun = false,
+        )
+        assertTrue("Expected session to stay warm across batches", released.isEmpty())
+
+        pipeline.releaseStagesForScope(scope)
+        assertEquals(listOf("core:semantic"), released)
+    }
+
+    @Test
+    fun `thermal pause exception releases resources and propagates pause signal`() = runBlocking {
+        val released = mutableListOf<String>()
+        val pausingStage = LambdaStage("core:semantic", "Semantic") { _, _ ->
+            throw com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException(
+                thermalStatus = 4,
+                cooldownSeconds = 180L,
+            )
+        }
+        val pipeline = PluginAnalysisPipeline(
+            stages = listOf(pausingStage),
+            releaseStageResources = { released += it },
+        )
+        val scope = pipeline.stageTaskScopes.getValue("core:semantic")
+        var caughtPause = false
+        try {
+            pipeline.runIncrementalForTaskScope(
+                taskScope = scope,
+                incrementalPaths = listOf("/a.jpg"),
+                allPaths = listOf("/a.jpg"),
+                releaseResourcesAfterRun = false,
+            )
+        } catch (_: com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException) {
+            caughtPause = true
+        }
+        assertTrue("ThermalThrottlePauseException must propagate to worker", caughtPause)
+        assertEquals(listOf("core:semantic"), released)
+    }
+
     // ---- 辅助工具 ----
 
     private fun mockStage(

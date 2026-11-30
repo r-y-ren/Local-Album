@@ -27,13 +27,21 @@ internal object EditionAnalysisStageBindings {
         semanticDao: SemanticDao?,
         capabilityRegistry: CapabilityRegistryV2,
         database: com.renyxin.localalbum.data.db.AppDatabase? = null,
+        faceThumbDir: java.io.File? = null,
     ): AnalysisStageBinding? = when (stageId) {
         AnalysisStage.STAGE_FACE -> bind<FaceProvider>(
             stageId = stageId,
             slotId = SLOT_FACE,
             capabilityRegistry = capabilityRegistry,
         ) { provider ->
-            FaceStage(provider, mediaDao, faceDao, faceClusterDao, database = database)
+            FaceStage(
+                faceProvider = provider,
+                mediaDao = mediaDao,
+                faceDao = faceDao,
+                faceClusterDao = faceClusterDao,
+                database = database,
+                faceThumbDir = faceThumbDir,
+            )
         }
         AnalysisStage.STAGE_SEMANTIC -> bind<SemanticEmbedProvider>(
             stageId = stageId,

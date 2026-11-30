@@ -130,6 +130,15 @@ class AlbumViewModel(
 
     suspend fun getSearchModels(): List<String> = repository.getSearchModels()
 
+    suspend fun getSearchAigcModels(): List<String> = repository.getSearchAigcModels()
+
+    suspend fun getTimelineMonthBuckets(
+        mediaDomain: String? = null,
+        onlyAigc: Boolean = false,
+        excludeScreenshotsAndDocs: Boolean = false,
+    ): List<com.renyxin.localalbum.data.db.dao.MediaDao.MonthBucket> =
+        repository.getTimelineMonthBuckets(mediaDomain, onlyAigc, excludeScreenshotsAndDocs)
+
     // ---- 任务进度追踪 (Phase 5.4) ----
 
 
@@ -467,9 +476,15 @@ class AlbumViewModel(
     /** 语义搜索状态（区分无匹配与模型/索引问题） */
     val semanticSearchState: StateFlow<SemanticSearchState> = repository.semanticSearchState
 
+    /** 最近一次已完成的语义查询词（供查看器返回与建议词点击去重防闪白） */
+    val lastSemanticQuery: StateFlow<String> = repository.lastSemanticQuery
+
     /** 是否处于语义搜索模式 */
     private val _isSemanticMode = MutableStateFlow(false)
     val isSemanticMode: StateFlow<Boolean> = _isSemanticMode.asStateFlow()
+
+    /** 当前进行中的语义搜索任务；新查询或清理时立即取消旧任务防止慢结果覆盖新查询 */
+    private var semanticSearchJob: Job? = null
 
     /** 切换语义搜索模式 */
     fun setSemanticMode(enabled: Boolean) {
@@ -481,10 +496,13 @@ class AlbumViewModel(
 
     /** 执行语义搜索（自然语言查询） */
     fun semanticSearch(query: String) {
-        viewModelScope.launch { repository.semanticSearch(query) }
+        semanticSearchJob?.cancel()
+        semanticSearchJob = viewModelScope.launch { repository.semanticSearch(query) }
     }
 
     fun clearSemanticSearch() {
+        semanticSearchJob?.cancel()
+        semanticSearchJob = null
         repository.clearSemanticSearch()
     }
 
@@ -530,21 +548,85 @@ class AlbumViewModel(
         viewModelScope.launch { repository.keepOneDeleteRest(groupId, keepPath) }
     }
 
-    /** 所有重复文件总大小（浪费的存储空间） */
+    // ---- 相似照片与连拍优选 (Phase 3) ----
 
-    // ---- 人脸聚类管理 (Phase 3.3) ----
+    private val _similarPhotoGroups = MutableStateFlow<List<com.renyxin.localalbum.core.analysis.SimilarPhotoGrouper.SimilarGroup>>(emptyList())
+    val similarPhotoGroups: StateFlow<List<com.renyxin.localalbum.core.analysis.SimilarPhotoGrouper.SimilarGroup>> =
+        _similarPhotoGroups.asStateFlow()
+
+    private val _isSimilarLoading = MutableStateFlow(false)
+    val isSimilarLoading: StateFlow<Boolean> = _isSimilarLoading.asStateFlow()
+
+    fun loadSimilarPhotoGroups() {
+        if (_isSimilarLoading.value) return
+        viewModelScope.launch {
+            _isSimilarLoading.value = true
+            try {
+                _similarPhotoGroups.value = repository.loadSimilarPhotoGroups()
+            } finally {
+                _isSimilarLoading.value = false
+            }
+        }
+    }
+
+    fun keepBestDeleteSimilar(
+        group: com.renyxin.localalbum.core.analysis.SimilarPhotoGrouper.SimilarGroup,
+        keepPath: String,
+    ) {
+        val toDelete = group.filePaths.filter { it != keepPath }
+        if (toDelete.isEmpty()) return
+        viewModelScope.launch {
+            repository.deleteMediaItems(toDelete)
+            _similarPhotoGroups.value = _similarPhotoGroups.value.filterNot { it.groupId == group.groupId }
+        }
+    }
+
+    // ---- 查看器按需 AI 工具 (Phase 3 & 5) ----
+
+    suspend fun findSimilarMedia(filePath: String, topK: Int = 30): List<MediaItem> =
+        repository.findSimilarMedia(filePath, topK)
+
+    suspend fun recognizeOcrOnDemand(filePath: String): String? =
+        repository.recognizeOcrOnDemand(filePath)
+
+    suspend fun getFacesForPhoto(filePath: String): List<com.renyxin.localalbum.data.repo.PhotoFaceInfo> =
+        repository.getFacesForPhoto(filePath)
+
+    // ---- 人脸聚类管理 (Phase 3.3 / Phase 4) ----
 
     /** Room invalidation drives every Face Stage batch directly into the people screen. */
     val faceClusters: StateFlow<List<FaceCluster>> = repository.faceClusters
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val hiddenFaceClusters: StateFlow<List<FaceCluster>> = repository.hiddenFaceClusters
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     val faceStats: StateFlow<FaceStats> = repository.faceStats
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FaceStats())
 
-    /** 为聚类命名（人物名称）；双写事务提交后 Room Flow 自动更新卡片。 */
+    /** 为聚类命名（人物名称）；双写事务提交后 Room Flow 自动更新卡片，并同步 FTS。 */
     fun setPersonName(clusterId: String, name: String?) {
         viewModelScope.launch { repository.setPersonName(clusterId, name) }
     }
+
+    /** 隐藏/恢复显示人物聚类。 */
+    fun setFaceClusterHidden(clusterId: String, hidden: Boolean) {
+        viewModelScope.launch { repository.setFaceClusterHidden(clusterId, hidden) }
+    }
+
+    /** 合并两个人物聚类（source 合并进 target）。 */
+    fun mergeFaceClusters(sourceClusterId: String, targetClusterId: String) {
+        viewModelScope.launch { repository.mergeFaceClusters(sourceClusterId, targetClusterId) }
+    }
+
+    /** 将指定照片从当前人物移除（修正误聚）。 */
+    fun removePhotoFromFaceCluster(clusterId: String, filePath: String) {
+        viewModelScope.launch { repository.removePhotoFromFaceCluster(clusterId, filePath) }
+    }
+
+    /** 读取相似人物合并建议（有界原型计算）。 */
+    suspend fun loadFaceMergeSuggestions(): List<com.renyxin.localalbum.data.repo.FaceMergeSuggestion> =
+        repository.getFaceMergeSuggestions()
 
     /** 仅启动显式人物原型维护，不触发图片全量重分析。 */
     fun maintainFaceClusters() = repository.startFaceClusterMaintenance()

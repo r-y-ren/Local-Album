@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.util.Log
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
@@ -24,6 +25,8 @@ import com.renyxin.localalbum.core.concurrent.EnhancementResourceGate
 import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingMode
 import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingResolver
 import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
+import com.renyxin.localalbum.core.concurrent.ThermalGuard
+import com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException
 import com.renyxin.localalbum.core.pipeline.StageResult
 import com.renyxin.localalbum.data.db.entity.AnalysisTaskEntity
 import com.renyxin.localalbum.data.db.entity.EnhancementState
@@ -31,17 +34,20 @@ import com.renyxin.localalbum.data.prefs.SettingsStore
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** 唯一、可恢复的持久分析任务消费者。 */
 class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val app = applicationContext as? LocalAlbumApplication ?: return Result.failure()
+        ThermalGuard.bindContext(applicationContext)
         val container = app.container
         val database = container.database
         val dao = database.analysisTaskDao()
@@ -52,15 +58,19 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
         val libraryStage = com.renyxin.localalbum.data.db.entity.LibraryPipelineStage
             .fromPersisted(libraryState?.stage.orEmpty())
         val admittedScanId = libraryState?.activeRunId?.takeIf { libraryStage.isAnalysis }
+        val settings = SettingsStore(applicationContext)
         val requestedMode = AnalysisSchedulingMode.fromPersistedValue(
-            SettingsStore(applicationContext).analysisSchedulingMode.first(),
+            settings.analysisSchedulingMode.first(),
         )
         val schedulingProfile = AnalysisSchedulingResolver.resolve(
             requestedMode,
             AnalysisDeviceCapabilityDetector.detect(applicationContext),
         )
         AnalysisSchedulingRuntime.update(schedulingProfile)
-        val settings = SettingsStore(applicationContext)
+        AnalysisResumePrefs.setAnalyzeOnlyWhenCharging(
+            applicationContext,
+            settings.analyzeOnlyWhenCharging.first(),
+        )
         AiAnalysisPreferencesRuntime.update(
             AiAnalysisPreferences(
                 faceGroupingStrictness = FaceGroupingStrictness.fromPersistedValue(
@@ -75,10 +85,13 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 recommendationPreference = RecommendationPreference.fromPersistedValue(
                     settings.recommendationPreference.first(),
                 ),
+                skipNonPhotoFaceDetection = settings.skipNonPhotoFaceDetection.first(),
             ),
         )
 
         val leasedGroups = mutableListOf<LeasedTaskGroup>()
+        val pendingLeaseTokens = linkedSetOf<String>()
+        var lastExecutedScope: String? = null
         val touchedScanIds = linkedSetOf<String>()
         admittedScanId?.let(touchedScanIds::add)
         // Explicit user work is independent, but it must not delay or preempt a persisted automatic
@@ -192,6 +205,7 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                             )
                             if (tasks.isEmpty()) return@repeat
                             leasedGroups += LeasedTaskGroup(token, tasks)
+                            pendingLeaseTokens += token
                             touchedScanIds += tasks.mapNotNull { it.scanId }
                         }
                     }
@@ -209,7 +223,9 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                                 while (isActive) {
                                     val renewedAt = System.currentTimeMillis()
                                     leasedGroups.forEach { group ->
-                                        dao.renewLease(group.token, renewedAt + LEASE_MS, renewedAt)
+                                        if (group.token in pendingLeaseTokens) {
+                                            dao.renewLease(group.token, renewedAt + LEASE_MS, renewedAt)
+                                        }
                                     }
                                     delay(LEASE_RENEW_INTERVAL_MS)
                                 }
@@ -233,12 +249,16 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                                     check(group.tasks.all { it.pipelineScope == taskScope }) {
                                         "Analysis lease mixed task scopes"
                                     }
+                                    lastExecutedScope = taskScope
                                     val requiredStageIds = pipeline.requiredStageIdsForTaskScope(taskScope)
                                     val attemptedPaths = group.tasks.map { it.filePath }
+                                    // 同一阶段跨批复用已加载模型会话，避免每 250 张图重复编译加载 ONNX 图；
+                                    // 阶段结束、切换、取消或温控暂停时统一释放模型内存。
                                     val results = pipeline.runIncrementalForTaskScope(
                                         taskScope = taskScope,
                                         incrementalPaths = attemptedPaths,
                                         allPaths = emptyList(),
+                                        releaseResourcesAfterRun = false,
                                     )
                                     val failure = failureSummary(results, requiredStageIds)
                                     val failedPaths = failedPaths(results, requiredStageIds, attemptedPaths)
@@ -256,6 +276,7 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                                             failure ?: "stage_file_failure",
                                         )
                                     }
+                                    pendingLeaseTokens.remove(group.token)
                                 }
                             } finally {
                                 heartbeat.cancel()
@@ -279,6 +300,19 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         includeUserTasks,
                         admittedScanId,
                     )
+                    val executedScope = lastExecutedScope
+                    if (executedScope != null) {
+                        val hasMoreInSameScope = dao.countClaimable(
+                            now = now,
+                            scope = executedScope,
+                            includeUserTasks = includeUserTasks,
+                            admittedScanId = admittedScanId,
+                            admitAnyScan = false,
+                        ) > 0
+                        if (!hasMoreInSameScope) {
+                            pipeline.releaseStagesForScope(executedScope)
+                        }
+                    }
                     if (includeUserTasks) {
                         AnalysisResumePrefs.setPending(
                             applicationContext,
@@ -307,20 +341,37 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         }
                         ContinuationDecision.COMPLETE -> Result.success()
                     }
-                } catch (cancelled: CancellationException) {
-                    // The caller persists PREEMPTED (core/maintenance) or PAUSED (user) before
-                    // cancellation. Release leases before this automatic lane becomes available.
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                        if (leasedGroups.isNotEmpty()) {
+                } catch (pause: ThermalThrottlePauseException) {
+                    Log.w(TAG, "触发主动温控保护，暂停后台分析 ${pause.cooldownSeconds}s: ${pause.message}")
+                    withContext(NonCancellable) {
+                        if (pendingLeaseTokens.isNotEmpty()) {
                             dao.releaseLeases(
-                                leasedGroups.map { it.token },
+                                pendingLeaseTokens.toList(),
                                 System.currentTimeMillis(),
                             )
                         }
+                        lastExecutedScope?.let { pipeline.releaseStagesForScope(it) }
+                    }
+                    scheduleDeferred(applicationContext, pause.cooldownSeconds)
+                    Result.success()
+                } catch (cancelled: CancellationException) {
+                    // The caller persists PREEMPTED (core/maintenance) or PAUSED (user) before
+                    // cancellation. Release leases before this automatic lane becomes available.
+                    withContext(NonCancellable) {
+                        if (pendingLeaseTokens.isNotEmpty()) {
+                            dao.releaseLeases(
+                                pendingLeaseTokens.toList(),
+                                System.currentTimeMillis(),
+                            )
+                        }
+                        lastExecutedScope?.let { pipeline.releaseStagesForScope(it) }
                     }
                     throw cancelled
                 } catch (error: Throwable) {
-                    leasedGroups.forEach { group ->
+                    withContext(NonCancellable) {
+                        lastExecutedScope?.let { pipeline.releaseStagesForScope(it) }
+                    }
+                    leasedGroups.filter { it.token in pendingLeaseTokens }.forEach { group ->
                         try {
                             markFailed(dao, group.tasks, group.token, error.javaClass.simpleName)
                         } catch (markError: Throwable) {
@@ -489,6 +540,25 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
         private const val LEASE_MS = 30 * 60 * 1000L
         private const val LEASE_RENEW_INTERVAL_MS = 5 * 60 * 1000L
 
+        internal fun shouldRequireCharging(
+            onlyWhenCharging: Boolean,
+            hasActiveUnpluggedOverride: Boolean,
+        ): Boolean = onlyWhenCharging && !hasActiveUnpluggedOverride
+
+        private fun buildConstraints(
+            context: Context,
+            ignoreChargingConstraint: Boolean = false,
+        ): Constraints {
+            val requireCharging = !ignoreChargingConstraint && shouldRequireCharging(
+                onlyWhenCharging = AnalysisResumePrefs.isAnalyzeOnlyWhenCharging(context),
+                hasActiveUnpluggedOverride = AnalysisResumePrefs.hasActiveUnpluggedOverride(context),
+            )
+            return Constraints.Builder()
+                .setRequiresBatteryNotLow(true)
+                .setRequiresCharging(requireCharging)
+                .build()
+        }
+
         /** External/coordinator admission is level-triggered; one active or pending consumer suffices. */
         fun enqueue(context: Context) = enqueue(context, ExistingWorkPolicy.KEEP)
 
@@ -497,7 +567,41 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
             enqueue(context, ExistingWorkPolicy.APPEND_OR_REPLACE)
 
         /**
-         * 等待型续跑（重试延迟窗/核心让路）：固定延迟的全新 WorkSpec，退避计数从零
+         * 用户在未充电时手动点击「立即在后台分析（忽略本次充电限制）」：
+         * 写入临时免充电授权窗（默认 2 小时），并替换挂起中的受充电约束请求立即启动。
+         */
+        fun enqueueImmediateUnplugged(
+            context: Context,
+            durationMs: Long = AnalysisResumePrefs.DEFAULT_UNPLUGGED_OVERRIDE_MS,
+        ) {
+            AnalysisResumePrefs.grantUnpluggedRunOverride(context, durationMs)
+            AnalysisResumePrefs.setUserPaused(context, false)
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                WORK_NAME,
+                ExistingWorkPolicy.REPLACE,
+                OneTimeWorkRequestBuilder<AnalysisWorker>()
+                    .setConstraints(buildConstraints(context, ignoreChargingConstraint = true))
+                    .build(),
+            )
+        }
+
+        /** 用户在设置中切换「仅充电时自动分析」后同步更新 WorkManager 约束。 */
+        fun refreshChargingConstraint(context: Context, onlyWhenCharging: Boolean) {
+            AnalysisResumePrefs.setAnalyzeOnlyWhenCharging(context, onlyWhenCharging)
+            if (!onlyWhenCharging) {
+                AnalysisResumePrefs.clearUnpluggedRunOverride(context)
+                WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                    WORK_NAME,
+                    ExistingWorkPolicy.REPLACE,
+                    OneTimeWorkRequestBuilder<AnalysisWorker>()
+                        .setConstraints(buildConstraints(context, ignoreChargingConstraint = true))
+                        .build(),
+                )
+            }
+        }
+
+        /**
+         * 等待型续跑（重试延迟窗/核心让路/温控冷却）：固定延迟的全新 WorkSpec，退避计数从零
          * 起算。任务的重试延迟下限即 60s（retryDelay），固定 60s 轮询代价可忽略。
          */
         internal fun scheduleDeferred(context: Context, delaySeconds: Long) {
@@ -506,6 +610,7 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 ExistingWorkPolicy.APPEND_OR_REPLACE,
                 OneTimeWorkRequestBuilder<AnalysisWorker>()
                     .setInitialDelay(delaySeconds, java.util.concurrent.TimeUnit.SECONDS)
+                    .setConstraints(buildConstraints(context))
                     .build(),
             )
         }
@@ -522,7 +627,9 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 WORK_NAME,
                 policy,
-                OneTimeWorkRequestBuilder<AnalysisWorker>().build(),
+                OneTimeWorkRequestBuilder<AnalysisWorker>()
+                    .setConstraints(buildConstraints(context))
+                    .build(),
             )
         }
 
@@ -570,7 +677,9 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 workManager.enqueueUniqueWork(
                     WORK_NAME,
                     ExistingWorkPolicy.REPLACE,
-                    OneTimeWorkRequestBuilder<AnalysisWorker>().build(),
+                    OneTimeWorkRequestBuilder<AnalysisWorker>()
+                        .setConstraints(buildConstraints(context))
+                        .build(),
                 )
             } else {
                 workManager.cancelUniqueWork(WORK_NAME)
