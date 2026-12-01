@@ -160,6 +160,7 @@ import com.renyxin.localalbum.ui.screens.OnboardingScreen
 import com.renyxin.localalbum.ui.screens.RecommendationDetailScreen
 import com.renyxin.localalbum.ui.screens.RecommendationTab
 import com.renyxin.localalbum.ui.screens.SearchScreen
+import com.renyxin.localalbum.ui.screens.TagDetailScreen
 import com.renyxin.localalbum.ui.screens.DuplicatePhotosScreen
 import com.renyxin.localalbum.ui.screens.AnalysisMaintenanceScreen
 import com.renyxin.localalbum.ui.screens.FailedTasksScreen
@@ -205,6 +206,8 @@ sealed interface Screen {
     ) : Screen
     data object Search : Screen
     data class TagSearch(val tagId: Long) : Screen
+    data class TagDetail(val tagId: Long, val fallbackName: String = "") : Screen
+    data class SmartTagDetail(val smartTagKey: String) : Screen
     data object Timeline : Screen
     data object Trash : Screen
     data object FailedTasks : Screen
@@ -263,7 +266,9 @@ internal fun encodeScreen(screen: Screen): List<String>? = when (screen) {
         addAll(encodeScreen(screen.returnTo) ?: return null)
     }
     Screen.Search -> listOf("search")
-    is Screen.TagSearch -> listOf("tag-search", screen.tagId.toString())
+    is Screen.TagSearch -> listOf("tag-detail", screen.tagId.toString(), "")
+    is Screen.TagDetail -> listOf("tag-detail", screen.tagId.toString(), screen.fallbackName)
+    is Screen.SmartTagDetail -> listOf("smart-tag-detail", screen.smartTagKey)
     Screen.Timeline -> listOf("timeline")
     Screen.Trash -> listOf("trash")
     Screen.FailedTasks -> listOf("failed-tasks")
@@ -306,7 +311,13 @@ internal fun decodeScreen(tokens: List<String>): Screen? {
             Screen.MediaViewer(initialPath = tokens[1], queryContext = context, returnTo = returnTo)
         }
         "search" -> Screen.Search
-        "tag-search" -> tokens.getOrNull(1)?.toLongOrNull()?.let { Screen.TagSearch(it) }
+        "tag-search" -> tokens.getOrNull(1)?.toLongOrNull()?.let { Screen.TagDetail(tagId = it) }
+        "tag-detail" -> tokens.getOrNull(1)?.toLongOrNull()?.let {
+            Screen.TagDetail(tagId = it, fallbackName = tokens.getOrNull(2).orEmpty())
+        }
+        "smart-tag-detail" -> tokens.getOrNull(1)?.takeIf(String::isNotBlank)?.let {
+            Screen.SmartTagDetail(smartTagKey = it)
+        }
         "timeline" -> Screen.Timeline
         "trash" -> Screen.Trash
         "failed-tasks" -> Screen.FailedTasks
@@ -504,6 +515,11 @@ fun LocalAlbumApp(
 
     // 审计 F-P1-5：导航状态必须抗配置变更（旋转/深色切换/进程重建），普通 remember 会整栈重置。
     var currentTab by rememberSaveable { mutableIntStateOf(0) }
+    var albumsSourceTab by rememberSaveable { mutableStateOf(AlbumSourceTab.FOLDERS) }
+    var hasActiveMainTabSelection by remember { mutableStateOf(false) }
+    LaunchedEffect(currentTab) {
+        hasActiveMainTabSelection = false
+    }
     // 相册详情页会在进入查看器时离开组合树；将显示偏好提升到导航宿主，返回时才能恢复。
     val albumSortModes = remember { mutableStateMapOf<String, SortMode>() }
     val albumFilters = remember { mutableStateMapOf<String, MediaFilter>() }
@@ -748,7 +764,8 @@ fun LocalAlbumApp(
                         }
                     },
                     onFilterByTag = { tagId ->
-                        navigateTo(Screen.TagSearch(tagId))
+                        val tagName = userTags.firstOrNull { it.tagId == tagId }?.name.orEmpty()
+                        navigateTo(Screen.TagDetail(tagId = tagId, fallbackName = tagName))
                     },
                 )
 
@@ -947,6 +964,55 @@ fun LocalAlbumApp(
             ) { "Unregistered edition destination reached: ${s.destinationId}" }
         }
 
+        is Screen.TagDetail -> {
+            TagDetailScreen(
+                tagId = s.tagId,
+                smartTagKey = null,
+                fallbackName = s.fallbackName,
+                viewModel = albumViewModel,
+                onBack = { goBack() },
+                onMediaClick = { item, queryContext ->
+                    navigateTo(
+                        Screen.MediaViewer(
+                            initialPath = item.filePath,
+                            queryContext = queryContext,
+                            returnTo = s,
+                        ),
+                    )
+                },
+                onBatchTag = { paths -> if (paths.isNotEmpty()) batchTagPaths = paths },
+                onBatchAddToAlbum = { paths -> if (paths.isNotEmpty()) batchAlbumPaths = paths },
+            )
+        }
+
+        is Screen.SmartTagDetail -> {
+            val smartKey = remember(s.smartTagKey) {
+                runCatching { com.renyxin.localalbum.core.model.SmartTagKey.valueOf(s.smartTagKey) }.getOrNull()
+            }
+            if (smartKey == null) {
+                LaunchedEffect(Unit) { goBack() }
+            } else {
+                TagDetailScreen(
+                    tagId = null,
+                    smartTagKey = smartKey,
+                    fallbackName = smartKey.label,
+                    viewModel = albumViewModel,
+                    onBack = { goBack() },
+                    onMediaClick = { item, queryContext ->
+                        navigateTo(
+                            Screen.MediaViewer(
+                                initialPath = item.filePath,
+                                queryContext = queryContext,
+                                returnTo = s,
+                            ),
+                        )
+                    },
+                    onBatchTag = { paths -> if (paths.isNotEmpty()) batchTagPaths = paths },
+                    onBatchAddToAlbum = { paths -> if (paths.isNotEmpty()) batchAlbumPaths = paths },
+                )
+            }
+        }
+
         is Screen.Search, is Screen.TagSearch -> {
             val optionalSearchMode = EditionSearchContribution.state(albumViewModel)
             var cameraModels by remember { mutableStateOf(emptyList<String>()) }
@@ -1032,7 +1098,7 @@ fun LocalAlbumApp(
                         }
                     }
                 },
-                bottomBar = if (isTablet) {
+                bottomBar = if (isTablet || hasActiveMainTabSelection) {
                     @Composable {}
                 } else {
                     @Composable {
@@ -1093,8 +1159,8 @@ fun LocalAlbumApp(
                                 onOpenTagManager = { showTagManagerDialog = true },
                             )
                         }
-                        // Phase 5.2: 全局进度指示器浮层；设置仅隐藏 UI，不中止后台扫描/识别。
-                        if (shouldShowGlobalProgressIndicator(
+                        // Phase 5.2: 全局进度指示器浮层；多选态避让底栏，设置仅隐藏 UI，不中止后台扫描/识别。
+                        if (!hasActiveMainTabSelection && shouldShowGlobalProgressIndicator(
                             showAnalysisProgressUi = settingsState.showAnalysisProgressUi,
                             hasProgressManager = progressManager != null,
                         )) {
@@ -1124,8 +1190,8 @@ fun LocalAlbumApp(
                             onOpenTagManager = { showTagManagerDialog = true },
                         )
                     }
-                    // Phase 5.2: 全局进度指示器浮层；设置仅隐藏 UI，不中止后台扫描/识别。
-                    if (shouldShowGlobalProgressIndicator(
+                    // Phase 5.2: 全局进度指示器浮层；多选态避让底栏，设置仅隐藏 UI，不中止后台扫描/识别。
+                    if (!hasActiveMainTabSelection && shouldShowGlobalProgressIndicator(
                         showAnalysisProgressUi = settingsState.showAnalysisProgressUi,
                         hasProgressManager = progressManager != null,
                     )) {
@@ -1211,7 +1277,9 @@ internal fun navigationStateKey(screen: Screen): String = when (screen) {
     is Screen.CustomAlbumDetail -> "custom-album:${screen.albumId}"
     is Screen.MediaViewer -> "viewer:${screen.initialPath}"
     Screen.Search -> "search"
-    is Screen.TagSearch -> "tag-search:${screen.tagId}"
+    is Screen.TagSearch -> "tag-detail:${screen.tagId}"
+    is Screen.TagDetail -> "tag-detail:${screen.tagId}"
+    is Screen.SmartTagDetail -> "smart-tag-detail:${screen.smartTagKey}"
     Screen.Timeline -> "timeline"
     Screen.Trash -> "trash"
     Screen.FailedTasks -> "failed-tasks"
