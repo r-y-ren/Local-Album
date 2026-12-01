@@ -275,7 +275,7 @@ class EnhancementHandoffWorker(
         private const val LEASE_DURATION_MS = 10 * 60 * 1000L
         private const val BASE_RETRY_DELAY_MS = 60_000L
         private const val MAX_ERROR_LENGTH = 80
-        private val VIDEO_ANALYSIS_STAGE_IDS = setOf(
+        internal val VIDEO_ANALYSIS_STAGE_IDS = setOf(
             com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_SEMANTIC,
             com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_SCENE,
             com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_FACE,

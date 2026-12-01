@@ -121,6 +121,27 @@ interface AnalysisStage {
             enhancedCallback(processed, total, null, null)
         }
     }
+
+    /**
+     * 该阶段是否通过 [executeWithCommitTracking] 的 `onBatchCommitted` 显式上报已落库路径。
+     *
+     * 为 true 时，管道严格只持久化 `onBatchCommitted` 确认的路径，不在阶段返回后补写未提交路径
+     * （例如被孤儿防护过滤掉的已删除文件）。
+     */
+    val reportsCommittedBatches: Boolean get() = false
+
+    /**
+     * 执行分析阶段，并显式接收「已原子落库」的批次回调 [onBatchCommitted]。
+     *
+     * 管道仅将 [onBatchCommitted] 确认落库（或阶段正常返回后的非失败）路径持久化到
+     * `analysis_state` 断点表。当发生 [com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException]
+     * 或协程取消时，尚未提交数据库的内存推理结果绝不会被误标为 `STATUS_DONE`。
+     */
+    suspend fun executeWithCommitTracking(
+        filePaths: List<String>,
+        enhancedCallback: EnhancedProgressCallback = { _, _, _, _ -> },
+        onBatchCommitted: suspend (committedPaths: Collection<String>) -> Unit = {},
+    ): StageResult = executeEnhanced(filePaths, enhancedCallback)
 }
 
 /**

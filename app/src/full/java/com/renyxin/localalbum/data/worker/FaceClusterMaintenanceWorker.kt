@@ -39,18 +39,26 @@ class FaceClusterMaintenanceWorker(context: Context, params: WorkerParameters) :
                 app.container.albumRepository.isCoreScanActive() ||
                 EnhancementResourceGate.isAutomaticWorkBlocked
             ) {
-                return Result.retry()
+                scheduleDeferred(applicationContext, PREEMPTION_DEFER_SECONDS)
+                return Result.success()
             }
             val outcome = EnhancementResourceGate.tryWithAutomaticEnhancement {
                 runBatch(app, db)
-            } ?: return Result.retry()
+            }
+            if (outcome == null) {
+                scheduleDeferred(applicationContext, PREEMPTION_DEFER_SECONDS)
+                return Result.success()
+            }
             when (outcome) {
                 BatchResult.DONE -> return Result.success()
                 BatchResult.CONTINUE -> batches++
                 BatchResult.RETRY -> return Result.retry()
             }
         }
-        return Result.retry()
+        if (!isStopped) {
+            appendSuccessor(applicationContext)
+        }
+        return Result.success()
     }
 
     private suspend fun runBatch(
@@ -186,6 +194,7 @@ class FaceClusterMaintenanceWorker(context: Context, params: WorkerParameters) :
 
         internal const val BATCH_SIZE = 128
         internal const val MAX_BATCHES_PER_WORK = 8
+        private const val PREEMPTION_DEFER_SECONDS = 30L
         private const val WORK_NAME = "face_cluster_prototype_maintenance"
         private val codec = FaceClusterer()
 
@@ -194,6 +203,24 @@ class FaceClusterMaintenanceWorker(context: Context, params: WorkerParameters) :
                 WORK_NAME,
                 ExistingWorkPolicy.KEEP,
                 OneTimeWorkRequestBuilder<FaceClusterMaintenanceWorker>().build(),
+            )
+        }
+
+        internal fun appendSuccessor(context: Context) {
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                WORK_NAME,
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
+                OneTimeWorkRequestBuilder<FaceClusterMaintenanceWorker>().build(),
+            )
+        }
+
+        internal fun scheduleDeferred(context: Context, delaySeconds: Long) {
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                WORK_NAME,
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
+                OneTimeWorkRequestBuilder<FaceClusterMaintenanceWorker>()
+                    .setInitialDelay(delaySeconds, java.util.concurrent.TimeUnit.SECONDS)
+                    .build(),
             )
         }
     }

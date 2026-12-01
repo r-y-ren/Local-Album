@@ -238,7 +238,7 @@ class PluginAnalysisPipeline(
         progressManager.onStageStart(stage.stageId, stage.displayName, targetPaths.size)
 
         var shouldForceRelease = false
-        val completedPaths = java.util.Collections.synchronizedSet(HashSet<String>())
+        val committedPaths = java.util.Collections.synchronizedSet(HashSet<String>())
         try {
             // 断点续跑只查询当前调用批次，禁止为一个 250 条批次加载该阶段数万条历史路径。
             // chunked 同时保护未来调用方传入较大批次时不超过 SQLite IN 参数上限。
@@ -250,6 +250,7 @@ class PluginAnalysisPipeline(
                 emptySet()
             }
             val pendingPaths = if (donePaths.isEmpty()) targetPaths else targetPaths - donePaths
+            val pendingPathSet = pendingPaths.toHashSet()
             val skippedCount = targetPaths.size - pendingPaths.size
             val observedFailedPaths = java.util.Collections.synchronizedSet(HashSet<String>())
             // ParallelFileProcessor 的多个 worker 会并发回调。AtomicInteger 自增顺序与
@@ -266,48 +267,66 @@ class PluginAnalysisPipeline(
                     operation = "pipeline:stage:${stage.stageId}",
                     backend = InferenceMetrics.Backend.CPU_DEFAULT,
                 ) {
-                    stage.executeEnhanced(pendingPaths) { processed, _, filePath, status ->
-                        // 将 pending 维度的进度映射回 targetPaths 维度，含已跳过文件。
-                        // 同步计算与发布，确保旧回调不会在新回调之后写入较小的进度。
-                        synchronized(progressLock) {
-                            val overallProcessed = maxOf(
-                                lastOverallProcessed,
-                                (skippedCount + processed).coerceIn(0, targetPaths.size),
-                            )
-                            lastOverallProcessed = overallProcessed
-                            _stageProgress.tryEmit(
-                                StageProgress(
+                    stage.executeWithCommitTracking(
+                        filePaths = pendingPaths,
+                        enhancedCallback = { processed, _, filePath, status ->
+                            // 将 pending 维度的进度映射回 targetPaths 维度，含已跳过文件。
+                            // 同步计算与发布，确保旧回调不会在新回调之后写入较小的进度。
+                            // 注意：此回调发生在内存推理完成时（数据库提交之前），只驱动 UI 进度，
+                            // 严禁把 FileProcessingStatus.COMPLETED 提前计入 analysis_state！
+                            synchronized(progressLock) {
+                                val overallProcessed = maxOf(
+                                    lastOverallProcessed,
+                                    (skippedCount + processed).coerceIn(0, targetPaths.size),
+                                )
+                                lastOverallProcessed = overallProcessed
+                                _stageProgress.tryEmit(
+                                    StageProgress(
+                                        stageId = stage.stageId,
+                                        displayName = stage.displayName,
+                                        stageIndex = stageIdx,
+                                        totalStages = totalStages,
+                                        stageStatus = StageProgress.StageStatus.RUNNING,
+                                        processedFiles = overallProcessed,
+                                        totalFiles = targetPaths.size,
+                                    ),
+                                )
+                                progressManager.onFileProgress(
                                     stageId = stage.stageId,
-                                    displayName = stage.displayName,
-                                    stageIndex = stageIdx,
-                                    totalStages = totalStages,
-                                    stageStatus = StageProgress.StageStatus.RUNNING,
-                                    processedFiles = overallProcessed,
-                                    totalFiles = targetPaths.size,
-                                ),
-                            )
-                            progressManager.onFileProgress(
-                                stageId = stage.stageId,
-                                processed = overallProcessed,
-                                total = targetPaths.size,
-                            )
-                            if (filePath != null && status != null) {
-                                when (status) {
-                                    FileProcessingStatus.COMPLETED -> completedPaths.add(filePath)
-                                    FileProcessingStatus.FAILED -> observedFailedPaths.add(filePath)
-                                    else -> Unit
+                                    processed = overallProcessed,
+                                    total = targetPaths.size,
+                                )
+                                if (filePath != null && status != null) {
+                                    if (status == FileProcessingStatus.FAILED) {
+                                        observedFailedPaths.add(filePath)
+                                    }
+                                    progressManager.onFileStatusChange(stage.stageId, filePath, status)
                                 }
-                                progressManager.onFileStatusChange(stage.stageId, filePath, status)
                             }
-                        }
-                    }
+                        },
+                        onBatchCommitted = { batchPaths ->
+                            val newlyCommitted = batchPaths.filter { it in pendingPathSet && committedPaths.add(it) }
+                            if (newlyCommitted.isNotEmpty()) {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                    persistDonePaths(stage, newlyCommitted.toSet())
+                                }
+                            }
+                        },
+                    )
                 }
             }
             val stageResult = normalizeStageResult(rawStageResult, pendingPaths, observedFailedPaths)
-            completedPaths.removeAll(stageResult.failedPaths)
 
-            // 落库本次成功的 done 状态（仅缓存型阶段，批量事务规避 999 变量上限）
-            persistDonePaths(stage, completedPaths)
+            // 仅对未显式上报批次落库的自定义/测试阶段，在正常返回后补落盘非失败路径；
+            // 已启用批次落库追踪的阶段严格以 onBatchCommitted 为唯一权威来源，防止并发删除的孤儿路径复活。
+            if (!stage.reportsCommittedBatches) {
+                val remainingDonePaths = pendingPaths.filterTo(linkedSetOf()) { path ->
+                    path !in stageResult.failedPaths && path !in committedPaths
+                }
+                if (remainingDonePaths.isNotEmpty()) {
+                    persistDonePaths(stage, remainingDonePaths)
+                }
+            }
 
             results[stage.stageId] = stageResult
 
@@ -339,12 +358,10 @@ class PluginAnalysisPipeline(
             progressManager.onStageComplete(stage.stageId, stageResult.successCount, stageResult.failedCount)
         } catch (e: Throwable) {
             // 结构化并发：CancellationException 与主动温控暂停均不得当作阶段业务错误上报。
-            // 发生中断时先落盘已完成的断点记录并强制释放本阶段模型资源。
+            // 仅已通过 onBatchCommitted 原子落库的批次才记录了 analysis_state；
+            // 严禁在此补写未提交的在途推理路径，确保续跑时精准重试未落库文件。
             if (e is CancellationException || e is ThermalThrottlePauseException) {
                 shouldForceRelease = true
-                if (e is ThermalThrottlePauseException) {
-                    runCatching { persistDonePaths(stage, completedPaths) }
-                }
                 throw e
             }
             // 捕获 Throwable（含 OOM 等 Error）而非仅 Exception：避免单阶段抛出 Error 时

@@ -69,16 +69,17 @@ class MobileNetSceneProvider(
     }
 
     override suspend fun classify(file: File): SceneProvider.SceneResult = withContext(Dispatchers.IO) {
-        val modelResult = modelManager.ensureModelReady(MODEL_ID)
-        if (modelResult.isFailure) {
-            Log.w(TAG, "模型未就绪，回退到启发式分类")
-            return@withContext fallbackClassify(file)
-        }
-
-        val bitmap = decodeBitmap(file) ?: return@withContext SceneProvider.SceneResult("unknown", 1f)
-        // 注册消费者，防止推理过程中模型被 evictUnusedModels 淘汰
-        modelManager.registerConsumer(MODEL_ID, "MobileNetSceneProvider")
+        val consumerId = "MobileNetScene:${System.nanoTime()}"
+        // 先注册唯一消费者再加载模型，保证 fileConcurrency=2 并发时互不提前注销
+        modelManager.registerConsumer(MODEL_ID, consumerId)
         try {
+            val modelResult = modelManager.ensureModelReady(MODEL_ID)
+            if (modelResult.isFailure) {
+                Log.w(TAG, "模型未就绪，回退到启发式分类")
+                return@withContext fallbackClassify(file)
+            }
+
+            val bitmap = decodeBitmap(file) ?: return@withContext SceneProvider.SceneResult("unknown", 1f)
             val inputBuffer = preprocess(bitmap)
             // 模型实际输出为 1000 类，而旧常量为兼容旧 V2 模型保留的 1001 类。
             // 必须依据 Interpreter 的真实输出 Tensor 分配，否则 TFLite 会因输出容器尺寸不匹配
@@ -117,17 +118,19 @@ class MobileNetSceneProvider(
                 confidence = topConfidence,
                 allScores = top5,
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "MobileNet 推理失败: ${file.name}", e)
             fallbackClassify(file)
         } finally {
-            modelManager.unregisterConsumer(MODEL_ID, "MobileNetSceneProvider")
+            modelManager.unregisterConsumer(MODEL_ID, consumerId)
         }
     }
 
     override suspend fun release() {
-        modelManager.unregisterConsumer(MODEL_ID, "MobileNetSceneProvider")
-        Log.d(TAG, "MobileNetV3 消费者已注销")
+        modelManager.evictModelIfUnused(MODEL_ID)
+        Log.d(TAG, "MobileNetV3 已请求释放空闲模型")
     }
 
     // ---- 预处理 ----

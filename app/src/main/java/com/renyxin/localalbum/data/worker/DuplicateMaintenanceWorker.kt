@@ -36,7 +36,8 @@ class DuplicateMaintenanceWorker(context: Context, params: WorkerParameters) : C
                     app.container.albumRepository.isCoreScanActive() ||
                     EnhancementResourceGate.isAutomaticWorkBlocked
                 ) {
-                    return Result.retry()
+                    scheduleDeferred(applicationContext, PREEMPTION_DEFER_SECONDS)
+                    return Result.success()
                 }
                 val completed = EnhancementResourceGate.tryWithAutomaticEnhancement {
                     // Run recovery/creation is inside the same lane as hashing and state commits;
@@ -125,10 +126,17 @@ class DuplicateMaintenanceWorker(context: Context, params: WorkerParameters) : C
                 when (completed) {
                     BatchResult.DONE -> return Result.success()
                     BatchResult.CONTINUE -> batches++
-                    BatchResult.RETRY, null -> return Result.retry()
+                    BatchResult.RETRY -> return Result.retry()
+                    null -> {
+                        scheduleDeferred(applicationContext, PREEMPTION_DEFER_SECONDS)
+                        return Result.success()
+                    }
                 }
             }
-            Result.retry()
+            if (!isStopped) {
+                appendSuccessor(applicationContext)
+            }
+            Result.success()
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
@@ -152,6 +160,7 @@ class DuplicateMaintenanceWorker(context: Context, params: WorkerParameters) : C
     companion object {
         internal const val BATCH_SIZE = 64
         internal const val MAX_BATCHES_PER_WORK = 8
+        private const val PREEMPTION_DEFER_SECONDS = 30L
         private const val WORK_NAME = "duplicate_exact_maintenance"
 
         fun enqueue(context: Context) {
@@ -159,6 +168,24 @@ class DuplicateMaintenanceWorker(context: Context, params: WorkerParameters) : C
                 WORK_NAME,
                 ExistingWorkPolicy.KEEP,
                 OneTimeWorkRequestBuilder<DuplicateMaintenanceWorker>().build(),
+            )
+        }
+
+        internal fun appendSuccessor(context: Context) {
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                WORK_NAME,
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
+                OneTimeWorkRequestBuilder<DuplicateMaintenanceWorker>().build(),
+            )
+        }
+
+        internal fun scheduleDeferred(context: Context, delaySeconds: Long) {
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                WORK_NAME,
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
+                OneTimeWorkRequestBuilder<DuplicateMaintenanceWorker>()
+                    .setInitialDelay(delaySeconds, java.util.concurrent.TimeUnit.SECONDS)
+                    .build(),
             )
         }
     }

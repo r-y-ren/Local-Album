@@ -122,6 +122,7 @@ class ClipZeroShotSceneProvider(
     }
 
     override suspend fun release() {
+        runCatching { semanticProviderFactory()?.release() }
         fallbackProvider.release()
     }
 

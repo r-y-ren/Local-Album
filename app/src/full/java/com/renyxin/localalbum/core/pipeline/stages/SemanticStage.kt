@@ -30,7 +30,7 @@ import java.io.File
  * 图像向量本身不依赖这些可选字段，因此允许与它们并行执行以支持扫描中搜索。
  */
 class SemanticStage(
-    private val embedProvider: SemanticEmbedProvider,
+    private val embedProviderSupplier: () -> SemanticEmbedProvider,
     private val mediaDao: MediaDao,
     private val embeddingDao: EmbeddingDao,
     @Suppress("UNUSED_PARAMETER")
@@ -39,9 +39,26 @@ class SemanticStage(
     private val database: com.renyxin.localalbum.data.db.AppDatabase? = null,
 ) : AnalysisStage {
 
+    constructor(
+        embedProvider: SemanticEmbedProvider,
+        mediaDao: MediaDao,
+        embeddingDao: EmbeddingDao,
+        featureStoreDao: FeatureStoreDao? = null,
+        semanticDao: SemanticDao? = null,
+        database: com.renyxin.localalbum.data.db.AppDatabase? = null,
+    ) : this(
+        embedProviderSupplier = { embedProvider },
+        mediaDao = mediaDao,
+        embeddingDao = embeddingDao,
+        featureStoreDao = featureStoreDao,
+        semanticDao = semanticDao,
+        database = database,
+    )
+
     override val stageId = "core:semantic"
     override val stageType = StageType.BUILTIN
     override val displayName = "语义索引"
+    override val modelVersion: Int = MODEL_VERSION
     // scene/OCR 仅是可选增强上下文，不能让语义索引等到两个全量阶段结束，
     // 否则大相册在扫描绝大部分时间里始终没有可搜索向量。
     override val dependencies = emptyList<String>()
@@ -52,11 +69,12 @@ class SemanticStage(
          *  v3: 默认 Provider 切换为 EVA02-CLIP-L-14（768 维），与 bigG（1280 维）不兼容，需全量重建。 */
         const val MODEL_VERSION = 3
         /** 每批完成后立即落库，使语义搜索可在扫描尚未结束时查询已分析照片。 */
-        private const val INDEX_WRITE_BATCH_SIZE = 32
+        internal const val INDEX_WRITE_BATCH_SIZE = 32
     }
 
     // EVA02 视觉模型固定单 session，外层并发大于 1 只会增加解码和等待开销。
     override val fileConcurrency = 1
+    override val reportsCommittedBatches: Boolean = true
 
     override suspend fun execute(
         filePaths: List<String>,
@@ -70,12 +88,20 @@ class SemanticStage(
     override suspend fun executeEnhanced(
         filePaths: List<String>,
         enhancedCallback: EnhancedProgressCallback,
+    ): StageResult = executeWithCommitTracking(filePaths, enhancedCallback)
+
+    override suspend fun executeWithCommitTracking(
+        filePaths: List<String>,
+        enhancedCallback: EnhancedProgressCallback,
+        onBatchCommitted: suspend (committedPaths: Collection<String>) -> Unit,
     ): StageResult {
+        val embedProvider = embedProviderSupplier()
         val total = filePaths.size
-        val embeddings = mutableListOf<MediaEmbedding>()
+        val failedInferencePaths = linkedSetOf<String>()
         val space = SemanticVectorSpace.from(embedProvider)
         var success = 0
         var failed = 0
+        var committedAnyBatch = false
 
         try {
             var completedBeforeBatch = 0
@@ -118,51 +144,44 @@ class SemanticStage(
                     )
                 }
                 val batchEmbeddings = results.mapNotNull { result ->
-                    if (!result.success) Log.w("SemanticStage", "语义嵌入失败: ${result.path}", result.error)
+                    if (!result.success) {
+                        Log.w("SemanticStage", "语义嵌入失败: ${result.path}", result.error)
+                        failedInferencePaths.add(result.path)
+                    }
                     result.value
                 }
-                success += batchEmbeddings.size
                 failed += results.count { !it.success }
                 if (batchEmbeddings.isNotEmpty()) {
-                    // 批内原子替换（删旧+插新同事务），取代整窗预删：批次间中断时已完成
-                    // 批次保持可搜，未处理批次保留旧向量而不是被清空（审计 F-P2-4）。
-                    if (database != null) {
+                    // 仅删除本批成功路径的旧向量（绝不删除本批失败路径的已有向量）；
+                    // 事务内校验 media_items 存活且未进回收站，防止并发删除产生孤儿向量复活。
+                    val succeededPaths = batchEmbeddings.map { it.filePath }
+                    val committedPaths = if (database != null) {
                         database.withTransaction {
-                            embeddingDao.deleteByFilePaths(pathsInBatch)
-                            embeddingDao.insertEmbeddings(batchEmbeddings)
+                            val livePaths = mediaDao.getByFilePathsLight(succeededPaths)
+                                .asSequence()
+                                .filter { !it.isTrashed }
+                                .map { it.filePath }
+                                .toHashSet()
+                            embeddingDao.deleteByFilePaths(succeededPaths)
+                            val liveEmbeddings = batchEmbeddings.filter { it.filePath in livePaths }
+                            if (liveEmbeddings.isNotEmpty()) {
+                                embeddingDao.insertEmbeddings(liveEmbeddings)
+                            }
+                            liveEmbeddings.map { it.filePath }
                         }
                     } else {
-                        embeddingDao.deleteByFilePaths(pathsInBatch)
+                        embeddingDao.deleteByFilePaths(succeededPaths)
                         embeddingDao.insertEmbeddings(batchEmbeddings)
+                        succeededPaths
                     }
                     com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate(space.spaceId)
-                    embeddings.addAll(batchEmbeddings)
+                    if (committedPaths.isNotEmpty()) {
+                        committedAnyBatch = true
+                        success += committedPaths.size
+                        onBatchCommitted(committedPaths)
+                    }
                 }
                 completedBeforeBatch += pathsInBatch.size
-            }
-            if (success > 0 && semanticDao != null) {
-                val now = System.currentTimeMillis()
-                semanticDao.upsertIndexMeta(
-                    com.renyxin.localalbum.data.db.entity.SemanticIndexMetaEntity(
-                        spaceId = space.spaceId,
-                        providerId = space.providerId,
-                        modelId = space.modelId,
-                        modelVersion = space.modelVersion,
-                        dimension = space.dimension,
-                        codecId = space.codecId,
-                        formatVersion = space.formatVersion,
-                        activeGeneration = 1,
-                        isActive = true,
-                        status = com.renyxin.localalbum.data.db.entity.SemanticIndexMetaEntity.STATUS_READY,
-                        vectorCount = embeddingDao.getCountInSpace(space.spaceId).toLong(),
-                        indexedCount = embeddingDao.getCountInSpace(space.spaceId).toLong(),
-                        deletedCount = 0,
-                        indexKind = com.renyxin.localalbum.data.db.entity.SemanticIndexMetaEntity.INDEX_EXACT,
-                        builtAt = now,
-                        updatedAt = now,
-                    ),
-                )
-                semanticDao.activate(space.spaceId, now)
             }
         } catch (pause: com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException) {
             throw pause
@@ -171,16 +190,48 @@ class SemanticStage(
         } catch (e: Exception) {
             Log.w("SemanticStage", "语义嵌入阶段失败", e)
             return StageResult(successCount = 0, failedCount = total, failedPaths = filePaths.toSet())
+        } finally {
+            // 只要已有任意批次落库（即便后续因温控暂停或取消中断），都立即激活索引元数据，
+            // 让已提交批次在扫描中断期间也能立刻用于语义检索。
+            val dao = semanticDao
+            if (committedAnyBatch && dao != null) {
+                runCatching {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        val now = System.currentTimeMillis()
+                        val count = embeddingDao.getCountInSpace(space.spaceId).toLong()
+                        dao.upsertIndexMeta(
+                            com.renyxin.localalbum.data.db.entity.SemanticIndexMetaEntity(
+                                spaceId = space.spaceId,
+                                providerId = space.providerId,
+                                modelId = space.modelId,
+                                modelVersion = space.modelVersion,
+                                dimension = space.dimension,
+                                codecId = space.codecId,
+                                formatVersion = space.formatVersion,
+                                activeGeneration = 1,
+                                isActive = true,
+                                status = com.renyxin.localalbum.data.db.entity.SemanticIndexMetaEntity.STATUS_READY,
+                                vectorCount = count,
+                                indexedCount = count,
+                                deletedCount = 0,
+                                indexKind = com.renyxin.localalbum.data.db.entity.SemanticIndexMetaEntity.INDEX_EXACT,
+                                builtAt = now,
+                                updatedAt = now,
+                            ),
+                        )
+                        dao.activate(space.spaceId, now)
+                    }
+                }.onFailure { err ->
+                    Log.w("SemanticStage", "激活语义索引元数据失败: ${space.spaceId}", err)
+                }
+            }
         }
 
-        val failedPaths = filePaths.filterTo(linkedSetOf()) { path ->
-            embeddings.none { it.filePath == path }
-        }
         return StageResult(
             successCount = success,
-            failedCount = failedPaths.size,
+            failedCount = failedInferencePaths.size,
             extra = mapOf("providerId" to embedProvider.providerId),
-            failedPaths = failedPaths,
+            failedPaths = failedInferencePaths,
         )
     }
 }

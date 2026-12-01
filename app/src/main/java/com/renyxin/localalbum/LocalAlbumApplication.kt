@@ -42,6 +42,8 @@ class LocalAlbumApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        // 及早绑定 PowerManager 温控采样，确保任意入口触发分析都具备真实温控保护。
+        com.renyxin.localalbum.core.concurrent.ThermalGuard.bindContext(this)
         // Native AI runtimes are deliberately absent from cold start. ONNX loads the emutls shim
         // immediately before its first session, while interactive face swap acquires the shared
         // resource lane before loading shim -> OpenCV and its model sessions.
@@ -80,5 +82,17 @@ class LocalAlbumApplication : Application(), ImageLoaderFactory {
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
             override fun onActivityDestroyed(activity: Activity) {}
         })
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            runCatching { coil.Coil.imageLoader(this).memoryCache?.clear() }
+        }
+        if (::container.isInitialized) {
+            container.onTrimMemory(level)
+        }
     }
 }

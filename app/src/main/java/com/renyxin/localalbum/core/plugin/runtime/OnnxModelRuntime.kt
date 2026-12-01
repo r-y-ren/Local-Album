@@ -39,16 +39,16 @@ class OnnxModelRuntime : ModelRuntime {
         outputTensors = manifest.outputTensors
 
         environment = NativeAiRuntime.getOrtEnvironment()
-        val options = OrtSession.SessionOptions().apply {
+        OrtSession.SessionOptions().use { options ->
             // intra/inter op = 1，配合文件级并行避免 oversubscription
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            setIntraOpNumThreads(1)
-            setInterOpNumThreads(1)
+            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            options.setIntraOpNumThreads(1)
+            options.setInterOpNumThreads(1)
             // XNNPACK：ARM NEON 优化，天玑大核受益明显
-            runCatching { addXnnpack(emptyMap()) }
+            runCatching { options.addXnnpack(emptyMap()) }
                 .onFailure { Log.w(TAG, "XNNPACK 启用失败: ${it.message}") }
+            session = environment?.createSession(modelFile.absolutePath, options)
         }
-        session = environment?.createSession(modelFile.absolutePath, options)
         ready = true
         Log.i(TAG, "ONNX 模型加载完成: ${modelFile.name}")
     }
@@ -61,40 +61,42 @@ class OnnxModelRuntime : ModelRuntime {
 
         // 构建输入张量映射
         val inputMap = mutableMapOf<String, OnnxTensor>()
-        for (spec in inputTensors) {
-            val buffer = inputs[spec.name]
-            if (buffer != null) {
-                buffer.rewind()
-                inputMap[spec.name] = OnnxTensor.createTensor(env, buffer, toOnnxShape(spec))
+        var output: OrtSession.Result? = null
+        try {
+            for (spec in inputTensors) {
+                val buffer = inputs[spec.name]
+                if (buffer != null) {
+                    buffer.rewind()
+                    inputMap[spec.name] = OnnxTensor.createTensor(env, buffer, toOnnxShape(spec))
+                }
             }
-        }
 
-        // 执行推理
-        val output = sess.run(inputMap)
-        val result = mutableMapOf<String, ByteBuffer>()
+            // 执行推理
+            output = sess.run(inputMap)
+            val result = mutableMapOf<String, ByteBuffer>()
 
-        // 提取输出
-        for (spec in outputTensors) {
-            val optTensor = output.get(spec.name)
-            if (optTensor.isPresent) {
-                val tensor = optTensor.get() as? OnnxTensor
-                if (tensor != null) {
-                    // 将 OnnxTensor 的数据提取为 ByteBuffer
-                    val buffer = extractByteBuffer(tensor, spec)
-                    if (buffer != null) {
-                        result[spec.name] = buffer
+            // 提取输出
+            for (spec in outputTensors) {
+                val optTensor = output.get(spec.name)
+                if (optTensor.isPresent) {
+                    val tensor = optTensor.get() as? OnnxTensor
+                    if (tensor != null) {
+                        // 将 OnnxTensor 的数据提取为 ByteBuffer
+                        val buffer = extractByteBuffer(tensor, spec)
+                        if (buffer != null) {
+                            result[spec.name] = buffer
+                        }
                     }
                 }
             }
-        }
 
-        // 清理输入张量
-        for (tensor in inputMap.values) {
-            tensor.close()
+            return result
+        } finally {
+            runCatching { output?.close() }
+            for (tensor in inputMap.values) {
+                runCatching { tensor.close() }
+            }
         }
-        output.close()
-
-        return result
     }
 
     /**

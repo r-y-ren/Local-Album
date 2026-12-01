@@ -150,19 +150,35 @@ class SemanticEmbedder {
      * @return 归一化的语义向量，长度 = [EMBEDDING_DIM]；失败返回 null
      */
     suspend fun embedImage(file: File, entity: MediaEntity? = null): FloatArray? =
-        withContext(Dispatchers.IO) {
-            val features = extractImageFeatures(file, entity) ?: return@withContext null
-            val vector = computeConceptVector(features)
-            normalize(vector)
-            vector
-        }
+        embedImage(
+            file = file,
+            sceneType = entity?.sceneType,
+            ocrText = entity?.ocrText,
+            qualityScore = entity?.qualityScore ?: 0f,
+        )
 
-    
+    suspend fun embedImage(
+        file: File,
+        sceneType: String?,
+        ocrText: String?,
+        qualityScore: Float = 0f,
+    ): FloatArray? = withContext(Dispatchers.IO) {
+        val features = extractImageFeatures(file, sceneType, ocrText, qualityScore) ?: return@withContext null
+        val vector = computeConceptVector(features)
+        normalize(vector)
+        vector
+    }
+
     /**
-     * 从文件 + 数据库实体提取图像特征。
-     * 优先使用数据库中已存储的 sceneType/ocrText，避免重复计算。
+     * 从文件 + 已有分析字段提取图像特征。
+     * 优先使用已存储的 sceneType/ocrText，避免重复计算。
      */
-    private fun extractImageFeatures(file: File, entity: MediaEntity?): ImageFeatures? {
+    private fun extractImageFeatures(
+        file: File,
+        sceneType: String?,
+        ocrText: String?,
+        qualityScore: Float,
+    ): ImageFeatures? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, options)
         val srcW = options.outWidth
@@ -253,9 +269,9 @@ class SemanticEmbedder {
         )
 
         return ImageFeatures(
-            sceneType = entity?.sceneType,
-            qualityScore = entity?.qualityScore ?: 0f,
-            ocrText = entity?.ocrText,
+            sceneType = sceneType,
+            qualityScore = qualityScore,
+            ocrText = ocrText,
             avgBrightness = avgBrightness,
             avgSaturation = avgSaturation,
             avgRed = avgR,

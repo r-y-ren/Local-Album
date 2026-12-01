@@ -220,7 +220,9 @@ class Eva02ClipProvider(
             }
         }
         return try {
-            env.createSession(path, createSessionOptions(useNnapi = true, isVisual = true))
+            createSessionOptions(useNnapi = true, isVisual = true).use { opts ->
+                env.createSession(path, opts)
+            }
         } catch (error: Throwable) {
             Log.w(TAG, "EVA02 visual NNAPI 初始化失败，熔断并回退 CPU", error)
             disableVisualNnapi()
@@ -341,20 +343,20 @@ class Eva02ClipProvider(
                     env, input,
                     longArrayOf(1, 3, imageSize.toLong(), imageSize.toLong()),
                 )
-                val backend = if (isVisualNnapiEnabled()) {
-                    InferenceMetrics.Backend.ONNX_NNAPI
-                } else {
-                    InferenceMetrics.Backend.CPU_DEFAULT
-                }
-                val result = InferenceMetrics.measure("model:eva02_visual:onnx", backend) {
-                    session.run(mapOf(visualInputName to tensor))
-                }
                 try {
-                    val vec = extractPooledVector(result, embeddingDim)
-                    vec?.let { l2Normalize(it) }
+                    val backend = if (isVisualNnapiEnabled()) {
+                        InferenceMetrics.Backend.ONNX_NNAPI
+                    } else {
+                        InferenceMetrics.Backend.CPU_DEFAULT
+                    }
+                    InferenceMetrics.measure("model:eva02_visual:onnx", backend) {
+                        session.run(mapOf(visualInputName to tensor))
+                    }.use { result ->
+                        val vec = extractPooledVector(result, embeddingDim)
+                        vec?.let { l2Normalize(it) }
+                    }
                 } finally {
-                    result.close()
-                    tensor.close()
+                    runCatching { tensor.close() }
                 }
             }
         } catch (e: Exception) {
@@ -363,26 +365,42 @@ class Eva02ClipProvider(
         }
     }
 
+    private val visualGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
     /**
-     * 从视觉 session 池获取实例执行推理。
+     * 从视觉 session 池获取实例执行推理；归还前核对代次，若推理期间触发 release() 则立即关闭防止泄漏。
      */
     private suspend fun <T> withVisualSession(block: suspend (OrtSession) -> T): T {
+        val gen = visualGeneration.get()
         val path = visualModelPath ?: throw IllegalStateException("EVA02 visual 未加载")
         return visualSemaphore.withPermit {
             var reusableSession = visualSessionPool.poll() ?: visualPoolMutex.withLock {
+                if (visualGeneration.get() != gen || visualSession == null) {
+                    throw IllegalStateException("EVA02 visual 已在推理等待期间释放")
+                }
                 visualSessionPool.poll() ?: createVisualSession(path)
             }
             try {
                 block(reusableSession)
             } catch (error: Throwable) {
-                if (!isVisualNnapiEnabled()) throw error
+                if (error is kotlinx.coroutines.CancellationException || !isVisualNnapiEnabled()) throw error
                 Log.w(TAG, "EVA02 visual NNAPI 推理失败，熔断并以 CPU 重试", error)
                 runCatching { reusableSession.close() }
                 disableVisualNnapi()
                 reusableSession = createVisualSession(path)
                 block(reusableSession)
             } finally {
-                visualSessionPool.add(reusableSession)
+                val returned = visualPoolMutex.withLock {
+                    if (visualGeneration.get() == gen && visualSession != null) {
+                        visualSessionPool.add(reusableSession)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!returned) {
+                    runCatching { reusableSession.close() }
+                }
             }
         }
     }
@@ -395,18 +413,18 @@ class Eva02ClipProvider(
             Log.e(TAG, "embedText: ensureTextLoaded 返回 false，文本模型未就绪")
             return@withContext FloatArray(embeddingDim)
         }
-        val session = textSession ?: return@withContext FloatArray(embeddingDim)
-        val tk = tokenizer ?: return@withContext FloatArray(embeddingDim)
         textRunMutex.withLock {
+            val session = textSession ?: return@withLock FloatArray(embeddingDim)
+            val tk = tokenizer ?: return@withLock FloatArray(embeddingDim)
             try {
                 val effectiveQuery = com.renyxin.localalbum.core.search.BilingualQueryBridge.toClipPrompt(query)
                 val ids = tk.encode(effectiveQuery)
                 val longBuf = LongBuffer.wrap(ids)
-                val tensor = OnnxTensor.createTensor(env, longBuf, longArrayOf(1, CONTEXT_LENGTH.toLong()))
-                val result = session.run(mapOf(textInputName to tensor))
-                tensor.close()
-                val vec = extractPooledVector(result, embeddingDim)
-                result.close()
+                val vec = OnnxTensor.createTensor(env, longBuf, longArrayOf(1, CONTEXT_LENGTH.toLong())).use { tensor ->
+                    session.run(mapOf(textInputName to tensor)).use { result ->
+                        extractPooledVector(result, embeddingDim)
+                    }
+                }
                 if (vec == null || vec.all { it == 0f }) {
                     Log.e(TAG, "embedText: 推理返回空向量或全零向量, vec=${vec?.size}")
                     FloatArray(embeddingDim)
@@ -414,6 +432,8 @@ class Eva02ClipProvider(
                     Log.d(TAG, "embedText: 成功 (${spec.modelId}), dim=${vec.size}, prompt=$effectiveQuery")
                     l2Normalize(vec)
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 Log.e(TAG, "embedText: 文本嵌入失败: $query", e)
                 FloatArray(embeddingDim)
@@ -423,15 +443,23 @@ class Eva02ClipProvider(
 
     override suspend fun release() {
         visualInitMutex.withLock {
-            visualSession = null
-            visualSessionPool.forEach { runCatching { it.close() } }
-            visualSessionPool.clear()
-            visualModelPath = null
+            visualPoolMutex.withLock {
+                visualGeneration.incrementAndGet()
+                visualSession = null
+                val toClose = ArrayList<OrtSession>()
+                while (true) {
+                    toClose += visualSessionPool.poll() ?: break
+                }
+                toClose.forEach { runCatching { it.close() } }
+                visualModelPath = null
+            }
         }
         textInitMutex.withLock {
-            runCatching { textSession?.close() }
-            textSession = null
-            tokenizer = null
+            textRunMutex.withLock {
+                runCatching { textSession?.close() }
+                textSession = null
+                tokenizer = null
+            }
         }
     }
 

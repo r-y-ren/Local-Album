@@ -3,6 +3,8 @@ package com.renyxin.localalbum.core.analysis
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import androidx.exifinterface.media.ExifInterface
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
@@ -42,10 +44,14 @@ class OcrProvider(private val context: Context) {
         val confidence: Float,
     )
 
+    @Volatile private var latinInitialized = false
+    @Volatile private var chineseInitialized = false
+
     /**
      * 拉丁语系识别器 (懒加载)。
      */
     private val latinRecognizer by lazy {
+        latinInitialized = true
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
@@ -53,6 +59,7 @@ class OcrProvider(private val context: Context) {
      * 中文识别器 (懒加载，开销较大)。
      */
     private val chineseRecognizer by lazy {
+        chineseInitialized = true
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
     }
 
@@ -88,10 +95,12 @@ class OcrProvider(private val context: Context) {
                     block.lines.map { it.text }
                 }
                 val blocks = visionText.textBlocks.map { block ->
+                    val validConfs = block.lines.map { it.confidence }.filter { it.isFinite() }
+                    val blockConf = if (validConfs.isNotEmpty()) validConfs.average().toFloat() else 0f
                     TextBlock(
                         text = block.text,
                         lines = block.lines.map { it.text },
-                        confidence = block.lines.map { it.confidence }.average().toFloat(),
+                        confidence = blockConf,
                     )
                 }
                 val avgConfidence = if (blocks.isNotEmpty()) {
@@ -104,12 +113,19 @@ class OcrProvider(private val context: Context) {
                     blocks = blocks,
                     averageConfidence = avgConfidence,
                 )
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
                 null
             }
         }
 
-    
+    /** 释放已初始化的 ML Kit 识别器句柄。 */
+    fun close() {
+        if (latinInitialized) runCatching { latinRecognizer.close() }
+        if (chineseInitialized) runCatching { chineseRecognizer.close() }
+    }
+
     private fun decodeBitmap(file: File): Bitmap? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, options)
@@ -127,7 +143,28 @@ class OcrProvider(private val context: Context) {
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        return BitmapFactory.decodeFile(file.absolutePath, opts)
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+        val orientation = runCatching {
+            ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val matrix = Matrix().apply {
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> { postRotate(90f); postScale(-1f, 1f) }
+                ExifInterface.ORIENTATION_TRANSVERSE -> { postRotate(270f); postScale(-1f, 1f) }
+                else -> return decoded
+            }
+        }
+        return runCatching {
+            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        }.getOrDefault(decoded)
     }
 
     companion object {

@@ -33,9 +33,9 @@ internal object EditionAnalysisStageBindings {
             stageId = stageId,
             slotId = SLOT_FACE,
             capabilityRegistry = capabilityRegistry,
-        ) { provider ->
+        ) { supplier ->
             FaceStage(
-                faceProvider = provider,
+                faceProviderSupplier = supplier,
                 mediaDao = mediaDao,
                 faceDao = faceDao,
                 faceClusterDao = faceClusterDao,
@@ -47,15 +47,15 @@ internal object EditionAnalysisStageBindings {
             stageId = stageId,
             slotId = SLOT_SEMANTIC,
             capabilityRegistry = capabilityRegistry,
-        ) { provider ->
-            SemanticStage(provider, mediaDao, embeddingDao, semanticDao = semanticDao, database = database)
+        ) { supplier ->
+            SemanticStage(supplier, mediaDao, embeddingDao, semanticDao = semanticDao, database = database)
         }
         AnalysisStage.STAGE_OCR -> bind<OcrProvider>(
             stageId = stageId,
             slotId = SLOT_OCR,
             capabilityRegistry = capabilityRegistry,
-        ) { provider ->
-            OcrStage(provider, mediaDao)
+        ) { supplier ->
+            OcrStage(supplier, mediaDao)
         }
         else -> error("Unsupported Full-only analysis stage: $stageId")
     }
@@ -64,15 +64,16 @@ internal object EditionAnalysisStageBindings {
         stageId: String,
         slotId: String,
         capabilityRegistry: CapabilityRegistryV2,
-        create: (T) -> AnalysisStage,
+        create: (() -> T) -> AnalysisStage,
     ): AnalysisStageBinding? {
-        val provider = capabilityRegistry.getActiveProvider<T>(slotId)
-        if (provider == null) {
+        val initialProvider = capabilityRegistry.getActiveProvider<T>(slotId)
+        if (initialProvider == null) {
             Log.w(TAG, "Provider unavailable for admitted Full stage: stage=$stageId, slot=$slotId")
             return null
         }
         val providerId = capabilityRegistry.getActiveProviderId(slotId) ?: return null
-        return AnalysisStageBinding(create(provider), slotId, providerId)
+        val dynamicSupplier: () -> T = { capabilityRegistry.getActiveProvider<T>(slotId) ?: initialProvider }
+        return AnalysisStageBinding(create(dynamicSupplier), slotId, providerId)
     }
 
     private const val TAG = "EditionStageBindings"

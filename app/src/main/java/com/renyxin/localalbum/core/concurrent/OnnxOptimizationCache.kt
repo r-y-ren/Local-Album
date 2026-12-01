@@ -50,8 +50,9 @@ object OnnxOptimizationCache {
 
         if (cachedFile != null && cachedFile.exists() && cachedFile.length() > 0L) {
             try {
-                val opts = optionsBuilder(OrtSession.SessionOptions.OptLevel.NO_OPT, null)
-                val session = env.createSession(cachedFile.absolutePath, opts)
+                val session = optionsBuilder(OrtSession.SessionOptions.OptLevel.NO_OPT, null).use { opts ->
+                    env.createSession(cachedFile.absolutePath, opts)
+                }
                 Log.d(TAG, "命中 ONNX 优化图缓存: $cacheKey (${cachedFile.length() / 1024}KB)")
                 return session
             } catch (error: Throwable) {
@@ -65,15 +66,17 @@ object OnnxOptimizationCache {
 
         val outPath = cachedFile?.absolutePath
         return try {
-            val opts = optionsBuilder(OrtSession.SessionOptions.OptLevel.ALL_OPT, outPath)
-            env.createSession(sourcePath, opts)
+            optionsBuilder(OrtSession.SessionOptions.OptLevel.ALL_OPT, outPath).use { opts ->
+                env.createSession(sourcePath, opts)
+            }
         } catch (error: Throwable) {
             if (outPath != null) {
                 runCatching { File(outPath).delete() }
                 // 少数设备/算子在导出优化图时可能抛错，回退为不落盘的普通 ALL_OPT
                 Log.w(TAG, "写入 ONNX 优化图缓存失败，回退普通加载: $cacheKey", error)
-                val fallbackOpts = optionsBuilder(OrtSession.SessionOptions.OptLevel.ALL_OPT, null)
-                env.createSession(sourcePath, fallbackOpts)
+                optionsBuilder(OrtSession.SessionOptions.OptLevel.ALL_OPT, null).use { fallbackOpts ->
+                    env.createSession(sourcePath, fallbackOpts)
+                }
             } else {
                 throw error
             }

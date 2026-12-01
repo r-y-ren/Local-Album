@@ -20,15 +20,28 @@ import java.io.File
  * 结果写入 [MediaDao]。
  */
 class QualityStage(
-    private val qualityProvider: QualityProvider,
+    private val qualityProviderSupplier: () -> QualityProvider,
     private val mediaDao: MediaDao,
 ) : AnalysisStage {
+
+    constructor(
+        qualityProvider: QualityProvider,
+        mediaDao: MediaDao,
+    ) : this({ qualityProvider }, mediaDao)
+
+    private val activeProvider: QualityProvider
+        get() = qualityProviderSupplier()
 
     override val stageId = "core:quality"
     override val stageType = StageType.BUILTIN
     override val displayName = "质量评分"
     override val dependencies = emptyList<String>()
     override val fileConcurrency = 4
+    override val reportsCommittedBatches: Boolean = true
+
+    companion object {
+        internal val QUALITY_WRITE_BATCH_SIZE = minOf(32, MediaDao.ENHANCEMENT_WRITE_BATCH_SIZE)
+    }
 
     override suspend fun execute(
         filePaths: List<String>,
@@ -42,43 +55,68 @@ class QualityStage(
     override suspend fun executeEnhanced(
         filePaths: List<String>,
         enhancedCallback: EnhancedProgressCallback,
-    ): StageResult {
-        // 启发式阶段不占模型 session，可使用较高但仍有界的 CPU 并发。推理结果先聚合，
-        // 再以最多 250 行的单事务批次写入，禁止逐图 autocommit。
-        val results = ParallelFileProcessor.mapParallel(
-            filePaths,
-            enhancedCallback,
-            concurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
-                .effectiveStageConcurrency(stageId, fileConcurrency),
-            metricOperation = "pipeline:file:$stageId",
-        ) { path ->
-            qualityProvider.assess(File(path)).overall
-        }
-        val updates = results.mapNotNull { result ->
-            result.value?.takeIf { result.success }?.let { score ->
-                QualityScoreUpdate(result.path, score)
-            }
-        }
-        updates.chunked(MediaDao.ENHANCEMENT_WRITE_BATCH_SIZE).forEach { batch ->
-            mediaDao.setQualityScores(batch)
-        }
+    ): StageResult = executeWithCommitTracking(filePaths, enhancedCallback)
 
-        val success = results.count { it.success }
-        val failed = results.count { !it.success }
-        results.filter { !it.success }.forEach {
-            Log.w("QualityStage", "质量分析失败: ${it.path}", it.error)
+    override suspend fun executeWithCommitTracking(
+        filePaths: List<String>,
+        enhancedCallback: EnhancedProgressCallback,
+        onBatchCommitted: suspend (committedPaths: Collection<String>) -> Unit,
+    ): StageResult {
+        val provider = activeProvider
+        val total = filePaths.size
+        val failedPaths = linkedSetOf<String>()
+        var success = 0
+        var failed = 0
+        var databaseTransactions = 0
+        var completedBeforeBatch = 0
+
+        // 启发式阶段分小批（32 条，不超 MediaDao.ENHANCEMENT_WRITE_BATCH_SIZE）并发推理并批量提交，
+        // 避免逐图 autocommit 且保证温控暂停后断点精准。
+        for (pathsInBatch in filePaths.chunked(QUALITY_WRITE_BATCH_SIZE)) {
+            val batchOffset = completedBeforeBatch
+            val results = ParallelFileProcessor.mapParallel(
+                pathsInBatch,
+                { processed, _, path, status ->
+                    enhancedCallback(batchOffset + processed, total, path, status)
+                },
+                concurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
+                    .effectiveStageConcurrency(stageId, fileConcurrency),
+                metricOperation = "pipeline:file:$stageId",
+            ) { path ->
+                provider.assess(File(path)).overall
+            }
+            val updates = results.mapNotNull { result ->
+                result.value?.takeIf { result.success }?.let { score ->
+                    QualityScoreUpdate(result.path, score)
+                }
+            }
+            updates.chunked(MediaDao.ENHANCEMENT_WRITE_BATCH_SIZE).forEach { batch ->
+                mediaDao.setQualityScores(batch)
+                databaseTransactions++
+                onBatchCommitted(batch.map { it.filePath })
+            }
+            for (r in results) {
+                if (r.success && r.value != null) {
+                    success++
+                } else {
+                    failed++
+                    failedPaths.add(r.path)
+                    Log.w("QualityStage", "质量分析失败: ${r.path}", r.error)
+                }
+            }
+            completedBeforeBatch += pathsInBatch.size
         }
 
         return StageResult(
             successCount = success,
             failedCount = failed,
             extra = mapOf(
-                "providerId" to qualityProvider.providerId,
-                "databaseTransactions" to updates.chunked(MediaDao.ENHANCEMENT_WRITE_BATCH_SIZE).size.toString(),
+                "providerId" to provider.providerId,
+                "databaseTransactions" to databaseTransactions.toString(),
                 // Provider API currently owns decoding; no shared decoded-media input exists yet.
                 "bitmapDecodeReused" to "false",
             ),
-            failedPaths = results.filterNot { it.success }.mapTo(linkedSetOf()) { it.path },
+            failedPaths = failedPaths,
         )
     }
 }

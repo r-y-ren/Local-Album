@@ -110,4 +110,14 @@ object EditionConfiguration {
     fun enqueueFaceClusterMaintenance(context: Context) {
         FaceClusterMaintenanceWorker.enqueue(context)
     }
+
+    fun enqueueSemanticClusterMaintenance(context: Context) {
+        if (!features.enableSemanticSearch) return
+        com.renyxin.localalbum.data.worker.SemanticClusterMaintenanceWorker.enqueue(context)
+    }
+
+    fun enqueueSemanticMaintenance(context: Context) {
+        if (!features.enableSemanticSearch) return
+        com.renyxin.localalbum.data.worker.SemanticMaintenanceWorker.enqueue(context)
+    }
 }

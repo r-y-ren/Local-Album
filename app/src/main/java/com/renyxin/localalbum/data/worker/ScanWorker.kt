@@ -38,7 +38,13 @@ class ScanWorker(
         var admittedScanId: String? = null
         return try {
             admittedScanId = container.libraryPipelineCoordinator.admittedScanIdOrNull()
-            setForeground(getForegroundInfo())
+            try {
+                setForeground(getForegroundInfo())
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "ScanWorker 后台无法启动前台服务通知，降级为普通后台执行: ${e.message}")
+            } catch (e: SecurityException) {
+                Log.w(TAG, "ScanWorker 缺少前台服务权限，降级为普通后台执行: ${e.message}")
+            }
             val drainResult = container.albumRepository.drainPersistedScanRequests()
             when (scanWorkDecision(drainResult, runAttemptCount)) {
                 ScanWorkDecision.SUCCESS -> Result.success()

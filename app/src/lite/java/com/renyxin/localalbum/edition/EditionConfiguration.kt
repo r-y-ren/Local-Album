@@ -38,4 +38,10 @@ object EditionConfiguration {
 
     @Suppress("UNUSED_PARAMETER")
     fun enqueueFaceClusterMaintenance(context: Context) = Unit
+
+    @Suppress("UNUSED_PARAMETER")
+    fun enqueueSemanticClusterMaintenance(context: Context) = Unit
+
+    @Suppress("UNUSED_PARAMETER")
+    fun enqueueSemanticMaintenance(context: Context) = Unit
 }

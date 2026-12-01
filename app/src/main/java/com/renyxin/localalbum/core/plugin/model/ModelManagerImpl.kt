@@ -218,7 +218,9 @@ class ModelManagerImpl(
             }
         }
         return try {
-            ortEnv.createSession(modelPath, createOnnxSessionOptions(modelId))
+            createOnnxSessionOptions(modelId).use { opts ->
+                ortEnv.createSession(modelPath, opts)
+            }
         } catch (error: Throwable) {
             Log.w(TAG, "ONNX NNAPI 初始化失败，熔断并回退 CPU: $modelId", error)
             AccelerationPolicyRegistry.disableOnnxNnapi(context, modelId)
@@ -233,45 +235,73 @@ class ModelManagerImpl(
         }
     }
 
+    /** 追踪绑定到每个 TFLite Interpreter 的 NnApiDelegate，关闭 Interpreter 时同步释放原生句柄。 */
+    private val interpreterDelegates = java.util.concurrent.ConcurrentHashMap<Interpreter, NnApiDelegate>()
+
+    private fun closeInterpreter(interpreter: Interpreter) {
+        runCatching { interpreter.close() }
+        interpreterDelegates.remove(interpreter)?.let { delegate ->
+            runCatching { delegate.close() }
+        }
+    }
+
     /**
      * 创建配置好的 TFLite Interpreter.Options：单线程（配合文件级并行）+ XNNPACK。
      */
-    private fun createTfliteOptions(modelId: String): Interpreter.Options = Interpreter.Options().apply {
-        val policy = tflitePolicy(modelId)
-        setNumThreads(1)
-        if (policy.effectiveBackend == AccelerationBackend.TFLITE_NNAPI) {
-            val cacheDir = File(context.codeCacheDir, "nnapi").apply { mkdirs() }
-            val delegate = NnApiDelegate(
-                NnApiDelegate.Options()
-                    .setExecutionPreference(NnApiDelegate.Options.EXECUTION_PREFERENCE_SUSTAINED_SPEED)
-                    .setAllowFp16(true)
-                    .setCacheDir(cacheDir.absolutePath)
-                    .setModelToken(modelId.replace(Regex("[^A-Za-z0-9_.-]"), "_")),
-            )
-            addDelegate(delegate)
-            Log.i(TAG, "TFLite NNAPI 候选后端已启用: $modelId")
-        } else {
-            setUseXNNPACK(true)
+    private fun createTfliteOptionsWithDelegate(modelId: String): Pair<Interpreter.Options, NnApiDelegate?> {
+        var createdDelegate: NnApiDelegate? = null
+        val options = Interpreter.Options().apply {
+            val policy = tflitePolicy(modelId)
+            setNumThreads(1)
+            if (policy.effectiveBackend == AccelerationBackend.TFLITE_NNAPI) {
+                val cacheDir = File(context.codeCacheDir, "nnapi").apply { mkdirs() }
+                val delegate = NnApiDelegate(
+                    NnApiDelegate.Options()
+                        .setExecutionPreference(NnApiDelegate.Options.EXECUTION_PREFERENCE_SUSTAINED_SPEED)
+                        .setAllowFp16(true)
+                        .setCacheDir(cacheDir.absolutePath)
+                        .setModelToken(modelId.replace(Regex("[^A-Za-z0-9_.-]"), "_")),
+                )
+                createdDelegate = delegate
+                addDelegate(delegate)
+                Log.i(TAG, "TFLite NNAPI 候选后端已启用: $modelId")
+            } else {
+                setUseXNNPACK(true)
+            }
         }
+        return options to createdDelegate
     }
 
     private fun createTfliteInterpreter(buffer: MappedByteBuffer, modelId: String): Interpreter {
         // Keep the native prerequisite outside the backend fallback. A shim failure is not an NNAPI
         // failure and must never be followed by an unguarded Interpreter construction.
         NativeAiRuntime.ensureNativePrerequisite()
+        val (primaryOptions, primaryDelegate) = createTfliteOptionsWithDelegate(modelId)
         return try {
-            Interpreter(buffer, createTfliteOptions(modelId))
+            Interpreter(buffer, primaryOptions).also { interp ->
+                if (primaryDelegate != null) interpreterDelegates[interp] = primaryDelegate
+            }
         } catch (error: Throwable) {
+            primaryDelegate?.let { runCatching { it.close() } }
             if (tflitePolicy(modelId).effectiveBackend != AccelerationBackend.TFLITE_NNAPI) throw error
             Log.w(TAG, "TFLite NNAPI 初始化失败，熔断并回退 XNNPACK: $modelId", error)
             AccelerationPolicyRegistry.disableTfliteNnapi(context, modelId)
-            Interpreter(buffer, createTfliteOptions(modelId))
+            val (fallbackOptions, fallbackDelegate) = createTfliteOptionsWithDelegate(modelId)
+            try {
+                Interpreter(buffer, fallbackOptions).also { interp ->
+                    if (fallbackDelegate != null) interpreterDelegates[interp] = fallbackDelegate
+                }
+            } catch (fallbackError: Throwable) {
+                fallbackDelegate?.let { runCatching { it.close() } }
+                throw fallbackError
+            }
         }
     }
 
-    // ---- 已加载模型的总内存估算 ----
+    // ---- 已加载模型的总内存估算（原子计数 + 生命周期锁防止 load/evict 竞态） ----
 
-    private var totalMemoryBytes: Long = 0L
+    private val lifecycleLock = Any()
+    private val totalMemoryBytes = java.util.concurrent.atomic.AtomicLong(0L)
 
     // ---- 内置模型复制标记 (SharedPreferences key) ----
 
@@ -373,29 +403,37 @@ class ModelManagerImpl(
             try {
                 when (descriptor.runtime) {
                     ModelManager.ModelRuntime.TFLITE -> {
-                        val tfliteBuffer: MappedByteBuffer = FileInputStream(modelFile).channel.map(
-                            FileChannel.MapMode.READ_ONLY, 0, modelFile.length()
-                        )
-                        // 缓存共享只读 buffer，供 Interpreter 池创建多实例
-                        tfliteBuffers[modelId] = tfliteBuffer
-                        tfliteFreePools[modelId] = ConcurrentLinkedDeque()
-                        tfliteSemaphores[modelId] = Semaphore(tflitePoolSize(modelId))
+                        val tfliteBuffer: MappedByteBuffer = FileInputStream(modelFile).use { fis ->
+                            fis.channel.map(FileChannel.MapMode.READ_ONLY, 0, modelFile.length())
+                        }
                         // 首个实例放入池（单线程 + XNNPACK，配合文件级并行）
                         val interpreter = createTfliteInterpreter(tfliteBuffer, modelId)
-                        interpreters[modelId] = interpreter
-                        tfliteFreePools[modelId]!!.add(interpreter)
+                        val freePool = ConcurrentLinkedDeque<Interpreter>().apply { add(interpreter) }
+                        val semaphore = Semaphore(tflitePoolSize(modelId))
+                        synchronized(lifecycleLock) {
+                            // 缓存共享只读 buffer，供 Interpreter 池创建多实例
+                            tfliteBuffers[modelId] = tfliteBuffer
+                            tfliteFreePools[modelId] = freePool
+                            tfliteSemaphores[modelId] = semaphore
+                            interpreters[modelId] = interpreter
+                            totalMemoryBytes.addAndGet(descriptor.memoryFootprintBytes)
+                        }
                     }
                     ModelManager.ModelRuntime.ONNX -> {
                         // intra/inter op = 1 + XNNPACK，配合文件级并行避免 oversubscription
                         val session = createOnnxSession(modelFile.absolutePath, modelId)
-                        onnxSessions[modelId] = session
-                        // 初始化 session 池：缓存路径 + 首个实例入池 + 信号量
-                        onnxModelPaths[modelId] = modelFile.absolutePath
-                        onnxFreePools[modelId] = ConcurrentLinkedDeque<OrtSession>().apply { add(session) }
-                        onnxSemaphores[modelId] = Semaphore(onnxPoolSize(modelId))
+                        val freePool = ConcurrentLinkedDeque<OrtSession>().apply { add(session) }
+                        val semaphore = Semaphore(onnxPoolSize(modelId))
+                        synchronized(lifecycleLock) {
+                            onnxSessions[modelId] = session
+                            // 初始化 session 池：缓存路径 + 首个实例入池 + 信号量
+                            onnxModelPaths[modelId] = modelFile.absolutePath
+                            onnxFreePools[modelId] = freePool
+                            onnxSemaphores[modelId] = semaphore
+                            totalMemoryBytes.addAndGet(descriptor.memoryFootprintBytes)
+                        }
                     }
                 }
-                totalMemoryBytes += descriptor.memoryFootprintBytes
 
                 updateState(modelId, ModelManager.ModelStatus.LOADED, loadedInMemory = true)
                 val loadElapsedMs = SystemClock.elapsedRealtime() - loadStartedAt
@@ -531,7 +569,7 @@ class ModelManagerImpl(
                 // NNAPI 的运行时失败不能让 Provider 降级成启发式结果：熔断该模型后在
                 // 同一请求内用 XNNPACK 重试，并将替换后的 CPU Interpreter 放回对象池。
                 Log.w(TAG, "TFLite NNAPI 推理失败，熔断并以 XNNPACK 重试: $modelId", error)
-                runCatching { interpreter.close() }
+                closeInterpreter(interpreter)
                 AccelerationPolicyRegistry.disableTfliteNnapi(context, modelId)
                 reusableInterpreter = createTfliteInterpreter(buffer, modelId)
                 InferenceMetrics.measure(
@@ -541,9 +579,9 @@ class ModelManagerImpl(
                     block(reusableInterpreter)
                 }
             } finally {
-                // 归还前重读：池已被驱逐移除时直接关闭实例，避免泄漏。
+                // 归还前重读：池已被驱逐移除时直接关闭实例（含绑定的 NnApiDelegate），避免泄漏。
                 val returnPool = tfliteFreePools[modelId]
-                if (returnPool != null) returnPool.add(reusableInterpreter) else runCatching { reusableInterpreter.close() }
+                if (returnPool != null) returnPool.add(reusableInterpreter) else closeInterpreter(reusableInterpreter)
             }
         }
     }
@@ -626,15 +664,15 @@ class ModelManagerImpl(
                             }
                         }
 
-                        val result = session.run(inputTensors)
-                        val outputMap = mutableMapOf<String, Any>()
-                        for (entry in result) {
-                            outputMap[entry.key] = entry.value.value
+                        session.run(inputTensors).use { result ->
+                            val outputMap = mutableMapOf<String, Any>()
+                            for (entry in result) {
+                                outputMap[entry.key] = entry.value.value
+                            }
+                            outputMap
                         }
-                        result.close()
-                        outputMap
                     } finally {
-                        inputTensors.values.forEach { it.close() }
+                        inputTensors.values.forEach { runCatching { it.close() } }
                     }
                 }
             }
@@ -656,25 +694,55 @@ class ModelManagerImpl(
     // ===================== 内存管理 =====================
 
     override fun evictModel(modelId: String) {
-        // TFLite：池中包含所有 Interpreter 实例（含 interpreters 中的首个），统一由池关闭。
-        // interpreters[modelId] 与池中首个实例为同一对象，避免重复 close。
-        interpreters.remove(modelId)
-        tfliteFreePools.remove(modelId)?.forEach { runCatching { it.close() } }
-        tfliteBuffers.remove(modelId)
-        tfliteSemaphores.remove(modelId)
-        // ONNX：池中包含所有 session 实例（含 onnxSessions 中的首个），统一由池关闭。
-        onnxSessions.remove(modelId)
-        onnxFreePools.remove(modelId)?.forEach { runCatching { it.close() } }
-        onnxModelPaths.remove(modelId)
-        onnxSemaphores.remove(modelId)
+        val removedTflitePool: ConcurrentLinkedDeque<Interpreter>?
+        val removedSingleInterpreter: Interpreter?
+        val removedOnnxPool: ConcurrentLinkedDeque<OrtSession>?
+        val removedSingleOnnx: OrtSession?
+        val wasLoaded: Boolean
 
-        val descriptor = descriptors[modelId]
-        if (descriptor != null) {
-            totalMemoryBytes -= descriptor.memoryFootprintBytes
+        synchronized(lifecycleLock) {
+            // TFLite：池中包含所有未借出的 Interpreter 实例（含 interpreters 中的首个），统一由池关闭；
+            // 已借出的实例在 withInterpreter 的 finally 中检测到池已移除时自行关闭，避免 UAF。
+            removedSingleInterpreter = interpreters.remove(modelId)
+            removedTflitePool = tfliteFreePools.remove(modelId)
+            tfliteBuffers.remove(modelId)
+            tfliteSemaphores.remove(modelId)
+
+            // ONNX：同理，由池关闭空闲 session；借出中的 session 在 withOnnxSession finally 中自行关闭。
+            removedSingleOnnx = onnxSessions.remove(modelId)
+            removedOnnxPool = onnxFreePools.remove(modelId)
+            onnxModelPaths.remove(modelId)
+            onnxSemaphores.remove(modelId)
+
+            wasLoaded = removedSingleInterpreter != null ||
+                removedTflitePool != null ||
+                removedSingleOnnx != null ||
+                removedOnnxPool != null
+
+            if (wasLoaded) {
+                val footprint = descriptors[modelId]?.memoryFootprintBytes ?: 0L
+                if (footprint > 0L) {
+                    totalMemoryBytes.updateAndGet { current -> (current - footprint).coerceAtLeast(0L) }
+                }
+            }
         }
 
-        updateState(modelId, ModelManager.ModelStatus.DOWNLOADED, loadedInMemory = false)
-        Log.i(TAG, "模型已卸载: $modelId")
+        if (removedTflitePool != null) {
+            removedTflitePool.forEach { closeInterpreter(it) }
+        } else if (removedSingleInterpreter != null) {
+            closeInterpreter(removedSingleInterpreter)
+        }
+
+        if (removedOnnxPool != null) {
+            removedOnnxPool.forEach { runCatching { it.close() } }
+        } else if (removedSingleOnnx != null) {
+            runCatching { removedSingleOnnx.close() }
+        }
+
+        if (wasLoaded) {
+            updateState(modelId, ModelManager.ModelStatus.DOWNLOADED, loadedInMemory = false)
+            Log.i(TAG, "模型已卸载: $modelId")
+        }
     }
 
     override fun evictModelIfUnused(modelId: String): Boolean = consumerLifecycle.evictIfUnused(
@@ -696,7 +764,7 @@ class ModelManagerImpl(
 
     fun getConsumerCount(modelId: String): Int = consumerLifecycle.consumerIds(modelId).size
 
-    override fun getTotalMemoryFootprint(): Long = totalMemoryBytes
+    override fun getTotalMemoryFootprint(): Long = totalMemoryBytes.get()
 
     // ===================== 消费者管理 =====================
 

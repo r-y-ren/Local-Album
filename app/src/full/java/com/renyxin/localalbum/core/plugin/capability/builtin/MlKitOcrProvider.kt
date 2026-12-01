@@ -17,7 +17,7 @@ class MlKitOcrProvider(
     private val context: Context,
 ) : OcrProvider {
 
-    override val providerId = "builtin:mlkit"
+    override val providerId = "builtin:mlkit_ocr"
     override val displayName = "ML Kit OCR (默认)"
 
     private val ocr = AnalysisOcrProvider(context)
@@ -43,6 +43,6 @@ class MlKitOcrProvider(
     }
 
     override suspend fun release() {
-        // ML Kit 客户端无需显式释放
+        ocr.close()
     }
 }

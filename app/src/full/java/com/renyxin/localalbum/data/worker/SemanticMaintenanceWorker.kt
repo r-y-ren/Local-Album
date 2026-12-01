@@ -35,18 +35,26 @@ class SemanticMaintenanceWorker(context: Context, params: WorkerParameters) : Co
                 app.container.albumRepository.isCoreScanActive() ||
                 EnhancementResourceGate.isAutomaticWorkBlocked
             ) {
-                return Result.retry()
+                scheduleDeferred(applicationContext, PREEMPTION_DEFER_SECONDS)
+                return Result.success()
             }
             val outcome = EnhancementResourceGate.tryWithAutomaticEnhancement {
                 runBatch(db)
-            } ?: return Result.retry()
+            }
+            if (outcome == null) {
+                scheduleDeferred(applicationContext, PREEMPTION_DEFER_SECONDS)
+                return Result.success()
+            }
             when (outcome) {
                 BatchResult.DONE -> return Result.success()
                 BatchResult.CONTINUE -> batches++
                 BatchResult.RETRY -> return Result.retry()
             }
         }
-        return Result.retry()
+        if (!isStopped) {
+            appendSuccessor(applicationContext)
+        }
+        return Result.success()
     }
 
     private suspend fun runBatch(db: AppDatabase): BatchResult {
@@ -145,6 +153,7 @@ class SemanticMaintenanceWorker(context: Context, params: WorkerParameters) : Co
     companion object {
         internal const val BATCH_SIZE = 64
         internal const val MAX_BATCHES_PER_WORK = 8
+        private const val PREEMPTION_DEFER_SECONDS = 30L
         private const val WORK_NAME = "semantic_payload_maintenance"
 
         fun enqueue(context: Context) = WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
@@ -152,5 +161,20 @@ class SemanticMaintenanceWorker(context: Context, params: WorkerParameters) : Co
             ExistingWorkPolicy.KEEP,
             OneTimeWorkRequestBuilder<SemanticMaintenanceWorker>().build(),
         )
+
+        internal fun appendSuccessor(context: Context) = WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+            WORK_NAME,
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
+            OneTimeWorkRequestBuilder<SemanticMaintenanceWorker>().build(),
+        )
+
+        internal fun scheduleDeferred(context: Context, delaySeconds: Long) =
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                WORK_NAME,
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
+                OneTimeWorkRequestBuilder<SemanticMaintenanceWorker>()
+                    .setInitialDelay(delaySeconds, java.util.concurrent.TimeUnit.SECONDS)
+                    .build(),
+            )
     }
 }

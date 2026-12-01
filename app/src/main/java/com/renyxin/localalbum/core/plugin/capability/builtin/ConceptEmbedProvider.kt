@@ -27,7 +27,12 @@ class ConceptEmbedProvider : SemanticEmbedProvider {
         file: File,
         context: SemanticEmbedProvider.ImageContext?,
     ): FloatArray? {
-        return embedder.embedImage(file, entity = null)
+        return embedder.embedImage(
+            file = file,
+            sceneType = context?.sceneType,
+            ocrText = context?.ocrText,
+            qualityScore = context?.qualityScore ?: 0f,
+        )
     }
 
     override suspend fun embedText(query: String): FloatArray {

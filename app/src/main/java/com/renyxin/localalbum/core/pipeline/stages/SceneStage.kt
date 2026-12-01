@@ -20,16 +20,29 @@ import java.io.File
  * 结果写入 [MediaDao]。
  */
 class SceneStage(
-    private val sceneProvider: SceneProvider,
+    private val sceneProviderSupplier: () -> SceneProvider,
     private val mediaDao: MediaDao,
 ) : AnalysisStage {
+
+    constructor(
+        sceneProvider: SceneProvider,
+        mediaDao: MediaDao,
+    ) : this({ sceneProvider }, mediaDao)
+
+    private val activeProvider: SceneProvider
+        get() = sceneProviderSupplier()
 
     override val stageId = "core:scene"
     override val stageType = StageType.BUILTIN
     override val displayName = "场景识别"
-    override val dependencies: List<String> =
-        if (sceneProvider.requiresSemanticEmbedding) listOf(AnalysisStage.STAGE_SEMANTIC) else emptyList()
+    override val dependencies: List<String>
+        get() = if (activeProvider.requiresSemanticEmbedding) listOf(AnalysisStage.STAGE_SEMANTIC) else emptyList()
     override val fileConcurrency = 2
+    override val reportsCommittedBatches: Boolean = true
+
+    companion object {
+        internal val SCENE_WRITE_BATCH_SIZE = minOf(32, MediaDao.ENHANCEMENT_WRITE_BATCH_SIZE)
+    }
 
     override suspend fun execute(
         filePaths: List<String>,
@@ -43,59 +56,81 @@ class SceneStage(
     override suspend fun executeEnhanced(
         filePaths: List<String>,
         enhancedCallback: EnhancedProgressCallback,
+    ): StageResult = executeWithCommitTracking(filePaths, enhancedCallback)
+
+    override suspend fun executeWithCommitTracking(
+        filePaths: List<String>,
+        enhancedCallback: EnhancedProgressCallback,
+        onBatchCommitted: suspend (committedPaths: Collection<String>) -> Unit,
     ): StageResult {
+        val provider = activeProvider
+        val total = filePaths.size
         val labelCounts = mutableMapOf<String, Int>()
+        val failedPaths = linkedSetOf<String>()
+        var success = 0
+        var failed = 0
+        var databaseTransactions = 0
+        var completedBeforeBatch = 0
 
-        // 与 TFLite Interpreter 池容量或 CLIP 零样本向量查询匹配，避免无收益的协程和 Bitmap 排队。
-        // 推理与 persistence 分离；每个 Worker lease 最多 250 项，因此成功结果只开启一个事务。
-        val results = ParallelFileProcessor.mapParallel(
-            filePaths,
-            enhancedCallback,
-            concurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
-                .effectiveStageConcurrency(stageId, fileConcurrency),
-            metricOperation = "pipeline:file:$stageId",
-        ) { path ->
-            sceneProvider.classify(File(path))
-        }
-        val updates = results.mapNotNull { result ->
-            result.value?.takeIf { result.success }?.let { classified ->
-                MediaDao.SceneClassificationUpdate(
-                    filePath = result.path,
-                    sceneType = classified.topLabel.lowercase(),
-                    mediaDomain = classified.mediaDomain?.lowercase(),
-                    aiLabels = classified.aiLabels
-                        .map { it.trim().lowercase() }
-                        .filter { it.isNotEmpty() }
-                        .distinct()
-                        .takeIf { it.isNotEmpty() }
-                        ?.joinToString(","),
-                )
+        // 分小批（32 条，不超 MediaDao.ENHANCEMENT_WRITE_BATCH_SIZE）执行推理并落库：
+        // 温控暂停或取消时已完成批次持久化生效并记录断点，未提交批次绝不误标 STATUS_DONE，续跑精准重试。
+        for (pathsInBatch in filePaths.chunked(SCENE_WRITE_BATCH_SIZE)) {
+            val batchOffset = completedBeforeBatch
+            val results = ParallelFileProcessor.mapParallel(
+                pathsInBatch,
+                { processed, _, path, status ->
+                    enhancedCallback(batchOffset + processed, total, path, status)
+                },
+                concurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
+                    .effectiveStageConcurrency(stageId, fileConcurrency),
+                metricOperation = "pipeline:file:$stageId",
+            ) { path ->
+                provider.classify(File(path))
             }
-        }
-        updates.chunked(MediaDao.ENHANCEMENT_WRITE_BATCH_SIZE).forEach { batch ->
-            mediaDao.setSceneClassifications(batch)
-            mediaDao.syncFtsRowsFromMainTable(batch.map { it.filePath })
-        }
-
-        val success = results.count { it.success }
-        val failed = results.count { !it.success }
-        for (r in results) {
-            if (r.success && r.value != null) {
-                val top = r.value.topLabel.lowercase()
-                labelCounts[top] = (labelCounts[top] ?: 0) + 1
-            } else if (!r.success) {
-                Log.w("SceneStage", "场景分类失败: ${r.path}", r.error)
+            val updates = results.mapNotNull { result ->
+                result.value?.takeIf { result.success }?.let { classified ->
+                    MediaDao.SceneClassificationUpdate(
+                        filePath = result.path,
+                        sceneType = classified.topLabel.lowercase(),
+                        mediaDomain = classified.mediaDomain?.lowercase(),
+                        aiLabels = classified.aiLabels
+                            .map { it.trim().lowercase() }
+                            .filter { it.isNotEmpty() }
+                            .distinct()
+                            .takeIf { it.isNotEmpty() }
+                            ?.joinToString(","),
+                    )
+                }
             }
+            updates.chunked(MediaDao.ENHANCEMENT_WRITE_BATCH_SIZE).forEach { batch ->
+                val committedBatchPaths = batch.map { it.filePath }
+                mediaDao.setSceneClassifications(batch)
+                mediaDao.syncFtsRowsFromMainTable(committedBatchPaths)
+                databaseTransactions++
+                onBatchCommitted(committedBatchPaths)
+            }
+            for (r in results) {
+                if (r.success && r.value != null) {
+                    success++
+                    val top = r.value.topLabel.lowercase()
+                    labelCounts[top] = (labelCounts[top] ?: 0) + 1
+                } else {
+                    failed++
+                    failedPaths.add(r.path)
+                    Log.w("SceneStage", "场景分类失败: ${r.path}", r.error)
+                }
+            }
+            completedBeforeBatch += pathsInBatch.size
         }
 
         return StageResult(
             successCount = success,
             failedCount = failed,
             extra = labelCounts.mapValues { it.value.toString() } + mapOf(
-                "providerId" to sceneProvider.providerId,
-                "databaseTransactions" to updates.chunked(MediaDao.ENHANCEMENT_WRITE_BATCH_SIZE).size.toString(),
+                "providerId" to provider.providerId,
+                "databaseTransactions" to databaseTransactions.toString(),
             ),
-            failedPaths = results.filterNot { it.success }.mapTo(linkedSetOf()) { it.path },
+            failedPaths = failedPaths,
         )
     }
 }

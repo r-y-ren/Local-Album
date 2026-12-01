@@ -52,6 +52,7 @@ private data class PipelineWakePlan(
     val thumbnailWorker: Boolean = false,
     val handoffWorker: Boolean = false,
     val analysisWorker: Boolean = false,
+    val semanticClusterMaintenance: Boolean = false,
     val userTasks: UserTaskAdmission = UserTaskAdmission(),
     val appendUserAnalysis: Boolean = false,
 ) {
@@ -61,6 +62,7 @@ private data class PipelineWakePlan(
         thumbnailWorker = thumbnailWorker || other.thumbnailWorker,
         handoffWorker = handoffWorker || other.handoffWorker,
         analysisWorker = analysisWorker || other.analysisWorker,
+        semanticClusterMaintenance = semanticClusterMaintenance || other.semanticClusterMaintenance,
         userTasks = UserTaskAdmission(
             analysis = userTasks.analysis || other.userTasks.analysis,
             thumbnails = userTasks.thumbnails || other.userTasks.thumbnails,
@@ -147,6 +149,9 @@ class LibraryPipelineCoordinator(
         if (plan.thumbnailWorker) ThumbnailWorker.appendBackgroundSuccessor(context)
         if (plan.handoffWorker) EnhancementHandoffWorker.appendSuccessor(context)
         if (plan.analysisWorker) AnalysisWorker.appendSuccessor(context)
+        if (plan.semanticClusterMaintenance) {
+            com.renyxin.localalbum.edition.EditionConfiguration.enqueueSemanticClusterMaintenance(context)
+        }
         if (plan.userTasks.hasWork) {
             enqueueAdmittedUserTasks(
                 admission = plan.userTasks,
@@ -991,16 +996,21 @@ class LibraryPipelineCoordinator(
         ) {
             val now = System.currentTimeMillis()
             database.withTransaction {
-                pipeline.stageTaskScopes.values.forEach { scope ->
-                    analysisDao.preparePipelineRunScope(
+                pipeline.stageTaskScopes.forEach { (stageId, scope) ->
+                    val mediaTypes = if (stageId in EnhancementHandoffWorker.VIDEO_ANALYSIS_STAGE_IDS) {
+                        listOf(MediaType.IMAGE.name, MediaType.VIDEO.name)
+                    } else {
+                        listOf(MediaType.IMAGE.name)
+                    }
+                    analysisDao.preparePipelineRunScopeForMediaTypes(
                         scope = scope,
                         scanId = scanId,
-                        mediaType = MediaType.IMAGE.name,
+                        mediaTypes = mediaTypes,
                         priority = 0,
                         now = now,
                     )
                 }
-                // Full preparation covers every current image. Its per-change outbox is redundant and
+                // Full preparation covers every current image and video-capable stage. Its per-change outbox is redundant and
                 // must not be consumed later as a second incremental analysis pass.
                 outboxDao.completeForScan(scanId, now)
             }
@@ -1068,6 +1078,10 @@ class LibraryPipelineCoordinator(
             dao.finishAnalysis(scanId, state.candidateGeneration, failures) == 1
         }
         if (finished) {
+            // 语义索引与场景分析完成后自动排队刷新语义主题聚类（Lite 下为 no-op）
+            if (com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_SEMANTIC in analysisPipeline().requiredStageIds) {
+                recordWakePlanLocked(PipelineWakePlan(semanticClusterMaintenance = true))
+            }
             val pipelineAdvanced = startQueuedWorkIfIdleLocked()
             if (!pipelineAdvanced) {
                 val userTasks = admittedUserTasksLocked()
@@ -1159,10 +1173,20 @@ class LibraryPipelineCoordinator(
                 val unsupportedOutboxIds = mutableListOf<Long>()
 
                 entries.forEach { entry ->
-                    val analysisRequested = entry.enqueueAnalysis &&
-                        entry.mediaType == MediaType.IMAGE.name
+                    val analysisRequested = entry.enqueueAnalysis && (
+                        entry.mediaType == MediaType.IMAGE.name ||
+                            entry.mediaType == MediaType.VIDEO.name
+                        )
                     val analysisScopes = if (analysisRequested) {
-                        pipeline.taskScopesForOutbox(entry.pipelineScope)
+                        val allScopes = pipeline.taskScopesForOutbox(entry.pipelineScope)
+                        if (entry.mediaType == MediaType.VIDEO.name) {
+                            allScopes.filter { scope ->
+                                pipeline.requiredStageIdsForTaskScope(scope)
+                                    .any { it in EnhancementHandoffWorker.VIDEO_ANALYSIS_STAGE_IDS }
+                            }
+                        } else {
+                            allScopes
+                        }
                     } else {
                         emptyList()
                     }

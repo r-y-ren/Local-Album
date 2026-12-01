@@ -145,7 +145,12 @@ class PaddleOCRProvider(
         var recRegistered = false
         try {
             val detResult = modelManager.ensureModelReady(DET_MODEL_ID)
-            if (detResult.isFailure) return@withContext OcrProvider.OcrResult("OCR检测模型未就绪", averageConfidence = 0f)
+            if (detResult.isFailure) {
+                throw IllegalStateException(
+                    "OCR 检测模型未就绪: ${detResult.exceptionOrNull()?.message}",
+                    detResult.exceptionOrNull(),
+                )
+            }
 
             val regions = modelManager.withOnnxSession(DET_MODEL_ID) { detSession ->
                 detectTextRegions(bitmap, detSession)
@@ -162,7 +167,12 @@ class PaddleOCRProvider(
             modelManager.registerConsumer(REC_MODEL_ID, consumerId)
             recRegistered = true
             val recResult = modelManager.ensureModelReady(REC_MODEL_ID)
-            if (recResult.isFailure) return@withContext OcrProvider.OcrResult("OCR识别模型未就绪", averageConfidence = 0f)
+            if (recResult.isFailure) {
+                throw IllegalStateException(
+                    "OCR 识别模型未就绪: ${recResult.exceptionOrNull()?.message}",
+                    recResult.exceptionOrNull(),
+                )
+            }
 
             // 预裁剪并按缩放后宽度排序分桶（mini-batch=4），减少 session.run 调度开销同时控制右补白浪费；
             // 最终结果按原始阅读顺序还原。
@@ -194,9 +204,14 @@ class PaddleOCRProvider(
                 lines = lines,
                 averageConfidence = if (lines.isNotEmpty()) 0.85f else 0f,
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "OCR 模型不可用，交由调用方按失败处理: ${e.message}")
+            throw e
         } catch (e: Exception) {
-            Log.w(TAG, "OCR 失败", e)
-            OcrProvider.OcrResult("")
+            Log.w(TAG, "OCR 推理失败", e)
+            throw e
         } finally {
             modelManager.unregisterConsumer(DET_MODEL_ID, consumerId)
             if (recRegistered) {
@@ -226,17 +241,16 @@ class PaddleOCRProvider(
             val resized = Bitmap.createScaledBitmap(bitmap, rw, rh, true)
             val buf = preprocessDet(resized)
 
-            val input = OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, rh.toLong(), rw.toLong()))
-            val result = session.run(mapOf(session.inputNames.iterator().next() to input))
-            input.close()
-
-            // 输出契约为 [1, 1, H, W]。逐层检查而非强制转换，避免模型文件或
-            // ONNX Runtime 输出类型改变时产生 ClassCastException / 未检查泛型转换。
-            val firstOutput = result.iterator().let { iterator ->
-                if (iterator.hasNext()) iterator.next() else null
+            val probMap = OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, rh.toLong(), rw.toLong())).use { input ->
+                session.run(mapOf(session.inputNames.iterator().next() to input)).use { result ->
+                    // 输出契约为 [1, 1, H, W]。逐层检查而非强制转换，避免模型文件或
+                    // ONNX Runtime 输出类型改变时产生 ClassCastException / 未检查泛型转换。
+                    val firstOutput = result.iterator().let { iterator ->
+                        if (iterator.hasNext()) iterator.next() else null
+                    }
+                    firstOutput?.value?.value?.let(::asDetectionProbabilityMap)
+                }
             }
-            val probMap = firstOutput?.value?.value?.let(::asDetectionProbabilityMap)
-            result.close()
             if (probMap == null || probMap.isEmpty()) return emptyList()
 
             val regions = findTextRegions(probMap)
@@ -255,7 +269,7 @@ class PaddleOCRProvider(
                 .sortedWith(compareBy({ it.cy }, { it.cx }))
         } catch (e: Exception) {
             Log.w(TAG, "文字检测失败", e)
-            emptyList()
+            throw e
         }
     }
 
@@ -381,19 +395,18 @@ class PaddleOCRProvider(
             val batchSize = resizedCrops.size
             val maxW = resizedCrops.maxOf { it.width }.coerceIn(1, REC_IMG_MAX_W)
             val buf = preprocessRecBatch(resizedCrops, maxW)
-            val input = OnnxTensor.createTensor(
+            val batchSteps = OnnxTensor.createTensor(
                 env,
                 buf,
                 longArrayOf(batchSize.toLong(), 3, REC_IMG_H.toLong(), maxW.toLong()),
-            )
-            val result = session.run(mapOf(session.inputNames.iterator().next() to input))
-            input.close()
-
-            val firstOutput = result.iterator().let { iterator ->
-                if (iterator.hasNext()) iterator.next() else null
+            ).use { input ->
+                session.run(mapOf(session.inputNames.iterator().next() to input)).use { result ->
+                    val firstOutput = result.iterator().let { iterator ->
+                        if (iterator.hasNext()) iterator.next() else null
+                    }
+                    firstOutput?.value?.value?.let(::asRecognitionBatchTimeSteps)
+                }
             }
-            val batchSteps = firstOutput?.value?.value?.let(::asRecognitionBatchTimeSteps)
-            result.close()
             if (batchSteps == null || batchSteps.size != batchSize) {
                 supportsDynamicRecBatch = false
                 return resizedCrops.map { recognizeResizedSingle(it, session) }
@@ -412,16 +425,19 @@ class PaddleOCRProvider(
             val targetW = resized.width.coerceIn(1, REC_IMG_MAX_W)
             val buf = preprocessRec(resized)
 
-            val input = OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, REC_IMG_H.toLong(), targetW.toLong()))
-            val result = session.run(mapOf(session.inputNames.iterator().next() to input))
-            input.close()
-
-            // 输出契约为 [1, W, C]。逐层验证数组层级和元素类型。
-            val firstOutput = result.iterator().let { iterator ->
-                if (iterator.hasNext()) iterator.next() else null
+            val timeSteps = OnnxTensor.createTensor(
+                env,
+                buf,
+                longArrayOf(1, 3, REC_IMG_H.toLong(), targetW.toLong()),
+            ).use { input ->
+                session.run(mapOf(session.inputNames.iterator().next() to input)).use { result ->
+                    // 输出契约为 [1, W, C]。逐层验证数组层级和元素类型。
+                    val firstOutput = result.iterator().let { iterator ->
+                        if (iterator.hasNext()) iterator.next() else null
+                    }
+                    firstOutput?.value?.value?.let(::asRecognitionTimeSteps)
+                }
             }
-            val timeSteps = firstOutput?.value?.value?.let(::asRecognitionTimeSteps)
-            result.close()
             if (timeSteps.isNullOrEmpty()) return ""
 
             ctcDecode(timeSteps)

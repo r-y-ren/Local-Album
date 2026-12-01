@@ -264,13 +264,13 @@ abstract class AnalysisTaskDao {
             "AND NOT EXISTS (" +
             "SELECT 1 FROM media_items media " +
             "WHERE media.filePath = analysis_tasks.filePath AND media.isTrashed = 0 " +
-            "AND media.mediaType = :mediaType " +
+            "AND media.mediaType IN (:mediaTypes) " +
             "AND analysis_tasks.sourceVersion = CAST(media.modifiedAtMs AS TEXT) || ':' || " +
             "CAST(media.fileSize AS TEXT))",
     )
     protected abstract suspend fun supersedeStaleForFullReanalysis(
         scope: String,
-        mediaType: String,
+        mediaTypes: List<String>,
         now: Long,
     ): Int
 
@@ -281,14 +281,14 @@ abstract class AnalysisTaskDao {
             "WHERE pipelineScope = :scope AND status != 'RUNNING' AND EXISTS (" +
             "SELECT 1 FROM media_items media " +
             "WHERE media.filePath = analysis_tasks.filePath AND media.isTrashed = 0 " +
-            "AND media.mediaType = :mediaType " +
+            "AND media.mediaType IN (:mediaTypes) " +
             "AND analysis_tasks.sourceVersion = CAST(media.modifiedAtMs AS TEXT) || ':' || " +
             "CAST(media.fileSize AS TEXT))",
     )
     protected abstract suspend fun resetCurrentForFullReanalysis(
         scope: String,
         scanId: String?,
-        mediaType: String,
+        mediaTypes: List<String>,
         priority: Int,
         now: Long,
     ): Int
@@ -300,12 +300,12 @@ abstract class AnalysisTaskDao {
             "SELECT media.filePath, CAST(media.modifiedAtMs AS TEXT) || ':' || " +
             "CAST(media.fileSize AS TEXT), :scope, :priority, 'PENDING', 0, 0, 0, NULL, NULL, " +
             ":now, :now, :scanId FROM media_items media " +
-            "WHERE media.isTrashed = 0 AND media.mediaType = :mediaType",
+            "WHERE media.isTrashed = 0 AND media.mediaType IN (:mediaTypes)",
     )
     protected abstract suspend fun seedMissingForFullReanalysis(
         scope: String,
         scanId: String?,
-        mediaType: String,
+        mediaTypes: List<String>,
         priority: Int,
         now: Long,
     )
@@ -318,14 +318,14 @@ abstract class AnalysisTaskDao {
             "AND (scanId IS NULL OR scanId != :scanId) AND EXISTS (" +
             "SELECT 1 FROM media_items media " +
             "WHERE media.filePath = analysis_tasks.filePath AND media.isTrashed = 0 " +
-            "AND media.mediaType = :mediaType " +
+            "AND media.mediaType IN (:mediaTypes) " +
             "AND analysis_tasks.sourceVersion = CAST(media.modifiedAtMs AS TEXT) || ':' || " +
             "CAST(media.fileSize AS TEXT))",
     )
     protected abstract suspend fun resetCurrentForPipelineRun(
         scope: String,
         scanId: String,
-        mediaType: String,
+        mediaTypes: List<String>,
         priority: Int,
         now: Long,
     ): Int
@@ -336,16 +336,52 @@ abstract class AnalysisTaskDao {
 
     /** Set-based preparation stays in Room and never materializes a large path list or Work Data. */
     @Transaction
+    open suspend fun prepareFullReanalysisScopeForMediaTypes(
+        scope: String,
+        scanId: String?,
+        mediaTypes: List<String>,
+        priority: Int,
+        now: Long,
+    ): FullReanalysisScopeResult {
+        val types = mediaTypes.distinct().ifEmpty { return FullReanalysisScopeResult(0, 0, 0) }
+        val superseded = supersedeStaleForFullReanalysis(scope, types, now)
+        val reset = resetCurrentForFullReanalysis(scope, scanId, types, priority, now)
+        seedMissingForFullReanalysis(scope, scanId, types, priority, now)
+        val inserted = changedRowCount()
+        return FullReanalysisScopeResult(reset = reset, inserted = inserted, superseded = superseded)
+    }
+
+    @Transaction
     open suspend fun prepareFullReanalysisScope(
         scope: String,
         scanId: String?,
         mediaType: String,
         priority: Int,
         now: Long,
+    ): FullReanalysisScopeResult = prepareFullReanalysisScopeForMediaTypes(
+        scope = scope,
+        scanId = scanId,
+        mediaTypes = listOf(mediaType),
+        priority = priority,
+        now = now,
+    )
+
+    /**
+     * Idempotent initial/rebuild preparation supporting one or multiple media types (e.g. IMAGE + VIDEO)
+     * in a single set-based transaction so VIDEO seeding never supersedes IMAGE tasks.
+     */
+    @Transaction
+    open suspend fun preparePipelineRunScopeForMediaTypes(
+        scope: String,
+        scanId: String,
+        mediaTypes: List<String>,
+        priority: Int,
+        now: Long,
     ): FullReanalysisScopeResult {
-        val superseded = supersedeStaleForFullReanalysis(scope, mediaType, now)
-        val reset = resetCurrentForFullReanalysis(scope, scanId, mediaType, priority, now)
-        seedMissingForFullReanalysis(scope, scanId, mediaType, priority, now)
+        val types = mediaTypes.distinct().ifEmpty { return FullReanalysisScopeResult(0, 0, 0) }
+        val superseded = supersedeStaleForFullReanalysis(scope, types, now)
+        val reset = resetCurrentForPipelineRun(scope, scanId, types, priority, now)
+        seedMissingForFullReanalysis(scope, scanId, types, priority, now)
         val inserted = changedRowCount()
         return FullReanalysisScopeResult(reset = reset, inserted = inserted, superseded = superseded)
     }
@@ -362,13 +398,13 @@ abstract class AnalysisTaskDao {
         mediaType: String,
         priority: Int,
         now: Long,
-    ): FullReanalysisScopeResult {
-        val superseded = supersedeStaleForFullReanalysis(scope, mediaType, now)
-        val reset = resetCurrentForPipelineRun(scope, scanId, mediaType, priority, now)
-        seedMissingForFullReanalysis(scope, scanId, mediaType, priority, now)
-        val inserted = changedRowCount()
-        return FullReanalysisScopeResult(reset = reset, inserted = inserted, superseded = superseded)
-    }
+    ): FullReanalysisScopeResult = preparePipelineRunScopeForMediaTypes(
+        scope = scope,
+        scanId = scanId,
+        mediaTypes = listOf(mediaType),
+        priority = priority,
+        now = now,
+    )
 
     @Query("DELETE FROM analysis_tasks WHERE filePath IN (:paths)")
     abstract suspend fun deleteByPaths(paths: List<String>)

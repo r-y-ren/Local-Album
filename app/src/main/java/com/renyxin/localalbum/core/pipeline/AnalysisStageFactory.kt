@@ -57,11 +57,11 @@ class AnalysisStageFactory(
     }
 
     private fun createBinding(stageId: String): AnalysisStageBinding? = when (stageId) {
-        AnalysisStage.STAGE_SCENE -> bind<SceneProvider>(stageId, SLOT_SCENE) { provider ->
-            SceneStage(provider, mediaDao)
+        AnalysisStage.STAGE_SCENE -> bind<SceneProvider>(stageId, SLOT_SCENE) { supplier ->
+            SceneStage(supplier, mediaDao)
         }
-        AnalysisStage.STAGE_QUALITY -> bind<QualityProvider>(stageId, SLOT_QUALITY) { provider ->
-            QualityStage(provider, mediaDao)
+        AnalysisStage.STAGE_QUALITY -> bind<QualityProvider>(stageId, SLOT_QUALITY) { supplier ->
+            QualityStage(supplier, mediaDao)
         }
         AnalysisStage.STAGE_FACE,
         AnalysisStage.STAGE_SEMANTIC,
@@ -82,15 +82,16 @@ class AnalysisStageFactory(
     private inline fun <reified T : Any> bind(
         stageId: String,
         slotId: String,
-        create: (T) -> AnalysisStage,
+        create: (() -> T) -> AnalysisStage,
     ): AnalysisStageBinding? {
-        val provider = capabilityRegistry.getActiveProvider<T>(slotId)
-        if (provider == null) {
+        val initialProvider = capabilityRegistry.getActiveProvider<T>(slotId)
+        if (initialProvider == null) {
             Log.w(TAG, "Provider unavailable for admitted stage: stage=$stageId, slot=$slotId")
             return null
         }
         val providerId = capabilityRegistry.getActiveProviderId(slotId) ?: return null
-        return AnalysisStageBinding(create(provider), slotId, providerId)
+        val dynamicSupplier: () -> T = { capabilityRegistry.getActiveProvider<T>(slotId) ?: initialProvider }
+        return AnalysisStageBinding(create(dynamicSupplier), slotId, providerId)
     }
 
     companion object {

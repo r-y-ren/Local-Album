@@ -514,10 +514,11 @@ class AppContainer(context: Context) {
                 // EVA02-CLIP 为 BUILTIN 类型（随包打包，不经过 ModelManager 状态同步），
                 // 模型内置即用，恒为 READY，避免 UI 误显示"未就绪"。
                 val clipProvider = capabilityRegistry.getActiveProvider<SemanticEmbedProvider>("semantic")
-                if (clipProvider is Eva02ClipProvider) {
+                val activeSemanticId = capabilityRegistry.getActiveProviderId("semantic")
+                if (clipProvider is Eva02ClipProvider && activeSemanticId != null) {
                     capabilityRegistry.updateProviderModelStatus(
                         slotId = "semantic",
-                        providerId = clipProvider.providerId,
+                        providerId = activeSemanticId,
                         readiness = com.renyxin.localalbum.core.plugin.capability.ModelReadiness.READY,
                         progress = 0f,
                     )
@@ -932,6 +933,18 @@ class AppContainer(context: Context) {
      */
     fun unregisterContentObserver() {
         hybridIndexer.unregisterContentObserver()
+    }
+
+    /**
+     * 系统内存压力回调：释放未被引用的 AI 模型与内存向量缓存，避免后台或低内存场景 OOM。
+     */
+    fun onTrimMemory(level: Int) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            runCatching { modelManager.evictUnusedModels() }
+            runCatching { com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate() }
+        }
     }
 
     /**

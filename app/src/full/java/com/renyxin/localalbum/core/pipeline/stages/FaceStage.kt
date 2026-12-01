@@ -27,7 +27,7 @@ import java.io.File
  * 已完成批次已落库生效，未处理批次的既有人脸与人物聚类保持原样不被清空。
  */
 class FaceStage(
-    private val faceProvider: FaceProvider,
+    private val faceProviderSupplier: () -> FaceProvider,
     private val mediaDao: MediaDao,
     private val faceDao: FaceDao,
     faceClusterDao: FaceClusterDao,
@@ -37,12 +37,31 @@ class FaceStage(
     private val faceThumbDir: File? = null,
 ) : AnalysisStage {
 
+    constructor(
+        faceProvider: FaceProvider,
+        mediaDao: MediaDao,
+        faceDao: FaceDao,
+        faceClusterDao: FaceClusterDao,
+        featureStoreDao: FeatureStoreDao? = null,
+        database: com.renyxin.localalbum.data.db.AppDatabase? = null,
+        faceThumbDir: File? = null,
+    ) : this(
+        faceProviderSupplier = { faceProvider },
+        mediaDao = mediaDao,
+        faceDao = faceDao,
+        faceClusterDao = faceClusterDao,
+        featureStoreDao = featureStoreDao,
+        database = database,
+        faceThumbDir = faceThumbDir,
+    )
+
     override val stageId = "core:face"
     override val stageType = StageType.BUILTIN
     override val displayName = "人脸识别"
-    // 依赖场景/域分类，以便在开启智能跳过开关时对插画/漫画/截图/文档免做人脸推理。
+    // 依赖场景/域分类，以便在开启智能跳过开关时对插画/漫画/截图/文档/3D渲染/AIGC免做人脸推理。
     override val dependencies = listOf(AnalysisStage.STAGE_SCENE)
     override val fileConcurrency = 2
+    override val reportsCommittedBatches: Boolean = true
 
     private val faceClusterDao = faceClusterDao
     private val faceClusterer = FaceClusterer()
@@ -54,7 +73,16 @@ class FaceStage(
         internal const val FACE_WRITE_BATCH_SIZE = 24
         private const val FACE_AVATAR_SIZE = 192
         private const val FACE_AVATAR_PADDING = 0.35f
-        private val SKIPPED_NON_PHOTO_DOMAINS = setOf("illustration", "comic", "document", "screenshot")
+        private val SKIPPED_NON_PHOTO_DOMAINS = setOf("illustration", "comic", "document", "screenshot", "render3d")
+
+        internal fun isManagedAvatarFile(thumbPath: String?, thumbDir: File?): Boolean {
+            if (thumbPath.isNullOrBlank() || thumbDir == null) return false
+            return runCatching {
+                val base = thumbDir.canonicalFile.toPath()
+                val target = File(thumbPath).canonicalFile.toPath()
+                target.startsWith(base) && target != base
+            }.getOrDefault(false)
+        }
     }
 
     override suspend fun execute(
@@ -69,7 +97,14 @@ class FaceStage(
     override suspend fun executeEnhanced(
         filePaths: List<String>,
         enhancedCallback: EnhancedProgressCallback,
+    ): StageResult = executeWithCommitTracking(filePaths, enhancedCallback)
+
+    override suspend fun executeWithCommitTracking(
+        filePaths: List<String>,
+        enhancedCallback: EnhancedProgressCallback,
+        onBatchCommitted: suspend (committedPaths: Collection<String>) -> Unit,
     ): StageResult {
+        val faceProvider = faceProviderSupplier()
         val total = filePaths.size
         var faceCount = 0
         var clusterCount = 0
@@ -80,24 +115,38 @@ class FaceStage(
         try {
             enhancedCallback(0, total, null, null)
 
-            // 1. 先根据 mediaDomain 过滤非真人实拍图（插画/漫画/文档/截图）；
+            // 1. 先根据 mediaDomain 与 AIGC 元数据过滤非真人实拍图（插画/漫画/文档/截图/3D渲染/AIGC）；
             //    被跳过的照片绝不删除既有人脸记录与人物聚类 ID，避免已有命名人物与 FTS 命中被清空。
             val facePreferences = com.renyxin.localalbum.core.analysis.AiAnalysisPreferencesRuntime.current
             val targetPaths = if (facePreferences.skipNonPhotoFaceDetection) {
                 val domainByPath = LinkedHashMap<String, String?>(filePaths.size)
+                val aigcPaths = HashSet<String>()
                 filePaths.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
-                    mediaDao.getFileDomainInfos(chunk).forEach { info ->
+                    (mediaDao.getFileDomainInfos(chunk) as List<MediaDao.FileDomainInfo>?).orEmpty().forEach { info ->
                         domainByPath[info.filePath] = info.mediaDomain
+                    }
+                    (mediaDao.getByFilePathsLight(chunk) as List<com.renyxin.localalbum.data.db.entity.MediaEntity>?).orEmpty().forEach { entity ->
+                        if (domainByPath[entity.filePath] == null && entity.mediaDomain != null) {
+                            domainByPath[entity.filePath] = entity.mediaDomain
+                        }
+                        if (!entity.aigcModel.isNullOrBlank() || !entity.aigcPrompt.isNullOrBlank()) {
+                            aigcPaths.add(entity.filePath)
+                        }
                     }
                 }
                 filePaths.filter { path ->
                     val domain = domainByPath[path]?.lowercase()
-                    domain == null || domain !in SKIPPED_NON_PHOTO_DOMAINS
+                    (domain == null || domain !in SKIPPED_NON_PHOTO_DOMAINS) && path !in aigcPaths
                 }
             } else {
                 filePaths
             }
-            val skippedCount = (total - targetPaths.size).coerceAtLeast(0)
+            val targetPathSet = targetPaths.toHashSet()
+            val skippedPaths = filePaths.filter { it !in targetPathSet }
+            val skippedCount = skippedPaths.size
+            if (skippedPaths.isNotEmpty()) {
+                onBatchCommitted(skippedPaths)
+            }
             if (targetPaths.isEmpty()) {
                 enhancedCallback(total, total, null, null)
                 return StageResult(
@@ -131,7 +180,9 @@ class FaceStage(
 
             // 3. 分小批并发检测并在批末同一事务中「删本批成功路径旧数据 → 写新人脸 → 增量归类 → 同步 FTS」：
             //    - 温控暂停或取消时，已完成批次保留结果，未处理批次既有人脸/聚类完好无损；
-            //    - 单图检测失败时不误删该图原有数据。
+            //    - 单图检测失败时不误删该图原有数据；
+            //    - 事务内校验 media_items 仍存活且未进回收站，防止孤儿人脸复活；
+            //    - 事务提交后清理被替换的旧头像缓存文件。
             var completedBeforeBatch = 0
             for (pathsInBatch in targetPaths.chunked(FACE_WRITE_BATCH_SIZE)) {
                 val batchOffset = completedBeforeBatch
@@ -179,31 +230,83 @@ class FaceStage(
                 }
 
                 if (succeededPaths.isNotEmpty()) {
-                    val commitBatch: suspend () -> IncrementalFaceClusterAssigner.AssignmentResult = {
+                    val staleAvatarPaths = linkedSetOf<String>()
+                    val keptAvatarPaths = linkedSetOf<String>()
+                    val commitBatch: suspend () -> Triple<IncrementalFaceClusterAssigner.AssignmentResult, List<String>, Int> = {
+                        if (faceThumbDir != null) {
+                            succeededPaths.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                                (faceDao.getByFilePaths(chunk) as List<FaceEntity>?).orEmpty().forEach { oldFace ->
+                                    val thumb = oldFace.thumbnailPath
+                                    if (thumb != null && isManagedAvatarFile(thumb, faceThumbDir)) {
+                                        staleAvatarPaths.add(thumb)
+                                    }
+                                }
+                            }
+                        }
+                        val livePaths: Set<String>? = if (database != null) {
+                            succeededPaths.chunked(DATABASE_BATCH_SIZE)
+                                .flatMap { chunk -> mediaDao.getByFilePathsLight(chunk) }
+                                .asSequence()
+                                .filter { !it.isTrashed }
+                                .map { it.filePath }
+                                .toHashSet()
+                        } else {
+                            null
+                        }
                         succeededPaths.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
                             faceDao.deleteByFilePaths(chunk)
                             mediaDao.clearFaceClusterId(chunk)
                         }
-                        if (batchFaceEntities.isNotEmpty()) {
-                            faceDao.insertFaces(batchFaceEntities)
+                        val liveSucceededPaths = if (livePaths != null) {
+                            succeededPaths.filter { it in livePaths }
+                        } else {
+                            succeededPaths
                         }
-                        val assignment = if (batchFaceEntities.isNotEmpty()) {
-                            clusterAssigner.assign(succeededPaths)
+                        val liveFaceEntities = if (livePaths != null) {
+                            batchFaceEntities.filter { it.filePath in livePaths }
+                        } else {
+                            batchFaceEntities
+                        }
+                        if (faceThumbDir != null) {
+                            batchFaceEntities.forEach { newFace ->
+                                val thumb = newFace.thumbnailPath
+                                if (thumb != null && isManagedAvatarFile(thumb, faceThumbDir)) {
+                                    if (livePaths == null || newFace.filePath in livePaths) {
+                                        keptAvatarPaths.add(thumb)
+                                    } else {
+                                        staleAvatarPaths.add(thumb)
+                                    }
+                                }
+                            }
+                        }
+                        if (liveFaceEntities.isNotEmpty()) {
+                            faceDao.insertFaces(liveFaceEntities)
+                        }
+                        val assignment = if (liveFaceEntities.isNotEmpty() && liveSucceededPaths.isNotEmpty()) {
+                            clusterAssigner.assign(liveSucceededPaths)
                         } else {
                             IncrementalFaceClusterAssigner.AssignmentResult(0, 0)
                         }
                         // 新归类人物或已清空旧人物的照片立即同步 FTS（OcrStage 默认跳过人像图）
-                        succeededPaths.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                        liveSucceededPaths.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
                             mediaDao.syncFtsRowsFromMainTable(chunk)
                         }
-                        assignment
+                        Triple(assignment, liveSucceededPaths, liveFaceEntities.size)
                     }
-                    val assignment = if (database != null) {
+                    val (assignment, committedBatchPaths, insertedFaceCount) = if (database != null) {
                         database.withTransaction { commitBatch() }
                     } else {
                         commitBatch()
                     }
-                    faceCount += batchFaceEntities.size
+                    // 清理已替换或并发删除照片对应的旧头像文件，绝不误删新头像或原图
+                    staleAvatarPaths
+                        .filter { it !in keptAvatarPaths }
+                        .forEach { oldPath -> runCatching { File(oldPath).delete() } }
+
+                    if (committedBatchPaths.isNotEmpty()) {
+                        onBatchCommitted(committedBatchPaths)
+                    }
+                    faceCount += insertedFaceCount
                     clusterCount += assignment.matchedClusterCount
                     noiseCount += assignment.pendingFaceCount
                 }

@@ -148,7 +148,15 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                     "includeUser=$includeUserTasks activeAtStart=$activeAtStart " +
                     "claimableAtStart=$claimableAtStart",
             )
-            setForeground(getForegroundInfo())
+            try {
+                setForeground(getForegroundInfo())
+            } catch (e: IllegalStateException) {
+                // Android 12+ ForegroundServiceStartNotAllowedException 为 IllegalStateException 子类，
+                // 后台唤醒时优雅降级为普通后台 Worker，避免无意义重试风暴。
+                Log.w(TAG, "后台无法启动前台服务通知，降级为普通后台执行: ${e.message}")
+            } catch (e: SecurityException) {
+                Log.w(TAG, "缺少前台服务权限，降级为普通后台执行: ${e.message}")
+            }
 
             val laneResult = EnhancementResourceGate.tryWithAutomaticEnhancement {
                 try {
@@ -311,6 +319,12 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         ) > 0
                         if (!hasMoreInSameScope) {
                             pipeline.releaseStagesForScope(executedScope)
+                            if (com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_SEMANTIC in
+                                pipeline.requiredStageIdsForTaskScope(executedScope)
+                            ) {
+                                com.renyxin.localalbum.edition.EditionConfiguration
+                                    .enqueueSemanticClusterMaintenance(applicationContext)
+                            }
                         }
                     }
                     if (includeUserTasks) {
@@ -585,19 +599,36 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
             )
         }
 
-        /** 用户在设置中切换「仅充电时自动分析」后同步更新 WorkManager 约束。 */
+        internal fun shouldReplaceForConstraintRefresh(states: Collection<androidx.work.WorkInfo.State>): Boolean =
+            states.none { it == androidx.work.WorkInfo.State.RUNNING } &&
+                states.any {
+                    it == androidx.work.WorkInfo.State.ENQUEUED || it == androidx.work.WorkInfo.State.BLOCKED
+                }
+
+        /** 用户在设置中切换「仅充电时自动分析」后同步更新 WorkManager 约束（绝不打断正在运行的 Worker）。 */
         fun refreshChargingConstraint(context: Context, onlyWhenCharging: Boolean) {
-            AnalysisResumePrefs.setAnalyzeOnlyWhenCharging(context, onlyWhenCharging)
+            val appContext = context.applicationContext
+            AnalysisResumePrefs.setAnalyzeOnlyWhenCharging(appContext, onlyWhenCharging)
             if (!onlyWhenCharging) {
-                AnalysisResumePrefs.clearUnpluggedRunOverride(context)
-                WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
-                    WORK_NAME,
-                    ExistingWorkPolicy.REPLACE,
-                    OneTimeWorkRequestBuilder<AnalysisWorker>()
-                        .setConstraints(buildConstraints(context, ignoreChargingConstraint = true))
-                        .build(),
-                )
+                AnalysisResumePrefs.clearUnpluggedRunOverride(appContext)
             }
+            val workManager = WorkManager.getInstance(appContext)
+            val future = workManager.getWorkInfosForUniqueWork(WORK_NAME)
+            future.addListener(
+                {
+                    val states = runCatching { future.get() }.getOrNull().orEmpty().map { it.state }
+                    if (shouldReplaceForConstraintRefresh(states)) {
+                        workManager.enqueueUniqueWork(
+                            WORK_NAME,
+                            ExistingWorkPolicy.REPLACE,
+                            OneTimeWorkRequestBuilder<AnalysisWorker>()
+                                .setConstraints(buildConstraints(appContext))
+                                .build(),
+                        )
+                    }
+                },
+                java.util.concurrent.Executor { it.run() },
+            )
         }
 
         /**

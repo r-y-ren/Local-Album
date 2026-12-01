@@ -101,27 +101,27 @@ class GLMOcrProvider(
     }
 
     override suspend fun recognize(file: File): OcrProvider.OcrResult = withContext(Dispatchers.IO) {
-        // 确保两个模型都就绪
-        val encResult = modelManager.ensureModelReady(ENCODER_MODEL_ID)
-        if (encResult.isFailure) {
-            return@withContext OcrProvider.OcrResult(
-                fullText = "[GLM-OCR 编码器未就绪，请检查网络连接以下载模型]",
-                averageConfidence = 0f,
-            )
-        }
-        val decResult = modelManager.ensureModelReady(DECODER_MODEL_ID)
-        if (decResult.isFailure) {
-            return@withContext OcrProvider.OcrResult(
-                fullText = "[GLM-OCR 解码器未就绪，请检查网络连接以下载模型]",
-                averageConfidence = 0f,
-            )
-        }
-
         val bitmap = decodeBitmap(file) ?: return@withContext OcrProvider.OcrResult("", averageConfidence = 0f)
-        // 注册消费者，防止推理过程中模型被 evictUnusedModels 淘汰
-        modelManager.registerConsumer(ENCODER_MODEL_ID, "GLMOcrProvider")
-        modelManager.registerConsumer(DECODER_MODEL_ID, "GLMOcrProvider")
+        val consumerId = "GLMOcr:${System.nanoTime()}"
+        // 先注册唯一消费者再确保模型就绪，防止并发推理或加载阶段被 evictUnusedModels 提前淘汰
+        modelManager.registerConsumer(ENCODER_MODEL_ID, consumerId)
+        modelManager.registerConsumer(DECODER_MODEL_ID, consumerId)
         try {
+            val encResult = modelManager.ensureModelReady(ENCODER_MODEL_ID)
+            if (encResult.isFailure) {
+                throw IllegalStateException(
+                    "GLM-OCR 编码器未就绪: ${encResult.exceptionOrNull()?.message}",
+                    encResult.exceptionOrNull(),
+                )
+            }
+            val decResult = modelManager.ensureModelReady(DECODER_MODEL_ID)
+            if (decResult.isFailure) {
+                throw IllegalStateException(
+                    "GLM-OCR 解码器未就绪: ${decResult.exceptionOrNull()?.message}",
+                    decResult.exceptionOrNull(),
+                )
+            }
+
             val resized = Bitmap.createScaledBitmap(bitmap, IMAGE_SIZE, IMAGE_SIZE, true)
             // 通过 Interpreter 池获取线程安全实例，支持文件级并发推理
             val imageFeatures = modelManager.withInterpreter(ENCODER_MODEL_ID) { enc ->
@@ -136,21 +136,23 @@ class GLMOcrProvider(
             OcrProvider.OcrResult(
                 fullText = text,
                 lines = lines,
-                averageConfidence = 0.85f,
+                averageConfidence = if (lines.isNotEmpty()) 0.85f else 0f,
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "GLM-OCR 推理失败", e)
-            OcrProvider.OcrResult("[OCR 推理异常: ${e.message}]", averageConfidence = 0f)
+            throw e
         } finally {
-            modelManager.unregisterConsumer(ENCODER_MODEL_ID, "GLMOcrProvider")
-            modelManager.unregisterConsumer(DECODER_MODEL_ID, "GLMOcrProvider")
+            modelManager.unregisterConsumer(ENCODER_MODEL_ID, consumerId)
+            modelManager.unregisterConsumer(DECODER_MODEL_ID, consumerId)
         }
     }
 
     override suspend fun release() {
-        modelManager.unregisterConsumer(ENCODER_MODEL_ID, "GLMOcrProvider")
-        modelManager.unregisterConsumer(DECODER_MODEL_ID, "GLMOcrProvider")
-        Log.d(TAG, "GLM-OCR 消费者已注销")
+        modelManager.evictModelIfUnused(ENCODER_MODEL_ID)
+        modelManager.evictModelIfUnused(DECODER_MODEL_ID)
+        Log.d(TAG, "GLM-OCR 已请求释放空闲模型")
     }
 
     // ---- 编码器推理 ----
@@ -176,14 +178,18 @@ class GLMOcrProvider(
 
     // ---- 解码器自回归推理 ----
 
+    internal fun bosTokenId(): Int = tokenToId["<s>"] ?: 0
+    internal fun eosTokenId(): Int = tokenToId["</s>"] ?: 1
+    internal fun padTokenId(): Int = tokenToId["<pad>"] ?: 3
+
     private fun decodeText(
         imageFeatures: FloatArray,
         interpreter: org.tensorflow.lite.Interpreter,
     ): String {
         val sb = StringBuilder()
-        val bosId = 1   // <s>
-        val eosId = 2   // </s>
-        val padId = 3   // <pad>
+        val bosId = bosTokenId() // 0 = <s>
+        val eosId = eosTokenId() // 1 = </s>
+        val padId = padTokenId() // 3 = <pad>
 
         // 使用固定长度 (MAX_TOKENS) 的输入，避免 TFLite 模型因变长输入触发 shape mismatch。
         // 已生成 token 放在序列前部，其余位置用 padId 填充。

@@ -153,9 +153,9 @@ class MobileCLIPProvider(
     }
 
     override suspend fun release() {
-        modelManager.unregisterConsumer(IMAGE_MODEL_ID, "MobileCLIPProvider")
-        modelManager.unregisterConsumer(TEXT_MODEL_ID, "MobileCLIPProvider")
-        Log.d(TAG, "MobileCLIP 消费者已注销")
+        modelManager.evictModelIfUnused(IMAGE_MODEL_ID)
+        modelManager.evictModelIfUnused(TEXT_MODEL_ID)
+        Log.d(TAG, "MobileCLIP 已请求释放空闲模型")
     }
 
     // ---- 图像预处理 ----
@@ -179,7 +179,7 @@ class MobileCLIPProvider(
 
     // ---- 文本 Tokenization ----
 
-    private fun tokenize(text: String): List<Int> {
+    internal fun tokenize(text: String): List<Int> {
         val tokens = mutableListOf<Int>()
         tokens.add(49406) // <|startoftext|>
 
@@ -191,7 +191,7 @@ class MobileCLIPProvider(
         for (word in words) {
             val tokenId = vocab[word]
                 ?: vocab[word.take(4)]
-                ?: word.sumOf { it.code }.mod(49408)
+                ?: ((word.sumOf { it.code }.mod(49405)) + 1)
             tokens.add(tokenId)
         }
 
@@ -219,7 +219,8 @@ class MobileCLIPProvider(
             "cake", "birthday", "wedding", "celebration", "holiday",
             "desk", "computer", "phone", "book", "document", "text",
         )
-        return words.mapIndexed { i, w -> w to (i + 49408) }.toMap()
+        // 严格落在 CLIP 合法词表范围 [1, 49405]，避开 0(pad) 与 49406/49407(SOT/EOT)
+        return words.mapIndexed { i, w -> w to (i + 1) }.toMap()
     }
 
     private fun l2Normalize(vec: FloatArray): FloatArray {

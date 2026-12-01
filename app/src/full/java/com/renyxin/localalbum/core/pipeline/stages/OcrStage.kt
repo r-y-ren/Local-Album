@@ -21,9 +21,17 @@ private const val FTS_SYNC_BATCH_SIZE = 500
  * 结果写入 [MediaDao]。
  */
 class OcrStage(
-    private val ocrProvider: OcrProvider,
+    private val ocrProviderSupplier: () -> OcrProvider,
     private val mediaDao: MediaDao,
 ) : AnalysisStage {
+
+    constructor(
+        ocrProvider: OcrProvider,
+        mediaDao: MediaDao,
+    ) : this({ ocrProvider }, mediaDao)
+
+    private val activeProvider: OcrProvider
+        get() = ocrProviderSupplier()
 
     override val stageId = "core:ocr"
     override val stageType = StageType.BUILTIN
@@ -31,6 +39,7 @@ class OcrStage(
     // 串行化 ONNX 阶段并依赖 SceneStage：确保 DOCUMENTS_AND_SCREENSHOTS 模式能读取到最新的场景/域标签。
     override val dependencies = listOf(AnalysisStage.STAGE_FACE, AnalysisStage.STAGE_SCENE)
     override val fileConcurrency = 1
+    override val reportsCommittedBatches: Boolean = true
     // 字典从 ppocr_keys_v1.txt (6623) 升级到 ppocrv5_dict.txt (18383)，bump 版本号强制重跑
     // v3: 检测/识别预处理重构（等比缩放+填充替代硬拉伸），错字率显著变化，强制全量重跑
     // v4: OCR 召回修复——检测输入 960 动态尺寸、后处理重写为旋转框管线（连通域+行分裂
@@ -50,7 +59,14 @@ class OcrStage(
     override suspend fun executeEnhanced(
         filePaths: List<String>,
         enhancedCallback: EnhancedProgressCallback,
+    ): StageResult = executeWithCommitTracking(filePaths, enhancedCallback)
+
+    override suspend fun executeWithCommitTracking(
+        filePaths: List<String>,
+        enhancedCallback: EnhancedProgressCallback,
+        onBatchCommitted: suspend (committedPaths: Collection<String>) -> Unit,
     ): StageResult {
+        val provider = activeProvider
         val scope = com.renyxin.localalbum.core.analysis.AiAnalysisPreferencesRuntime.current.ocrAnalysisScope
         val targetPaths = when (scope) {
             com.renyxin.localalbum.core.analysis.OcrAnalysisScope.ALL_MEDIA -> filePaths
@@ -73,7 +89,12 @@ class OcrStage(
                 }
             }
         }
-        val skippedCount = (filePaths.size - targetPaths.size).coerceAtLeast(0)
+        val targetPathSet = targetPaths.toHashSet()
+        val skippedPaths = filePaths.filter { it !in targetPathSet }
+        val skippedCount = skippedPaths.size
+        if (skippedPaths.isNotEmpty()) {
+            onBatchCommitted(skippedPaths)
+        }
         if (targetPaths.isEmpty()) {
             enhancedCallback(filePaths.size, filePaths.size, null, null)
             return StageResult(
@@ -85,49 +106,89 @@ class OcrStage(
         if (skippedCount > 0) {
             enhancedCallback(skippedCount, filePaths.size, null, null)
         }
-        // 文件级并行 OCR 识别（推理无 DB 写锁，识别完成后按批事务落库 + FTS 同步）
-        val results = ParallelFileProcessor.mapParallel(
-            targetPaths,
-            { processed, _, path, status ->
-                enhancedCallback(skippedCount + processed, filePaths.size, path, status)
-            },
-            concurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
-                .effectiveStageConcurrency(stageId, fileConcurrency),
-        ) { path ->
-            val result = ocrProvider.recognize(File(path))
-            // 文字密集图（文档/长截图/海报）64 区域 × 每行 20+ 字轻松超过 500 字，
-            // 上限放大到 2000 保证 FTS 索引覆盖绝大部分画面文本
-            if (result.fullText.isNotBlank()) result.fullText.take(2000) else null
-        }
-        val updates = results.asSequence()
-            .filter { it.success }
-            .map { MediaDao.OcrTextUpdate(it.path, it.value) }
-            .toList()
-        updates.chunked(FTS_SYNC_BATCH_SIZE).forEach { batch ->
-            mediaDao.setOcrTexts(batch)
-            mediaDao.syncFtsRowsFromMainTable(batch.map { it.filePath })
-        }
-        val success = skippedCount + results.count { it.success }
-        val failed = results.count { !it.success }
-        val textCount = results.count { it.success && !it.value.isNullOrBlank() }
-        results.filter { !it.success }.forEach {
-            Log.w("OcrStage", "OCR 识别失败: ${it.path}", it.error)
+
+        // 分小批（24 条）并发识别并提交数据库 + FTS 同步，确保温控暂停时仅已提交批次记为 DONE
+        var succeededCount = 0
+        var failedCount = 0
+        var textCount = 0
+        val failedPaths = linkedSetOf<String>()
+        var completedBeforeBatch = 0
+
+        for (pathsInBatch in targetPaths.chunked(OCR_WRITE_BATCH_SIZE)) {
+            val batchOffset = completedBeforeBatch
+            val results = ParallelFileProcessor.mapParallel(
+                pathsInBatch,
+                { processed, _, path, status ->
+                    enhancedCallback(skippedCount + batchOffset + processed, filePaths.size, path, status)
+                },
+                concurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
+                    .effectiveStageConcurrency(stageId, fileConcurrency),
+            ) { path ->
+                val result = provider.recognize(File(path))
+                sanitizeRecognizedText(result)?.take(2000)
+            }
+
+            val updates = results.asSequence()
+                .filter { it.success }
+                .map { MediaDao.OcrTextUpdate(it.path, it.value) }
+                .toList()
+            if (updates.isNotEmpty()) {
+                val committedPaths = updates.map { it.filePath }
+                mediaDao.setOcrTexts(updates)
+                mediaDao.syncFtsRowsFromMainTable(committedPaths)
+                onBatchCommitted(committedPaths)
+            }
+            for (r in results) {
+                if (r.success) {
+                    succeededCount++
+                    if (!r.value.isNullOrBlank()) textCount++
+                } else {
+                    failedCount++
+                    failedPaths.add(r.path)
+                    Log.w("OcrStage", "OCR 识别失败: ${r.path}", r.error)
+                }
+            }
+            completedBeforeBatch += pathsInBatch.size
         }
 
         return StageResult(
-            successCount = success,
-            failedCount = failed,
+            successCount = skippedCount + succeededCount,
+            failedCount = failedCount,
             extra = mapOf(
                 "textFound" to textCount.toString(),
                 "skipped" to skippedCount.toString(),
-                "providerId" to ocrProvider.providerId,
+                "providerId" to provider.providerId,
                 "scope" to scope.name,
             ),
-            failedPaths = results.filterNot { it.success }.mapTo(linkedSetOf()) { it.path },
+            failedPaths = failedPaths,
         )
     }
 
     companion object {
+        internal const val OCR_WRITE_BATCH_SIZE = 24
+        private val ERROR_SENTINEL_PREFIXES = listOf(
+            "OCR检测模型未就绪",
+            "OCR识别模型未就绪",
+            "模型未就绪",
+            "OCR失败",
+            "OCR识别失败",
+        )
+
+        /**
+         * 纵深防御：拦截任何旧版或第三方 Provider 返回在 fullText 中的错误哨兵字符串，
+         * 转为异常使该文件记为可重试失败而非污染 ocrText 与 FTS。
+         */
+        internal fun sanitizeRecognizedText(result: OcrProvider.OcrResult): String? {
+            val trimmed = result.fullText.trim()
+            if (trimmed.isEmpty()) return null
+            if (result.blocks.isEmpty() && result.averageConfidence <= 0f &&
+                ERROR_SENTINEL_PREFIXES.any { trimmed.startsWith(it) }
+            ) {
+                throw IllegalStateException("OCR Provider 返回错误哨兵文本: $trimmed")
+            }
+            return trimmed
+        }
+
         private val TOKEN_SPLIT_REGEX = Regex("[^a-z0-9]+")
         private val PATH_SEGMENT_SPLIT_REGEX = Regex("[/\\\\.\\-\\s]+")
         private val TRAILING_DIGITS_REGEX = Regex("\\d+$")
