@@ -844,6 +844,7 @@ fun LocalAlbumApp(
                     pagedItems = pagedFavorites,
                     onThumbnailWindowChanged = albumViewModel::requestGridThumbnails,
                     enableMultiSelect = true,
+                    batchFavoriteTarget = false,
                     onItemClick = { item ->
                         navigateTo(
                             Screen.MediaViewer(

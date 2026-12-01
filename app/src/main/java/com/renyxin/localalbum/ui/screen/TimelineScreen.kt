@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
@@ -100,6 +101,7 @@ fun PagedTimelineScreen(
     columnsOverride: Int? = null,
     monthBuckets: List<MediaDao.MonthBucket> = emptyList(),
     enableMultiSelect: Boolean = false,
+    batchFavoriteTarget: Boolean = true,
     onBatchSetFavorite: ((List<String>, Boolean) -> Unit)? = null,
     onBatchTag: ((List<String>) -> Unit)? = null,
     onBatchAddToAlbum: ((List<String>) -> Unit)? = null,
@@ -468,11 +470,15 @@ fun PagedTimelineScreen(
                         if (onBatchSetFavorite != null) {
                             IconButton(
                                 onClick = {
-                                    onBatchSetFavorite(selectedPaths.toList(), true)
+                                    onBatchSetFavorite(selectedPaths.toList(), batchFavoriteTarget)
                                     selectedPaths = emptySet()
                                 },
                             ) {
-                                Icon(Icons.Default.Favorite, contentDescription = "批量收藏", tint = MaterialTheme.colorScheme.primary)
+                                Icon(
+                                    imageVector = if (batchFavoriteTarget) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                    contentDescription = if (batchFavoriteTarget) "批量收藏" else "批量取消收藏",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
                             }
                         }
                         if (onBatchShare != null) {

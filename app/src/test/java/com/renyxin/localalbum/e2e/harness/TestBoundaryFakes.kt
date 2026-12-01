@@ -625,6 +625,7 @@ class FakeOcrProvider(
 
     val textByPath: MutableMap<String, String> = mutableMapOf()
     val textByFileName: MutableMap<String, String> = mutableMapOf()
+    val rawResultByPath: MutableMap<String, OcrProvider.OcrResult> = mutableMapOf()
     val failureByPath: MutableMap<String, Throwable> = mutableMapOf()
     var delayMs: Long = 0L
     val recognizedPaths: CopyOnWriteArrayList<String> = CopyOnWriteArrayList()
@@ -634,6 +635,7 @@ class FakeOcrProvider(
         recognizedPaths.add(file.absolutePath)
         if (delayMs > 0L) delay(delayMs)
         failureByPath[file.absolutePath]?.let { throw it }
+        rawResultByPath[file.absolutePath]?.let { return it }
         val text = textByPath[file.absolutePath] ?: textByFileName[file.name].orEmpty()
         val lines = text.lines().filter { it.isNotBlank() }
         return OcrProvider.OcrResult(
