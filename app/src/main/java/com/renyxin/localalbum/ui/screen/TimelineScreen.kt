@@ -39,12 +39,13 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -75,6 +76,9 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.data.db.dao.MediaDao
+import com.renyxin.localalbum.ui.components.MediaSelectionBottomBar
+import com.renyxin.localalbum.ui.components.MediaSelectionTopBar
+import com.renyxin.localalbum.ui.components.SelectionAction
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.time.ZoneId
@@ -91,7 +95,7 @@ import kotlin.math.roundToInt
  * - 可调网格列数（[columnsOverride] 支持 3/4/5/6 列）；
  * - 长按多选与底部批量操作栏（收藏 / 分享 / 移入回收站）。
  */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun PagedTimelineScreen(
     pagedItems: androidx.paging.compose.LazyPagingItems<MediaItem>,
@@ -101,7 +105,10 @@ fun PagedTimelineScreen(
     columnsOverride: Int? = null,
     monthBuckets: List<MediaDao.MonthBucket> = emptyList(),
     enableMultiSelect: Boolean = false,
+    showSelectAll: Boolean = false,
+    selectionTopBarUseStatusInsets: Boolean = false,
     batchFavoriteTarget: Boolean = true,
+    onSelectionModeChanged: (Boolean) -> Unit = {},
     onBatchSetFavorite: ((List<String>, Boolean) -> Unit)? = null,
     onBatchTag: ((List<String>) -> Unit)? = null,
     onBatchAddToAlbum: ((List<String>) -> Unit)? = null,
@@ -128,6 +135,13 @@ fun PagedTimelineScreen(
     var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingTrashPaths by remember { mutableStateOf<List<String>?>(null) }
     val isSelectionMode = enableMultiSelect && selectedPaths.isNotEmpty()
+
+    LaunchedEffect(isSelectionMode) {
+        onSelectionModeChanged(isSelectionMode)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onSelectionModeChanged(false) }
+    }
 
     androidx.activity.compose.BackHandler(enabled = isSelectionMode) {
         selectedPaths = emptySet()
@@ -232,7 +246,33 @@ fun PagedTimelineScreen(
     val refreshLoadState = pagedItems.loadState.refresh
     val appendLoadState = pagedItems.loadState.append
 
-    Box(modifier = modifier.fillMaxSize()) {
+    Column(modifier = modifier.fillMaxSize()) {
+        if (isSelectionMode && pagedItems.itemCount > 0) {
+            val loadedItems = pagedItems.itemSnapshotList.items
+            val allLoadedSelected = loadedItems.isNotEmpty() && loadedItems.all { it.filePath in selectedPaths }
+            MediaSelectionTopBar(
+                selectedCount = selectedPaths.size,
+                onClose = { selectedPaths = emptySet() },
+                isAllSelected = allLoadedSelected,
+                windowInsets = if (selectionTopBarUseStatusInsets) {
+                    androidx.compose.material3.TopAppBarDefaults.windowInsets
+                } else {
+                    androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
+                },
+                onToggleSelectAll = if (showSelectAll && loadedItems.isNotEmpty()) {
+                    {
+                        selectedPaths = if (allLoadedSelected) {
+                            emptySet()
+                        } else {
+                            loadedItems.mapTo(LinkedHashSet()) { it.filePath }
+                        }
+                    }
+                } else {
+                    null
+                },
+            )
+        }
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         // 已加载项目始终优先于 refresh 状态，避免后台 refresh 暂时遮掉现有快照。
         if (pagedItems.itemCount > 0) {
             LazyVerticalGrid(
@@ -242,7 +282,7 @@ fun PagedTimelineScreen(
                     start = 2.dp,
                     end = 2.dp,
                     top = 2.dp,
-                    bottom = if (isSelectionMode) 84.dp else 2.dp,
+                    bottom = 2.dp,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -362,7 +402,7 @@ fun PagedTimelineScreen(
                     val maxOffsetY = (trackHeightPx - thumbHeightPx).coerceAtLeast(0f)
                     val thumbOffsetY = (activeScrollFraction * maxOffsetY).roundToInt()
 
-                    AnimatedVisibility(
+                    androidx.compose.animation.AnimatedVisibility(
                         visible = showFastScrollOverlay,
                         enter = fadeIn(),
                         exit = fadeOut(),
@@ -383,7 +423,7 @@ fun PagedTimelineScreen(
 
                 // 悬浮年月气泡
                 val label = floatingDateLabel
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = showFastScrollOverlay && !label.isNullOrBlank(),
                     enter = fadeIn(),
                     exit = fadeOut(),
@@ -406,100 +446,6 @@ fun PagedTimelineScreen(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         )
-                    }
-                }
-            }
-
-            // 底部多选批量操作栏
-            AnimatedVisibility(
-                visible = isSelectionMode,
-                enter = fadeIn(),
-                exit = fadeOut(),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(28.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shadowElevation = 6.dp,
-                    tonalElevation = 4.dp,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        IconButton(onClick = { selectedPaths = emptySet() }) {
-                            Icon(Icons.Default.Close, contentDescription = "取消多选")
-                        }
-                        Text(
-                            text = "已选 ${selectedPaths.size} 项",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        if (onBatchTag != null) {
-                            IconButton(
-                                onClick = {
-                                    onBatchTag(selectedPaths.toList())
-                                    selectedPaths = emptySet()
-                                },
-                            ) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.Label,
-                                    contentDescription = "批量打标",
-                                    tint = MaterialTheme.colorScheme.secondary,
-                                )
-                            }
-                        }
-                        if (onBatchAddToAlbum != null) {
-                            IconButton(
-                                onClick = {
-                                    onBatchAddToAlbum(selectedPaths.toList())
-                                    selectedPaths = emptySet()
-                                },
-                            ) {
-                                Icon(
-                                    androidx.compose.material.icons.Icons.Default.CollectionsBookmark,
-                                    contentDescription = "加入自定义分类",
-                                    tint = MaterialTheme.colorScheme.tertiary,
-                                )
-                            }
-                        }
-                        if (onBatchSetFavorite != null) {
-                            IconButton(
-                                onClick = {
-                                    onBatchSetFavorite(selectedPaths.toList(), batchFavoriteTarget)
-                                    selectedPaths = emptySet()
-                                },
-                            ) {
-                                Icon(
-                                    imageVector = if (batchFavoriteTarget) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                    contentDescription = if (batchFavoriteTarget) "批量收藏" else "批量取消收藏",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                        }
-                        if (onBatchShare != null) {
-                            IconButton(
-                                onClick = {
-                                    onBatchShare(selectedPaths.toList())
-                                    selectedPaths = emptySet()
-                                },
-                            ) {
-                                Icon(Icons.Default.Share, contentDescription = "批量分享")
-                            }
-                        }
-                        if (onBatchTrash != null) {
-                            IconButton(
-                                onClick = {
-                                    pendingTrashPaths = selectedPaths.toList()
-                                },
-                            ) {
-                                Icon(Icons.Default.Delete, contentDescription = "批量移入回收站", tint = MaterialTheme.colorScheme.error)
-                            }
-                        }
                     }
                 }
             }
@@ -532,6 +478,76 @@ fun PagedTimelineScreen(
             ) {
                 Text("暂无媒体文件", style = MaterialTheme.typography.bodyLarge)
             }
+        }
+        }
+        if (isSelectionMode && pagedItems.itemCount > 0) {
+            val paths = selectedPaths.toList()
+            val actions = buildList {
+                if (onBatchTag != null) {
+                    add(
+                        SelectionAction(
+                            label = "打标",
+                            icon = Icons.AutoMirrored.Filled.Label,
+                            contentDescription = "批量打标",
+                            onClick = {
+                                onBatchTag(paths)
+                                selectedPaths = emptySet()
+                            },
+                        ),
+                    )
+                }
+                if (onBatchAddToAlbum != null) {
+                    add(
+                        SelectionAction(
+                            label = "分类",
+                            icon = Icons.Default.CollectionsBookmark,
+                            contentDescription = "加入自定义分类",
+                            onClick = {
+                                onBatchAddToAlbum(paths)
+                                selectedPaths = emptySet()
+                            },
+                        ),
+                    )
+                }
+                if (onBatchSetFavorite != null) {
+                    add(
+                        SelectionAction(
+                            label = if (batchFavoriteTarget) "收藏" else "取消收藏",
+                            icon = if (batchFavoriteTarget) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                            contentDescription = if (batchFavoriteTarget) "批量收藏" else "批量取消收藏",
+                            onClick = {
+                                onBatchSetFavorite(paths, batchFavoriteTarget)
+                                selectedPaths = emptySet()
+                            },
+                        ),
+                    )
+                }
+                if (onBatchShare != null) {
+                    add(
+                        SelectionAction(
+                            label = "分享",
+                            icon = Icons.Default.Share,
+                            contentDescription = "批量分享",
+                            onClick = {
+                                onBatchShare(paths)
+                                selectedPaths = emptySet()
+                            },
+                        ),
+                    )
+                }
+                if (onBatchTrash != null) {
+                    add(
+                        SelectionAction(
+                            label = "删除",
+                            icon = Icons.Default.Delete,
+                            contentDescription = "批量移入回收站",
+                            isDestructive = true,
+                            onClick = { pendingTrashPaths = paths },
+                        ),
+                    )
+                }
+            }
+            MediaSelectionBottomBar(actions = actions)
         }
     }
 }

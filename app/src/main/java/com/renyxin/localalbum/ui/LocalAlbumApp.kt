@@ -842,26 +842,37 @@ fun LocalAlbumApp(
 
         is Screen.Favorites -> {
             val pagedFavorites = albumViewModel.pagedFavorites.collectAsLazyPagingItems()
+            var isFavoritesSelecting by remember { mutableStateOf(false) }
             Scaffold(
+                contentWindowInsets = if (isFavoritesSelecting) {
+                    androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
+                } else {
+                    androidx.compose.material3.ScaffoldDefaults.contentWindowInsets
+                },
                 topBar = {
-                    TopAppBar(
-                        title = { Text("收藏") },
-                        navigationIcon = {
-                            IconButton(onClick = { goBack() }) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "返回",
-                                )
-                            }
-                        },
-                    )
+                    if (!isFavoritesSelecting) {
+                        TopAppBar(
+                            title = { Text("收藏") },
+                            navigationIcon = {
+                                IconButton(onClick = { goBack() }) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "返回",
+                                    )
+                                }
+                            },
+                        )
+                    }
                 },
             ) { padding ->
                 com.renyxin.localalbum.ui.screen.PagedTimelineScreen(
                     pagedItems = pagedFavorites,
                     onThumbnailWindowChanged = albumViewModel::requestGridThumbnails,
                     enableMultiSelect = true,
+                    showSelectAll = true,
+                    selectionTopBarUseStatusInsets = true,
                     batchFavoriteTarget = false,
+                    onSelectionModeChanged = { isFavoritesSelecting = it },
                     onItemClick = { item ->
                         navigateTo(
                             Screen.MediaViewer(
@@ -1390,6 +1401,11 @@ private fun currentTabContent(
             onNavigateToRecommendations = {
                 navigateTo(Screen.Recommendations)
             },
+            onOpenTagsHub = onOpenTagsHub,
+            onOpenTagDetail = { tagId, name ->
+                navigateTo(Screen.TagDetail(tagId = tagId, fallbackName = name))
+            },
+            onSelectionModeChanged = onSelectionModeChanged,
         )
 
         // Tab 1: 搜索

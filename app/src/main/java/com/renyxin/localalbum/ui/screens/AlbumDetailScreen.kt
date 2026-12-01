@@ -23,24 +23,19 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.FilterList
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
-import androidx.compose.material.icons.filled.SelectAll
-import androidx.compose.material.icons.filled.Sort
-import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,13 +43,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,6 +72,13 @@ import com.renyxin.localalbum.core.model.DirectoryMediaQuery
 import com.renyxin.localalbum.core.model.DirectoryMediaSort
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaType
+import com.renyxin.localalbum.ui.components.DisplayMenuOption
+import com.renyxin.localalbum.ui.components.DisplayMenuSection
+import com.renyxin.localalbum.ui.components.DisplayOptionsButton
+import com.renyxin.localalbum.ui.components.MediaSelectionBottomBar
+import com.renyxin.localalbum.ui.components.MediaSelectionTopBar
+import com.renyxin.localalbum.ui.components.SelectionAction
+import com.renyxin.localalbum.ui.shareMultipleMediaFiles
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -124,8 +127,8 @@ fun AlbumDetailScreen(
     onChildAlbumClick: ((Album) -> Unit)? = null,
     onSetCover: (String) -> Unit = {},
 ) {
-    var showSortMenu by remember { mutableStateOf(false) }
-    var showFilterMenu by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var gridColumns by rememberSaveable(album.directoryPath) { mutableIntStateOf(3) }
 
     // 多选模式状态
     var isSelectionMode by remember { mutableStateOf(false) }
@@ -191,120 +194,28 @@ fun AlbumDetailScreen(
     Scaffold(
         topBar = {
             if (isSelectionMode) {
-                // 多选模式顶栏
-                TopAppBar(
-                    title = {
-                        Text("已选择 ${selectedPaths.size} 项")
+                val allLoadedSelected = loadedItems.isNotEmpty() && selectedPaths.size == loadedItems.size
+                MediaSelectionTopBar(
+                    selectedCount = selectedPaths.size,
+                    onClose = {
+                        selectedPaths.clear()
+                        isSelectionMode = false
                     },
-                    navigationIcon = {
-                        IconButton(onClick = {
-                            selectedPaths.clear()
-                            isSelectionMode = false
-                        }) {
-                            Icon(Icons.Default.Close, "退出多选")
-                        }
-                    },
-                    actions = {
-                        // 全选/取消全选
-                        IconButton(onClick = {
-                            if (selectedPaths.size == loadedItems.size) {
+                    isAllSelected = allLoadedSelected,
+                    onToggleSelectAll = if (loadedItems.isNotEmpty()) {
+                        {
+                            if (allLoadedSelected) {
                                 selectedPaths.clear()
                             } else {
                                 loadedItems.forEach { selectedPaths[it.filePath] = true }
                             }
-                        }) {
-                            Icon(
-                                imageVector = if (selectedPaths.size == loadedItems.size) Icons.Default.CheckCircle
-                                    else Icons.Default.SelectAll,
-                                contentDescription = "全选",
-                            )
                         }
-                        // 设为封面按钮 (单选)
-                        IconButton(onClick = {
-                            if (selectedPaths.size == 1) {
-                                onSetCover(selectedPaths.keys.first())
-                                selectedPaths.clear()
-                                isSelectionMode = false
-                            }
-                        }) {
-                            Icon(
-                                Icons.Outlined.Star,
-                                contentDescription = "设为封面",
-                                tint = if (selectedPaths.size != 1) MaterialTheme.colorScheme.outline
-                                    else MaterialTheme.colorScheme.tertiary,
-                            )
-                        }
-                        // 批量打标
-                        if (onBatchTag != null) {
-                            IconButton(
-                                enabled = selectedPaths.isNotEmpty(),
-                                onClick = {
-                                    onBatchTag(selectedPaths.keys.toList())
-                                    selectedPaths.clear()
-                                    isSelectionMode = false
-                                },
-                            ) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.Label,
-                                    contentDescription = "批量打标",
-                                    tint = if (selectedPaths.isEmpty()) MaterialTheme.colorScheme.outline
-                                        else MaterialTheme.colorScheme.secondary,
-                                )
-                            }
-                        }
-                        // 批量加入自定义分类
-                        if (onBatchAddToAlbum != null) {
-                            IconButton(
-                                enabled = selectedPaths.isNotEmpty(),
-                                onClick = {
-                                    onBatchAddToAlbum(selectedPaths.keys.toList())
-                                    selectedPaths.clear()
-                                    isSelectionMode = false
-                                },
-                            ) {
-                                Icon(
-                                    androidx.compose.material.icons.Icons.Default.CollectionsBookmark,
-                                    contentDescription = "加入自定义分类",
-                                    tint = if (selectedPaths.isEmpty()) MaterialTheme.colorScheme.outline
-                                        else MaterialTheme.colorScheme.tertiary,
-                                )
-                            }
-                        }
-                        // 收藏按钮
-                        IconButton(onClick = {
-                            if (selectedPaths.isNotEmpty()) {
-                                onBatchSetFavorite(selectedPaths.keys.toList(), true)
-                                selectedPaths.clear()
-                                isSelectionMode = false
-                            }
-                        }) {
-                            Icon(
-                                Icons.Filled.Star,
-                                contentDescription = "收藏",
-                                tint = if (selectedPaths.isEmpty()) MaterialTheme.colorScheme.outline
-                                    else MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                        // 删除按钮
-                        IconButton(onClick = {
-                            if (selectedPaths.isNotEmpty()) {
-                                showDeleteConfirm = true
-                            }
-                        }) {
-                            Icon(
-                                Icons.Default.Delete,
-                                contentDescription = "删除",
-                                tint = if (selectedPaths.isEmpty()) MaterialTheme.colorScheme.outline
-                                    else MaterialTheme.colorScheme.error,
-                            )
-                        }
+                    } else {
+                        null
                     },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    ),
                 )
             } else {
-                // 普通模式顶栏
+                // 普通模式顶栏：统一由单个「显示方式」菜单承载视图模式、列数、筛选与排序
                 CenterAlignedTopAppBar(
                     title = {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -328,70 +239,156 @@ fun AlbumDetailScreen(
                         }
                     },
                     actions = {
-                        @Suppress("DEPRECATION")
-                        Box {
-                            IconButton(onClick = { showSortMenu = true }) {
-                                Icon(Icons.Default.Sort, "排序")
-                            }
-                            DropdownMenu(
-                                expanded = showSortMenu,
-                                onDismissRequest = { showSortMenu = false },
-                            ) {
-                                SortMode.entries.forEach { mode ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = mode.label,
-                                                fontWeight = if (sortMode == mode) FontWeight.Bold else FontWeight.Normal,
-                                            )
-                                        },
-                                        onClick = {
-                                            onSortModeChange(mode)
-                                            showSortMenu = false
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                        Box {
-                            IconButton(onClick = { showFilterMenu = true }) {
-                                Icon(Icons.Default.FilterList, "筛选")
-                            }
-                            DropdownMenu(
-                                expanded = showFilterMenu,
-                                onDismissRequest = { showFilterMenu = false },
-                            ) {
-                                MediaFilter.entries.forEach { f ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = f.label,
-                                                fontWeight = if (filter == f) FontWeight.Bold else FontWeight.Normal,
-                                            )
-                                        },
-                                        onClick = {
-                                            onFilterChange(f)
-                                            showFilterMenu = false
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                        IconButton(onClick = {
-                            onViewModeChange(
-                                if (viewMode == ViewMode.GRID) ViewMode.DATE_GROUP else ViewMode.GRID
-                            )
-                        }) {
-                            Icon(
-                                imageVector = if (viewMode == ViewMode.GRID) Icons.Default.CalendarMonth else Icons.Default.GridView,
-                                contentDescription = "切换视图",
-                            )
-                        }
+                        DisplayOptionsButton(
+                            icon = if (viewMode == ViewMode.GRID) Icons.Default.GridView else Icons.Default.CalendarMonth,
+                            hasActiveIndicator = viewMode != ViewMode.GRID ||
+                                filter != MediaFilter.ALL ||
+                                sortMode != SortMode.DATE_NEWEST ||
+                                gridColumns != 3,
+                            sections = listOf(
+                                DisplayMenuSection(
+                                    title = "浏览方式",
+                                    options = listOf(
+                                        DisplayMenuOption(
+                                            label = ViewMode.GRID.label,
+                                            selected = viewMode == ViewMode.GRID,
+                                            icon = Icons.Default.GridView,
+                                            onClick = { onViewModeChange(ViewMode.GRID) },
+                                        ),
+                                        DisplayMenuOption(
+                                            label = ViewMode.DATE_GROUP.label,
+                                            selected = viewMode == ViewMode.DATE_GROUP,
+                                            icon = Icons.Default.CalendarMonth,
+                                            onClick = { onViewModeChange(ViewMode.DATE_GROUP) },
+                                        ),
+                                    ),
+                                ),
+                                DisplayMenuSection(
+                                    title = "网格列数",
+                                    options = listOf(3, 4, 5).map { col ->
+                                        DisplayMenuOption(
+                                            label = "${col}列",
+                                            selected = gridColumns == col,
+                                            enabled = viewMode == ViewMode.GRID,
+                                            onClick = { gridColumns = col },
+                                        )
+                                    },
+                                ),
+                                DisplayMenuSection(
+                                    title = "媒体筛选",
+                                    options = MediaFilter.entries.map { f ->
+                                        DisplayMenuOption(
+                                            label = f.label,
+                                            selected = filter == f,
+                                            onClick = { onFilterChange(f) },
+                                        )
+                                    },
+                                ),
+                                DisplayMenuSection(
+                                    title = "排序方式",
+                                    options = SortMode.entries.map { mode ->
+                                        DisplayMenuOption(
+                                            label = mode.label,
+                                            selected = sortMode == mode,
+                                            onClick = { onSortModeChange(mode) },
+                                        )
+                                    },
+                                ),
+                            ),
+                        )
                     },
                     colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
                         containerColor = MaterialTheme.colorScheme.surface,
                     ),
                 )
+            }
+        },
+        bottomBar = {
+            if (isSelectionMode) {
+                val paths = selectedPaths.keys.toList()
+                val hasSelection = paths.isNotEmpty()
+                val actions = buildList {
+                    if (onBatchTag != null) {
+                        add(
+                            SelectionAction(
+                                label = "打标",
+                                icon = Icons.AutoMirrored.Filled.Label,
+                                contentDescription = "批量打标",
+                                enabled = hasSelection,
+                                onClick = {
+                                    onBatchTag(paths)
+                                    selectedPaths.clear()
+                                    isSelectionMode = false
+                                },
+                            ),
+                        )
+                    }
+                    if (onBatchAddToAlbum != null) {
+                        add(
+                            SelectionAction(
+                                label = "分类",
+                                icon = Icons.Default.CollectionsBookmark,
+                                contentDescription = "加入自定义分类",
+                                enabled = hasSelection,
+                                onClick = {
+                                    onBatchAddToAlbum(paths)
+                                    selectedPaths.clear()
+                                    isSelectionMode = false
+                                },
+                            ),
+                        )
+                    }
+                    add(
+                        SelectionAction(
+                            label = "收藏",
+                            icon = Icons.Default.Favorite,
+                            contentDescription = "收藏",
+                            enabled = hasSelection,
+                            onClick = {
+                                onBatchSetFavorite(paths, true)
+                                selectedPaths.clear()
+                                isSelectionMode = false
+                            },
+                        ),
+                    )
+                    add(
+                        SelectionAction(
+                            label = "删除",
+                            icon = Icons.Default.Delete,
+                            contentDescription = "删除",
+                            isDestructive = true,
+                            enabled = hasSelection,
+                            onClick = { showDeleteConfirm = true },
+                        ),
+                    )
+                    add(
+                        SelectionAction(
+                            label = "设为封面",
+                            icon = Icons.Outlined.Star,
+                            contentDescription = "设为封面",
+                            enabled = paths.size == 1,
+                            onClick = {
+                                onSetCover(paths.first())
+                                selectedPaths.clear()
+                                isSelectionMode = false
+                            },
+                        ),
+                    )
+                    add(
+                        SelectionAction(
+                            label = "分享",
+                            icon = Icons.Default.Share,
+                            contentDescription = "批量分享",
+                            enabled = hasSelection,
+                            onClick = {
+                                shareMultipleMediaFiles(context, paths)
+                                selectedPaths.clear()
+                                isSelectionMode = false
+                            },
+                        ),
+                    )
+                }
+                MediaSelectionBottomBar(actions = actions)
             }
         },
     ) { padding ->
@@ -412,6 +409,7 @@ fun AlbumDetailScreen(
         when (viewMode) {
             ViewMode.GRID -> MediaGrid(
                 items = pagedItems,
+                columns = gridColumns,
                 childAlbums = album.children,
                 onChildAlbumClick = onChildAlbumClick,
                 isSelectionMode = isSelectionMode,
@@ -438,6 +436,7 @@ fun AlbumDetailScreen(
 @Composable
 private fun MediaGrid(
     items: LazyPagingItems<MediaItem>,
+    columns: Int = 3,
     childAlbums: List<Album> = emptyList(),
     onChildAlbumClick: ((Album) -> Unit)? = null,
     isSelectionMode: Boolean,
@@ -451,15 +450,16 @@ private fun MediaGrid(
         return
     }
 
+    val safeColumns = columns.coerceIn(3, 5)
     LazyVerticalGrid(
-        columns = GridCells.Fixed(3),
+        columns = GridCells.Fixed(safeColumns),
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(4.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         if (childAlbums.isNotEmpty() && onChildAlbumClick != null) {
-            item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(3) }, key = "child-folders-section") {
+            item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(safeColumns) }, key = "child-folders-section") {
                 ChildSubAlbumsHeader(
                     childAlbums = childAlbums,
                     onChildAlbumClick = onChildAlbumClick,

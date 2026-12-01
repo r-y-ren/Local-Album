@@ -7,9 +7,10 @@ package com.renyxin.localalbum.ui.screens
  * [QuickAccessCard]）、手势引导浮层（[GestureGuideOverlay]）
  * 与冷启动恢复副作用（[RememberRestoreEffect]）。
  */
-import android.content.Context
-import android.content.Intent
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,17 +28,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SwipeLeft
 import androidx.compose.material.icons.outlined.PhotoLibrary
-import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -55,12 +58,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.LoadState
 import androidx.paging.compose.collectAsLazyPagingItems
@@ -77,11 +80,14 @@ import com.renyxin.localalbum.edition.EditionSearchContribution
 import com.renyxin.localalbum.edition.EditionUiContribution
 import com.renyxin.localalbum.ui.EmptyStateView
 import com.renyxin.localalbum.ui.components.AddToCustomAlbumDialog
+import com.renyxin.localalbum.ui.components.DisplayMenuOption
+import com.renyxin.localalbum.ui.components.DisplayMenuSection
+import com.renyxin.localalbum.ui.components.DisplayOptionsButton
 import com.renyxin.localalbum.ui.components.TagColorDot
-import com.renyxin.localalbum.ui.components.TagManagerDialog
+import com.renyxin.localalbum.ui.components.TagCreateEditDialog
 import com.renyxin.localalbum.ui.components.TagPickerDialog
+import com.renyxin.localalbum.ui.shareMultipleMediaFiles
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
-import java.io.File
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -94,6 +100,9 @@ internal fun PhotosTab(
     onNavigateToDuplicate: () -> Unit,
     onNavigateToEditionDestination: (String) -> Unit,
     onNavigateToRecommendations: () -> Unit,
+    onOpenTagsHub: () -> Unit = {},
+    onOpenTagDetail: (Long, String) -> Unit = { _, _ -> },
+    onSelectionModeChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -103,14 +112,16 @@ internal fun PhotosTab(
     val smartTagAvailability by viewModel.smartTagAvailability.collectAsStateWithLifecycle()
     val customAlbumTree by viewModel.customAlbumTree.collectAsStateWithLifecycle()
 
-    // 统一标签筛选态：自定义标签可多选叠加 + 可选 1 个智能标签 + 独立「隐藏截图」开关
+    // 统一标签筛选态：自定义标签可多选叠加 + 可选 1 个智能标签 + 独立「隐藏截图与文档」开关
     var selectedUserTagIds by rememberSaveable { mutableStateOf(emptyList<Long>()) }
     var selectedSmartTagName by rememberSaveable { mutableStateOf<String?>(null) }
     var hideClutter by rememberSaveable { mutableStateOf(false) }
     // 0 表示自动按屏幕宽度适配，其余为手动指定的 3 / 4 / 5 / 6 列密度
     var gridColumnsPref by rememberSaveable { mutableIntStateOf(0) }
+    var isTimelineSelecting by remember { mutableStateOf(false) }
 
-    var showTagManager by remember { mutableStateOf(false) }
+    var editingTag by remember { mutableStateOf<UserTagDao.TagWithCount?>(null) }
+    var deletingTag by remember { mutableStateOf<UserTagDao.TagWithCount?>(null) }
     var batchTagPaths by remember { mutableStateOf<List<String>?>(null) }
     var batchAlbumPaths by remember { mutableStateOf<List<String>?>(null) }
 
@@ -126,6 +137,13 @@ internal fun PhotosTab(
     }
     val hasActiveUnifiedFilter = validUserTagIds.isNotEmpty() || selectedSmartTag != null || hideClutter
 
+    // 首页已选标签或隐藏截图时，按系统返回键一键退回「全部」
+    BackHandler(enabled = hasActiveUnifiedFilter && !isTimelineSelecting) {
+        selectedUserTagIds = emptyList()
+        selectedSmartTagName = null
+        hideClutter = false
+    }
+
     val activeSearchQuery = remember(validUserTagIds, selectedSmartTag, hideClutter) {
         MediaSearchQuery(
             text = "",
@@ -137,14 +155,37 @@ internal fun PhotosTab(
         )
     }
 
-    if (showTagManager) {
-        TagManagerDialog(
-            tags = userTags,
-            onCreateTag = { name, color, pinned -> viewModel.createOrGetUserTag(name, color, pinned) },
-            onUpdateTag = { id, name, color, pinned -> viewModel.updateUserTagAndAwait(id, name, color, pinned) },
-            onTogglePin = viewModel::setUserTagPinned,
-            onDeleteTag = viewModel::deleteUserTag,
-            onDismiss = { showTagManager = false },
+    editingTag?.let { target ->
+        TagCreateEditDialog(
+            title = "编辑标签",
+            confirmText = "保存",
+            initialName = target.name,
+            initialColorHex = target.colorHex,
+            initialPinned = target.pinned,
+            onSubmit = { name, color, pinned ->
+                viewModel.updateUserTagAndAwait(target.tagId, name, color, pinned)
+            },
+            onDismiss = { editingTag = null },
+        )
+    }
+
+    deletingTag?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingTag = null },
+            title = { Text("删除标签「${target.name}」？") },
+            text = { Text("仅移除该标签与 ${target.mediaCount} 项媒体的关联，不会删除手机中的原始照片或视频。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteUserTag(target.tagId)
+                        selectedUserTagIds = selectedUserTagIds - target.tagId
+                        deletingTag = null
+                    },
+                ) { Text("删除标签", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingTag = null }) { Text("取消") }
+            },
         )
     }
 
@@ -274,16 +315,12 @@ internal fun PhotosTab(
                     selectedSmartTagName = if (selectedSmartTag == key) null else key.name
                 },
                 onToggleHideClutter = { hideClutter = !hideClutter },
-                onCycleGridColumns = {
-                    gridColumnsPref = when (gridColumnsPref) {
-                        0 -> 3
-                        3 -> 4
-                        4 -> 5
-                        5 -> 6
-                        else -> 0
-                    }
-                },
-                onOpenTagManager = { showTagManager = true },
+                onSelectGridColumns = { gridColumnsPref = it },
+                onOpenTagsHub = onOpenTagsHub,
+                onOpenTagDetail = onOpenTagDetail,
+                onEditTag = { editingTag = it },
+                onTogglePinTag = viewModel::setUserTagPinned,
+                onDeleteTag = { deletingTag = it },
             )
         }
     }
@@ -332,7 +369,7 @@ internal fun PhotosTab(
         }
     }
 
-    // 顶部快捷入口卡片 + 统一标签快捷条 + 分页时间线网格（含快滚年月滑块与长按多选）
+    // 顶部快捷入口卡片 + 统一标签快捷条 + 固定右侧显示菜单 + 分页时间线网格（含快滚年月滑块与长按多选）
     com.renyxin.localalbum.ui.screen.PagedTimelineScreen(
         pagedItems = pagedItems,
         onItemClick = { item -> onMediaClick(item, viewerContext) },
@@ -340,6 +377,11 @@ internal fun PhotosTab(
         columnsOverride = gridColumnsPref.takeIf { it in 3..6 },
         monthBuckets = monthBuckets,
         enableMultiSelect = true,
+        showSelectAll = false,
+        onSelectionModeChanged = { selecting ->
+            isTimelineSelecting = selecting
+            onSelectionModeChanged(selecting)
+        },
         onBatchSetFavorite = viewModel::batchSetFavorite,
         onBatchTag = { paths -> batchTagPaths = paths },
         onBatchAddToAlbum = { paths -> batchAlbumPaths = paths },
@@ -350,6 +392,7 @@ internal fun PhotosTab(
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun UnifiedHomeTagAndDensityBar(
     userTags: List<UserTagDao.TagWithCount>,
@@ -362,123 +405,186 @@ private fun UnifiedHomeTagAndDensityBar(
     onToggleUserTag: (Long) -> Unit,
     onToggleSmartTag: (SmartTagKey) -> Unit,
     onToggleHideClutter: () -> Unit,
-    onCycleGridColumns: () -> Unit,
-    onOpenTagManager: () -> Unit,
+    onSelectGridColumns: (Int) -> Unit,
+    onOpenTagsHub: () -> Unit,
+    onOpenTagDetail: (Long, String) -> Unit,
+    onEditTag: (UserTagDao.TagWithCount) -> Unit,
+    onTogglePinTag: (Long, Boolean) -> Unit,
+    onDeleteTag: (UserTagDao.TagWithCount) -> Unit,
 ) {
     val availableSmartTags = remember(smartTagAvailability) {
         smartTagAvailability.availableHomeTags()
     }
     val isAllSelected = selectedUserTagIds.isEmpty() && selectedSmartTag == null && !hideClutter
 
-    LazyRow(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(bottom = 6.dp),
-        contentPadding = PaddingValues(horizontal = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        item(key = "tag-all") {
-            FilterChip(
-                selected = isAllSelected,
-                onClick = onClearAll,
-                label = { Text("全部") },
-            )
+        LazyRow(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(start = 12.dp, end = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            item(key = "tag-all") {
+                FilterChip(
+                    selected = isAllSelected,
+                    onClick = onClearAll,
+                    label = { Text("全部") },
+                )
+            }
+            // 1. 用户自定义标签（置顶优先），单击原地筛选，长按弹出详情/编辑/置顶/删除菜单
+            items(userTags, key = { "utag-${it.tagId}" }) { tag ->
+                val selected = tag.tagId in selectedUserTagIds
+                var menuExpanded by remember { mutableStateOf(false) }
+                Box {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surface
+                        },
+                        border = if (selected) {
+                            null
+                        } else {
+                            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        },
+                        modifier = Modifier
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .combinedClickable(
+                                onClick = { onToggleUserTag(tag.tagId) },
+                                onLongClick = { menuExpanded = true },
+                            ),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            TagColorDot(colorHex = tag.colorHex)
+                            Text(
+                                text = if (tag.mediaCount > 0) "${tag.name} ${tag.mediaCount}" else tag.name,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("查看标签详情") },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenTagDetail(tag.tagId, tag.name)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("编辑标签") },
+                            onClick = {
+                                menuExpanded = false
+                                onEditTag(tag)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (tag.pinned) "取消首页置顶" else "置顶到首页") },
+                            onClick = {
+                                menuExpanded = false
+                                onTogglePinTag(tag.tagId, !tag.pinned)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("删除标签", color = MaterialTheme.colorScheme.error) },
+                            onClick = {
+                                menuExpanded = false
+                                onDeleteTag(tag)
+                            },
+                        )
+                    }
+                }
+            }
+            // 2. 智能标签（仅展示当前图库实际数量 > 0 的项，Lite 版零空芯片）
+            items(availableSmartTags, key = { "stag-${it.name}" }) { key ->
+                FilterChip(
+                    selected = selectedSmartTag == key,
+                    onClick = { onToggleSmartTag(key) },
+                    label = { Text(key.label) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    },
+                )
+            }
+            // 3. 跳转相册「标签」整理中心
+            item(key = "manage-tags") {
+                FilterChip(
+                    selected = false,
+                    onClick = onOpenTagsHub,
+                    label = { Text("标签页") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Label,
+                            contentDescription = "进入标签页",
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
+            }
         }
-        // 1. 用户自定义标签优先展示（置顶优先 + 频次排序），支持点击多选叠加
-        items(userTags, key = { "utag-${it.tagId}" }) { tag ->
-            val selected = tag.tagId in selectedUserTagIds
-            FilterChip(
-                selected = selected,
-                onClick = { onToggleUserTag(tag.tagId) },
-                label = {
-                    Text(if (tag.mediaCount > 0) "${tag.name} ${tag.mediaCount}" else tag.name)
-                },
-                leadingIcon = {
-                    TagColorDot(colorHex = tag.colorHex)
-                },
-            )
-        }
-        // 2. 智能标签（仅展示当前图库实际数量 > 0 的项，Lite 版和未扫描库零空芯片）
-        items(availableSmartTags, key = { "stag-${it.name}" }) { key ->
-            FilterChip(
-                selected = selectedSmartTag == key,
-                onClick = { onToggleSmartTag(key) },
-                label = { Text(key.label) },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Default.AutoAwesome,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                    )
-                },
-            )
-        }
-        // 3. 独立开关与工具芯片：隐藏截图（可与任意标签叠加）+ 密度 + 标签管理
-        item(key = "hide-clutter") {
-            FilterChip(
-                selected = hideClutter,
-                onClick = onToggleHideClutter,
-                label = { Text("隐藏截图") },
-            )
-        }
-        item(key = "grid-density") {
-            FilterChip(
-                selected = gridColumnsPref in 3..6,
-                onClick = onCycleGridColumns,
-                label = { Text(if (gridColumnsPref in 3..6) "${gridColumnsPref}列" else "密度") },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Default.GridView,
-                        contentDescription = "切换网格列数",
-                        modifier = Modifier.size(16.dp),
-                    )
-                },
-            )
-        }
-        item(key = "manage-tags") {
-            FilterChip(
-                selected = false,
-                onClick = onOpenTagManager,
-                label = { Text("标签") },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Label,
-                        contentDescription = "管理自定义标签",
-                        modifier = Modifier.size(16.dp),
-                    )
-                },
-            )
-        }
-    }
-}
 
-private fun shareMultipleMediaFiles(context: Context, paths: List<String>) {
-    val uris = ArrayList(
-        paths.mapNotNull { path ->
-            val file = File(path)
-            if (!file.exists()) return@mapNotNull null
-            runCatching {
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            }.getOrNull()
-        },
-    )
-    if (uris.isEmpty()) return
-    val intent = if (uris.size == 1) {
-        Intent(Intent.ACTION_SEND).apply {
-            type = "*/*"
-            putExtra(Intent.EXTRA_STREAM, uris.first())
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-    } else {
-        Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-            type = "*/*"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-    }
-    runCatching {
-        context.startActivity(Intent.createChooser(intent, "分享 ${uris.size} 项媒体"))
+        // 右侧固定统一「显示方式」按钮：收拢网格密度、隐藏截图开关与标签管理入口
+        DisplayOptionsButton(
+            icon = Icons.Default.GridView,
+            hasActiveIndicator = hideClutter || gridColumnsPref in 3..6,
+            sections = listOf(
+                DisplayMenuSection(
+                    title = "网格列数",
+                    options = listOf(
+                        DisplayMenuOption("自动", gridColumnsPref == 0) { onSelectGridColumns(0) },
+                        DisplayMenuOption("3列", gridColumnsPref == 3) { onSelectGridColumns(3) },
+                        DisplayMenuOption("4列", gridColumnsPref == 4) { onSelectGridColumns(4) },
+                        DisplayMenuOption("5列", gridColumnsPref == 5) { onSelectGridColumns(5) },
+                        DisplayMenuOption("6列", gridColumnsPref == 6) { onSelectGridColumns(6) },
+                    ),
+                ),
+                DisplayMenuSection(
+                    title = "显示过滤",
+                    options = listOf(
+                        DisplayMenuOption(
+                            label = "隐藏截图与文档",
+                            selected = hideClutter,
+                            onClick = onToggleHideClutter,
+                        ),
+                    ),
+                ),
+                DisplayMenuSection(
+                    title = "标签",
+                    options = listOf(
+                        DisplayMenuOption(
+                            label = "管理全部标签",
+                            selected = false,
+                            icon = Icons.AutoMirrored.Filled.Label,
+                            onClick = onOpenTagsHub,
+                        ),
+                    ),
+                ),
+            ),
+            modifier = Modifier.padding(end = 4.dp),
+        )
     }
 }
 
@@ -615,7 +721,7 @@ internal fun QuickAccessCard(
 ) {
     Surface(
         onClick = onClick,
-        modifier = Modifier.size(width = 112.dp, height = 132.dp),
+        modifier = Modifier.size(width = 108.dp, height = 108.dp),
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 1.dp,

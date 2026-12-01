@@ -195,6 +195,7 @@ internal fun TagsHubSection(
                 titleText = "已选 ${selectedTagIds.size} 个标签",
                 onClose = { selectedTagIds = emptySet() },
                 isAllSelected = allVisibleSelected,
+                windowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
                 onToggleSelectAll = if (sortedFilteredTags.isNotEmpty()) {
                     {
                         selectedTagIds = if (allVisibleSelected) {

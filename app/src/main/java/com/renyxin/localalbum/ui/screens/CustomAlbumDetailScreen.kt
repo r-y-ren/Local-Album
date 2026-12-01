@@ -28,18 +28,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOff
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.automirrored.filled.Label
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
-import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -53,9 +54,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -83,8 +84,15 @@ import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_COVER
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_GRID
 import com.renyxin.localalbum.ui.components.CustomAlbumNameDialog
+import com.renyxin.localalbum.ui.components.DisplayMenuOption
+import com.renyxin.localalbum.ui.components.DisplayMenuSection
+import com.renyxin.localalbum.ui.components.DisplayOptionsButton
+import com.renyxin.localalbum.ui.components.MediaSelectionBottomBar
+import com.renyxin.localalbum.ui.components.MediaSelectionTopBar
 import com.renyxin.localalbum.ui.components.PickTargetCustomAlbumDialog
+import com.renyxin.localalbum.ui.components.SelectionAction
 import com.renyxin.localalbum.ui.components.TagPickerDialog
+import com.renyxin.localalbum.ui.shareMultipleMediaFiles
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import java.io.File
 
@@ -114,8 +122,10 @@ fun CustomAlbumDetailScreen(
     val title = currentNode?.name ?: fallbackTitle
     val children = currentNode?.children.orEmpty()
 
+    val context = LocalContext.current
     var includeSubAlbums by rememberSaveable(albumId) { mutableStateOf(true) }
     var mediaFilter by rememberSaveable(albumId) { mutableStateOf(MediaFilter.ALL) }
+    var gridColumns by rememberSaveable(albumId) { mutableIntStateOf(3) }
     val mediaType = when (mediaFilter) {
         MediaFilter.ALL -> null
         MediaFilter.IMAGES_ONLY -> MediaType.IMAGE
@@ -127,6 +137,7 @@ fun CustomAlbumDetailScreen(
         viewModel.pagedCustomAlbumMedia(albumId, effectiveIncludeSub, mediaType)
     }
     val pagedItems = pagingFlow.collectAsLazyPagingItems()
+    val loadedItems = pagedItems.itemSnapshotList.items
 
     var isSelectionMode by remember { mutableStateOf(false) }
     val selectedPaths = remember { mutableStateMapOf<String, Boolean>() }
@@ -276,65 +287,25 @@ fun CustomAlbumDetailScreen(
     Scaffold(
         topBar = {
             if (isSelectionMode) {
-                TopAppBar(
-                    title = { Text("已选 ${selectedPaths.size} 项") },
-                    navigationIcon = {
-                        IconButton(onClick = {
-                            isSelectionMode = false
-                            selectedPaths.clear()
-                        }) {
-                            Icon(Icons.Default.Close, contentDescription = "取消选择")
-                        }
+                val allLoadedSelected = loadedItems.isNotEmpty() && selectedPaths.size == loadedItems.size
+                MediaSelectionTopBar(
+                    selectedCount = selectedPaths.size,
+                    onClose = {
+                        isSelectionMode = false
+                        selectedPaths.clear()
                     },
-                    actions = {
-                        IconButton(
-                            enabled = selectedPaths.isNotEmpty(),
-                            onClick = { showBatchTagDialog = true },
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Label, contentDescription = "批量打标")
-                        }
-                        IconButton(
-                            enabled = selectedPaths.isNotEmpty(),
-                            onClick = { showMoveMediaDialog = true },
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = "移至其他分类")
-                        }
-                        IconButton(
-                            enabled = selectedPaths.isNotEmpty(),
-                            onClick = {
-                                val paths = selectedPaths.keys.toList()
-                                viewModel.removeMediaFromCustomAlbum(
-                                    albumId = albumId,
-                                    filePaths = paths,
-                                    includeSubAlbums = effectiveIncludeSub,
-                                )
+                    isAllSelected = allLoadedSelected,
+                    onToggleSelectAll = if (loadedItems.isNotEmpty()) {
+                        {
+                            if (allLoadedSelected) {
                                 selectedPaths.clear()
-                                isSelectionMode = false
-                            },
-                        ) {
-                            Icon(Icons.Default.FolderOff, contentDescription = "移出当前分类")
+                            } else {
+                                loadedItems.forEach { selectedPaths[it.filePath] = true }
+                            }
                         }
-                        IconButton(
-                            enabled = selectedPaths.isNotEmpty(),
-                            onClick = {
-                                val paths = selectedPaths.keys.toList()
-                                viewModel.batchSetFavorite(paths, true)
-                                selectedPaths.clear()
-                                isSelectionMode = false
-                            },
-                        ) {
-                            Icon(Icons.Default.Star, contentDescription = "收藏")
-                        }
-                        IconButton(
-                            enabled = selectedPaths.isNotEmpty(),
-                            onClick = { showTrashConfirm = true },
-                        ) {
-                            Icon(Icons.Default.Delete, contentDescription = "移入回收站")
-                        }
+                    } else {
+                        null
                     },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    ),
                 )
             } else {
                 TopAppBar(
@@ -365,9 +336,55 @@ fun CustomAlbumDetailScreen(
                         }
                     },
                     actions = {
-                        IconButton(onClick = { showCreateChildDialog = true }) {
-                            Icon(Icons.Default.CreateNewFolder, contentDescription = "新建子分类")
-                        }
+                        DisplayOptionsButton(
+                            icon = Icons.Default.GridView,
+                            hasActiveIndicator = mediaFilter != MediaFilter.ALL || gridColumns != 3 || (children.isNotEmpty() && !includeSubAlbums),
+                            sections = buildList {
+                                if (children.isNotEmpty()) {
+                                    add(
+                                        DisplayMenuSection(
+                                            title = "显示范围",
+                                            options = listOf(
+                                                DisplayMenuOption(
+                                                    label = "含子分类",
+                                                    selected = includeSubAlbums,
+                                                    onClick = { includeSubAlbums = true },
+                                                ),
+                                                DisplayMenuOption(
+                                                    label = "仅本级",
+                                                    selected = !includeSubAlbums,
+                                                    onClick = { includeSubAlbums = false },
+                                                ),
+                                            ),
+                                        ),
+                                    )
+                                }
+                                add(
+                                    DisplayMenuSection(
+                                        title = "媒体筛选",
+                                        options = MediaFilter.entries.map { f ->
+                                            DisplayMenuOption(
+                                                label = f.label,
+                                                selected = mediaFilter == f,
+                                                onClick = { mediaFilter = f },
+                                            )
+                                        },
+                                    ),
+                                )
+                                add(
+                                    DisplayMenuSection(
+                                        title = "网格列数",
+                                        options = listOf(3, 4, 5).map { col ->
+                                            DisplayMenuOption(
+                                                label = "${col}列",
+                                                selected = gridColumns == col,
+                                                onClick = { gridColumns = col },
+                                            )
+                                        },
+                                    ),
+                                )
+                            },
+                        )
                         Box {
                             IconButton(onClick = { showMoreMenu = true }) {
                                 Icon(Icons.Default.MoreVert, contentDescription = "更多操作")
@@ -410,6 +427,75 @@ fun CustomAlbumDetailScreen(
                 )
             }
         },
+        bottomBar = {
+            if (isSelectionMode) {
+                val paths = selectedPaths.keys.toList()
+                val hasSelection = paths.isNotEmpty()
+                MediaSelectionBottomBar(
+                    actions = listOf(
+                        SelectionAction(
+                            label = "移出分类",
+                            icon = Icons.Default.FolderOff,
+                            contentDescription = "移出当前分类",
+                            enabled = hasSelection,
+                            onClick = {
+                                viewModel.removeMediaFromCustomAlbum(
+                                    albumId = albumId,
+                                    filePaths = paths,
+                                    includeSubAlbums = effectiveIncludeSub,
+                                )
+                                selectedPaths.clear()
+                                isSelectionMode = false
+                            },
+                        ),
+                        SelectionAction(
+                            label = "移至分类",
+                            icon = Icons.AutoMirrored.Filled.DriveFileMove,
+                            contentDescription = "移至其他分类",
+                            enabled = hasSelection,
+                            onClick = { showMoveMediaDialog = true },
+                        ),
+                        SelectionAction(
+                            label = "打标",
+                            icon = Icons.AutoMirrored.Filled.Label,
+                            contentDescription = "批量打标",
+                            enabled = hasSelection,
+                            onClick = { showBatchTagDialog = true },
+                        ),
+                        SelectionAction(
+                            label = "删除",
+                            icon = Icons.Default.Delete,
+                            contentDescription = "移入回收站",
+                            isDestructive = true,
+                            enabled = hasSelection,
+                            onClick = { showTrashConfirm = true },
+                        ),
+                        SelectionAction(
+                            label = "收藏",
+                            icon = Icons.Default.Favorite,
+                            contentDescription = "收藏",
+                            enabled = hasSelection,
+                            onClick = {
+                                viewModel.batchSetFavorite(paths, true)
+                                selectedPaths.clear()
+                                isSelectionMode = false
+                            },
+                        ),
+                        SelectionAction(
+                            label = "分享",
+                            icon = Icons.Default.Share,
+                            contentDescription = "批量分享",
+                            enabled = hasSelection,
+                            onClick = {
+                                shareMultipleMediaFiles(context, paths)
+                                selectedPaths.clear()
+                                isSelectionMode = false
+                            },
+                        ),
+                    ),
+                )
+            }
+        },
     ) { padding ->
         val queryContext = remember(albumId, effectiveIncludeSub, mediaType) {
             MediaQueryContext.CustomAlbum(
@@ -418,9 +504,10 @@ fun CustomAlbumDetailScreen(
                 mediaType = mediaType,
             )
         }
+        val safeColumns = gridColumns.coerceIn(3, 5)
 
         LazyVerticalGrid(
-            columns = GridCells.Fixed(3),
+            columns = GridCells.Fixed(safeColumns),
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
@@ -430,7 +517,7 @@ fun CustomAlbumDetailScreen(
         ) {
             // 1. 子分类网格区（若有子分类）
             if (children.isNotEmpty()) {
-                item(span = { GridItemSpan(3) }) {
+                item(span = { GridItemSpan(safeColumns) }) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -475,7 +562,7 @@ fun CustomAlbumDetailScreen(
             }
 
             // 2. 筛选控制条（含子分类开关 + 媒体类型过滤，窄屏可横向滚动）
-            item(span = { GridItemSpan(3) }) {
+            item(span = { GridItemSpan(safeColumns) }) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -508,7 +595,7 @@ fun CustomAlbumDetailScreen(
 
             // 3. 空态引导
             if (pagedItems.itemCount == 0) {
-                item(span = { GridItemSpan(3) }) {
+                item(span = { GridItemSpan(safeColumns) }) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()

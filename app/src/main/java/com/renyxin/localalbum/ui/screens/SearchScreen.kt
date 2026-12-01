@@ -431,6 +431,11 @@ fun SearchScreen(
     }
 
     Scaffold(
+        contentWindowInsets = if (isStandaloneScreen) {
+            androidx.compose.material3.ScaffoldDefaults.contentWindowInsets
+        } else {
+            androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
+        },
         topBar = {
             if (isSelectionMode) {
                 val allLoadedSelected = loadedSelectablePaths.isNotEmpty() &&
@@ -439,6 +444,11 @@ fun SearchScreen(
                     selectedCount = selectedPaths.size,
                     onClose = { selectedPaths = emptySet() },
                     isAllSelected = allLoadedSelected,
+                    windowInsets = if (isStandaloneScreen) {
+                        androidx.compose.material3.TopAppBarDefaults.windowInsets
+                    } else {
+                        androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
+                    },
                     onToggleSelectAll = if (loadedSelectablePaths.isNotEmpty()) {
                         {
                             selectedPaths = if (allLoadedSelected) {
