@@ -37,6 +37,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TriStateCheckbox
@@ -321,6 +322,123 @@ fun TagPickerDialog(
 }
 
 /**
+ * 可复用的新建 / 编辑标签弹窗：支持名称输入、同名冲突行内报错、8 色色板选择与「置顶到首页」开关。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TagCreateEditDialog(
+    title: String,
+    confirmText: String,
+    initialName: String = "",
+    initialColorHex: String? = null,
+    initialPinned: Boolean = false,
+    onSubmit: suspend (name: String, colorHex: String?, pinned: Boolean) -> Boolean,
+    onDismiss: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var name by remember(initialName) { mutableStateOf(initialName) }
+    var colorHex by remember(initialColorHex) {
+        mutableStateOf(initialColorHex?.takeIf { it.isNotBlank() } ?: PRESET_TAG_COLORS.first())
+    }
+    var pinned by remember(initialPinned) { mutableStateOf(initialPinned) }
+    var errorText by remember(initialName) { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = {
+                        name = it
+                        errorText = null
+                    },
+                    label = { Text("标签名称") },
+                    placeholder = { Text("如 精选、旅行、壁纸") },
+                    isError = errorText != null,
+                    supportingText = errorText?.let { err -> { Text(err) } },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    PRESET_TAG_COLORS.forEach { hex ->
+                        val selected = colorHex == hex
+                        val color = parseTagColorOrNull(hex) ?: MaterialTheme.colorScheme.primary
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(color)
+                                .then(
+                                    if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
+                                    else Modifier,
+                                )
+                                .clickable(enabled = !saving) { colorHex = hex },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (selected) {
+                                Icon(
+                                    Icons.Default.Check,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "置顶到首页快捷条",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = "在照片页顶部优先展示该标签",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = pinned,
+                        enabled = !saving,
+                        onCheckedChange = { pinned = it },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving && UserTagEntity.displayName(name).isNotEmpty(),
+                onClick = {
+                    saving = true
+                    scope.launch {
+                        val ok = onSubmit(name, colorHex, pinned)
+                        saving = false
+                        if (ok) {
+                            onDismiss()
+                        } else {
+                            errorText = "已存在同名标签"
+                        }
+                    }
+                },
+            ) { Text(confirmText) }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+/**
  * 自定义标签管理弹窗：新建、置顶到首页快捷条、重命名/改色、删除（不删原文件）。
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -340,74 +458,16 @@ fun TagManagerDialog(
     var deletingTag by remember { mutableStateOf<UserTagDao.TagWithCount?>(null) }
 
     editingTag?.let { target ->
-        var editName by remember(target.tagId) { mutableStateOf(target.name) }
-        var editColor by remember(target.tagId) { mutableStateOf(target.colorHex ?: PRESET_TAG_COLORS.first()) }
-        var editError by remember(target.tagId) { mutableStateOf<String?>(null) }
-        var saving by remember(target.tagId) { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { if (!saving) editingTag = null },
-            title = { Text("编辑标签") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = editName,
-                        onValueChange = {
-                            editName = it
-                            editError = null
-                        },
-                        label = { Text("标签名称") },
-                        isError = editError != null,
-                        supportingText = editError?.let { err -> { Text(err) } },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        PRESET_TAG_COLORS.forEach { hex ->
-                            val selected = editColor == hex
-                            val color = parseTagColorOrNull(hex) ?: MaterialTheme.colorScheme.primary
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(color)
-                                    .then(
-                                        if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
-                                        else Modifier,
-                                    )
-                                    .clickable { editColor = hex },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                if (selected) {
-                                    Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                        }
-                    }
-                }
+        TagCreateEditDialog(
+            title = "编辑标签",
+            confirmText = "保存",
+            initialName = target.name,
+            initialColorHex = target.colorHex,
+            initialPinned = target.pinned,
+            onSubmit = { editName, editColor, editPinned ->
+                onUpdateTag(target.tagId, editName, editColor, editPinned)
             },
-            confirmButton = {
-                TextButton(
-                    enabled = !saving && UserTagEntity.displayName(editName).isNotEmpty(),
-                    onClick = {
-                        saving = true
-                        scope.launch {
-                            val ok = onUpdateTag(target.tagId, editName, editColor, target.pinned)
-                            saving = false
-                            if (ok) {
-                                editingTag = null
-                            } else {
-                                editError = "已存在同名标签"
-                            }
-                        }
-                    },
-                ) { Text("保存") }
-            },
-            dismissButton = {
-                TextButton(enabled = !saving, onClick = { editingTag = null }) { Text("取消") }
-            },
+            onDismiss = { editingTag = null },
         )
     }
 
