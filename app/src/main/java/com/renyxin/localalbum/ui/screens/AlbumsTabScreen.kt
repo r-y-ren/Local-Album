@@ -36,7 +36,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Folder
@@ -49,17 +51,21 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -81,37 +87,59 @@ import coil.compose.AsyncImage
 import com.renyxin.localalbum.core.model.Album
 import com.renyxin.localalbum.core.model.CustomAlbumNode
 import com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder
+import com.renyxin.localalbum.core.model.SmartTagKey
+import com.renyxin.localalbum.data.db.dao.UserTagDao
 import com.renyxin.localalbum.data.repo.ScanState
+import com.renyxin.localalbum.ui.AlbumSourceTab
 import com.renyxin.localalbum.ui.EmptyStateView
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_COVER
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_GRID
 import com.renyxin.localalbum.ui.components.AlbumSyncStatusBanner
 import com.renyxin.localalbum.ui.components.CustomAlbumNameDialog
+import com.renyxin.localalbum.ui.components.DisplayMenuOption
+import com.renyxin.localalbum.ui.components.DisplayMenuSection
+import com.renyxin.localalbum.ui.components.DisplayOptionsButton
 import com.renyxin.localalbum.ui.components.PickTargetCustomAlbumDialog
+import com.renyxin.localalbum.ui.components.TagCreateEditDialog
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
+import com.renyxin.localalbum.ui.vm.SettingsViewModel
 
-private enum class AlbumSourceTab(val label: String) {
-    FOLDERS("本地文件夹"),
-    CUSTOM("自定义分类"),
-}
-
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun AlbumsTab(
     viewModel: AlbumViewModel,
+    settingsViewModel: SettingsViewModel,
+    sourceTab: AlbumSourceTab,
+    onSourceTabChange: (AlbumSourceTab) -> Unit,
     onNavigateToSettings: () -> Unit,
     onAlbumClick: (Album) -> Unit,
     onCustomAlbumClick: (CustomAlbumNode) -> Unit = {},
+    onTagClick: (UserTagDao.TagWithCount) -> Unit = {},
+    onSmartTagClick: (SmartTagKey) -> Unit = {},
+    onSelectionModeChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tree by viewModel.albumTree.collectAsStateWithLifecycle()
     val customTree by viewModel.customAlbumTree.collectAsStateWithLifecycle()
+    val userTags by viewModel.userTags.collectAsStateWithLifecycle()
+    val smartTagAvailability by viewModel.smartTagAvailability.collectAsStateWithLifecycle()
+    val settingsState by settingsViewModel.state.collectAsStateWithLifecycle()
     val scanState by viewModel.scanState.collectAsStateWithLifecycle()
     val syncState by viewModel.albumSyncState.collectAsStateWithLifecycle()
 
-    // 来源切换：本地文件夹 / 自定义多级分类；视图模式：层级网格（默认）/ 树形展开
-    var sourceTab by rememberSaveable { mutableStateOf(AlbumSourceTab.FOLDERS) }
+    // 浏览方式：文件夹/分类支持网格与树形 + 2/3列；标签支持卡片网格与紧凑列表 + 排序
     var isTreeView by rememberSaveable { mutableStateOf(false) }
+    var albumGridColumns by rememberSaveable { mutableIntStateOf(2) }
+    var isTagsListView by rememberSaveable { mutableStateOf(false) }
+    var tagSortMode by rememberSaveable { mutableStateOf(TagHubSortMode.PINNED_FIRST) }
+    var isTagsSelecting by remember { mutableStateOf(false) }
+
+    LaunchedEffect(sourceTab) {
+        if (sourceTab != AlbumSourceTab.TAGS && isTagsSelecting) {
+            isTagsSelecting = false
+            onSelectionModeChanged(false)
+        }
+    }
 
     // 层级网格下钻栈：本地文件夹按 directoryPath 记录；自定义分类按 albumId 记录
     var folderDrillStack by rememberSaveable { mutableStateOf(emptyList<String>()) }
@@ -125,12 +153,68 @@ internal fun AlbumsTab(
     var movingNode by remember { mutableStateOf<CustomAlbumNode?>(null) }
     var deletingNode by remember { mutableStateOf<CustomAlbumNode?>(null) }
 
+    // 标签 CRUD 弹窗状态
+    var showCreateTagDialog by remember { mutableStateOf(false) }
+    var editingTag by remember { mutableStateOf<UserTagDao.TagWithCount?>(null) }
+    var deletingTag by remember { mutableStateOf<UserTagDao.TagWithCount?>(null) }
+
     // 层级网格返回键逐级回退
     BackHandler(enabled = !isTreeView && sourceTab == AlbumSourceTab.FOLDERS && folderDrillStack.isNotEmpty()) {
         folderDrillStack = folderDrillStack.dropLast(1)
     }
     BackHandler(enabled = !isTreeView && sourceTab == AlbumSourceTab.CUSTOM && customDrillStack.isNotEmpty()) {
         customDrillStack = customDrillStack.dropLast(1)
+    }
+
+    if (showCreateTagDialog) {
+        TagCreateEditDialog(
+            title = "新建标签",
+            confirmText = "创建",
+            onSubmit = { name, colorHex, pinned ->
+                val normalized = com.renyxin.localalbum.data.db.entity.UserTagEntity.normalizeName(name)
+                if (userTags.any { com.renyxin.localalbum.data.db.entity.UserTagEntity.normalizeName(it.name) == normalized }) {
+                    false
+                } else {
+                    viewModel.createOrGetUserTag(name, colorHex, pinned) != null
+                }
+            },
+            onDismiss = { showCreateTagDialog = false },
+        )
+    }
+
+    editingTag?.let { target ->
+        TagCreateEditDialog(
+            title = "编辑标签",
+            confirmText = "保存",
+            initialName = target.name,
+            initialColorHex = target.colorHex,
+            initialPinned = target.pinned,
+            onSubmit = { newName, newColor, newPinned ->
+                viewModel.updateUserTagAndAwait(target.tagId, newName, newColor, newPinned)
+            },
+            onDismiss = { editingTag = null },
+        )
+    }
+
+    deletingTag?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingTag = null },
+            title = { Text("删除标签「${target.name}」？") },
+            text = {
+                Text("仅移除该标签与 ${target.mediaCount} 项媒体的关联，不会删除手机中的原始照片或视频。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteUserTag(target.tagId)
+                        deletingTag = null
+                    },
+                ) { Text("删除标签", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingTag = null }) { Text("取消") }
+            },
+        )
     }
 
     if (showCreateCustomDialog) {
@@ -235,68 +319,153 @@ internal fun AlbumsTab(
             state = syncState,
             onRetry = viewModel::rescan,
         )
-        // 顶部来源切换（本地文件夹 / 自定义分类）+ 视图模式切换（多级网格 / 树形）
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            FilterChip(
-                selected = sourceTab == AlbumSourceTab.FOLDERS,
-                onClick = { sourceTab = AlbumSourceTab.FOLDERS },
-                label = { Text(AlbumSourceTab.FOLDERS.label) },
-                leadingIcon = {
-                    Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
-                },
-            )
-            FilterChip(
-                selected = sourceTab == AlbumSourceTab.CUSTOM,
-                onClick = { sourceTab = AlbumSourceTab.CUSTOM },
-                label = {
-                    Text(
-                        if (customTree.isEmpty()) AlbumSourceTab.CUSTOM.label
-                        else "${AlbumSourceTab.CUSTOM.label} (${CustomAlbumTreeBuilder.flattenPreOrder(customTree).size})",
-                    )
-                },
-                leadingIcon = {
-                    Icon(Icons.Default.CollectionsBookmark, contentDescription = null, modifier = Modifier.size(16.dp))
-                },
-            )
-            Spacer(Modifier.width(4.dp))
-            FilterChip(
-                selected = !isTreeView,
-                onClick = { isTreeView = false },
-                label = { Text("网格") },
-                leadingIcon = {
-                    Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(16.dp))
-                },
-            )
-            FilterChip(
-                selected = isTreeView,
-                onClick = { isTreeView = true },
-                label = { Text("树形") },
-                leadingIcon = {
-                    Icon(Icons.Default.AccountTree, contentDescription = null, modifier = Modifier.size(16.dp))
-                },
-            )
-            if (sourceTab == AlbumSourceTab.CUSTOM) {
-                val activeCustomParent = customDrillStack.lastOrNull()
-                    ?.let { id -> CustomAlbumTreeBuilder.findPathToNode(customTree, id).lastOrNull() }
-                IconButton(
-                    onClick = {
-                        createParentId = activeCustomParent?.albumId
-                        createParentName = activeCustomParent?.name
-                        showCreateCustomDialog = true
-                    },
+        // 顶部单行控制栏：左侧 3 段切换（文件夹 | 分类 | 标签）+ 右侧统一「显示」按钮 + 上下文新建按钮
+        if (!(sourceTab == AlbumSourceTab.TAGS && isTagsSelecting)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier.weight(1f),
                 ) {
-                    Icon(
-                        Icons.Default.CreateNewFolder,
-                        contentDescription = "新建自定义分类",
-                        tint = MaterialTheme.colorScheme.primary,
+                    AlbumSourceTab.entries.forEachIndexed { index, tab ->
+                        SegmentedButton(
+                            selected = sourceTab == tab,
+                            onClick = { onSourceTabChange(tab) },
+                            shape = SegmentedButtonDefaults.itemShape(
+                                index = index,
+                                count = AlbumSourceTab.entries.size,
+                            ),
+                            icon = {},
+                            label = {
+                                Text(
+                                    text = tab.label,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                        )
+                    }
+                }
+
+                if (sourceTab == AlbumSourceTab.TAGS) {
+                    DisplayOptionsButton(
+                        icon = if (isTagsListView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
+                        hasActiveIndicator = isTagsListView || tagSortMode != TagHubSortMode.PINNED_FIRST,
+                        sections = listOf(
+                            DisplayMenuSection(
+                                title = "浏览方式",
+                                options = listOf(
+                                    DisplayMenuOption(
+                                        label = "卡片网格",
+                                        selected = !isTagsListView,
+                                        icon = Icons.Default.GridView,
+                                        onClick = { isTagsListView = false },
+                                    ),
+                                    DisplayMenuOption(
+                                        label = "紧凑列表",
+                                        selected = isTagsListView,
+                                        icon = Icons.AutoMirrored.Filled.ViewList,
+                                        onClick = { isTagsListView = true },
+                                    ),
+                                ),
+                            ),
+                            DisplayMenuSection(
+                                title = "排序方式",
+                                options = TagHubSortMode.entries.map { mode ->
+                                    DisplayMenuOption(
+                                        label = mode.label,
+                                        selected = tagSortMode == mode,
+                                        onClick = { tagSortMode = mode },
+                                    )
+                                },
+                            ),
+                        ),
                     )
+                    IconButton(onClick = { showCreateTagDialog = true }) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = "新建标签",
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                } else {
+                    val sortOptions = listOf("按名称" to 0, "按日期" to 1, "按大小" to 2, "按数量" to 3)
+                    DisplayOptionsButton(
+                        icon = if (isTreeView) Icons.Default.AccountTree else Icons.Default.GridView,
+                        hasActiveIndicator = isTreeView || albumGridColumns != 2,
+                        sections = listOf(
+                            DisplayMenuSection(
+                                title = "浏览方式",
+                                options = listOf(
+                                    DisplayMenuOption(
+                                        label = "网格视图",
+                                        selected = !isTreeView,
+                                        icon = Icons.Default.GridView,
+                                        onClick = { isTreeView = false },
+                                    ),
+                                    DisplayMenuOption(
+                                        label = "树形目录",
+                                        selected = isTreeView,
+                                        icon = Icons.Default.AccountTree,
+                                        onClick = { isTreeView = true },
+                                    ),
+                                ),
+                            ),
+                            DisplayMenuSection(
+                                title = "网格列数",
+                                options = listOf(
+                                    DisplayMenuOption(
+                                        label = "2列",
+                                        selected = albumGridColumns == 2,
+                                        enabled = !isTreeView,
+                                        onClick = { albumGridColumns = 2 },
+                                    ),
+                                    DisplayMenuOption(
+                                        label = "3列",
+                                        selected = albumGridColumns == 3,
+                                        enabled = !isTreeView,
+                                        onClick = { albumGridColumns = 3 },
+                                    ),
+                                ),
+                            ),
+                            DisplayMenuSection(
+                                title = "排序方式",
+                                options = sortOptions.map { (label, mode) ->
+                                    DisplayMenuOption(
+                                        label = label,
+                                        selected = settingsState.albumSortMode == mode,
+                                        onClick = {
+                                            settingsViewModel.setAlbumSortMode(mode) {
+                                                viewModel.rebuildAlbumTree()
+                                            }
+                                        },
+                                    )
+                                },
+                            ),
+                        ),
+                    )
+                    if (sourceTab == AlbumSourceTab.CUSTOM) {
+                        val activeCustomParent = customDrillStack.lastOrNull()
+                            ?.let { id -> CustomAlbumTreeBuilder.findPathToNode(customTree, id).lastOrNull() }
+                        IconButton(
+                            onClick = {
+                                createParentId = activeCustomParent?.albumId
+                                createParentName = activeCustomParent?.name
+                                showCreateCustomDialog = true
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CreateNewFolder,
+                                contentDescription = "新建自定义分类",
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -323,6 +492,7 @@ internal fun AlbumsTab(
                     HierarchicalFolderGridView(
                         tree = tree,
                         drillStack = folderDrillStack,
+                        gridColumns = albumGridColumns,
                         onDrillStackChange = { folderDrillStack = it },
                         onOpenAlbumDetail = onAlbumClick,
                         modifier = Modifier.fillMaxSize(),
@@ -389,6 +559,7 @@ internal fun AlbumsTab(
                     HierarchicalCustomAlbumGridView(
                         tree = customTree,
                         drillStack = customDrillStack,
+                        gridColumns = albumGridColumns,
                         onDrillStackChange = { customDrillStack = it },
                         onOpenAlbum = onCustomAlbumClick,
                         onCreateChild = { parent ->
@@ -402,6 +573,27 @@ internal fun AlbumsTab(
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
+            }
+
+            AlbumSourceTab.TAGS -> {
+                TagsHubSection(
+                    userTags = userTags,
+                    smartTagAvailability = smartTagAvailability,
+                    isListView = isTagsListView,
+                    sortMode = tagSortMode,
+                    onOpenTag = onTagClick,
+                    onOpenSmartTag = onSmartTagClick,
+                    onCreateTag = { showCreateTagDialog = true },
+                    onEditTag = { editingTag = it },
+                    onTogglePin = viewModel::setUserTagPinned,
+                    onDeleteTag = { deletingTag = it },
+                    onBatchDeleteTags = viewModel::deleteUserTags,
+                    onSelectionModeChanged = { selecting ->
+                        isTagsSelecting = selecting
+                        onSelectionModeChanged(selecting)
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
     }
@@ -419,10 +611,12 @@ internal fun AlbumsTab(
 private fun HierarchicalFolderGridView(
     tree: List<Album>,
     drillStack: List<String>,
+    gridColumns: Int = 2,
     onDrillStackChange: (List<String>) -> Unit,
     onOpenAlbumDetail: (Album) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val safeColumns = gridColumns.coerceIn(2, 3)
     // 沿 drillStack 解析面包屑节点链，遇到失效路径自动截断回退
     val resolvedChain = remember(tree, drillStack) {
         val chain = mutableListOf<Album>()
@@ -450,14 +644,14 @@ private fun HierarchicalFolderGridView(
         }
 
         LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
+            columns = GridCells.Fixed(safeColumns),
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (currentParent != null && currentParent.mediaCount > 0) {
-                item(span = { GridItemSpan(2) }, key = "direct-media-banner") {
+                item(span = { GridItemSpan(safeColumns) }, key = "direct-media-banner") {
                     Surface(
                         onClick = { onOpenAlbumDetail(currentParent) },
                         shape = RoundedCornerShape(14.dp),
@@ -524,6 +718,7 @@ private fun HierarchicalFolderGridView(
 private fun HierarchicalCustomAlbumGridView(
     tree: List<CustomAlbumNode>,
     drillStack: List<Long>,
+    gridColumns: Int = 2,
     onDrillStackChange: (List<Long>) -> Unit,
     onOpenAlbum: (CustomAlbumNode) -> Unit,
     onCreateChild: (CustomAlbumNode?) -> Unit,
@@ -532,6 +727,7 @@ private fun HierarchicalCustomAlbumGridView(
     onDelete: (CustomAlbumNode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val safeColumns = gridColumns.coerceIn(2, 3)
     val resolvedChain = remember(tree, drillStack) {
         val chain = mutableListOf<CustomAlbumNode>()
         var level = tree
@@ -558,14 +754,14 @@ private fun HierarchicalCustomAlbumGridView(
         }
 
         LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
+            columns = GridCells.Fixed(safeColumns),
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (currentParent != null) {
-                item(span = { GridItemSpan(2) }, key = "custom-current-banner") {
+                item(span = { GridItemSpan(safeColumns) }, key = "custom-current-banner") {
                     Surface(
                         onClick = { onOpenAlbum(currentParent) },
                         shape = RoundedCornerShape(14.dp),

@@ -1151,12 +1151,19 @@ fun LocalAlbumApp(
                         tabStateHolder.SaveableStateProvider("main-tab:$currentTab") {
                             currentTabContent(
                                 currentTab = currentTab,
+                                albumsSourceTab = albumsSourceTab,
+                                onAlbumsSourceTabChange = { albumsSourceTab = it },
                                 albumViewModel = albumViewModel,
                                 settingsViewModel = settingsViewModel,
                                 editionFeatures = editionFeatures,
                                 navigateTo = ::navigateTo,
                                 onSwitchTab = { currentTab = it },
                                 onOpenTagManager = { showTagManagerDialog = true },
+                                onOpenTagsHub = {
+                                    albumsSourceTab = AlbumSourceTab.TAGS
+                                    currentTab = MainTabIndex.ALBUMS
+                                },
+                                onSelectionModeChanged = { hasActiveMainTabSelection = it },
                             )
                         }
                         // Phase 5.2: 全局进度指示器浮层；多选态避让底栏，设置仅隐藏 UI，不中止后台扫描/识别。
@@ -1182,12 +1189,19 @@ fun LocalAlbumApp(
                     tabStateHolder.SaveableStateProvider("main-tab:$currentTab") {
                         currentTabContent(
                             currentTab = currentTab,
+                            albumsSourceTab = albumsSourceTab,
+                            onAlbumsSourceTabChange = { albumsSourceTab = it },
                             albumViewModel = albumViewModel,
                             settingsViewModel = settingsViewModel,
                             editionFeatures = editionFeatures,
                             navigateTo = ::navigateTo,
                             onSwitchTab = { currentTab = it },
                             onOpenTagManager = { showTagManagerDialog = true },
+                            onOpenTagsHub = {
+                                albumsSourceTab = AlbumSourceTab.TAGS
+                                currentTab = MainTabIndex.ALBUMS
+                            },
+                            onSelectionModeChanged = { hasActiveMainTabSelection = it },
                         )
                     }
                     // Phase 5.2: 全局进度指示器浮层；多选态避让底栏，设置仅隐藏 UI，不中止后台扫描/识别。
@@ -1316,12 +1330,16 @@ internal fun shouldShowGlobalProgressIndicator(
 @Composable
 private fun currentTabContent(
     currentTab: Int,
+    albumsSourceTab: AlbumSourceTab,
+    onAlbumsSourceTabChange: (AlbumSourceTab) -> Unit,
     albumViewModel: AlbumViewModel,
     settingsViewModel: SettingsViewModel,
     editionFeatures: EditionFeatures,
     navigateTo: (Screen) -> Unit,
     onSwitchTab: (Int) -> Unit,
     onOpenTagManager: () -> Unit,
+    onOpenTagsHub: () -> Unit,
+    onSelectionModeChanged: (Boolean) -> Unit,
 ) {
     when (currentTab) {
         // Tab 0: 照片 — 时间线 + 顶部快捷入口卡片 + 统一标签筛选与快滚多选
@@ -1386,9 +1404,12 @@ private fun currentTabContent(
             )
         }
 
-        // Tab 2: 相册 — 多级层级网格（本地文件夹 + 自定义多级虚拟相册）与树形视图
+        // Tab 2: 相册 — 统一整理中心（本地文件夹 / 自定义多级分类 / 标签）
         MainTabIndex.ALBUMS -> AlbumsTab(
             viewModel = albumViewModel,
+            settingsViewModel = settingsViewModel,
+            sourceTab = albumsSourceTab,
+            onSourceTabChange = onAlbumsSourceTabChange,
             onNavigateToSettings = { onSwitchTab(MainTabIndex.SETTINGS) },
             onAlbumClick = { album ->
                 navigateTo(Screen.AlbumDetail(album, sourceTab = MainTabIndex.ALBUMS))
@@ -1396,6 +1417,13 @@ private fun currentTabContent(
             onCustomAlbumClick = { node ->
                 navigateTo(Screen.CustomAlbumDetail(albumId = node.albumId, albumName = node.name))
             },
+            onTagClick = { tag ->
+                navigateTo(Screen.TagDetail(tagId = tag.tagId, fallbackName = tag.name))
+            },
+            onSmartTagClick = { key ->
+                navigateTo(Screen.SmartTagDetail(smartTagKey = key.name))
+            },
+            onSelectionModeChanged = onSelectionModeChanged,
         )
 
         // Tab 3: 设置（含回收站入口）

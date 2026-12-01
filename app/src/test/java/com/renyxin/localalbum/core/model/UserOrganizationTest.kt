@@ -203,8 +203,12 @@ class UserOrganizationTest {
         assertEquals("custom-album:42", navigationStateKey(customDetail))
 
         val tagSearch = Screen.TagSearch(tagId = 7L)
-        assertEquals(tagSearch, decodeScreen(requireNotNull(encodeScreen(tagSearch))))
-        assertEquals("tag-search:7", navigationStateKey(tagSearch))
+        assertEquals(Screen.TagDetail(tagId = 7L), decodeScreen(requireNotNull(encodeScreen(tagSearch))))
+        assertEquals("tag-detail:7", navigationStateKey(tagSearch))
+
+        val tagDetail = Screen.TagDetail(tagId = 7L, fallbackName = "精选")
+        assertEquals(tagDetail, decodeScreen(requireNotNull(encodeScreen(tagDetail))))
+        assertEquals("tag-detail:7", navigationStateKey(tagDetail))
 
         val viewerFromCustom = Screen.MediaViewer(
             initialPath = "/dcim/1.jpg",
@@ -225,12 +229,12 @@ class UserOrganizationTest {
             tagIds = listOf(3L, 9L),
             tagMatchAll = false,
         )
-        val viewerFromTagSearch = Screen.MediaViewer(
+        val viewerFromTagDetail = Screen.MediaViewer(
             initialPath = "/dcim/2.jpg",
             queryContext = MediaQueryContext.Search(searchQuery),
-            returnTo = tagSearch,
+            returnTo = Screen.TagDetail(tagId = 7L),
         )
-        assertEquals(viewerFromTagSearch, decodeScreen(requireNotNull(encodeScreen(viewerFromTagSearch))))
+        assertEquals(viewerFromTagDetail, decodeScreen(requireNotNull(encodeScreen(viewerFromTagDetail))))
 
         // 向后兼容旧版 ctx-search-v2 持久化返回栈
         val legacyV2Tokens = listOf(

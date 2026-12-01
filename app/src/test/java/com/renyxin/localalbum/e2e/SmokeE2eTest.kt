@@ -186,12 +186,12 @@ class SmokeE2eTest {
             composeRule.onNodeWithText("语义搜索").assertDoesNotExist()
         }
 
-        // 3. Albums ("相册") tab
+        // 3. Albums ("相册") tab: 3-segment switcher (文件夹 | 分类 | 标签) + unified 显示方式 button
         ComposeE2eUtils.selectMainTab(composeRule, "相册")
-        ComposeE2eUtils.waitUntilText(composeRule, "本地文件夹").assertIsDisplayed()
-        ComposeE2eUtils.waitUntilText(composeRule, "自定义分类").assertIsDisplayed()
-        ComposeE2eUtils.waitUntilText(composeRule, "网格").assertIsDisplayed()
-        ComposeE2eUtils.waitUntilText(composeRule, "树形").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "文件夹").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "分类").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "标签").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, "显示方式").assertIsDisplayed()
         ComposeE2eUtils.waitUntilCondition(composeRule, description = "local folder card visible") {
             val hasCamera = composeRule.onAllNodes(hasText("Camera"))
                 .fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
@@ -269,9 +269,9 @@ class SmokeE2eTest {
         h.mountPhoneApp(composeRule)
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "photo_a.png").assertIsDisplayed()
 
-        // Navigate to Albums tab and switch to Custom Albums
+        // Navigate to Albums tab and switch to Custom Albums ("分类")
         ComposeE2eUtils.selectMainTab(composeRule, "相册")
-        ComposeE2eUtils.waitUntilText(composeRule, "自定义分类").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "分类").performClick()
         ComposeE2eUtils.waitUntilText(composeRule, "还没有自定义多级分类").assertIsDisplayed()
         composeRule.onNodeWithText("新建第一个分类").performClick()
 
@@ -281,9 +281,8 @@ class SmokeE2eTest {
         ComposeE2eUtils.pumpAndSettle(composeRule)
         composeRule.onNodeWithText("创建").performClick()
 
-        // Assert card and count chip update reactively
+        // Assert card renders reactively
         ComposeE2eUtils.waitUntilText(composeRule, "旅行精选").assertIsDisplayed()
-        ComposeE2eUtils.waitUntilText(composeRule, "自定义分类 (1)").assertIsDisplayed()
 
         // Assert persistence in real Room v36 SQLite
         val albums = runBlocking { h.database.customAlbumDao().getAllAlbums() }
@@ -326,7 +325,7 @@ class SmokeE2eTest {
         ComposeE2eUtils.selectMainTab(composeRule, "搜索")
         ComposeE2eUtils.waitUntilText(composeRule, "按标签快速筛选").assertIsDisplayed()
         ComposeE2eUtils.selectMainTab(composeRule, "相册")
-        ComposeE2eUtils.waitUntilText(composeRule, "本地文件夹").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "文件夹").assertIsDisplayed()
         ComposeE2eUtils.selectMainTab(composeRule, "设置")
         ComposeE2eUtils.waitUntilText(composeRule, "更多功能").assertIsDisplayed()
         ComposeE2eUtils.selectMainTab(composeRule, "照片")

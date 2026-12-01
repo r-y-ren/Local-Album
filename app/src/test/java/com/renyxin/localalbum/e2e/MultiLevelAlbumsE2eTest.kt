@@ -4,7 +4,9 @@ import android.app.Application
 import android.graphics.Color
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -12,6 +14,7 @@ import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import com.renyxin.localalbum.e2e.harness.ComposeE2eUtils
 import com.renyxin.localalbum.e2e.harness.SimulatedUserAppHarness
@@ -109,10 +112,11 @@ class MultiLevelAlbumsE2eTest {
         composeRule.onNodeWithText("Japan").performClick()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, kyotoPhoto.fileName).assertIsDisplayed()
 
-        // Return to AlbumsTab and verify Tree mode switch works cleanly
+        // Return to AlbumsTab and verify unified DisplayOptionsButton switches to Tree mode cleanly
         composeRule.onNodeWithContentDescription("返回").performClick()
         composeRule.onNodeWithContentDescription("返回").performClick()
-        ComposeE2eUtils.waitUntilText(composeRule, "树形").performClick()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, "显示方式").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "树形目录").performClick()
         ComposeE2eUtils.waitUntilText(composeRule, "DCIM").assertIsDisplayed()
     }
 
@@ -141,7 +145,7 @@ class MultiLevelAlbumsE2eTest {
 
         h.mountPhoneApp(composeRule)
         ComposeE2eUtils.selectMainTab(composeRule, "相册")
-        ComposeE2eUtils.waitUntilText(composeRule, "自定义分类", substring = true).performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "分类").performClick()
 
         // Drill into 旅行 -> verify deduplicated subtree count = 3 (sharedPhoto counted ONCE, not twice!)
         ComposeE2eUtils.waitUntilText(composeRule, "旅行").performClick()
@@ -190,6 +194,83 @@ class MultiLevelAlbumsE2eTest {
             assertNotNull(h.database.mediaDao().getByFilePathLight(sharedPhoto.filePath))
             assertNotNull(h.database.mediaDao().getByFilePathLight(kyotoOnlyPhoto.filePath))
             assertTrue(java.io.File(sharedPhoto.filePath).isFile)
+        }
+    }
+
+    @Test
+    fun tagsHub_createListToggle_tagDetailRemoveAndAutoBack_andBatchDeleteTagsPreservesMedia() {
+        val h = createHarness()
+        val (photoA, photoB) = runBlocking {
+            val pA = h.seeder.seedPhoto("DCIM/Tags/sunrise.png", color = Color.RED)
+            val pB = h.seeder.seedPhoto("DCIM/Tags/ocean.png", color = Color.BLUE)
+            h.seeder.seedUserTag("日出", colorHex = "#EF5350", pinned = true, filePaths = listOf(pA.filePath, pB.filePath))
+            h.seeder.seedUserTag("海风", colorHex = "#42A5F5", pinned = false, filePaths = listOf(pB.filePath))
+            h.seeder.commitAndPublish()
+            pA to pB
+        }
+
+        h.mountPhoneApp(composeRule)
+        ComposeE2eUtils.selectMainTab(composeRule, "相册")
+        ComposeE2eUtils.waitUntilText(composeRule, "标签").performClick()
+
+        // 1. Both custom tags appear in TagsHub; create a 3rd tag via top-bar "+"
+        ComposeE2eUtils.waitUntilText(composeRule, "日出").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "海风").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("新建标签").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "新建标签").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilExists(composeRule, hasSetTextAction() and hasAnyAncestor(isDialog()))
+            .performTextInput("夜景")
+        ComposeE2eUtils.pumpAndSettle(composeRule)
+        ComposeE2eUtils.waitUntilExists(composeRule, hasText("创建") and hasAnyAncestor(isDialog())).performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "夜景").assertIsDisplayed()
+
+        // 2. Switch between Card Grid and Compact List via unified DisplayOptionsButton
+        composeRule.onNodeWithContentDescription("显示方式").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "紧凑列表").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "日出").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("显示方式").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "卡片网格").performClick()
+
+        // 3. Open "日出" -> TagDetailScreen -> remove photoA from tag -> Back returns cleanly to TagsHub!
+        ComposeE2eUtils.waitUntilText(composeRule, "日出").performClick()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, photoA.fileName).assertIsDisplayed()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, photoB.fileName).assertIsDisplayed()
+
+        composeRule.onNodeWithContentDescription(photoA.fileName).performTouchInput { longClick() }
+        ComposeE2eUtils.waitUntilText(composeRule, "已选 1 项").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, "移出标签").performClick()
+        ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasContentDescription(photoA.fileName))
+        assertNotNull(
+            "Removing media from a tag must never delete the photo from Room",
+            runBlocking { h.database.mediaDao().getByFilePathLight(photoA.filePath) },
+        )
+
+        // Delete "日出" tag from TagDetailScreen MoreVert menu -> auto-returns to TagsHub!
+        composeRule.onNodeWithContentDescription("更多操作").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "删除标签").performClick()
+        ComposeE2eUtils.waitUntilExists(
+            composeRule,
+            hasText("删除标签") and hasClickAction() and hasAnyAncestor(isDialog()),
+        ).performClick()
+        ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasText("日出"))
+        ComposeE2eUtils.waitUntilText(composeRule, "海风").assertIsDisplayed()
+
+        // 4. Long-press multi-select batch-delete remaining tags ("海风" + "夜景") -> media untouched!
+        composeRule.onNodeWithText("海风").performTouchInput { longClick() }
+        ComposeE2eUtils.waitUntilText(composeRule, "已选 1 个标签").assertIsDisplayed()
+        composeRule.onNodeWithText("夜景").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "已选 2 个标签").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, "删除所选标签").performClick()
+        ComposeE2eUtils.waitUntilExists(
+            composeRule,
+            hasText("删除标签") and hasClickAction() and hasAnyAncestor(isDialog()),
+        ).performClick()
+
+        ComposeE2eUtils.waitUntilText(composeRule, "还没有自定义标签").assertIsDisplayed()
+        runBlocking {
+            assertEquals(0, h.database.userTagDao().getTagsWithCounts().size)
+            assertFalse(h.database.mediaDao().getByFilePathLight(photoA.filePath)?.isTrashed == true)
+            assertFalse(h.database.mediaDao().getByFilePathLight(photoB.filePath)?.isTrashed == true)
         }
     }
 
