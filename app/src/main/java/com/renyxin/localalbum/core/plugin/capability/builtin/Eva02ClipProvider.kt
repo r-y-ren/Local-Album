@@ -199,8 +199,12 @@ class Eva02ClipProvider(
                 Log.i(TAG, "EVA02 visual ONNX NNAPI 候选后端已启用")
             } else {
                 // XNNPACK EP 有独立的 intra_op_num_threads 选项；传空 Map 会退化为单线程执行。
-                runCatching { addXnnpack(mapOf("intra_op_num_threads" to threads.toString())) }
-                    .onFailure { Log.w(TAG, "XNNPACK 启用失败: ${it.message}") }
+                // 同时关闭 ORT CPU 线程池自旋，避免与 XNNPACK 内部 pthreadpool 抢核并降低大核发热。
+                runCatching {
+                    addConfigEntry("session.intra_op.allow_spinning", "0")
+                    addConfigEntry("session.inter_op.allow_spinning", "0")
+                    addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                }.onFailure { Log.w(TAG, "XNNPACK 启用失败: ${it.message}") }
             }
         }
     }
