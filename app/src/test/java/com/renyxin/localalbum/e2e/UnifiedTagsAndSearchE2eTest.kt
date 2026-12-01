@@ -283,4 +283,59 @@ class UnifiedTagsAndSearchE2eTest {
             TimeZone.setDefault(originalTz)
         }
     }
+
+    @Test
+    fun searchQuickTag_showsActiveFilterStrip_backReturnsToLanding_andMultiSelectDeletesMedia() {
+        val h = createHarness()
+        val (photoOne, photoTwo) = runBlocking {
+            val p1 = h.seeder.seedPhoto("DCIM/Beach/wave_one.png", color = Color.CYAN)
+            val p2 = h.seeder.seedPhoto("DCIM/Beach/wave_two.png", color = Color.BLUE)
+            h.seeder.seedUserTag("海边", colorHex = "#42A5F5", pinned = true, filePaths = listOf(p1.filePath, p2.filePath))
+            h.seeder.commitAndPublish()
+            p1 to p2
+        }
+
+        h.mountPhoneApp(composeRule)
+        ComposeE2eUtils.selectMainTab(composeRule, "搜索")
+        ComposeE2eUtils.waitUntilText(composeRule, "输入关键词或点选下方标签查找媒体").assertIsDisplayed()
+
+        // Main-tab Search landing hides misleading Back arrow
+        assertTrue(
+            "Main-tab Search landing must not display a Back arrow",
+            composeRule.onAllNodes(hasContentDescription("返回"))
+                .fetchSemanticsNodes(atLeastOneRootRequired = false)
+                .isEmpty(),
+        )
+
+        // Tap quick tag "海边 2" -> shows Active Filter Strip with "清空" and both photos
+        ComposeE2eUtils.waitUntilText(composeRule, "海边 2").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "清空").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, photoOne.fileName).assertIsDisplayed()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, photoTwo.fileName).assertIsDisplayed()
+
+        // Long-press photoOne -> remove from current tag without deleting media
+        composeRule.onNodeWithContentDescription(photoOne.fileName).performTouchInput { longClick() }
+        ComposeE2eUtils.waitUntilText(composeRule, "已选 1 项").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, "移出标签").performClick()
+        ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasContentDescription(photoOne.fileName))
+        assertFalse(
+            "Removing tag from search result must never trash photo",
+            runBlocking { h.database.mediaDao().getByFilePathLight(photoOne.filePath)?.isTrashed == true },
+        )
+
+        // Long-press photoTwo -> batch trash with confirmation dialog
+        composeRule.onNodeWithContentDescription(photoTwo.fileName).performTouchInput { longClick() }
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, "批量移入回收站").performClick()
+        ComposeE2eUtils.waitUntilExists(
+            composeRule,
+            hasText("移入回收站") and androidx.compose.ui.test.hasClickAction() and hasAnyAncestor(isDialog()),
+        ).performClick()
+        ComposeE2eUtils.waitUntilCondition(composeRule, description = "photoTwo trashed in Room") {
+            runBlocking { h.database.mediaDao().getByFilePathLight(photoTwo.filePath)?.isTrashed == true }
+        }
+
+        // System Back returns to Search landing (stays on Search tab, does NOT kick user to Photos tab!)
+        ComposeE2eUtils.pressBack(composeRule)
+        ComposeE2eUtils.waitUntilText(composeRule, "输入关键词或点选下方标签查找媒体").assertIsDisplayed()
+    }
 }

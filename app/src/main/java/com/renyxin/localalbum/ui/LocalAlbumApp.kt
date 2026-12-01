@@ -1028,8 +1028,21 @@ fun LocalAlbumApp(
                 userTags = userTags,
                 smartTagAvailability = smartTagAvailability,
                 initialTagId = (s as? Screen.TagSearch)?.tagId,
+                isStandaloneScreen = true,
                 onManageTags = { showTagManagerDialog = true },
+                onOpenTagsHub = {
+                    albumsSourceTab = AlbumSourceTab.TAGS
+                    currentTab = MainTabIndex.ALBUMS
+                    backStack = listOf(Screen.Main)
+                },
                 optionalSearchMode = optionalSearchMode,
+                onBatchTag = { paths -> if (paths.isNotEmpty()) batchTagPaths = paths },
+                onBatchAddToAlbum = { paths -> if (paths.isNotEmpty()) batchAlbumPaths = paths },
+                onBatchSetFavorite = albumViewModel::batchSetFavorite,
+                onBatchTrash = albumViewModel::deleteMediaItems,
+                onRemoveTagFromFiles = { tagId, paths ->
+                    albumViewModel.applyBatchTagChanges(paths, emptySet(), setOf(tagId))
+                },
                 onBack = { goBack() },
                 onMediaClick = { item, query, stablePaths ->
                     navigateTo(Screen.MediaViewer(
@@ -1163,6 +1176,8 @@ fun LocalAlbumApp(
                                     albumsSourceTab = AlbumSourceTab.TAGS
                                     currentTab = MainTabIndex.ALBUMS
                                 },
+                                onBatchTag = { paths -> if (paths.isNotEmpty()) batchTagPaths = paths },
+                                onBatchAddToAlbum = { paths -> if (paths.isNotEmpty()) batchAlbumPaths = paths },
                                 onSelectionModeChanged = { hasActiveMainTabSelection = it },
                             )
                         }
@@ -1201,6 +1216,8 @@ fun LocalAlbumApp(
                                 albumsSourceTab = AlbumSourceTab.TAGS
                                 currentTab = MainTabIndex.ALBUMS
                             },
+                            onBatchTag = { paths -> if (paths.isNotEmpty()) batchTagPaths = paths },
+                            onBatchAddToAlbum = { paths -> if (paths.isNotEmpty()) batchAlbumPaths = paths },
                             onSelectionModeChanged = { hasActiveMainTabSelection = it },
                         )
                     }
@@ -1339,6 +1356,8 @@ private fun currentTabContent(
     onSwitchTab: (Int) -> Unit,
     onOpenTagManager: () -> Unit,
     onOpenTagsHub: () -> Unit,
+    onBatchTag: (List<String>) -> Unit,
+    onBatchAddToAlbum: (List<String>) -> Unit,
     onSelectionModeChanged: (Boolean) -> Unit,
 ) {
     when (currentTab) {
@@ -1390,8 +1409,18 @@ private fun currentTabContent(
                 aigcModels = aigcModels,
                 userTags = userTags,
                 smartTagAvailability = smartTagAvailability,
+                isStandaloneScreen = false,
                 onManageTags = onOpenTagManager,
+                onOpenTagsHub = onOpenTagsHub,
                 optionalSearchMode = optionalSearchMode,
+                onSelectionModeChanged = onSelectionModeChanged,
+                onBatchTag = onBatchTag,
+                onBatchAddToAlbum = onBatchAddToAlbum,
+                onBatchSetFavorite = albumViewModel::batchSetFavorite,
+                onBatchTrash = albumViewModel::deleteMediaItems,
+                onRemoveTagFromFiles = { tagId, paths ->
+                    albumViewModel.applyBatchTagChanges(paths, emptySet(), setOf(tagId))
+                },
                 onBack = { onSwitchTab(MainTabIndex.PHOTOS) },
                 onMediaClick = { item, query, stablePaths ->
                     navigateTo(Screen.MediaViewer(
