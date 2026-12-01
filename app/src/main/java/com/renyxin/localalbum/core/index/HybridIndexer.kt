@@ -215,6 +215,34 @@ class HybridIndexer(
             com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_SCENE,
             com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_FACE,
         )
+
+        private const val MAX_MEDIASTORE_ROOT_PREDICATES = 32
+
+        /**
+         * 为 MediaStore 查询构造根目录前缀过滤条件，避免在全机数万条媒体记录上逐行跨进程拉取并做 stat。
+         * `_` 在 SQLite LIKE 中为单字符通配符（仅构成严格超集，后续仍由 Kotlin 精确过滤，不会漏文件）；
+         * 若任一根路径含 `%` 或数量超限，安全回退为 null（无 SQL 过滤，走 Kotlin 过滤）。
+         */
+        internal fun buildMediaStoreRootSelection(
+            roots: List<String>,
+            normalizedRoots: List<String>,
+        ): Pair<String?, Array<String>?> {
+            val prefixes = linkedSetOf<String>()
+            for (raw in roots + normalizedRoots) {
+                val trimmed = raw.trim().trimEnd('/')
+                if (trimmed.isEmpty() || '%' in trimmed) {
+                    return null to null
+                }
+                prefixes += trimmed
+                if (prefixes.size > MAX_MEDIASTORE_ROOT_PREDICATES) {
+                    return null to null
+                }
+            }
+            if (prefixes.isEmpty()) return null to null
+            val selection = prefixes.joinToString(" OR ") { "${MediaStore.MediaColumns.DATA} LIKE ?" }
+            val args = prefixes.map { "$it/%" }.toTypedArray()
+            return selection to args
+        }
     }
 
 
@@ -1323,6 +1351,7 @@ class HybridIndexer(
                 ignorePatterns = ignorePatterns,
             ) { indexedItems ->
                 val now = System.currentTimeMillis()
+                runCache.prefetchFingerprints(indexedItems.map { it.item.filePath })
                 if (mediaChangeDao != null && indexedItems.isNotEmpty()) {
                     val existingRefs = mediaChangeDao.getReferences(
                         indexedItems.map { it.identity.stableKey(profileId) },
@@ -1728,6 +1757,7 @@ class HybridIndexer(
         emit: suspend (List<MediaStoreIndexedItem>) -> Unit,
     ) {
         val normalizedRoots = ScanRootPolicy.normalize(roots)
+        val (rootSelection, rootSelectionArgs) = buildMediaStoreRootSelection(roots, normalizedRoots)
         val compiledIgnore = IgnorePatternMatcher.compile(ignorePatterns)
         val directoryDecisionCache = HashMap<String, Boolean>()
         val canonicalParentCache = HashMap<String, String>()
@@ -1746,8 +1776,20 @@ class HybridIndexer(
             volumeName: String,
         ) {
             val sort = if (type == MediaType.IMAGE) MediaStore.Images.Media.DATE_TAKEN else MediaStore.Video.Media.DATE_TAKEN
-            val cursor = context.contentResolver.query(uri, projection, null, null, "$sort DESC")
-                ?: error("MediaStore ${type.name} 查询返回空 Cursor")
+            val cursor = (if (rootSelection != null) {
+                try {
+                    context.contentResolver.query(uri, projection, rootSelection, rootSelectionArgs, "$sort DESC")
+                } catch (e: RuntimeException) {
+                    if (e is IllegalArgumentException || e is android.database.sqlite.SQLiteException) {
+                        Log.w(TAG, "MediaStore 前缀过滤不受支持，回退全量查询: ${e.message}")
+                        context.contentResolver.query(uri, projection, null, null, "$sort DESC")
+                    } else {
+                        throw e
+                    }
+                }
+            } else {
+                context.contentResolver.query(uri, projection, null, null, "$sort DESC")
+            }) ?: error("MediaStore ${type.name} 查询返回空 Cursor")
             cursor.use {
                 val dataCol = it.getColumnIndexSafe(MediaStore.MediaColumns.DATA)
                 val nameCol = it.getColumnIndexSafe(MediaStore.MediaColumns.DISPLAY_NAME)
@@ -1765,7 +1807,6 @@ class HybridIndexer(
                     val mediaStoreId = it.getLong(idCol)
                     val path = it.getString(dataCol) ?: continue
                     val file = File(path)
-                    if (!file.exists() || !file.isFile) continue
                     if (!mediaSource.isAllowedMediaFile(
                             file = file,
                             normalizedRoots = normalizedRoots,
@@ -1774,6 +1815,7 @@ class HybridIndexer(
                             directoryDecisionCache = directoryDecisionCache,
                         )
                     ) continue
+                    if (!file.exists() || !file.isFile) continue
                     val canonicalPath = file.parentFile?.let { parent ->
                         val canonicalParent = canonicalParentCache.getOrPut(parent.path) {
                             runCatching { parent.canonicalPath }.getOrElse { parent.absolutePath }

@@ -177,8 +177,9 @@ class Eva02ClipProvider(
         optLevel: OrtSession.SessionOptions.OptLevel = OrtSession.SessionOptions.OptLevel.ALL_OPT,
         optimizedOutPath: String? = null,
     ): OrtSession.SessionOptions {
+        val threads = adaptiveIntraOpThreads(isVisual)
         return OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(adaptiveIntraOpThreads(isVisual))
+            setIntraOpNumThreads(threads)
             setInterOpNumThreads(1)
             setOptimizationLevel(optLevel)
             if (!optimizedOutPath.isNullOrBlank()) {
@@ -197,7 +198,8 @@ class Eva02ClipProvider(
                 )
                 Log.i(TAG, "EVA02 visual ONNX NNAPI 候选后端已启用")
             } else {
-                runCatching { addXnnpack(emptyMap()) }
+                // XNNPACK EP 有独立的 intra_op_num_threads 选项；传空 Map 会退化为单线程执行。
+                runCatching { addXnnpack(mapOf("intra_op_num_threads" to threads.toString())) }
                     .onFailure { Log.w(TAG, "XNNPACK 启用失败: ${it.message}") }
             }
         }
@@ -335,8 +337,15 @@ class Eva02ClipProvider(
             allowVideoPoster = true,
             allowCroppedGridFallback = imageSize <= 224,
         ) ?: return@withContext null
+        val input = try {
+            preprocessImage(bitmap)
+        } catch (e: Exception) {
+            Log.w(TAG, "EVA02 图像预处理失败: ${file.name}", e)
+            return@withContext null
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
         try {
-            val input = preprocessImage(bitmap)
             // 视觉模型是语义扫描主瓶颈；统一记录 CPU/NNAPI 的 P50/P95 对照数据。
             withVisualSession { session ->
                 val tensor = OnnxTensor.createTensor(
@@ -467,18 +476,29 @@ class Eva02ClipProvider(
 
     private fun preprocessImage(bitmap: Bitmap): java.nio.FloatBuffer {
         val cropped = centerCrop(bitmap, imageSize)
-        val buf = ByteBuffer.allocateDirect(imageSize * imageSize * 3 * 4)
-            .order(ByteOrder.nativeOrder()).asFloatBuffer()
-        val px = IntArray(imageSize * imageSize)
-        cropped.getPixels(px, 0, imageSize, 0, 0, imageSize, imageSize)
-        for (c in 0 until 3) {
-            val mean = NORM_MEAN[c]
-            val std = NORM_STD[c]
-            for (i in px.indices) {
-                val raw = ((px[i] shr (16 - 8 * c)) and 0xFF) / 255f
-                buf.put((raw - mean) / std)
-            }
+        val planeSize = imageSize * imageSize
+        val px = IntArray(planeSize)
+        try {
+            cropped.getPixels(px, 0, imageSize, 0, 0, imageSize, imageSize)
+        } finally {
+            if (cropped !== bitmap && !cropped.isRecycled) cropped.recycle()
         }
+        val floats = FloatArray(planeSize * 3)
+        val meanR = NORM_MEAN[0]; val invStdR = 1f / NORM_STD[0]
+        val meanG = NORM_MEAN[1]; val invStdG = 1f / NORM_STD[1]
+        val meanB = NORM_MEAN[2]; val invStdB = 1f / NORM_STD[2]
+        val inv255 = 1f / 255f
+        val gOffset = planeSize
+        val bOffset = planeSize * 2
+        for (i in 0 until planeSize) {
+            val argb = px[i]
+            floats[i] = (((argb shr 16) and 0xFF) * inv255 - meanR) * invStdR
+            floats[gOffset + i] = (((argb shr 8) and 0xFF) * inv255 - meanG) * invStdG
+            floats[bOffset + i] = ((argb and 0xFF) * inv255 - meanB) * invStdB
+        }
+        val buf = ByteBuffer.allocateDirect(planeSize * 3 * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        buf.put(floats)
         buf.rewind()
         return buf
     }
@@ -492,7 +512,11 @@ class Eva02ClipProvider(
         val scaled = if (sw != w || sh != h) Bitmap.createScaledBitmap(src, sw, sh, true) else src
         val x = ((sw - size) / 2).coerceAtLeast(0)
         val y = ((sh - size) / 2).coerceAtLeast(0)
-        return Bitmap.createBitmap(scaled, x, y, size, size)
+        val cropped = Bitmap.createBitmap(scaled, x, y, size, size)
+        if (scaled !== src && scaled !== cropped && !scaled.isRecycled) {
+            scaled.recycle()
+        }
+        return cropped
     }
 
     /**

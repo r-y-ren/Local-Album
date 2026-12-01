@@ -285,6 +285,9 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                                         )
                                     }
                                     pendingLeaseTokens.remove(group.token)
+                                    if (admittedScanId != null) {
+                                        container.libraryPipelineCoordinator.onAnalysisProgressChanged(admittedScanId)
+                                    }
                                 }
                             } finally {
                                 heartbeat.cancel()

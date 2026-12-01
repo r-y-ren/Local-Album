@@ -1289,6 +1289,115 @@ class HybridIndexerBehaviorTest {
         assertEquals(777_777L, moved.deletedAtMs)
     }
 
+    @Test
+    fun `buildMediaStoreRootSelection builds LIKE clauses for normal roots and falls back on wildcards`() {
+        val (sel, args) = HybridIndexer.buildMediaStoreRootSelection(
+            roots = listOf("/storage/emulated/0/DCIM/"),
+            normalizedRoots = listOf("/storage/emulated/0/DCIM"),
+        )
+        assertEquals("${MediaStore.MediaColumns.DATA} LIKE ?", sel)
+        assertEquals(listOf("/storage/emulated/0/DCIM/%"), args?.toList())
+
+        val (multiSel, multiArgs) = HybridIndexer.buildMediaStoreRootSelection(
+            roots = listOf("/sdcard/DCIM", "/storage/emulated/0/Pictures"),
+            normalizedRoots = listOf("/storage/emulated/0/DCIM", "/storage/emulated/0/Pictures"),
+        )
+        assertEquals(
+            "${MediaStore.MediaColumns.DATA} LIKE ? OR ${MediaStore.MediaColumns.DATA} LIKE ? OR ${MediaStore.MediaColumns.DATA} LIKE ?",
+            multiSel,
+        )
+        assertEquals(
+            listOf("/sdcard/DCIM/%", "/storage/emulated/0/Pictures/%", "/storage/emulated/0/DCIM/%"),
+            multiArgs?.toList(),
+        )
+
+        val (underscoreSel, underscoreArgs) = HybridIndexer.buildMediaStoreRootSelection(
+            roots = listOf("/storage/emulated/0/My_Photos"),
+            normalizedRoots = listOf("/storage/emulated/0/My_Photos"),
+        )
+        assertEquals("${MediaStore.MediaColumns.DATA} LIKE ?", underscoreSel)
+        assertEquals(listOf("/storage/emulated/0/My_Photos/%"), underscoreArgs?.toList())
+
+        val (wildcardSel, wildcardArgs) = HybridIndexer.buildMediaStoreRootSelection(
+            roots = listOf("/storage/emulated/0/100%_Photos"),
+            normalizedRoots = listOf("/storage/emulated/0/100%_Photos"),
+        )
+        assertNull(wildcardSel)
+        assertNull(wildcardArgs)
+    }
+
+    @Test
+    fun `reconciliationScan falls back to unfiltered MediaStore query when ROM rejects DATA LIKE selection`() = runTest {
+        val rootDir = File(context.cacheDir, "ms-fallback-${System.nanoTime()}").apply { mkdirs() }
+        val photo = File(rootDir, "sample.jpg").apply { writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 1, 2, 3)) }
+        val canonicalPhoto = photo.canonicalPath
+
+        val mockResolver = mock(ContentResolver::class.java)
+        var filteredAttempts = 0
+        `when`(
+            mockResolver.query(
+                any(Uri::class.java) ?: Uri.EMPTY,
+                any(),
+                any(),
+                any(),
+                any(),
+            ),
+        ).thenAnswer { invocation ->
+            val uri = invocation.getArgument<Uri>(0)
+            val selection = invocation.getArgument<String?>(2)
+            if (selection != null) {
+                filteredAttempts++
+                throw IllegalArgumentException("Unsupported DATA LIKE filter on mock ROM")
+            }
+            if (uri == MediaStore.Images.Media.EXTERNAL_CONTENT_URI) {
+                imageCursor(
+                    id = 88L,
+                    path = canonicalPhoto,
+                    name = photo.name,
+                    dateTakenMs = 1_719_129_600_000L,
+                    dateModifiedSec = photo.lastModified() / 1_000L,
+                    size = photo.length(),
+                )
+            } else {
+                emptyVideoCursor()
+            }
+        }
+        val wrappedContext = object : ContextWrapper(context) {
+            override fun getContentResolver(): ContentResolver = mockResolver
+        }
+        val indexer = HybridIndexer(
+            context = wrappedContext,
+            profileId = "full",
+            mediaDao = db.mediaDao(),
+            database = db,
+            mediaSource = MediaSource(wrappedContext),
+            scanRunDao = db.scanRunDao(),
+            scanStagingDao = db.scanStagingDao(),
+            mediaChangeDao = db.mediaChangeDao(),
+            deletionTombstoneDao = db.deletionTombstoneDao(),
+            mediaDeletionCoordinator = MediaDeletionCoordinator(db, profileId = "full"),
+        )
+
+        indexer.reconciliationScan(roots = listOf(rootDir.canonicalPath))
+
+        assertTrue("Expected filtered query to be attempted first", filteredAttempts >= 1)
+        assertNotNull("Fallback scan must still index photo", db.mediaDao().getByFilePathLight(canonicalPhoto))
+    }
+
+    @Test
+    fun `ScanRunCache prefetchFingerprints populates cache concurrently for all valid files`() = runTest {
+        val dir = File(context.cacheDir, "fp-prefetch-${System.nanoTime()}").apply { mkdirs() }
+        val files = (1..8).map { i ->
+            File(dir, "f$i.jpg").apply { writeBytes(ByteArray(128) { (it + i).toByte() }) }
+        }
+        val cache = ScanRunCache()
+        cache.prefetchFingerprints(files.map { it.absolutePath }, parallelism = 4)
+
+        val hashes = files.map { cache.fingerprintHead(it.absolutePath) }
+        assertTrue(hashes.all { !it.isNullOrBlank() })
+        assertEquals(8, hashes.toSet().size)
+    }
+
     private fun imageCursor(
         id: Long,
         path: String,

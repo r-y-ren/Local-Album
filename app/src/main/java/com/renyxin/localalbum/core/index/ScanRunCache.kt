@@ -3,6 +3,12 @@ package com.renyxin.localalbum.core.index
 import com.renyxin.localalbum.core.thumbnail.HeadFingerprint
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /**
  * 单次扫描运行内共享的文件级读取缓存，随扫描结束整体丢弃。
@@ -24,6 +30,20 @@ class ScanRunCache {
         val computed = runCatching { HeadFingerprint.compute(File(path)) }.getOrNull()
         if (computed != null) fingerprintHeads[path] = computed
         return computed
+    }
+
+    /** 并发预热一批路径的头指纹，避免 MediaStore 枚举回调在单协程上串行逐文件读盘。 */
+    suspend fun prefetchFingerprints(paths: List<String>, parallelism: Int = 4) {
+        val missing = paths.distinct().filter { !fingerprintHeads.containsKey(it) }
+        if (missing.isEmpty()) return
+        val slots = Semaphore(parallelism.coerceIn(1, missing.size))
+        coroutineScope {
+            missing.map { path ->
+                async(Dispatchers.IO) {
+                    slots.withPermit { fingerprintHead(path) }
+                }
+            }.awaitAll()
+        }
     }
 
     fun isTimedOutVideo(path: String): Boolean = path in timedOutVideoPaths

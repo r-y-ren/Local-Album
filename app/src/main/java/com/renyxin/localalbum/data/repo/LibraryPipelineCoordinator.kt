@@ -1046,6 +1046,13 @@ class LibraryPipelineCoordinator(
         )
     }
 
+    suspend fun onAnalysisProgressChanged(expectedScanId: String) = withLockAndDispatch {
+        val state = dao.get() ?: return@withLockAndDispatch
+        val stage = LibraryPipelineStage.fromPersisted(state.stage)
+        if (!stage.isAnalysis || state.activeRunId != expectedScanId) return@withLockAndDispatch
+        updateAnalysisProgressLocked(expectedScanId, state.candidateGeneration, stage)
+    }
+
     suspend fun finishAnalysisIfIdle(expectedScanId: String) = withLockAndDispatch {
         finishAnalysisIfIdleLocked(expectedScanId)
     }

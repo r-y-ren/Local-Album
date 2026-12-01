@@ -104,6 +104,44 @@ class AnalysisSchedulingResolverTest {
     }
 
     @Test
+    fun `auto recommends performance for 12gb devices accounting for kernel memory carveout`() {
+        // Real 12 GB Android devices report ~10.8-11.5 GiB via ActivityManager.MemoryInfo.totalMem
+        // (e.g. peridot reports 11,542,568 kB ≈ 11.01 GiB).
+        val real12Gb = AnalysisDeviceCapabilities(
+            logicalCpuCores = 8,
+            totalMemoryBytes = 11_542_568L * 1024L,
+            availableMemoryBytes = 5_491_856L * 1024L,
+            lowMemory = false,
+            thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+        )
+        val real8Gb = AnalysisDeviceCapabilities(
+            logicalCpuCores = 8,
+            totalMemoryBytes = (7.3 * 1024 * 1024 * 1024).toLong(),
+            availableMemoryBytes = 2L * 1024 * 1024 * 1024,
+            lowMemory = false,
+            thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+        )
+        val real6Gb = AnalysisDeviceCapabilities(
+            logicalCpuCores = 8,
+            totalMemoryBytes = (5.5 * 1024 * 1024 * 1024).toLong(),
+            availableMemoryBytes = 2L * 1024 * 1024 * 1024,
+            lowMemory = false,
+            thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+        )
+
+        val p12 = AnalysisSchedulingResolver.resolve(AnalysisSchedulingMode.AUTO, real12Gb)
+        val p8 = AnalysisSchedulingResolver.resolve(AnalysisSchedulingMode.AUTO, real8Gb)
+        val p6 = AnalysisSchedulingResolver.resolve(AnalysisSchedulingMode.AUTO, real6Gb)
+
+        assertEquals(AnalysisSchedulingMode.PERFORMANCE, p12.effectiveMode)
+        assertEquals(6, p12.thumbnailConcurrency)
+        assertEquals(AnalysisSchedulingMode.BALANCED, p8.effectiveMode)
+        assertEquals(4, p8.workerLeaseGroups)
+        assertEquals(AnalysisSchedulingMode.BALANCED, p6.effectiveMode)
+        assertEquals(2, p6.workerLeaseGroups)
+    }
+
+    @Test
     fun `thumbnail concurrency safety clamp cannot exceed bitmap boundary`() {
         assertEquals(1, AnalysisSchedulingResolver.clampThumbnailConcurrency(Int.MIN_VALUE))
         assertEquals(1, AnalysisSchedulingResolver.clampThumbnailConcurrency(0))

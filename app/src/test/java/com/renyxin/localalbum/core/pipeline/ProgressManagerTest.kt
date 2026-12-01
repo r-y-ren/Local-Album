@@ -1,5 +1,7 @@
 package com.renyxin.localalbum.core.pipeline
 
+import com.renyxin.localalbum.data.db.entity.LibraryPipelineStage
+import com.renyxin.localalbum.data.db.entity.LibraryPipelineState
 import com.renyxin.localalbum.ui.components.buildProgressSummary
 import com.renyxin.localalbum.ui.components.formatEta
 import org.junit.Assert.assertEquals
@@ -96,6 +98,33 @@ class ProgressManagerTest {
 
         assertEquals(100, summary.percent)
         assertEquals(0, summary.remainingFiles)
+    }
+
+    @Test
+    fun `progress summary aggregates global library tasks during automatic analysis`() {
+        val batchProgress = AnalysisProgress(
+            currentStageName = "语义索引",
+            totalStages = 1,
+            completedStages = 0,
+            totalFiles = 250,
+            processedFiles = 50,
+            percent = 0.2f,
+            etaMs = 120_000L,
+        )
+        val pipelineState = LibraryPipelineState(
+            stage = LibraryPipelineStage.INITIAL_ANALYSIS,
+            progressCompleted = 250,
+            progressTotal = 10_000,
+        )
+
+        val summary = buildProgressSummary(batchProgress, pipelineState)
+
+        assertEquals(true, summary.isGlobalBacked)
+        assertEquals(300, summary.displayCompleted)
+        assertEquals(10_000, summary.displayTotal)
+        assertEquals(9_700, summary.remainingFiles)
+        assertEquals(3, summary.percent)
+        assertEquals("总进度 300/10000 · 本批 50/250 · 约 2m 0s", summary.compactText)
     }
 
     // ---- ProgressManager State ----

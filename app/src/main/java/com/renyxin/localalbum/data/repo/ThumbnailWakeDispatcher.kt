@@ -13,6 +13,7 @@ import java.util.UUID
 import java.util.concurrent.Executor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
@@ -76,16 +77,31 @@ class ThumbnailWakeDispatcher(
 
     /** One stable serial actor per lane. A new Room emission is conflated, never cancels an in-flight Operation. */
     private suspend fun dispatchLoop(laneId: String, signal: Channel<Unit>) {
-        for (ignored in signal) {
-            try {
-                dispatchWhenDue(laneId)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Throwable) {
-                // Durable lane facts remain replayable. Avoid killing the actor on transient DB/runtime errors.
-                delay(ACTOR_ERROR_RETRY_MS)
-                signal.trySend(Unit)
+        var scheduledWake: Job? = null
+        try {
+            for (ignored in signal) {
+                scheduledWake?.cancel()
+                scheduledWake = null
+                try {
+                    val waitMs = dispatchWhenDue(laneId)
+                    if (waitMs != null && waitMs > 0L) {
+                        scheduledWake = scope.launch {
+                            delay(waitMs)
+                            kick(laneId)
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    // Durable lane facts remain replayable. Avoid killing the actor on transient DB/runtime errors.
+                    scheduledWake = scope.launch {
+                        delay(ACTOR_ERROR_RETRY_MS)
+                        kick(laneId)
+                    }
+                }
             }
+        } finally {
+            scheduledWake?.cancel()
         }
     }
 
@@ -97,7 +113,11 @@ class ThumbnailWakeDispatcher(
         }
     }
 
-    private suspend fun dispatchWhenDue(laneId: String) {
+    /**
+     * 尝试立即派发；若当前处于活跃派发租约或延迟窗口，则返回需要等待的毫秒数并立刻归还
+     * actor 控制权，避免长 `delay` 阻塞后续 Worker 完成回写 `STATE_PENDING` 时的即时续派。
+     */
+    private suspend fun dispatchWhenDue(laneId: String): Long? {
         awaitReady()
         // replay() may observe a WorkManager request already persisted before process death. Preserve
         // its exact token until its dispatch lease expires instead of turning live ENQUEUED into PENDING.
@@ -106,10 +126,14 @@ class ThumbnailWakeDispatcher(
                 ThumbnailLaneWakeEntity.STATE_DISPATCHING,
                 ThumbnailLaneWakeEntity.STATE_ENQUEUED,
             ) && observed.dispatchLeaseUntil > now()
-        ) delay(observed.dispatchLeaseUntil - now())
+        ) {
+            return (observed.dispatchLeaseUntil - now()).coerceAtLeast(1L)
+        }
         val initial = taskDao.recomputeLaneLevel(laneId, now())
         val due = maxOf(initial.notBefore, initial.nextDispatchAt)
-        if (due > now()) delay(due - now())
+        if (due > now()) {
+            return (due - now()).coerceAtLeast(1L)
+        }
         val timestamp = now()
         val token = ThumbnailTaskDao.processOwnedToken(processEpoch,UUID.randomUUID().toString())
         val claimed = taskDao.claimDispatch(
@@ -117,7 +141,7 @@ class ThumbnailWakeDispatcher(
             token = token,
             now = timestamp,
             leaseDurationMs = DISPATCH_LEASE_MS,
-        ) ?: return
+        ) ?: return null
         try {
             enqueue(laneId, claimed.revision, token).awaitTerminal()
             if (taskDao.markDispatchEnqueued(laneId, claimed.revision, token, now()) != 1) {
@@ -142,6 +166,7 @@ class ThumbnailWakeDispatcher(
             )
             kick(laneId)
         }
+        return null
     }
 
     companion object {

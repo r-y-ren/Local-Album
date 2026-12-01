@@ -76,14 +76,19 @@ data class AnalysisSchedulingProfile(
 object AnalysisSchedulingResolver {
     internal const val MIN_THUMBNAIL_CONCURRENCY = 1
     internal const val MAX_THUMBNAIL_CONCURRENCY = 6
+    // Android ActivityManager.MemoryInfo.totalMem 扣除了基带/DSP/内核预留，
+    // 实机常见报告值：4GB≈3.6GiB、6GB≈5.5GiB、8GB≈7.3GiB、12GB≈10.8~11.5GiB。
+    private const val STABILITY_MEMORY_THRESHOLD_GB = 5.0
+    private const val BALANCED_LARGE_WINDOW_MEMORY_GB = 7.0
+    private const val PERFORMANCE_MEMORY_THRESHOLD_GB = 10.0
 
     internal fun clampThumbnailConcurrency(value: Int): Int =
         value.coerceIn(MIN_THUMBNAIL_CONCURRENCY, MAX_THUMBNAIL_CONCURRENCY)
 
     fun recommend(capabilities: AnalysisDeviceCapabilities): AnalysisSchedulingMode = when {
-        capabilities.lowMemory || capabilities.totalMemoryGb < 6.0 ->
+        capabilities.lowMemory || capabilities.totalMemoryGb < STABILITY_MEMORY_THRESHOLD_GB ->
             AnalysisSchedulingMode.STABILITY
-        capabilities.totalMemoryGb >= 12.0 && capabilities.logicalCpuCores >= 8 ->
+        capabilities.totalMemoryGb >= PERFORMANCE_MEMORY_THRESHOLD_GB && capabilities.logicalCpuCores >= 8 ->
             AnalysisSchedulingMode.PERFORMANCE
         else -> AnalysisSchedulingMode.BALANCED
     }
@@ -120,7 +125,7 @@ object AnalysisSchedulingResolver {
             AnalysisSchedulingMode.BALANCED -> AnalysisSchedulingProfile(
                 requestedMode = requestedMode,
                 effectiveMode = protectedMode,
-                workerLeaseGroups = if (capabilities.totalMemoryGb >= 8.0) 4 else 2,
+                workerLeaseGroups = if (capabilities.totalMemoryGb >= BALANCED_LARGE_WINDOW_MEMORY_GB) 4 else 2,
                 allowFaceQualityParallel = true,
                 faceConcurrency = 2,
                 sceneConcurrency = 2,

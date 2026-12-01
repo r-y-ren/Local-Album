@@ -30,11 +30,11 @@ import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -56,6 +56,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -155,7 +157,11 @@ fun GlobalProgressIndicator(
         ) {
             when (overlayMode) {
                 ProgressOverlayMode.ANALYSIS ->
-                    ExpandableProgressCard(progress = progress, onCancel = onCancel)
+                    ExpandableProgressCard(
+                        progress = progress,
+                        pipelineState = pipelineState,
+                        onCancel = onCancel,
+                    )
                 ProgressOverlayMode.SCAN ->
                     ScanProgressCard(
                         message = scanMessage ?: scanMessageFor(pipelineState.stage),
@@ -218,10 +224,11 @@ internal fun scanMessageFor(stage: LibraryPipelineStage): String = when (stage) 
 @Composable
 private fun ExpandableProgressCard(
     progress: AnalysisProgress,
+    pipelineState: LibraryPipelineState = LibraryPipelineState(),
     onCancel: (() -> Unit)?,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    val summary = remember(progress) { buildProgressSummary(progress) }
+    val summary = remember(progress, pipelineState) { buildProgressSummary(progress, pipelineState) }
 
     Card(
         modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -271,7 +278,7 @@ private fun ExpandableProgressCard(
                     }
                     Spacer(Modifier.height(7.dp))
                     LinearProgressIndicator(
-                        progress = { progress.percent.coerceIn(0f, 1f) },
+                        progress = { summary.progressFraction.coerceIn(0f, 1f) },
                         modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
                         color = if (progress.hasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                         trackColor = MaterialTheme.colorScheme.surfaceVariant,
@@ -459,11 +466,12 @@ private fun WaitingBatchCard(onCancel: (() -> Unit)? = null) {
             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                Icons.Default.PlayArrow,
-                null,
-                Modifier.size(20.dp),
-                tint = MaterialTheme.colorScheme.primary,
+            CircularProgressIndicator(
+                strokeWidth = 2.5.dp,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .size(20.dp)
+                    .semantics { contentDescription = "进行中" },
             )
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -495,9 +503,15 @@ private fun ExpandedDetail(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 14.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        DetailRow("总体进度", "${progress.processedFiles} / ${progress.totalFiles}（剩余 ${summary.remainingFiles}）")
-        DetailRow("分析项目", "${progress.completedStages} / ${progress.totalStages} 已完成")
-        DetailRow("预计完成", summary.etaText)
+        if (summary.isGlobalBacked) {
+            DetailRow("全库任务", "${summary.displayCompleted} / ${summary.displayTotal}（剩余 ${summary.remainingFiles}）")
+            DetailRow("当前批次", "${progress.processedFiles} / ${progress.totalFiles}")
+            DetailRow("本批预计", summary.etaText)
+        } else {
+            DetailRow("总体进度", "${progress.processedFiles} / ${progress.totalFiles}（剩余 ${summary.remainingFiles}）")
+            DetailRow("分析项目", "${progress.completedStages} / ${progress.totalStages} 已完成")
+            DetailRow("预计完成", summary.etaText)
+        }
 
         progress.perStageFiles.values
             .filter { it.totalCount > 0 && it.completedCount < it.totalCount }
@@ -560,12 +574,27 @@ private fun DetailRow(label: String, value: String) {
 
 @Composable
 private fun StatusIcon(progress: AnalysisProgress) {
-    val (icon, tint) = when {
-        progress.hasError -> Icons.Default.Error to MaterialTheme.colorScheme.error
-        progress.isCompleted -> Icons.Default.CheckCircle to MaterialTheme.colorScheme.primary
-        else -> Icons.Default.PlayArrow to MaterialTheme.colorScheme.primary
+    when {
+        progress.hasError -> Icon(
+            Icons.Default.Error,
+            contentDescription = "出错",
+            tint = MaterialTheme.colorScheme.error,
+            modifier = Modifier.size(24.dp),
+        )
+        progress.isCompleted -> Icon(
+            Icons.Default.CheckCircle,
+            contentDescription = "已完成",
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(24.dp),
+        )
+        else -> CircularProgressIndicator(
+            strokeWidth = 2.5.dp,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier
+                .size(20.dp)
+                .semantics { contentDescription = "进行中" },
+        )
     }
-    Icon(icon, if (progress.hasError) "出错" else "进行中", tint = tint, modifier = Modifier.size(24.dp))
 }
 
 internal data class ProgressSummary(
@@ -574,10 +603,16 @@ internal data class ProgressSummary(
     val etaText: String,
     val compactText: String,
     val currentFileName: String?,
+    val progressFraction: Float = percent / 100f,
+    val isGlobalBacked: Boolean = false,
+    val displayCompleted: Int = 0,
+    val displayTotal: Int = 0,
 )
 
-internal fun buildProgressSummary(progress: AnalysisProgress): ProgressSummary {
-    val remaining = (progress.totalFiles - progress.processedFiles).coerceAtLeast(0)
+internal fun buildProgressSummary(
+    progress: AnalysisProgress,
+    pipelineState: LibraryPipelineState = LibraryPipelineState(),
+): ProgressSummary {
     val eta = when {
         progress.etaMs > 0 -> formatEta(progress.etaMs)
         progress.percent <= 0f -> "正在统计任务…"
@@ -587,12 +622,51 @@ internal fun buildProgressSummary(progress: AnalysisProgress): ProgressSummary {
         .flatMap { it.files.asSequence() }
         .firstOrNull { it.status == com.renyxin.localalbum.core.pipeline.FileProcessingStatus.PROCESSING }
         ?.filePath?.substringAfterLast('/')
+
+    // 自动扫描分析期间，pipelineState 持有 Room 持久化的全库任务总数与已完成终态数；
+    // 叠加当前批次的实时 processedFiles，避免进度条每 250 张归零重跑。
+    if (pipelineState.stage.isAnalysis && pipelineState.progressTotal > 0) {
+        val globalTotal = pipelineState.progressTotal
+        val globalCompleted = (pipelineState.progressCompleted + progress.processedFiles)
+            .coerceIn(0, globalTotal)
+        val globalRemaining = (globalTotal - globalCompleted).coerceAtLeast(0)
+        val fraction = (globalCompleted.toFloat() / globalTotal.toFloat()).coerceIn(0f, 1f)
+        val percent = (fraction * 100f).toInt()
+        val batchText = if (progress.totalFiles > 0) {
+            "本批 ${progress.processedFiles}/${progress.totalFiles}"
+        } else {
+            ""
+        }
+        val compact = buildList {
+            add("总进度 $globalCompleted/$globalTotal")
+            if (batchText.isNotEmpty()) add(batchText)
+            if (eta.isNotEmpty()) add(eta)
+        }.joinToString(" · ")
+        return ProgressSummary(
+            percent = percent,
+            remainingFiles = globalRemaining,
+            etaText = eta,
+            compactText = compact,
+            currentFileName = currentFile,
+            progressFraction = fraction,
+            isGlobalBacked = true,
+            displayCompleted = globalCompleted,
+            displayTotal = globalTotal,
+        )
+    }
+
+    val remaining = (progress.totalFiles - progress.processedFiles).coerceAtLeast(0)
+    val fraction = progress.percent.coerceIn(0f, 1f)
     return ProgressSummary(
-        percent = (progress.percent.coerceIn(0f, 1f) * 100).toInt(),
+        percent = (fraction * 100f).toInt(),
         remainingFiles = remaining,
         etaText = eta,
         compactText = "剩余 $remaining 个文件 · ${progress.completedStages}/${progress.totalStages} 项完成 · $eta",
         currentFileName = currentFile,
+        progressFraction = fraction,
+        isGlobalBacked = false,
+        displayCompleted = progress.processedFiles,
+        displayTotal = progress.totalFiles,
     )
 }
 

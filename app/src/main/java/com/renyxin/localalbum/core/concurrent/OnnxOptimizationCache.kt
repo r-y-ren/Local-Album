@@ -17,7 +17,7 @@ object OnnxOptimizationCache {
     private const val TAG = "OnnxOptCache"
     private const val CACHE_DIR_NAME = "ort_opt"
     /** 优化缓存格式版本；升级 ONNX Runtime 或修改优化策略时递增以自动失效旧缓存。 */
-    private const val CACHE_SCHEMA_VERSION = 1
+    private const val CACHE_SCHEMA_VERSION = 2
 
     fun optimizedCacheFile(
         context: Context,

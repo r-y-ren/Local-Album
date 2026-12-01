@@ -1,12 +1,24 @@
 package com.renyxin.localalbum.data.worker
 
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.MutableLiveData
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.Operation
 import androidx.work.WorkInfo
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.pipeline.AnalysisStage
 import com.renyxin.localalbum.data.db.AppDatabase
+import com.renyxin.localalbum.data.db.entity.LibraryPipelineEntity
+import com.renyxin.localalbum.data.db.entity.LibraryPipelineStage
 import com.renyxin.localalbum.data.db.entity.MediaEntity
+import com.renyxin.localalbum.data.db.entity.ThumbnailLaneWakeEntity
+import com.renyxin.localalbum.data.db.entity.ThumbnailTaskEntity
+import com.renyxin.localalbum.data.repo.ThumbnailWakeDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -18,6 +30,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = android.app.Application::class)
 class M24WorkersAndCoordinatorFixesTest {
@@ -29,6 +42,8 @@ class M24WorkersAndCoordinatorFixesTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
+            .setQueryExecutor(Runnable::run)
+            .setTransactionExecutor(Runnable::run)
             .build()
     }
 
@@ -132,5 +147,178 @@ class M24WorkersAndCoordinatorFixesTest {
             setOf(AnalysisStage.STAGE_SEMANTIC, AnalysisStage.STAGE_SCENE, AnalysisStage.STAGE_FACE),
             EnhancementHandoffWorker.VIDEO_ANALYSIS_STAGE_IDS,
         )
+    }
+
+    @Test
+    fun thumbnailWakeDispatcher_duplicateKickWhileEnqueued_doesNotBlockNextBatchFor60Seconds() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val scanId = "scan-thumb-race"
+        var clock = 1_000_000L
+        db.libraryPipelineDao().ensureInitialized(
+            hasCanonicalMedia = false,
+            hasPublishedSnapshot = false,
+            publishedGeneration = 0L,
+            now = clock,
+        )
+        assertTrue(
+            db.libraryPipelineDao().transition(
+                from = setOf(LibraryPipelineStage.UNINITIALIZED),
+                to = LibraryPipelineStage.INITIAL_THUMBNAILS,
+                activeRunId = scanId,
+                candidateGeneration = 1L,
+                now = clock,
+            ),
+        )
+        db.thumbnailTaskDao().enqueueAll(
+            listOf(
+                ThumbnailTaskEntity(
+                    filePath = "/DCIM/a.jpg",
+                    sourceVersion = "sv1|m=1|s=10|f=-",
+                    mediaType = MediaType.IMAGE.name,
+                    scanId = scanId,
+                    createdAt = clock,
+                    updatedAt = clock,
+                ),
+                ThumbnailTaskEntity(
+                    filePath = "/DCIM/b.jpg",
+                    sourceVersion = "sv1|m=2|s=20|f=-",
+                    mediaType = MediaType.IMAGE.name,
+                    scanId = scanId,
+                    createdAt = clock,
+                    updatedAt = clock,
+                ),
+            ),
+        )
+
+        val dispatches = mutableListOf<Triple<Long, Long, String>>()
+        val immediateOp = object : Operation {
+            override fun getState(): LiveData<Operation.State> = MutableLiveData(Operation.SUCCESS)
+            override fun getResult(): ListenableFuture<Operation.State.SUCCESS> =
+                Futures.immediateFuture(Operation.SUCCESS)
+        }
+        val dispatcher = ThumbnailWakeDispatcher(
+            context = context,
+            taskDao = db.thumbnailTaskDao(),
+            scope = backgroundScope,
+            processEpoch = "test-epoch",
+            now = { clock },
+            enqueue = { _, revision, token ->
+                dispatches += Triple(clock, revision, token)
+                immediateOp
+            },
+        )
+
+        dispatcher.kick(ThumbnailLaneWakeEntity.AUTOMATIC_LANE_ID)
+        runCurrent()
+        assertEquals("Initial batch should dispatch immediately", 1, dispatches.size)
+
+        // Duplicate kick while lane is ENQUEUED (60s dispatch lease active) — reproduces real-device stall
+        clock += 5L
+        advanceTimeBy(5L)
+        dispatcher.kick(ThumbnailLaneWakeEntity.AUTOMATIC_LANE_ID)
+        runCurrent()
+
+        // Worker starts & finishes Batch 1 in 16s (44s BEFORE the 60s dispatch lease expires)
+        clock += 16_000L
+        advanceTimeBy(16_000L)
+        val (_, rev1, tok1) = dispatches.first()
+        val runToken = "test-epoch:run-1"
+        assertEquals(
+            1,
+            db.thumbnailTaskDao().startRun(
+                laneId = ThumbnailLaneWakeEntity.AUTOMATIC_LANE_ID,
+                dispatchRevision = rev1,
+                dispatchToken = tok1,
+                runToken = runToken,
+                runLeaseUntil = clock + 60_000L,
+                now = clock,
+            ),
+        )
+        val finalized = db.thumbnailTaskDao().finalizeRun(
+            laneId = ThumbnailLaneWakeEntity.AUTOMATIC_LANE_ID,
+            runToken = runToken,
+            now = clock,
+        )
+        assertEquals(ThumbnailLaneWakeEntity.STATE_PENDING, finalized?.deliveryState)
+
+        dispatcher.kick(ThumbnailLaneWakeEntity.AUTOMATIC_LANE_ID)
+        clock += 100L
+        advanceTimeBy(100L)
+        runCurrent()
+
+        assertEquals(
+            "Batch 2 must dispatch immediately after Batch 1 finalizes instead of sleeping for the 60s lease",
+            2,
+            dispatches.size,
+        )
+    }
+
+    @Test
+    fun thumbnailWakeDispatcher_droppedEnqueuedJob_stillRecoversAfterDispatchLeaseExpires() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val scanId = "scan-thumb-drop"
+        var clock = 2_000_000L
+        db.libraryPipelineDao().ensureInitialized(
+            hasCanonicalMedia = false,
+            hasPublishedSnapshot = false,
+            publishedGeneration = 0L,
+            now = clock,
+        )
+        assertTrue(
+            db.libraryPipelineDao().transition(
+                from = setOf(LibraryPipelineStage.UNINITIALIZED),
+                to = LibraryPipelineStage.INITIAL_THUMBNAILS,
+                activeRunId = scanId,
+                candidateGeneration = 1L,
+                now = clock,
+            ),
+        )
+        db.thumbnailTaskDao().enqueueAll(
+            listOf(
+                ThumbnailTaskEntity(
+                    filePath = "/DCIM/c.jpg",
+                    sourceVersion = "sv1|m=3|s=30|f=-",
+                    mediaType = MediaType.IMAGE.name,
+                    scanId = scanId,
+                    createdAt = clock,
+                    updatedAt = clock,
+                ),
+            ),
+        )
+
+        val dispatches = mutableListOf<Long>()
+        val immediateOp = object : Operation {
+            override fun getState(): LiveData<Operation.State> = MutableLiveData(Operation.SUCCESS)
+            override fun getResult(): ListenableFuture<Operation.State.SUCCESS> =
+                Futures.immediateFuture(Operation.SUCCESS)
+        }
+        val dispatcher = ThumbnailWakeDispatcher(
+            context = context,
+            taskDao = db.thumbnailTaskDao(),
+            scope = backgroundScope,
+            processEpoch = "test-epoch",
+            now = { clock },
+            enqueue = { _, _, _ ->
+                dispatches += clock
+                immediateOp
+            },
+        )
+
+        dispatcher.kick(ThumbnailLaneWakeEntity.AUTOMATIC_LANE_ID)
+        runCurrent()
+        assertEquals(1, dispatches.size)
+
+        // Simulate replay/kick observing a dropped ENQUEUED job before lease expiry
+        clock += 1_000L
+        advanceTimeBy(1_000L)
+        dispatcher.replay()
+        runCurrent()
+        assertEquals("Must preserve live ENQUEUED token before lease expiry", 1, dispatches.size)
+
+        // Advance past the 60s dispatch lease without any worker starting
+        clock += 60_000L
+        advanceTimeBy(60_000L)
+        runCurrent()
+        assertEquals("Expired ENQUEUED dispatch must recover automatically after lease expiry", 2, dispatches.size)
     }
 }

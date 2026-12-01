@@ -244,7 +244,7 @@ class M23FullStageFixesTest {
             ),
         )
 
-        val detectedFiles = mutableListOf<String>()
+        val detectedFiles = java.util.Collections.synchronizedList(mutableListOf<String>())
         val fakeFaceProvider = object : FaceProvider {
             override val providerId = "fake:face"
             override val displayName = "Fake Face"
