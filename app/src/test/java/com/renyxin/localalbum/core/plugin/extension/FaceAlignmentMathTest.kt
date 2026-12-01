@@ -182,4 +182,75 @@ class FaceAlignmentMathTest {
         assertTrue(abs(gradTx) < 1e-2)
         assertTrue(abs(gradTy) < 1e-2)
     }
+
+    @Test
+    fun `NaN and Infinity in src or dst return null instead of NaN matrix`() {
+        val srcWithNaN = FaceAlignmentMath.ARCFACE_TEMPLATE_112.copyOf().also { it[0] = Float.NaN }
+        val dstWithNaN = FaceAlignmentMath.ARCFACE_TEMPLATE_112.copyOf().also { it[3] = Float.NaN }
+        val srcWithPosInf = FaceAlignmentMath.ARCFACE_TEMPLATE_112.copyOf().also { it[2] = Float.POSITIVE_INFINITY }
+        val dstWithNegInf = FaceAlignmentMath.ARCFACE_TEMPLATE_112.copyOf().also { it[5] = Float.NEGATIVE_INFINITY }
+
+        assertNull(FaceAlignmentMath.estimateSimilarity(srcWithNaN, FaceAlignmentMath.ARCFACE_TEMPLATE_112))
+        assertNull(FaceAlignmentMath.estimateSimilarity(FaceAlignmentMath.ARCFACE_TEMPLATE_112, dstWithNaN))
+        assertNull(FaceAlignmentMath.estimateSimilarity(srcWithPosInf, FaceAlignmentMath.ARCFACE_TEMPLATE_112))
+        assertNull(FaceAlignmentMath.estimateSimilarity(FaceAlignmentMath.ARCFACE_TEMPLATE_112, dstWithNegInf))
+    }
+
+    @Test
+    fun `zero-scale singular target and reflected symmetric configuration return null`() {
+        // Distinct src points mapped to identical dst point -> zero-scale collapse (a=0, b=0)
+        val collapsedDst = FloatArray(10) { 50f }
+        assertNull(FaceAlignmentMath.estimateSimilarity(FaceAlignmentMath.ARCFACE_TEMPLATE_112, collapsedDst))
+
+        // Reflected symmetric points: src = [(1,0), (-1,0), (0,1), (0,-1)], dst = [(1,0), (-1,0), (0,-1), (0,1)]
+        // Pure reflection has numeratorA = 0 and numeratorB = 0 for proper similarity -> must return null.
+        val src = floatArrayOf(1f, 0f, -1f, 0f, 0f, 1f, 0f, -1f)
+        val reflectedDst = floatArrayOf(1f, 0f, -1f, 0f, 0f, -1f, 0f, 1f)
+        assertNull(FaceAlignmentMath.estimateSimilarity(src, reflectedDst))
+    }
+
+    @Test
+    fun `large offset coordinates in 8000x6000 photo preserve tight Double precision`() {
+        // Small 10px face located near bottom-right corner (7900, 5900)
+        val scale = 2.0
+        val tx = -7900.0 * scale + 50.0
+        val ty = -5900.0 * scale + 60.0
+        val src = FloatArray(10)
+        val dst = FloatArray(10)
+        val offsets = arrayOf(0.0 to 0.0, 10.0 to 0.0, 5.0 to 5.0, 2.0 to 9.0, 8.0 to 9.0)
+        for (i in 0 until 5) {
+            val x = 7900.0 + offsets[i].first
+            val y = 5900.0 + offsets[i].second
+            src[2 * i] = x.toFloat()
+            src[2 * i + 1] = y.toFloat()
+            dst[2 * i] = (scale * x + tx).toFloat()
+            dst[2 * i + 1] = (scale * y + ty).toFloat()
+        }
+
+        val estimated = FaceAlignmentMath.estimateSimilarity(src, dst)
+        assertNotNull(estimated)
+        assertArrayEquals(
+            floatArrayOf(scale.toFloat(), 0f, tx.toFloat(), ty.toFloat()),
+            estimated!!,
+            1e-3f,
+        )
+    }
+
+    @Test
+    fun `input length validation rejects mismatched odd or too-short arrays`() {
+        val cases = listOf(
+            floatArrayOf(0f, 0f, 1f, 1f) to floatArrayOf(0f, 0f, 1f, 1f), // < 6 elements
+            floatArrayOf(0f, 0f, 1f, 1f, 2f, 2f) to floatArrayOf(0f, 0f, 1f, 1f), // mismatched length
+            floatArrayOf(0f, 0f, 1f, 1f, 2f, 2f, 3f) to floatArrayOf(0f, 0f, 1f, 1f, 2f, 2f, 3f), // odd length
+        )
+        for ((s, d) in cases) {
+            var threw = false
+            try {
+                FaceAlignmentMath.estimateSimilarity(s, d)
+            } catch (_: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue("Expected IllegalArgumentException for invalid input lengths", threw)
+        }
+    }
 }

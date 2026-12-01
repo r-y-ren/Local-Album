@@ -209,6 +209,12 @@ class HybridIndexer(
         private const val ENUMERATION_CHANNEL_CAPACITY = 2
         private const val SOURCE_MEDIA_STORE = 1
         private const val SOURCE_FILE_SYSTEM = 2
+
+        internal val VIDEO_ANALYSIS_STAGE_IDS = setOf(
+            com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_SEMANTIC,
+            com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_SCENE,
+            com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_FACE,
+        )
     }
 
 
@@ -223,8 +229,8 @@ class HybridIndexer(
     suspend fun requestFullReanalysis() {
         val pipeline = pluginPipeline ?: return
         val dao = analysisTaskDao ?: return
-        val scopes = pipeline.stageTaskScopes.values.toList()
-        if (scopes.isEmpty()) {
+        val stageScopes = pipeline.stageTaskScopes.entries.toList()
+        if (stageScopes.isEmpty()) {
             Log.w(TAG, "full-reanalysis ignored: current edition has no executable analysis stages")
             return
         }
@@ -241,12 +247,11 @@ class HybridIndexer(
                 pipeline.claimablePipelineScopes.forEach { legacyScope ->
                     dao.supersedeScope(legacyScope, "user_reanalysis_uses_stage_tasks", now)
                 }
-                scopes.forEach { scope ->
-                    val prepared = dao.prepareFullReanalysisScope(
+                stageScopes.forEach { (stageId, scope) ->
+                    val prepared = prepareUserReanalysisScope(
+                        dao = dao,
+                        stageId = stageId,
                         scope = scope,
-                        scanId = null,
-                        mediaType = MediaType.IMAGE.name,
-                        priority = AnalysisTaskEntity.PRIORITY_USER,
                         now = now,
                     )
                     Log.i(
@@ -258,23 +263,20 @@ class HybridIndexer(
                 }
             } ?: run {
                 analysisStateDao?.deleteAll()
-                scopes.forEach { scope ->
+                stageScopes.forEach { (_, scope) ->
                     dao.resetAll(AnalysisTaskEntity.PRIORITY_USER, now, scope)
                 }
             }
         }
-        val runnable = scopes.sumOf { scope -> dao.countRunnable(scope) }
-        Log.i(TAG, "full-reanalysis diagnostic: scopes=${scopes.size} runnable=$runnable")
+        val runnable = stageScopes.sumOf { (_, scope) -> dao.countRunnable(scope) }
+        Log.i(TAG, "full-reanalysis diagnostic: scopes=${stageScopes.size} runnable=$runnable")
         AnalysisWorker.publishQueueReplacement(context, hasRunnableTasks = runnable > 0)
     }
 
     /**
-     * 仅重跑单个分析阶段的用户任务：为全部图片按该阶段当前 stage-task scope
-     * （含 modelVersion）重排 PENDING 用户优先级任务。
-     *
-     * 与 [requestFullReanalysis] 的区别：不动其他阶段的任务，也不清 analysis_state
-     * 检查点——阶段 modelVersion 升级后，旧 done 记录在 getDonePaths 按版本过滤时
-     * 天然失效，重跑不需要抹掉检查点。
+     * 仅重跑单个分析阶段的用户任务：清理该阶段的 `analysis_state` 检查点（不动其他阶段），
+     * 并为该阶段覆盖的媒体类型（图片，以及支持视频分析的 `core:semantic`/`core:scene`/`core:face`
+     * 阶段的视频）按当前 stage-task scope 重排 PENDING 用户优先级任务。
      *
      * @return 排入后立即可领取的任务数（0 表示该阶段在当前版本下无待执行任务）。
      */
@@ -294,20 +296,97 @@ class HybridIndexer(
             val now = System.currentTimeMillis()
             dao.recoverInterruptedLeases(now)
             database?.withTransaction {
-                dao.prepareFullReanalysisScope(
+                analysisStateDao?.deleteByStage(stageId)
+                prepareUserReanalysisScope(
+                    dao = dao,
+                    stageId = stageId,
                     scope = scope,
-                    scanId = null,
-                    mediaType = MediaType.IMAGE.name,
-                    priority = AnalysisTaskEntity.PRIORITY_USER,
                     now = now,
                 )
-            } ?: dao.resetAll(AnalysisTaskEntity.PRIORITY_USER, now, scope)
+            } ?: run {
+                analysisStateDao?.deleteByStage(stageId)
+                dao.resetAll(AnalysisTaskEntity.PRIORITY_USER, now, scope)
+            }
         }
         val runnable = dao.countRunnable(scope)
-        Log.i(TAG, "stage-rerun prepared: stage=$stageId runnable=$runnable")
-        AnalysisWorker.publishQueueReplacement(context, hasRunnableTasks = runnable > 0)
+        val otherScopes = (pipeline.claimableTaskScopes + pipeline.stageTaskScopes.values).distinct()
+        val anyRunnable = runnable > 0 || otherScopes.any { otherScope ->
+            otherScope != scope && dao.countRunnable(otherScope) > 0
+        }
+        Log.i(TAG, "stage-rerun prepared: stage=$stageId runnable=$runnable anyRunnable=$anyRunnable")
+        AnalysisWorker.publishQueueReplacement(context, hasRunnableTasks = anyRunnable)
         return runnable
     }
+
+    /**
+     * 在同一 Room 事务内为指定阶段准备用户重分析任务：
+     * 1. 先通过 Room DAO 准备全部有效 IMAGE 任务（同步触发 InvalidationTracker 并淘汰过期源版本）；
+     * 2. 对支持视频的阶段，在同一事务内直接重置/补种有效 VIDEO 任务，避免二次调用
+     *    `prepareFullReanalysisScope(VIDEO)` 把刚准备好的 IMAGE 任务误标为 SUPERSEDED。
+     */
+    internal suspend fun prepareUserReanalysisScope(
+        dao: com.renyxin.localalbum.data.db.dao.AnalysisTaskDao,
+        stageId: String,
+        scope: String,
+        now: Long,
+    ): com.renyxin.localalbum.data.db.dao.FullReanalysisScopeResult {
+        val imagePrepared = dao.prepareFullReanalysisScope(
+            scope = scope,
+            scanId = null,
+            mediaType = MediaType.IMAGE.name,
+            priority = AnalysisTaskEntity.PRIORITY_USER,
+            now = now,
+        )
+        if (stageId !in VIDEO_ANALYSIS_STAGE_IDS) return imagePrepared
+
+        val db = runCatching { database?.openHelper?.writableDatabase }.getOrNull()
+            ?: return imagePrepared
+        db.execSQL(
+            "UPDATE analysis_tasks SET status = 'PENDING', attemptCount = 0, nextRetryAt = 0, " +
+                "leaseUntil = 0, leaseToken = NULL, lastError = NULL, priority = ?, " +
+                "scanId = NULL, updatedAt = ? " +
+                "WHERE pipelineScope = ? AND status != 'RUNNING' AND EXISTS (" +
+                "SELECT 1 FROM media_items media " +
+                "WHERE media.filePath = analysis_tasks.filePath AND media.isTrashed = 0 " +
+                "AND media.mediaType = ? " +
+                "AND analysis_tasks.sourceVersion = CAST(media.modifiedAtMs AS TEXT) || ':' || " +
+                "CAST(media.fileSize AS TEXT))",
+            arrayOf<Any>(
+                AnalysisTaskEntity.PRIORITY_USER,
+                now,
+                scope,
+                MediaType.VIDEO.name,
+            ),
+        )
+        val videoReset = querySqlChanges(db)
+        db.execSQL(
+            "INSERT OR IGNORE INTO analysis_tasks (" +
+                "filePath, sourceVersion, pipelineScope, priority, status, attemptCount, " +
+                "nextRetryAt, leaseUntil, leaseToken, lastError, createdAt, updatedAt, scanId) " +
+                "SELECT media.filePath, CAST(media.modifiedAtMs AS TEXT) || ':' || " +
+                "CAST(media.fileSize AS TEXT), ?, ?, 'PENDING', 0, 0, 0, NULL, NULL, " +
+                "?, ?, NULL FROM media_items media " +
+                "WHERE media.isTrashed = 0 AND media.mediaType = ?",
+            arrayOf<Any>(
+                scope,
+                AnalysisTaskEntity.PRIORITY_USER,
+                now,
+                now,
+                MediaType.VIDEO.name,
+            ),
+        )
+        val videoInserted = querySqlChanges(db)
+        return com.renyxin.localalbum.data.db.dao.FullReanalysisScopeResult(
+            reset = imagePrepared.reset + videoReset,
+            inserted = imagePrepared.inserted + videoInserted,
+            superseded = (imagePrepared.superseded - videoReset).coerceAtLeast(0),
+        )
+    }
+
+    private fun querySqlChanges(db: androidx.sqlite.db.SupportSQLiteDatabase): Int =
+        db.query("SELECT changes()")?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getInt(0) else 0
+        } ?: 0
 
     /** 按阶段重建页的清单：当前版本流水线的全部阶段（DAG 顺序）。 */
     suspend fun stageRerunTargets(): List<StageRerunTarget> {
@@ -322,30 +401,40 @@ class HybridIndexer(
     }
 
     /** 当前已注册的 ContentObserver，用于注销时引用 */
+    private val observerLock = Any()
+
     @Volatile
     private var registeredObserver: MediaContentObserver? = null
 
     /** Registers a bounded observer; the callback must persist changes before requesting a scan. */
     fun registerContentObserver(onChanges: (List<MediaStoreChangeNotification>) -> Unit) {
-        if (registeredObserver != null) {
-            Log.w(TAG, "ContentObserver 已注册，跳过重复注册")
-            return
+        synchronized(observerLock) {
+            if (registeredObserver != null) {
+                Log.w(TAG, "ContentObserver 已注册，跳过重复注册")
+                return
+            }
+            val observer = MediaContentObserver(onChanges)
+            try {
+                // 监听图片和视频两个 URI
+                context.contentResolver.registerContentObserver(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    true, // 通知子级变更
+                    observer,
+                )
+                context.contentResolver.registerContentObserver(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    true,
+                    observer,
+                )
+            } catch (error: Throwable) {
+                runCatching { context.contentResolver.unregisterContentObserver(observer) }
+                observer.markUnregistered()
+                throw error
+            }
+            observer.markRegistered()
+            registeredObserver = observer
+            Log.i(TAG, "MediaContentObserver 已注册")
         }
-        val observer = MediaContentObserver(onChanges)
-        // 监听图片和视频两个 URI
-        context.contentResolver.registerContentObserver(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            true, // 通知子级变更
-            observer,
-        )
-        context.contentResolver.registerContentObserver(
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            true,
-            observer,
-        )
-        observer.markRegistered()
-        registeredObserver = observer
-        Log.i(TAG, "MediaContentObserver 已注册")
     }
 
     suspend fun recordMediaChanges(changes: List<MediaStoreChangeNotification>) {
@@ -366,11 +455,16 @@ class HybridIndexer(
         roots: List<String>,
         ignorePatterns: List<String> = emptyList(),
         now: Long = System.currentTimeMillis(),
+        allowNomedia: Boolean = false,
     ): MediaChangeDiscoveryResult = withContext(Dispatchers.IO) {
         val changeDao = requireMediaChangeDao()
         var observed = 0
         var journaled = 0
-        enumerateMediaStoreBatches(ScanRootPolicy.normalize(roots), ignorePatterns) { items ->
+        enumerateMediaStoreBatches(
+            roots = ScanRootPolicy.normalize(roots),
+            allowNomedia = allowNomedia,
+            ignorePatterns = ignorePatterns,
+        ) { items ->
             observed += items.size
             val references = changeDao.getReferences(
                 items.map { indexed -> indexed.identity.stableKey(profileId) },
@@ -381,19 +475,30 @@ class HybridIndexer(
                 val reference = references[key]
                 val canonicalPath = com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
                     .canonicalizePath(item.filePath)
-                val persistedFingerprint = reference?.sourceVersion?.let(
+                val decodedReference = reference?.sourceVersion?.let(
                     com.renyxin.localalbum.core.thumbnail.SourceVersionCodec::decode,
-                )?.fingerprintHead
+                )
+                val itemModifiedMs = item.modifiedAt.toEpochMilli()
+                val physicalMatches = when {
+                    decodedReference == null || itemModifiedMs < 0L || item.fileSize < 0L -> false
+                    // MediaStore DATE_MODIFIED 仅提供整秒精度，而增量入库持久化的 sourceVersion 来自
+                    // File.lastModified()（毫秒精度）；整秒观测时按秒与文件大小比对，避免对未变更文件无限重排。
+                    itemModifiedMs % 1_000L == 0L ->
+                        decodedReference.modifiedAtMs / 1_000L == itemModifiedMs / 1_000L &&
+                            decodedReference.fileSize == item.fileSize
+                    else ->
+                        com.renyxin.localalbum.core.thumbnail.SourceVersionCodec.matchesPhysical(
+                            encoded = reference.sourceVersion,
+                            modifiedAtMs = itemModifiedMs,
+                            fileSize = item.fileSize,
+                            // Discovery intentionally avoids file I/O. Supplying the persisted fingerprint
+                            // makes this comparison cover only MediaStore-visible mtime/size metadata.
+                            fingerprintHead = decodedReference.fingerprintHead,
+                        )
+                }
                 val metadataMatches = reference != null &&
                     reference.filePath == canonicalPath &&
-                    com.renyxin.localalbum.core.thumbnail.SourceVersionCodec.matchesPhysical(
-                        encoded = reference.sourceVersion,
-                        modifiedAtMs = item.modifiedAt.toEpochMilli(),
-                        fileSize = item.fileSize,
-                        // Discovery intentionally avoids file I/O. Supplying the persisted fingerprint
-                        // makes this comparison cover only MediaStore-visible mtime/size metadata.
-                        fingerprintHead = persistedFingerprint,
-                    )
+                    physicalMatches
                 if (metadataMatches) null else discoveryEvent(indexed.identity, now)
             }
             if (events.isNotEmpty()) {
@@ -420,6 +525,7 @@ class HybridIndexer(
             val validation = mediaSource.resolveMediaStoreItems(
                 identities = identities,
                 rootPaths = roots,
+                allowNomedia = allowNomedia,
                 ignorePatterns = ignorePatterns,
             ).associateBy { resolved -> resolved.identity.stableKey(profileId) }
             val missingEvents = page.asSequence()
@@ -510,10 +616,16 @@ class HybridIndexer(
      * 注销已注册的 [MediaContentObserver]，释放资源。
      */
     fun unregisterContentObserver() {
-        val observer = registeredObserver ?: return
-        context.contentResolver.unregisterContentObserver(observer)
-        observer.markUnregistered()
-        registeredObserver = null
+        val observer = synchronized(observerLock) {
+            val current = registeredObserver ?: return
+            registeredObserver = null
+            current
+        }
+        try {
+            context.contentResolver.unregisterContentObserver(observer)
+        } finally {
+            observer.markUnregistered()
+        }
         Log.i(TAG, "MediaContentObserver 已注销")
     }
 
@@ -672,11 +784,15 @@ class HybridIndexer(
         while (true) {
             val claimedAt = System.currentTimeMillis()
             if (acknowledgements.isNotEmpty()) {
-                changeDao.renewLeases(
-                    leaseTokens = acknowledgements.map(ChangeAcknowledgement::leaseToken),
-                    leaseUntil = claimedAt + CHANGE_LEASE_MS,
-                    now = claimedAt,
-                )
+                acknowledgements.map(ChangeAcknowledgement::leaseToken)
+                    .chunked(DATABASE_BATCH_SIZE)
+                    .forEach { chunk ->
+                        changeDao.renewLeases(
+                            leaseTokens = chunk,
+                            leaseUntil = claimedAt + CHANGE_LEASE_MS,
+                            now = claimedAt,
+                        )
+                    }
             }
             val leaseToken = java.util.UUID.randomUUID().toString()
             val events = changeDao.claimBatch(
@@ -750,7 +866,9 @@ class HybridIndexer(
                     )
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                changeDao.releaseLease(leaseToken, System.currentTimeMillis())
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    changeDao.releaseLease(leaseToken, System.currentTimeMillis())
+                }
                 throw cancelled
             } catch (error: Throwable) {
                 val now = System.currentTimeMillis()
@@ -801,16 +919,49 @@ class HybridIndexer(
         val referencesByKey = changeDao.getReferences(events.map { it.eventKey })
             .associateBy { it.stableKey }
         val candidatePaths = buildList {
-            addAll(referencesByKey.values.map { it.filePath })
-            addAll(lookups.mapNotNull { it.filePath })
+            referencesByKey.values.map { it.filePath }.forEach { rawPath ->
+                add(rawPath)
+                add(com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.canonicalizePath(rawPath))
+            }
+            lookups.mapNotNull { it.filePath }.forEach { rawPath ->
+                add(rawPath)
+                add(com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.canonicalizePath(rawPath))
+            }
         }.distinct()
         val existingByPath = candidatePaths.chunked(DATABASE_BATCH_SIZE)
             .flatMap { paths -> mediaDao.getByFilePathsLight(paths) }
             .associateBy { it.filePath }
-        val tombstones = if (candidatePaths.isEmpty()) {
+        val tombstones = if (candidatePaths.isEmpty() || deletionTombstoneDao == null) {
             emptyMap()
         } else {
-            deletionTombstoneDao?.getByPaths(candidatePaths).orEmpty().associateBy { it.filePath }
+            candidatePaths.chunked(DATABASE_BATCH_SIZE)
+                .flatMap { paths -> deletionTombstoneDao.getByPaths(paths) }
+                .associateBy { it.filePath }
+        }
+        // 预先识别本批中迁出的源路径与原地保留/重建的目标路径，防止同批删除+重建、迁出+新建、
+        // 以及路径互换（A <-> B）时发生误删、状态窃取或墓碑回弹。
+        val movedSourcePaths = hashSetOf<String>()
+        val inPlaceIncludedPaths = hashSetOf<String>()
+        events.forEach { event ->
+            val identity = MediaStoreChangeResolver.identityOf(event) ?: return@forEach
+            val stableKey = identity.stableKey(profileId)
+            val lookup = lookupsByKey[stableKey]
+            if (lookup?.status == MediaStoreLookupStatus.INCLUDED) {
+                val mediaItem = lookup.mediaItem ?: return@forEach
+                val canonicalFreshPath = com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
+                    .canonicalizePath(mediaItem.filePath)
+                val oldPath = referencesByKey[stableKey]?.filePath
+                val canonicalOldPath = oldPath?.let(
+                    com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity::canonicalizePath,
+                )
+                if (oldPath != null && canonicalOldPath != canonicalFreshPath) {
+                    movedSourcePaths += oldPath
+                    if (canonicalOldPath != null) movedSourcePaths += canonicalOldPath
+                } else {
+                    inPlaceIncludedPaths += canonicalFreshPath
+                    inPlaceIncludedPaths += mediaItem.filePath
+                }
+            }
         }
         val affectedDirectories = linkedSetOf<String>()
         val upserts = mutableListOf<DeltaUpsert>()
@@ -835,13 +986,47 @@ class HybridIndexer(
                         return@forEach
                     }
                     val oldPath = reference?.filePath
-                    val sourceExisting = oldPath?.let(existingByPath::get)
-                        ?: existingByPath[mediaItem.filePath]
+                    val canonicalOldPath = oldPath?.let(
+                        com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity::canonicalizePath,
+                    )
                     val fresh = mediaItem.toEntity(runCache)
+                    val targetVacatedByMove = fresh.filePath in movedSourcePaths ||
+                        mediaItem.filePath in movedSourcePaths
+                    val sourceExisting = oldPath?.let(existingByPath::get)
+                        ?: canonicalOldPath?.let(existingByPath::get)
+                        ?: if (!targetVacatedByMove) {
+                            existingByPath[fresh.filePath] ?: existingByPath[mediaItem.filePath]
+                        } else {
+                            null
+                        }
                     val pathChanged = sourceExisting != null && sourceExisting.filePath != fresh.filePath
                     val coreChanged = sourceExisting == null || coreIndexChanged(sourceExisting, fresh)
                     val changed = pathChanged || coreChanged
-                    val tombstone = tombstones[fresh.filePath] ?: oldPath?.let(tombstones::get)
+                    val sourceTombstone = oldPath?.let(tombstones::get)
+                        ?: canonicalOldPath?.let(tombstones::get)
+                        ?: sourceExisting?.filePath?.let(tombstones::get)
+                    val targetTombstone = if (!targetVacatedByMove) {
+                        tombstones[fresh.filePath] ?: tombstones[mediaItem.filePath]
+                    } else {
+                        null
+                    }
+                    val tombstone = when {
+                        sourceTombstone != null && targetTombstone != null ->
+                            if (targetTombstone.deletedAtMs >= sourceTombstone.deletedAtMs) {
+                                targetTombstone
+                            } else {
+                                sourceTombstone
+                            }
+                        else -> sourceTombstone ?: targetTombstone
+                    }
+                    val tombstoneSourcePath = when {
+                        oldPath != null && oldPath != fresh.filePath && oldPath in tombstones -> oldPath
+                        canonicalOldPath != null && canonicalOldPath != fresh.filePath && canonicalOldPath in tombstones ->
+                            canonicalOldPath
+                        sourceExisting != null && sourceExisting.filePath != fresh.filePath && sourceExisting.filePath in tombstones ->
+                            sourceExisting.filePath
+                        else -> null
+                    }
                     val preserved = preserveIndexedState(
                         fresh = fresh,
                         existing = sourceExisting,
@@ -856,6 +1041,7 @@ class HybridIndexer(
                         previous = sourceExisting,
                         changed = changed,
                         pathChanged = pathChanged,
+                        tombstoneSourcePath = tombstoneSourcePath,
                     )
                     if (changed) {
                         affectedDirectories += preserved.parentPath
@@ -864,10 +1050,17 @@ class HybridIndexer(
                 }
 
                 MediaStoreLookupStatus.EXCLUDED -> {
-                    val path = reference?.filePath ?: lookup.filePath
-                    if (path != null && existingByPath[path] != null) {
+                    val rawPath = reference?.filePath ?: lookup.filePath
+                    val canonical = rawPath?.let(
+                        com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity::canonicalizePath,
+                    )
+                    val path = when {
+                        rawPath != null && existingByPath[rawPath] != null -> rawPath
+                        canonical != null && existingByPath[canonical] != null -> canonical
+                        else -> null
+                    }
+                    if (path != null) {
                         deletedPaths += path
-                        affectedDirectories += path.substringBeforeLast('/', "")
                     }
                     if (reference != null) deletedStableKeys += stableKey
                 }
@@ -880,34 +1073,80 @@ class HybridIndexer(
                     } else {
                         deletedPaths += reference.filePath
                         deletedStableKeys += stableKey
-                        affectedDirectories += reference.filePath.substringBeforeLast('/', "")
                     }
                 }
             }
         }
 
+        // 若同批中旧 MediaStore ID 被删除且新 ID 原地复用相同路径，则不得把该路径当作删除清洗。
+        deletedPaths.removeAll(inPlaceIncludedPaths)
+        deletedPaths.forEach { path ->
+            affectedDirectories += path.substringBeforeLast('/', "")
+        }
+
         val changedUpserts = upserts.filter { it.changed }
         val replacementOldPaths = changedUpserts.mapNotNull { it.previous?.filePath }.toSet()
+        val pathMigrations = buildMap<String, String> {
+            changedUpserts.forEach { upsert ->
+                val oldPath = upsert.previous?.filePath ?: return@forEach
+                put(oldPath, upsert.entity.filePath)
+            }
+        }
         val pathsToPurge = (deletedPaths + replacementOldPaths).toList()
         val now = System.currentTimeMillis()
         coordinator.replacePaths(
             oldPaths = pathsToPurge,
             deleteSourceReferences = false,
+            pathMigrations = pathMigrations,
         ) {
-            changedUpserts.filter { it.pathChanged }.forEach { upsert ->
-                val previous = requireNotNull(upsert.previous)
-                deletionTombstoneDao?.moveToPath(
-                    oldPath = previous.filePath,
-                    newPath = upsert.entity.filePath,
-                    newPathKey = DeletionFailurePolicy.pathKey(upsert.entity.filePath),
-                    sourceVersion = sourceVersion(upsert.entity),
-                    now = now,
-                )
+            if (deletionTombstoneDao != null) {
+                val movedTombstones = changedUpserts.mapNotNull { upsert ->
+                    val oldPath = upsert.tombstoneSourcePath ?: return@mapNotNull null
+                    val sourceTombstone = tombstones[oldPath] ?: return@mapNotNull null
+                    val newPath = upsert.entity.filePath
+                    val existingTarget = if (newPath !in movedSourcePaths) tombstones[newPath] else null
+                    val retained = existingTarget ?: sourceTombstone
+                    Triple(
+                        oldPath,
+                        existingTarget?.filePath,
+                        retained.copy(
+                            pathKey = DeletionFailurePolicy.pathKey(newPath),
+                            filePath = newPath,
+                            state = com.renyxin.localalbum.data.db.entity.DeletionTombstoneEntity.STATE_PENDING,
+                            attemptCount = 0,
+                            nextRetryAt = 0L,
+                            leaseUntil = 0L,
+                            leaseToken = null,
+                            lastErrorType = null,
+                            lastErrorCode = null,
+                            lastErrorMessage = null,
+                            sourceVersion = sourceVersion(upsert.entity),
+                            deletedAtMs = maxOf(sourceTombstone.deletedAtMs, existingTarget?.deletedAtMs ?: 0L),
+                            firstAttemptAt = 0L,
+                            lastAttemptAt = 0L,
+                            createdAt = minOf(sourceTombstone.createdAt, existingTarget?.createdAt ?: sourceTombstone.createdAt),
+                            updatedAt = now,
+                        ),
+                    )
+                }
+                if (movedTombstones.isNotEmpty()) {
+                    val pathsToClear = movedTombstones.flatMap { (oldPath, existingTargetPath, _) ->
+                        listOfNotNull(oldPath, existingTargetPath)
+                    }.distinct()
+                    pathsToClear.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                        deletionTombstoneDao.clearForRestore(chunk)
+                    }
+                    movedTombstones.map { it.third }.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                        deletionTombstoneDao.upsertAll(chunk)
+                    }
+                }
             }
             val entities = changedUpserts.map { it.entity }
             if (entities.isNotEmpty()) {
                 mediaDao.insertAll(entities)
-                mediaDao.rebuildFtsRowsFromEntities(entities)
+                entities.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                    mediaDao.rebuildFtsRowsFromEntities(chunk)
+                }
                 enqueueEnhancementOutbox(entities, scanId, now)
             }
             val references = upserts.map { upsert ->
@@ -997,10 +1236,10 @@ class HybridIndexer(
             existing.fingerprintHead != fresh.fingerprintHead ||
             existing.isCorrupted != fresh.isCorrupted
 
-    private fun sourceVersion(entity: MediaEntity): String =
+    internal fun sourceVersion(entity: MediaEntity): String =
         com.renyxin.localalbum.core.thumbnail.SourceVersionCodec.encode(
-            entity.modifiedAtMs,
-            entity.fileSize,
+            entity.modifiedAtMs.coerceAtLeast(0L),
+            entity.fileSize.coerceAtLeast(0L),
             entity.fingerprintHead,
         )
 
@@ -1076,9 +1315,28 @@ class HybridIndexer(
             }
         }
         val mediaStoreStartedAt = SystemClock.elapsedRealtime()
+        val movedPaths = java.util.concurrent.ConcurrentHashMap<String, String>()
         try {
-            enumerateMediaStoreBatches(roots, ignorePatterns) { indexedItems ->
+            enumerateMediaStoreBatches(
+                roots = roots,
+                allowNomedia = allowNomedia,
+                ignorePatterns = ignorePatterns,
+            ) { indexedItems ->
                 val now = System.currentTimeMillis()
+                if (mediaChangeDao != null && indexedItems.isNotEmpty()) {
+                    val existingRefs = mediaChangeDao.getReferences(
+                        indexedItems.map { it.identity.stableKey(profileId) },
+                    ).associateBy { it.stableKey }
+                    indexedItems.forEach { indexed ->
+                        val key = indexed.identity.stableKey(profileId)
+                        val oldPath = existingRefs[key]?.filePath
+                        val newPath = com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
+                            .canonicalizePath(indexed.item.filePath)
+                        if (oldPath != null && oldPath != newPath) {
+                            movedPaths[oldPath] = newPath
+                        }
+                    }
+                }
                 channel.send(indexedItems.map { indexed ->
                     val item = indexed.item
                     ScanStagingEntity(scanId, item.filePath, SOURCE_MEDIA_STORE, mediaStoreJson = ScanMediaCodec.encode(item))
@@ -1095,8 +1353,8 @@ class HybridIndexer(
                         filePath = com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
                             .canonicalizePath(item.filePath),
                         sourceVersion = com.renyxin.localalbum.core.thumbnail.SourceVersionCodec.encode(
-                            item.modifiedAt.toEpochMilli(),
-                            item.fileSize,
+                            item.modifiedAt.toEpochMilli().coerceAtLeast(0L),
+                            item.fileSize.coerceAtLeast(0L),
                             runCache.fingerprintHead(item.filePath),
                         ),
                         observedAtMs = now,
@@ -1143,7 +1401,75 @@ class HybridIndexer(
             }
             val coordinator = mediaDeletionCoordinator
                 ?: error("MediaDeletionCoordinator 未注入，拒绝直接删除扫描孤儿")
-            coordinator.purge(orphaned)
+            val candidateMigrations = orphaned.mapNotNull { old ->
+                movedPaths[old]?.takeIf { it != old }?.let { old to it }
+            }.toMap()
+            if (candidateMigrations.isEmpty()) {
+                coordinator.purge(orphaned)
+            } else {
+                val targetEntitiesByPath = candidateMigrations.values.distinct()
+                    .chunked(DATABASE_BATCH_SIZE)
+                    .flatMap { mediaDao.getByFilePathsLight(it) }
+                    .associateBy { it.filePath }
+                val validMigrations = candidateMigrations.filterValues { it in targetEntitiesByPath }
+                if (validMigrations.isEmpty()) {
+                    coordinator.purge(orphaned)
+                } else {
+                    val oldEntitiesByPath = validMigrations.keys.toList()
+                        .chunked(DATABASE_BATCH_SIZE)
+                        .flatMap { mediaDao.getByFilePathsLight(it) }
+                        .associateBy { it.filePath }
+                    val favoriteTargets = validMigrations.mapNotNull { (oldPath, newPath) ->
+                        if (oldEntitiesByPath[oldPath]?.isFavorite == true) newPath else null
+                    }.distinct()
+                    val now = System.currentTimeMillis()
+                    val trashedTargetsByDeletedAt = LinkedHashMap<Long, MutableList<String>>()
+                    validMigrations.forEach { (oldPath, newPath) ->
+                        val old = oldEntitiesByPath[oldPath] ?: return@forEach
+                        if (old.isTrashed) {
+                            val existingTargetDeletedAt = targetEntitiesByPath[newPath]
+                                ?.takeIf { it.isTrashed }
+                                ?.deletedAtMs
+                                ?: 0L
+                            val deletedAtMs = maxOf(
+                                old.deletedAtMs.takeIf { it > 0L } ?: now,
+                                existingTargetDeletedAt,
+                            )
+                            trashedTargetsByDeletedAt.getOrPut(deletedAtMs) { mutableListOf() } += newPath
+                        }
+                    }
+                    coordinator.replacePaths(
+                        oldPaths = orphaned,
+                        deleteSourceReferences = true,
+                        pathMigrations = validMigrations,
+                    ) {
+                        if (favoriteTargets.isNotEmpty()) {
+                            favoriteTargets.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                                mediaDao.batchSetFavorite(chunk, true)
+                            }
+                        }
+                        trashedTargetsByDeletedAt.forEach { (deletedAtMs, paths) ->
+                            paths.distinct().chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                                mediaDao.moveToTrash(chunk, deletedAtMs)
+                            }
+                        }
+                        validMigrations.forEach { (oldPath, newPath) ->
+                            targetEntitiesByPath[newPath]?.let { targetEntity ->
+                                deletionTombstoneDao?.moveToPath(
+                                    oldPath = oldPath,
+                                    newPath = newPath,
+                                    newPathKey = DeletionFailurePolicy.pathKey(newPath),
+                                    sourceVersion = sourceVersion(targetEntity),
+                                    now = now,
+                                )
+                            }
+                        }
+                        validMigrations.values.distinct().chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                            mediaDao.syncFtsRowsFromMainTable(chunk)
+                        }
+                    }
+                }
+            }
             deleted += orphaned.size
         }
         if (mediaChangeDao != null) {
@@ -1188,15 +1514,18 @@ class HybridIndexer(
         scanId: String,
         runCache: ScanRunCache? = null,
     ): BatchCommitCount {
-        val fresh = items.map { item ->
-            item.toEntity(runCache).copy(
-                filePath = com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
-                    .canonicalizePath(item.filePath),
-            )
+        val fresh = items.map { item -> item.toEntity(runCache) }
+        val paths = fresh.map { it.filePath }.distinct()
+        val existingByPath = paths.chunked(DATABASE_BATCH_SIZE)
+            .flatMap { mediaDao.getByFilePathsLight(it) }
+            .associateBy { it.filePath }
+        val tombstones = if (paths.isEmpty() || deletionTombstoneDao == null) {
+            emptyMap()
+        } else {
+            paths.chunked(DATABASE_BATCH_SIZE)
+                .flatMap { deletionTombstoneDao.getByPaths(it) }
+                .associateBy { it.filePath }
         }
-        val paths = fresh.map { it.filePath }
-        val existingByPath = mediaDao.getByFilePathsLight(paths).associateBy { it.filePath }
-        val tombstones = deletionTombstoneDao?.getByPaths(paths).orEmpty().associateBy { it.filePath }
         val identityChangedPaths = fresh.mapNotNull { entity ->
             existingByPath[entity.filePath]
                 ?.takeIf { thumbnailIdentityChanged(it, entity) }
@@ -1240,7 +1569,9 @@ class HybridIndexer(
                 featureStoreDao?.deleteByFilePaths(invalidated)
             }
             mediaDao.insertAll(upserts)
-            mediaDao.rebuildFtsRowsFromEntities(upserts)
+            upserts.chunked(DATABASE_BATCH_SIZE).forEach { chunk ->
+                mediaDao.rebuildFtsRowsFromEntities(chunk)
+            }
             enqueueEnhancementOutbox(changed, scanId, now)
         }
         if (database != null) database.withTransaction { commit() } else commit()
@@ -1308,12 +1639,14 @@ class HybridIndexer(
             requireScanStagingDao().deleteByScanId(scanId)
             block(scanId, generation, startedAtMs)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            dao.markTerminal(
-                scanId,
-                ScanRunEntity.STATUS_ABORTED,
-                System.currentTimeMillis(),
-                "cancelled",
-            )
+            withContext(kotlinx.coroutines.NonCancellable) {
+                dao.markTerminal(
+                    scanId,
+                    ScanRunEntity.STATUS_ABORTED,
+                    System.currentTimeMillis(),
+                    "cancelled",
+                )
+            }
             // Keep partial staging under the same reserved identity. Resume may replay enumeration
             // idempotently and merge those rows instead of allocating another run/generation.
             throw cancelled
@@ -1388,25 +1721,16 @@ class HybridIndexer(
         }
     }
 
-    /**
-     * 判断文件路径是否位于任一扫描根目录下。
-     * 路径末尾不加 "/" 时做前缀匹配，并额外校验匹配后下一字符为 "/" 或已到达末尾，
-     * 避免 /DCIM2 误匹配 /DCIM。
-     */
-    private fun isUnderAnyRoot(filePath: String, roots: List<String>): Boolean {
-        if (roots.isEmpty()) return true // 无根目录配置时保持向后兼容
-        return roots.any { root ->
-            filePath.startsWith(root) &&
-                (filePath.length == root.length || filePath[root.length] == '/')
-        }
-    }
-
     private suspend fun enumerateMediaStoreBatches(
         roots: List<String>,
+        allowNomedia: Boolean = false,
         ignorePatterns: List<String>,
         emit: suspend (List<MediaStoreIndexedItem>) -> Unit,
     ) {
+        val normalizedRoots = ScanRootPolicy.normalize(roots)
         val compiledIgnore = IgnorePatternMatcher.compile(ignorePatterns)
+        val directoryDecisionCache = HashMap<String, Boolean>()
+        val canonicalParentCache = HashMap<String, String>()
         val batch = ArrayList<MediaStoreIndexedItem>(ENUMERATION_BATCH_SIZE)
         suspend fun add(item: MediaStoreIndexedItem) {
             batch += item
@@ -1441,26 +1765,46 @@ class HybridIndexer(
                     val mediaStoreId = it.getLong(idCol)
                     val path = it.getString(dataCol) ?: continue
                     val file = File(path)
-                    if (!file.exists() || !isUnderAnyRoot(path, roots) || IgnorePatternMatcher.matchesAny(file.name, compiledIgnore)) continue
+                    if (!file.exists() || !file.isFile) continue
+                    if (!mediaSource.isAllowedMediaFile(
+                            file = file,
+                            normalizedRoots = normalizedRoots,
+                            allowNomedia = allowNomedia,
+                            compiledIgnore = compiledIgnore,
+                            directoryDecisionCache = directoryDecisionCache,
+                        )
+                    ) continue
+                    val canonicalPath = file.parentFile?.let { parent ->
+                        val canonicalParent = canonicalParentCache.getOrPut(parent.path) {
+                            runCatching { parent.canonicalPath }.getOrElse { parent.absolutePath }
+                        }
+                        File(canonicalParent, file.name).path
+                    } ?: com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.canonicalizePath(path)
+                    val rawDateTakenMs = if (takenCol >= 0 && !it.isNull(takenCol)) it.getLong(takenCol) else 0L
+                    val capturedAtMs = if (rawDateTakenMs > 0L) rawDateTakenMs else 0L
+                    val rawModifiedSec = if (modifiedCol >= 0 && !it.isNull(modifiedCol)) it.getLong(modifiedCol) else 0L
+                    val modifiedAtMs = (if (rawModifiedSec > 0L) rawModifiedSec * 1_000L else file.lastModified()).coerceAtLeast(0L)
+                    val rawSize = if (sizeCol >= 0 && !it.isNull(sizeCol)) it.getLong(sizeCol) else 0L
+                    val fileSize = (if (rawSize > 0L) rawSize else file.length()).coerceAtLeast(0L)
                     add(
                         MediaStoreIndexedItem(
                             identity = MediaStoreIdentity(volumeName, type, mediaStoreId),
                             item = MediaItem(
-                                id = java.util.UUID.nameUUIDFromBytes(path.toByteArray()).toString(),
-                                filePath = path,
-                                fileName = if (nameCol >= 0) it.getString(nameCol) ?: file.name else file.name,
+                                id = java.util.UUID.nameUUIDFromBytes(canonicalPath.toByteArray()).toString(),
+                                filePath = canonicalPath,
+                                fileName = if (nameCol >= 0 && !it.isNull(nameCol)) it.getString(nameCol) ?: file.name else file.name,
                                 type = type,
-                                capturedAt = Instant.ofEpochMilli(if (takenCol >= 0) it.getLong(takenCol) else 0L),
-                                modifiedAt = Instant.ofEpochMilli(if (modifiedCol >= 0) it.getLong(modifiedCol) * 1000 else file.lastModified()),
-                                fileSize = if (sizeCol >= 0) it.getLong(sizeCol) else file.length(),
-                                mimeType = if (mimeCol >= 0) it.getString(mimeCol) ?: "" else "",
-                                width = if (widthCol >= 0) it.getInt(widthCol) else 0,
-                                height = if (heightCol >= 0) it.getInt(heightCol) else 0,
-                                durationMs = if (durationCol >= 0) it.getLong(durationCol) else 0L,
+                                capturedAt = Instant.ofEpochMilli(capturedAtMs),
+                                modifiedAt = Instant.ofEpochMilli(modifiedAtMs),
+                                fileSize = fileSize,
+                                mimeType = if (mimeCol >= 0 && !it.isNull(mimeCol)) it.getString(mimeCol) ?: "" else "",
+                                width = if (widthCol >= 0 && !it.isNull(widthCol)) it.getInt(widthCol).coerceAtLeast(0) else 0,
+                                height = if (heightCol >= 0 && !it.isNull(heightCol)) it.getInt(heightCol).coerceAtLeast(0) else 0,
+                                durationMs = if (durationCol >= 0 && !it.isNull(durationCol)) it.getLong(durationCol).coerceAtLeast(0L) else 0L,
                                 // MediaStore 经纬度列已弃用且在新系统中不可靠；后续 File/EXIF 扫描负责补齐位置。
                                 latitude = null,
                                 longitude = null,
-                                orientation = if (orientationCol >= 0) it.getInt(orientationCol) else 0,
+                                orientation = if (orientationCol >= 0 && !it.isNull(orientationCol)) it.getInt(orientationCol) else 0,
                             ),
                         ),
                     )
@@ -1496,21 +1840,22 @@ class HybridIndexer(
     /**
      * 将 MediaItem 转换为 MediaEntity（含 EXIF 字段映射）。
      */
-    private fun MediaItem.toEntity(runCache: ScanRunCache? = null): MediaEntity {
+    internal fun MediaItem.toEntity(runCache: ScanRunCache? = null): MediaEntity {
+        val canonicalPath = com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.canonicalizePath(filePath)
         val capturedAtMs = capturedAt.toEpochMilli()
-        val modifiedAtMs = modifiedAt.toEpochMilli()
+        val modifiedAtMs = modifiedAt.toEpochMilli().coerceAtLeast(0L)
         val indexedAtMs = System.currentTimeMillis()
-        val fingerprint = runCache?.fingerprintHead(filePath) ?: computeFingerprintHead(filePath)
+        val fingerprint = runCache?.fingerprintHead(canonicalPath) ?: computeFingerprintHead(canonicalPath)
 
         return MediaEntity(
-            filePath = filePath,
+            filePath = canonicalPath,
             fileName = fileName,
             mediaType = type,
             capturedAtMs = capturedAtMs,
             modifiedAtMs = modifiedAtMs,
             indexedAtMs = indexedAtMs,
-            parentPath = filePath.substringBeforeLast('/', ""),
-            fileSize = fileSize,
+            parentPath = canonicalPath.substringBeforeLast('/', ""),
+            fileSize = fileSize.coerceAtLeast(0L),
             isFavorite = isFavorite,
             isTrashed = isTrashed,
             width = width,
@@ -1592,6 +1937,7 @@ private data class DeltaUpsert(
     val previous: MediaEntity?,
     val changed: Boolean,
     val pathChanged: Boolean,
+    val tombstoneSourcePath: String? = null,
 )
 
 private data class DeltaBatchCommit(

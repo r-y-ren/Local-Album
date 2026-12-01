@@ -2,13 +2,13 @@ package com.renyxin.localalbum.core.plugin.extension
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.RectF
 import android.util.Log
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import com.renyxin.localalbum.core.concurrent.EnhancementResourceGate
+import com.renyxin.localalbum.core.image.RobustImageDecode
 import com.renyxin.localalbum.core.plugin.PluginContext
 import com.renyxin.localalbum.core.plugin.PluginInput
 import com.renyxin.localalbum.core.plugin.PluginJsonCodec
@@ -27,9 +27,6 @@ import kotlinx.coroutines.withContext
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
-import org.opencv.core.MatOfPoint2f
-import org.opencv.core.Point
-import org.opencv.core.Rect
 import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.geometry.Geometry
@@ -37,6 +34,8 @@ import org.opencv.imgproc.Imgproc
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
@@ -64,22 +63,150 @@ import kotlin.math.sqrt
  * @param modelManager 模型管理器（管理 inswapper_128.onnx 生命周期）
  * @param faceProviderFactory 人脸能力工厂，惰性获取当前激活的 [FaceProvider]（检测+嵌入）
  */
-class InSwapperPlugin(
+class InSwapperPlugin internal constructor(
     private val modelManager: ModelManager,
-    private val faceProviderFactory: () -> FaceProvider? = { null },
-    private val faceModelIdsFactory: () -> List<String> = { emptyList() },
+    private val faceProviderFactory: () -> FaceProvider?,
+    private val faceModelIdsFactory: () -> List<String>,
+    private val runtimeInitializer: () -> Unit,
 ) : OnDemandGenerativePlugin {
+
+    constructor(
+        modelManager: ModelManager,
+        faceProviderFactory: () -> FaceProvider? = { null },
+        faceModelIdsFactory: () -> List<String> = { emptyList() },
+    ) : this(
+        modelManager = modelManager,
+        faceProviderFactory = faceProviderFactory,
+        faceModelIdsFactory = faceModelIdsFactory,
+        runtimeInitializer = NativeAiRuntime::ensureFaceSwapRuntime,
+    )
 
     companion object {
         private const val TAG = "InSwapper"
         private const val CONSUMER_ID_PREFIX = "InSwapper:execute"
         const val MODEL_ID = "model:inswapper"
-        private const val INPUT_SIZE = 128
-        private const val SOURCE_EMBED_DIM = 512
+        internal const val INPUT_SIZE = 128
+        internal const val SOURCE_EMBED_DIM = 512
         /** emap 矩阵维度（inswapper_128 最后一个 initializer 为 512×512） */
-        private const val EMAP_DIM = 512
+        internal const val EMAP_DIM = 512
         /** assets 中 emap 二进制文件路径（构建期由 scripts/extract_emap.py 导出） */
         private const val EMAP_ASSET_PATH = "models/emap_512.bin"
+        /** 目标底图解码上限：12MP~16MP 保持 1:1 原始分辨率，同时避免 50MP+ 原图触发原生内存 OOM */
+        private const val MAX_TARGET_DIM = 4096
+
+        private val consumerSeq = AtomicLong(0L)
+
+        /**
+         * 将嵌入向量规整为指定维度（截断或补零），并 L2 归一化。
+         */
+        internal fun normalizeTo(vec: FloatArray, dim: Int): FloatArray {
+            require(dim > 0) { "Target embedding dimension must be positive: $dim" }
+            val out = FloatArray(dim)
+            val n = minOf(vec.size, dim)
+            var sum = 0.0
+            for (i in 0 until n) {
+                val v = vec[i]
+                require(v.isFinite()) { "Source embedding contains non-finite value at $i: $v" }
+                out[i] = v
+                val d = v.toDouble()
+                sum += d * d
+            }
+            val norm = sqrt(sum)
+            require(norm.isFinite() && norm > 1e-6) {
+                "Source embedding norm is invalid: $norm"
+            }
+            for (i in 0 until dim) {
+                out[i] = (out[i].toDouble() / norm).toFloat()
+            }
+            return out
+        }
+
+        /**
+         * emap 变换：`latent = normedEmbed(1×dim) @ emap(dim×dim)`，再 L2 归一化。
+         */
+        internal fun applyEmapMatrix(
+            normedEmbed: FloatArray,
+            emapMatrix: FloatArray,
+            dim: Int = EMAP_DIM,
+        ): FloatArray {
+            require(dim > 0 && normedEmbed.size == dim && emapMatrix.size == dim * dim) {
+                "Invalid emap dimensions: embed=${normedEmbed.size}, emap=${emapMatrix.size}, dim=$dim"
+            }
+            for (i in 0 until dim) {
+                require(normedEmbed[i].isFinite()) {
+                    "Normalized embedding contains non-finite value at $i: ${normedEmbed[i]}"
+                }
+            }
+            val rawLatent = DoubleArray(dim)
+            var sumSq = 0.0
+            for (j in 0 until dim) {
+                var s = 0.0
+                // emap 行主序: emap[i*dim + j] 表示第 i 行第 j 列
+                // latent[j] = sum_i embed[i] * emap[i][j]
+                var i = 0
+                while (i < dim) {
+                    val mVal = emapMatrix[i * dim + j].toDouble()
+                    if (!mVal.isFinite()) {
+                        throw IllegalStateException("InSwapper emap contains non-finite value at ($i,$j)")
+                    }
+                    s += normedEmbed[i].toDouble() * mVal
+                    i++
+                }
+                if (!s.isFinite()) {
+                    throw IllegalStateException("InSwapper source latent overflowed at $j")
+                }
+                rawLatent[j] = s
+                sumSq += s * s
+            }
+            val norm = sqrt(sumSq)
+            if (!norm.isFinite() || norm <= 1e-6) {
+                throw IllegalStateException("InSwapper source latent norm invalid: $norm")
+            }
+            return FloatArray(dim) { j -> (rawLatent[j] / norm).toFloat() }
+        }
+
+        /**
+         * 解析 inswapper_128 ONNX 输出（期望 [1, 3, 128, 128]），严格校验形状、行宽与有限性。
+         */
+        internal fun parseSwapOutputFrame(
+            outputValue: Any?,
+            inputSize: Int = INPUT_SIZE,
+        ): Array<FloatArray> {
+            val batch = outputValue as? Array<*>
+                ?: throw IllegalStateException("InSwapper 输出非数组类型: ${outputValue?.javaClass?.name}")
+            if (batch.isEmpty()) {
+                throw IllegalStateException("InSwapper 输出 batch 为空")
+            }
+            val channels = batch[0] as? Array<*>
+                ?: throw IllegalStateException("InSwapper 输出缺少通道维度")
+            if (channels.size < 3) {
+                throw IllegalStateException("InSwapper 输出通道数不足: ${channels.size}")
+            }
+            return Array(3) { c ->
+                val rows = channels[c] as? Array<*>
+                    ?: throw IllegalStateException("InSwapper 通道 $c 非二维数组")
+                if (rows.size != inputSize) {
+                    throw IllegalStateException("InSwapper 通道 $c 高度异常: ${rows.size} != $inputSize")
+                }
+                val plane = FloatArray(inputSize * inputSize)
+                for (y in 0 until inputSize) {
+                    val row = rows[y] as? FloatArray
+                        ?: throw IllegalStateException("InSwapper 通道 $c 第 $y 行非 FloatArray")
+                    if (row.size != inputSize) {
+                        throw IllegalStateException("InSwapper 通道 $c 第 $y 行宽度异常: ${row.size} != $inputSize")
+                    }
+                    val rowOffset = y * inputSize
+                    for (x in 0 until inputSize) {
+                        val v = row[x]
+                        if (!v.isFinite()) {
+                            throw IllegalStateException("InSwapper 输出包含非有限像素值: c=$c, y=$y, x=$x, v=$v")
+                        }
+                        plane[rowOffset + x] = v
+                    }
+                }
+                plane
+            }
+        }
     }
 
     private lateinit var manifest: PluginManifest
@@ -88,9 +215,9 @@ class InSwapperPlugin(
     override val runtimeState: StateFlow<OnDemandRuntimeState> = _runtimeState.asStateFlow()
 
     /** emap is resident only while an admitted interactive execution owns the heavy lane. */
-    private var emap: FloatArray? = null
+    @Volatile private var emap: FloatArray? = null
     /** Descriptor initialization stores only the application context; no asset is copied here. */
-    private var appContext: Context? = null
+    @Volatile private var appContext: Context? = null
 
     override fun getId() = "plugin.inswapper"
 
@@ -160,7 +287,7 @@ class InSwapperPlugin(
     }
 
     /**
-     * 从 assets 加载 emap 矩阵（float32 行主序，[EMAP_DIM]×[EMAP_DIM]）。
+     * 从 assets 加载 emap 矩阵（float32 行主序，[EMAP_DIM]×[EMAP_DIM]，小端序）。
      * 文件由构建期脚本 scripts/extract_emap.py 从 inswapper_128.onnx 的最后一个 initializer 导出。
      */
     private fun loadEmap(): FloatArray? {
@@ -175,13 +302,17 @@ class InSwapperPlugin(
                     if (n < 0) break
                     read += n
                 }
-                if (read != bytes.size) {
+                if (read != bytes.size || input.read() != -1) {
                     Log.w(TAG, "emap 文件大小不符: 期望 ${bytes.size}，实际 $read")
                     return null
                 }
-                val buf = ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).asFloatBuffer()
+                val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
                 val arr = FloatArray(expected)
                 buf.get(arr)
+                if (arr.any { !it.isFinite() }) {
+                    Log.w(TAG, "emap 文件包含非有限数值")
+                    return null
+                }
                 arr
             }
         } catch (e: Exception) {
@@ -193,30 +324,10 @@ class InSwapperPlugin(
     /**
      * emap 变换：`latent = normedEmbed(1×512) @ emap(512×512)`，再 L2 归一化。
      * 这是 inswapper_128.onnx 对 source 输入的强制要求（参照 ReActor inswap.py:INSwapper.get）。
-     * 若 emap 未加载，则直接返回输入（降级，效果差但不崩溃）。
      */
     private fun applyEmap(normedEmbed: FloatArray): FloatArray {
-        val m = emap ?: return normedEmbed
-        val latent = FloatArray(EMAP_DIM)
-        var sum = 0.0
-        for (j in 0 until EMAP_DIM) {
-            var s = 0f
-            // emap 行主序: emap[i*EMAP_DIM + j] 表示第 i 行第 j 列
-            // latent[j] = sum_i embed[i] * emap[i][j]
-            var i = 0
-            while (i < EMAP_DIM) {
-                s += normedEmbed[i] * m[i * EMAP_DIM + j]
-                i++
-            }
-            latent[j] = s
-            sum += (s * s).toDouble()
-        }
-        val norm = sqrt(sum)
-        if (norm > 1e-6) {
-            val inv = (1.0 / norm).toFloat()
-            for (i in latent.indices) latent[i] *= inv
-        }
-        return latent
+        val m = checkNotNull(emap) { "InSwapper emap matrix is not loaded" }
+        return applyEmapMatrix(normedEmbed, m, EMAP_DIM)
     }
 
     override fun isReady() = descriptorReady
@@ -264,12 +375,12 @@ class InSwapperPlugin(
         checkNotNull(faceProvider)
 
         val modelIds = (faceModelIdsFactory() + MODEL_ID).distinct()
-        val consumerId = "$CONSUMER_ID_PREFIX:session:${System.nanoTime()}"
+        val consumerId = "$CONSUMER_ID_PREFIX:session:${consumerSeq.incrementAndGet()}"
         val registered = mutableListOf<String>()
         return try {
             // The interactive lane is already owned here. Native load order is strict and neither
             // this method nor descriptor initialization is reachable from automatic Lite stages.
-            NativeAiRuntime.ensureFaceSwapRuntime()
+            runtimeInitializer()
             modelManager.prepareBundledModels(modelIds)
             for (modelId in modelIds) {
                 modelManager.registerConsumer(modelId, consumerId)
@@ -302,13 +413,6 @@ class InSwapperPlugin(
         }
     }
 
-    private fun inputSourcePath(input: PluginInput): String = when (input) {
-        is PluginInput.ImageInput -> input.filePath
-        is PluginInput.MultiModalInput ->
-            input.inputs.filterIsInstance<PluginInput.ImageInput>().lastOrNull()?.filePath.orEmpty()
-        else -> ""
-    }
-
     private suspend fun executeLoaded(
         input: PluginInput,
         faceProvider: FaceProvider,
@@ -331,6 +435,10 @@ class InSwapperPlugin(
         val targetBitmapWasSupplied = targetInput.bitmap != null
         val targetBmp = targetInput.bitmap ?: decodeBitmapFullResolution(targetPath)
             ?: return PluginOutput.ImageOutput(null, sourcePath = targetPath)
+        if (targetBmp.width <= 0 || targetBmp.height <= 0) {
+            if (!targetBitmapWasSupplied && !targetBmp.isRecycled) targetBmp.recycle()
+            return PluginOutput.ImageOutput(null, sourcePath = targetPath)
+        }
 
         var affineM: Mat? = null
         var alignedTargetMat: Mat? = null
@@ -342,18 +450,35 @@ class InSwapperPlugin(
                 Log.w(TAG, "换脸失败: 源图未检测到带关键点的人脸 ${sourceInput.filePath}")
                 return PluginOutput.ImageOutput(null, sourcePath = targetPath)
             }
-            var embedNorm = 0.0
-            for (value in sourceFace.embedding) embedNorm += (value * value).toDouble()
-            if (sqrt(embedNorm) < 1e-3) {
+            var embedNormSq = 0.0
+            var embedFinite = true
+            for (value in sourceFace.embedding) {
+                if (!value.isFinite()) {
+                    embedFinite = false
+                    break
+                }
+                val d = value.toDouble()
+                embedNormSq += d * d
+            }
+            val embedNorm = sqrt(embedNormSq)
+            if (!embedFinite || !embedNorm.isFinite() || embedNorm < 1e-3) {
                 Log.w(TAG, "换脸失败: 源人脸嵌入无效")
                 return PluginOutput.ImageOutput(null, sourcePath = targetPath)
             }
             val sourceLatent = applyEmap(normalizeTo(sourceFace.embedding, SOURCE_EMBED_DIM))
 
-            val targetFace = detectLargestFace(faceProvider, targetPath)
+            val targetFace = if (sourceInput.filePath == targetPath) {
+                sourceFace
+            } else {
+                detectLargestFace(faceProvider, targetPath)
+            }
             val targetLandmarks = targetFace?.landmarks
-            if (targetLandmarks == null) {
-                Log.w(TAG, "换脸失败: 底图未检测到带关键点的人脸 $targetPath")
+            if (
+                targetLandmarks == null ||
+                targetLandmarks.size < 10 ||
+                (0 until 10).any { !targetLandmarks[it].isFinite() }
+            ) {
+                Log.w(TAG, "换脸失败: 底图未检测到带有效关键点的人脸 $targetPath")
                 return PluginOutput.ImageOutput(null, sourcePath = targetPath)
             }
 
@@ -364,8 +489,8 @@ class InSwapperPlugin(
             )
             val stableAffine = FaceAligner.computeAffineMatrix(targetLandmarksPx, INPUT_SIZE)
             affineM = stableAffine
-            if (stableAffine.empty()) {
-                Log.w(TAG, "换脸失败: 关键点仿射矩阵为空")
+            if (!isValidAffineMatrix(stableAffine)) {
+                Log.w(TAG, "换脸失败: 关键点仿射矩阵为空或退化")
                 return PluginOutput.ImageOutput(null, sourcePath = targetPath)
             }
 
@@ -374,14 +499,10 @@ class InSwapperPlugin(
             val stableAlignedBitmap = FaceAligner.matBGRToBitmap(stableAlignedMat)
             alignedTargetBmp = stableAlignedBitmap
 
-            swappedCrop = modelManager.withOnnxSession(MODEL_ID) { session ->
+            val stableSwapped = modelManager.withOnnxSession(MODEL_ID) { session ->
                 runSwap(session, stableAlignedBitmap, sourceLatent, env)
             }
-            val stableSwapped = swappedCrop
-            if (stableSwapped == null) {
-                Log.w(TAG, "换脸失败: InSwapper 输出解析失败")
-                return PluginOutput.ImageOutput(null, sourcePath = targetPath)
-            }
+            swappedCrop = stableSwapped
 
             val result = pasteBackDiffMask(
                 targetBmp,
@@ -405,6 +526,24 @@ class InSwapperPlugin(
             affineM?.release()
             if (!targetBitmapWasSupplied && !targetBmp.isRecycled) targetBmp.recycle()
         }
+    }
+
+    private fun isValidAffineMatrix(affine: Mat): Boolean {
+        if (affine.empty() || affine.rows() != 2 || affine.cols() != 3) return false
+        val a = affine.get(0, 0)?.firstOrNull() ?: return false
+        val b = affine.get(0, 1)?.firstOrNull() ?: return false
+        val tx = affine.get(0, 2)?.firstOrNull() ?: return false
+        val c = affine.get(1, 0)?.firstOrNull() ?: return false
+        val d = affine.get(1, 1)?.firstOrNull() ?: return false
+        val ty = affine.get(1, 2)?.firstOrNull() ?: return false
+        if (
+            !a.isFinite() || !b.isFinite() || !tx.isFinite() ||
+            !c.isFinite() || !d.isFinite() || !ty.isFinite()
+        ) {
+            return false
+        }
+        val det = a * d - b * c
+        return det.isFinite() && abs(det) >= 1e-12
     }
 
     override suspend fun releaseRuntimeResources() {
@@ -440,22 +579,7 @@ class InSwapperPlugin(
     }
 
     private fun faceArea(box: RectF): Float =
-        (box.right - box.left) * (box.bottom - box.top)
-
-    /** 将嵌入向量规整为指定维度（截断或补零），并 L2 归一化 */
-    private fun normalizeTo(vec: FloatArray, dim: Int): FloatArray {
-        val out = FloatArray(dim)
-        val n = minOf(vec.size, dim)
-        System.arraycopy(vec, 0, out, 0, n)
-        var sum = 0.0
-        for (v in out) sum += (v * v).toDouble()
-        val norm = kotlin.math.sqrt(sum)
-        if (norm > 1e-6) {
-            val inv = (1.0 / norm).toFloat()
-            for (i in out.indices) out[i] *= inv
-        }
-        return out
-    }
+        (box.right - box.left).coerceAtLeast(0f) * (box.bottom - box.top).coerceAtLeast(0f)
 
     // ---- ONNX 推理 ----
 
@@ -464,60 +588,47 @@ class InSwapperPlugin(
         targetBmp: Bitmap,
         sourceEmbed: FloatArray,
         env: OrtEnvironment = NativeAiRuntime.getOrtEnvironment(),
-    ): Bitmap? {
+    ): Bitmap {
         // 按名称约定识别 target(图像) 与 source(嵌入) 两个输入
         // inswapper_128 的标准输入名为 "target"([1,3,128,128]) 与 "source"([1,512])
         val inputNames = session.inputNames.toList()
         if (inputNames.size < 2) {
-            Log.w(TAG, "InSwapper 输入数不足: $inputNames")
-            return null
+            throw IllegalStateException("InSwapper 输入数不足: $inputNames")
         }
         val targetName = inputNames.firstOrNull { it.equals("target", true) } ?: inputNames[0]
         val sourceName = inputNames.firstOrNull { it.equals("source", true) && it != targetName }
             ?: inputNames.first { it != targetName }
 
-        val targetTensor = OnnxTensor.createTensor(
-            env, preprocessImage(targetBmp),
-            longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong()),
-        )
-        val sourceTensor = OnnxTensor.createTensor(
-            env, java.nio.FloatBuffer.wrap(sourceEmbed),
-            longArrayOf(1, sourceEmbed.size.toLong()),
-        )
+        var targetTensor: OnnxTensor? = null
+        var sourceTensor: OnnxTensor? = null
+        var result: OrtSession.Result? = null
         return try {
-            android.util.Log.i("CrashDebug", ">> InSwapper session.run (线程=${Thread.currentThread().name})")
-            val result = session.run(mapOf(targetName to targetTensor, sourceName to sourceTensor))
-            android.util.Log.i("CrashDebug", "<< InSwapper session.run 完成")
-            // 诊断：打印输出张量信息
-            val firstOutput = result.iterator().next()
+            targetTensor = OnnxTensor.createTensor(
+                env, preprocessImage(targetBmp),
+                longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong()),
+            )
+            sourceTensor = OnnxTensor.createTensor(
+                env, java.nio.FloatBuffer.wrap(sourceEmbed),
+                longArrayOf(1, sourceEmbed.size.toLong()),
+            )
+            result = session.run(mapOf(targetName to targetTensor, sourceName to sourceTensor))
+            val iterator = result.iterator()
+            if (!iterator.hasNext()) {
+                throw IllegalStateException("InSwapper ONNX 输出为空")
+            }
+            val firstOutput = iterator.next()
             val outputValue = firstOutput.value.value
             Log.i(TAG, "runSwap 输出: name=${firstOutput.key}, info=${firstOutput.value.info}, valueClass=${outputValue?.javaClass?.name}")
             // inswapper_128 输出形状 [1,3,128,128]，ONNX Runtime Java 反序列化为
             // Array<Array<Array<FloatArray>>>（4D 嵌套）。提取 [0][c] 得到每通道的 [128][128]，
             // 再扁平化为 FloatArray(128*128)，构造 [3][128*128] 的 frame 供 postprocessImage 使用。
-            val batch = outputValue as? Array<*>
-            result.close()
-            val channels = batch?.getOrNull(0) as? Array<*>
-            if (channels == null || channels.size < 3) {
-                Log.w(TAG, "runSwap 输出解析失败: batch=${batch?.javaClass?.name}, channels=${channels?.size}")
-                return null
-            }
-            val frame = Array(3) { c ->
-                val rows = channels[c] as? Array<*>  // [128][128]
-                if (rows == null || rows.size != INPUT_SIZE || rows.any { it !is FloatArray }) {
-                    Log.w(TAG, "runSwap 通道 $c 解析失败: rows=${rows?.size}")
-                    return null
-                }
-                // 扁平化 [128][128] → FloatArray(16384)，逐行验证后再读取。
-                FloatArray(INPUT_SIZE * INPUT_SIZE) { i ->
-                    (rows[i / INPUT_SIZE] as FloatArray)[i % INPUT_SIZE]
-                }
-            }
+            val frame = parseSwapOutputFrame(outputValue, INPUT_SIZE)
             Log.i(TAG, "runSwap frame: channels=${frame.size}, hw=${frame.firstOrNull()?.size}")
             postprocessImage(frame)
         } finally {
-            targetTensor.close()
-            sourceTensor.close()
+            runCatching { result?.close() }
+            runCatching { sourceTensor?.close() }
+            runCatching { targetTensor?.close() }
         }
     }
 
@@ -620,19 +731,21 @@ class InSwapperPlugin(
             }
             mats.release(nonZero)
 
-            if (maskSize > 0) {
-                // erode img_mask: k = max(mask_size/10, 10)
-                var k = (maskSize / 10).toInt().coerceAtLeast(10)
-                val erodeKernel = mats.track(Imgproc.getStructuringElement(
-                    Imgproc.MORPH_RECT, Size(k.toDouble(), k.toDouble())
-                ))
-                Imgproc.erode(imgWhiteWarped, imgWhiteWarped, erodeKernel)
-                mats.release(erodeKernel)
-                // GaussianBlur img_mask: k = max(mask_size/20, 5)
-                k = (maskSize / 20).toInt().coerceAtLeast(5)
-                val bSize = Size((k * 2 + 1).toDouble(), (k * 2 + 1).toDouble())
-                Imgproc.GaussianBlur(imgWhiteWarped, imgWhiteWarped, bSize, 0.0)
+            if (!maskSize.isFinite() || maskSize <= 0.0) {
+                throw IllegalStateException("InSwapper 贴回蒙版为空，无法完成融合")
             }
+
+            // erode img_mask: k = max(mask_size/10, 10)
+            var k = (maskSize / 10).toInt().coerceAtLeast(10)
+            val erodeKernel = mats.track(Imgproc.getStructuringElement(
+                Imgproc.MORPH_RECT, Size(k.toDouble(), k.toDouble())
+            ))
+            Imgproc.erode(imgWhiteWarped, imgWhiteWarped, erodeKernel)
+            mats.release(erodeKernel)
+            // GaussianBlur img_mask: k = max(mask_size/20, 5)
+            k = (maskSize / 20).toInt().coerceAtLeast(5)
+            val bSize = Size((k * 2 + 1).toDouble(), (k * 2 + 1).toDouble())
+            Imgproc.GaussianBlur(imgWhiteWarped, imgWhiteWarped, bSize, 0.0)
             Log.i(TAG, "pb: step5 erode/blur done")
 
             // 6. img_mask / 255 → [0,1]，扩为 3 通道（用 cvtColor GRAY2BGR，避免 merge 同一 Mat 3 次的潜在问题）
@@ -645,7 +758,7 @@ class InSwapperPlugin(
             mats.release(imgMask)
             Log.i(TAG, "pb: step6 gray2bgr done, channels=${mask3c.channels()}")
 
-            // 7. alpha 混合：result = mask3c * bgrFakeWarped + (1-mask3c) * target （float32）
+            // 7. 原地 alpha 混合：result = mask3c * bgrFakeWarped + (1-mask3c) * target（峰值仅 3 个全分辨率 CV_32FC3 Mat）
             val bgrFakeF = mats.track(Mat())
             bgrFakeWarped.convertTo(bgrFakeF, CvType.CV_32F)
             mats.release(bgrFakeWarped)
@@ -655,28 +768,20 @@ class InSwapperPlugin(
             mats.release(targetMat)
             Log.i(TAG, "pb: step7 convert done, fake=${bgrFakeF.cols()}x${bgrFakeF.rows()}, tgt=${targetF.cols()}x${targetF.rows()}, mask=${mask3c.cols()}x${mask3c.rows()}")
 
-            val fakeContrib = mats.track(Mat())
-            Core.multiply(bgrFakeF, mask3c, fakeContrib)
-            mats.release(bgrFakeF)
-            // invMask = 1 - mask3c（OpenCV 5.0 Java 无 subtract(Scalar, Mat) 重载，用 -mask+1 等价）
-            val invMask = mats.track(Mat())
-            Core.multiply(mask3c, Scalar.all(-1.0), invMask)
-            Core.add(invMask, Scalar.all(1.0), invMask)
+            Core.multiply(bgrFakeF, mask3c, bgrFakeF)
+            // invMask = 1 - mask3c（OpenCV 5.0 Java 无 subtract(Scalar, Mat) 重载，用原地 -mask+1 等价）
+            Core.multiply(mask3c, Scalar.all(-1.0), mask3c)
+            Core.add(mask3c, Scalar.all(1.0), mask3c)
+            Core.multiply(targetF, mask3c, targetF)
             mats.release(mask3c)
-            val targetContrib = mats.track(Mat())
-            Core.multiply(targetF, invMask, targetContrib)
+            Core.add(bgrFakeF, targetF, bgrFakeF)
             mats.release(targetF)
-            mats.release(invMask)
-            val resultF = mats.track(Mat())
-            Core.add(fakeContrib, targetContrib, resultF)
-            mats.release(fakeContrib)
-            mats.release(targetContrib)
             Log.i(TAG, "pb: step7 blend done")
 
             // 8. → uint8 → Bitmap
             val result8u = mats.track(Mat())
-            resultF.convertTo(result8u, CvType.CV_8U)
-            mats.release(resultF)
+            bgrFakeF.convertTo(result8u, CvType.CV_8U)
+            mats.release(bgrFakeF)
             val output = FaceAligner.matBGRToBitmap(result8u)
             mats.release(result8u)
             Log.i(TAG, "pb: step8 done, output=${output.width}x${output.height}")
@@ -705,54 +810,14 @@ class InSwapperPlugin(
     }
 
     /**
-     * 全分辨率解码（V4）：换脸为交互式单图操作，目标图必须全分辨率以保证输出质量。
-     * 不做 inSampleSize 降采样——否则 >5MB 底图换脸结果会被贴回降采样图，输出分辨率减半。
+     * 高分辨率方向感知解码：对标 InsightFace 的 EXIF 方向校正与 16-bit PNG / ARGB_8888 兜底，
+     * 12MP~16MP 保持 1:1 全分辨率，并对 50MP+ 超大图设 [MAX_TARGET_DIM] 上限防止原生 OOM。
      */
     private fun decodeBitmapFullResolution(path: String): Bitmap? {
         return try {
-            BitmapFactory.decodeFile(path)
+            RobustImageDecode.decodeFileWithExif(File(path), maxDim = MAX_TARGET_DIM)
         } catch (_: Exception) {
             null
-        }
-    }
-
-    /** 诊断：计算两同尺寸 Bitmap 的最大像素差（用于判断换脸是否真的改变了像素）。 */
-    private fun bitmapMaxDiff(a: Bitmap, b: Bitmap): String {
-        return try {
-            val w = minOf(a.width, b.width)
-            val h = minOf(a.height, b.height)
-            val pa = IntArray(w * h); val pb = IntArray(w * h)
-            a.getPixels(pa, 0, w, 0, 0, w, h)
-            b.getPixels(pb, 0, w, 0, 0, w, h)
-            var maxDiff = 0
-            for (i in pa.indices) {
-                val dr = Math.abs(((pa[i] shr 16) and 0xFF) - ((pb[i] shr 16) and 0xFF))
-                val dg = Math.abs(((pa[i] shr 8) and 0xFF) - ((pb[i] shr 8) and 0xFF))
-                val db = Math.abs((pa[i] and 0xFF) - (pb[i] and 0xFF))
-                val m = maxOf(dr, dg, db)
-                if (m > maxDiff) maxDiff = m
-            }
-            maxDiff.toString()
-        } catch (e: Exception) { "err" }
-    }
-
-    /** 诊断：计算 Bitmap 的平均 RGB（用于对比换脸前后是否真的变化）。 */
-    private fun bitmapMeanRgb(bmp: Bitmap): String {
-        return try {
-            val w = bmp.width
-            val h = bmp.height
-            val px = IntArray(w * h)
-            bmp.getPixels(px, 0, w, 0, 0, w, h)
-            var rs = 0L; var gs = 0L; var bs = 0L
-            for (p in px) {
-                rs += (p shr 16) and 0xFF
-                gs += (p shr 8) and 0xFF
-                bs += p and 0xFF
-            }
-            val n = px.size.toLong()
-            "(R=${rs / n},G=${gs / n},B=${bs / n})"
-        } catch (e: Exception) {
-            "(err)"
         }
     }
 }

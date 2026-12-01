@@ -42,7 +42,7 @@ internal object PhysicalFileDeletion {
             ItemResult(
                 path = path,
                 outcome = Outcome.FAILED,
-                errorType = error.javaClass.simpleName.take(80),
+                errorType = error.javaClass.simpleName.ifBlank { "Exception" }.take(80),
                 errorCode = "EXCEPTION",
                 safeErrorMessage = "文件删除异常（详情已脱敏）",
             )

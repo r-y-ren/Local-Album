@@ -10,7 +10,7 @@ import android.util.Log
 class MediaContentObserver private constructor(
     private val onChanges: (List<MediaStoreChangeNotification>) -> Unit,
     private val handlerThread: HandlerThread,
-    handler: Handler,
+    private val handler: Handler,
 ) : ContentObserver(handler) {
     constructor(onChanges: (List<MediaStoreChangeNotification>) -> Unit) : this(
         onChanges = onChanges,
@@ -44,8 +44,9 @@ class MediaContentObserver private constructor(
         var observedAtMs: Long,
     )
 
-    private val handler = Handler(handlerThread.looper)
+    private val lock = Any()
     private val pending = LinkedHashMap<String, PendingChange>()
+    private var unregistered = false
     private val trailingFlush = Runnable(::flush)
     private val maximumFlush = Runnable(::flush)
 
@@ -76,27 +77,35 @@ class MediaContentObserver private constructor(
         val now = System.currentTimeMillis()
         val uriText = uri?.toString()
         val key = uriText ?: UNKNOWN_URI_KEY
-        val existing = pending[key]
-        if (existing == null) {
-            pending[key] = PendingChange(uriText, flags, now, now)
-            if (pending.size == 1) {
-                handler.postDelayed(maximumFlush, MAX_AGGREGATION_MS)
+        val immediateChanges: List<MediaStoreChangeNotification>? = synchronized(lock) {
+            if (unregistered) return
+            val existing = pending[key]
+            if (existing == null) {
+                pending[key] = PendingChange(uriText, flags, now, now)
+                if (pending.size == 1) {
+                    handler.postDelayed(maximumFlush, MAX_AGGREGATION_MS)
+                }
+            } else {
+                existing.flags = existing.flags or flags
+                existing.observedAtMs = now
             }
-        } else {
-            existing.flags = existing.flags or flags
-            existing.observedAtMs = now
-        }
 
-        handler.removeCallbacks(trailingFlush)
-        if (pending.size >= MAX_UNIQUE_KEYS) {
-            flush()
-        } else {
-            handler.postDelayed(trailingFlush, TRAILING_DEBOUNCE_MS)
+            handler.removeCallbacks(trailingFlush)
+            if (pending.size >= MAX_UNIQUE_KEYS) {
+                drainPendingLocked()
+            } else {
+                handler.postDelayed(trailingFlush, TRAILING_DEBOUNCE_MS)
+                null
+            }
+        }
+        if (!immediateChanges.isNullOrEmpty()) {
+            Log.i(TAG, "提交 ${immediateChanges.size} 个去重 MediaStore 事件")
+            onChanges(immediateChanges)
         }
     }
 
-    private fun flush() {
-        if (pending.isEmpty()) return
+    private fun drainPendingLocked(): List<MediaStoreChangeNotification> {
+        if (pending.isEmpty()) return emptyList()
         handler.removeCallbacks(trailingFlush)
         handler.removeCallbacks(maximumFlush)
         val changes = pending.values.map { change ->
@@ -108,19 +117,35 @@ class MediaContentObserver private constructor(
             )
         }
         pending.clear()
+        return changes
+    }
+
+    private fun flush() {
+        val changes = synchronized(lock) {
+            if (unregistered) return
+            drainPendingLocked()
+        }
+        if (changes.isEmpty()) return
         Log.i(TAG, "提交 ${changes.size} 个去重 MediaStore 事件")
         onChanges(changes)
     }
 
     internal fun markRegistered() {
-        isRegistered = true
+        synchronized(lock) {
+            if (!unregistered) {
+                isRegistered = true
+            }
+        }
     }
 
     internal fun markUnregistered() {
-        isRegistered = false
-        handler.removeCallbacks(trailingFlush)
-        handler.removeCallbacks(maximumFlush)
-        pending.clear()
+        synchronized(lock) {
+            isRegistered = false
+            unregistered = true
+            handler.removeCallbacks(trailingFlush)
+            handler.removeCallbacks(maximumFlush)
+            pending.clear()
+        }
         handlerThread.quitSafely()
     }
 

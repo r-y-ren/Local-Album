@@ -81,4 +81,55 @@ class ExifExtractorTest {
         assertEquals("1.00 MB", ExifExtractor.formatExifInfo(info3).find { it.first == "文件大小" }!!.second)
         assertEquals("1.00 GB", ExifExtractor.formatExifInfo(info4).find { it.first == "文件大小" }!!.second)
     }
+
+    @Test
+    fun `formatGpsCoordinate applies N S E W hemisphere signs and avoids negative zero`() {
+        // North / East positive
+        assertEquals("35.68950", ExifExtractor.formatGpsCoordinate("35/1,41/1,2220/100", "N", "S"))
+        assertEquals("139.69170", ExifExtractor.formatGpsCoordinate("139/1,41/1,3012/100", "E", "W"))
+
+        // South / West negative
+        assertEquals("-33.86882", ExifExtractor.formatGpsCoordinate("33/1,52/1,775/100", "S", "S"))
+        assertEquals("-74.00597", ExifExtractor.formatGpsCoordinate("74/1,0/1,2149/100", "W", "W"))
+
+        // Case/whitespace tolerance & no double-negation
+        assertEquals("-33.86882", ExifExtractor.formatGpsCoordinate("33/1,52/1,775/100", " s ", "S"))
+        assertEquals("-74.00597", ExifExtractor.formatGpsCoordinate("74/1,0/1,2149/100", "w", "W"))
+        assertEquals("-33.50000", ExifExtractor.formatGpsCoordinate("-33/1,30/1,0/1", "S", "S"))
+
+        // Negative zero degrees with missing ref preserves sign while pure zero stays 0.00000
+        assertEquals("-0.50000", ExifExtractor.formatGpsCoordinate("-0/1,30/1,0/1", null, "S"))
+        assertEquals("0.00000", ExifExtractor.formatGpsCoordinate("-0/1,0/1,0/1", null, "S"))
+
+        // Zero coordinate never formats as -0.00000
+        assertEquals("0.00000", ExifExtractor.formatGpsCoordinate("0/1,0/1,0/1", "S", "S"))
+
+        // Malformed / zero-denominator / NaN / Infinity inputs do not crash
+        assertEquals(null, ExifExtractor.rationalToDouble("1/0"))
+        assertEquals(null, ExifExtractor.rationalToDouble("NaN"))
+        assertEquals(null, ExifExtractor.rationalToDouble("Infinity"))
+        assertEquals("bad", ExifExtractor.formatGpsCoordinate("bad", "S", "S"))
+    }
+
+    @Test
+    fun `formatGpsAltitude respects below-sea-level ref and avoids negative zero`() {
+        assertEquals("120 m", ExifExtractor.formatGpsAltitude("120/1", "0"))
+        assertEquals("-430 m", ExifExtractor.formatGpsAltitude("430/1", "1"))
+        assertEquals("0 m", ExifExtractor.formatGpsAltitude("0/1", "1"))
+        assertEquals("-12.5 m", ExifExtractor.formatGpsAltitude("25/2", "1"))
+    }
+
+    @Test
+    fun `formatting uses Locale US decimal separators even under comma-decimal default locale`() {
+        val previous = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.GERMANY)
+            assertEquals("-33.86882", ExifExtractor.formatGpsCoordinate("33/1,52/1,775/100", "S", "S"))
+            assertEquals("-12.5 m", ExifExtractor.formatGpsAltitude("25/2", "1"))
+            val info = ExifExtractor.ExifInfo(fileName = "de.jpg", fileSize = 1_572_864L)
+            assertEquals("1.50 MB", ExifExtractor.formatExifInfo(info).find { it.first == "文件大小" }!!.second)
+        } finally {
+            java.util.Locale.setDefault(previous)
+        }
+    }
 }

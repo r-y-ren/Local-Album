@@ -6,6 +6,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.File
 import java.io.InputStream
+import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.util.zip.InflaterInputStream
 
@@ -50,8 +51,32 @@ object AigcMetadataExtractor {
     private val PNG_SIGNATURE = byteArrayOf(
         0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
     )
+    private val EXIF_HEADER_UNICODE = byteArrayOf(0x55, 0x4E, 0x49, 0x43, 0x4F, 0x44, 0x45, 0x00)
+    private val EXIF_HEADER_ASCII = byteArrayOf(0x41, 0x53, 0x43, 0x49, 0x49, 0x00, 0x00, 0x00)
+    private val EXIF_HEADER_JIS = byteArrayOf(0x4A, 0x49, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00)
+    private val EXIF_HEADER_UNDEFINED = ByteArray(8)
+    private val WEBUI_STEPS_REGEX = Regex("""(?:^|\n)Steps:\s*\d+""")
+    private val WEBUI_NEG_PROMPT_REGEX = Regex("""(?:^|\n)Negative prompt:""")
+    private val WEBUI_MODEL_REGEX = Regex("""(?:^|[\n,])\s*Model:\s*([^,\n]+)""")
+    private val WEBUI_FOOTER_MARKER_REGEX = Regex(
+        """(?:^|[\n,])\s*(?:Sampler:|CFG scale:|Seed:|Model hash:|Denoising strength:|Clip skip:)""",
+    )
+    private val WEBUI_LORA_REGEX = Regex("""<lora:([^:>\n]+)""")
+    private val REF_CHILD_KEYS = listOf(
+        "conditioning",
+        "conditioning_1",
+        "conditioning_2",
+        "conditioning_to",
+        "conditioning_from",
+        "positive",
+        "text",
+        "prompt",
+        "string",
+    )
+    private val TEXT_INPUT_KEYS = listOf("text", "text_g", "text_l", "prompt", "string")
     private const val MAX_CHUNK_BYTES = 2 * 1024 * 1024 // 2 MB 单块保护上限
     private const val MAX_INFLATED_BYTES = 4 * 1024 * 1024
+    private const val MAX_REF_HOPS = 64
 
     /**
      * 从本地图片文件提取 AIGC 元数据；无 AIGC 信息时返回 null。
@@ -65,30 +90,170 @@ object AigcMetadataExtractor {
                 file.inputStream().buffered().use { extractFromPngStream(it) }
             }.getOrNull()
             "webp", "jpg", "jpeg" -> runCatching {
-                val exif = ExifInterface(filePath)
-                val comment = exif.getAttribute(ExifInterface.TAG_USER_COMMENT)
-                    ?.removePrefix("UNICODE\u0000")
-                    ?.removePrefix("ASCII\u0000\u0000\u0000")
-                    ?.replace("\u0000", "")
-                    ?.trim()
-                val description = exif.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION)?.trim()
-                parseTextChunks(
-                    buildMap {
-                        if (!comment.isNullOrBlank()) {
-                            if (comment.startsWith("{") && comment.contains("class_type")) {
-                                put("prompt", comment)
-                            } else {
-                                put("parameters", comment)
-                            }
-                        }
-                        if (!description.isNullOrBlank() && "parameters" !in this && "prompt" !in this) {
-                            put("Description", description)
-                        }
-                    },
-                )
+                extractFromExif(ExifInterface(filePath))
             }.getOrNull()
             else -> null
         }
+    }
+
+    /**
+     * 复用已打开的 [ExifInterface] 提取 WebP / JPEG 中的 AIGC 参数，避免扫描阶段重复打开文件。
+     *
+     * `androidx.exifinterface` 的 `getAttribute(...)` 会将控制字符（如 `\n`）与高位 UTF-8 字节替换为 `?`，
+     * 且会在 `TAG_USER_COMMENT` 首个 `0x00` 字节处截断 `UNICODE\0`（UTF-16BE/LE），因此两个字段均须优先
+     * 读取原始字节并解码。
+     */
+    fun extractFromExif(exif: ExifInterface): AigcMetadata? = runCatching {
+        val rawUserComment = exif.getAttributeBytes(ExifInterface.TAG_USER_COMMENT)
+        val userComment = if (rawUserComment != null) {
+            decodeExifUserCommentBytes(rawUserComment)
+        } else {
+            exif.getAttribute(ExifInterface.TAG_USER_COMMENT)
+        }
+        val rawImageDescription = exif.getAttributeBytes(ExifInterface.TAG_IMAGE_DESCRIPTION)
+        val imageDescription = if (rawImageDescription != null) {
+            String(rawImageDescription, StandardCharsets.UTF_8)
+                .replace("\u0000", "")
+                .trim()
+                .takeIf { it.isNotEmpty() }
+        } else {
+            exif.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION)
+        }
+        extractFromExifAttributes(
+            userComment = userComment,
+            imageDescription = imageDescription,
+        )
+    }.getOrNull()
+
+    /** 纯 Kotlin 解析 EXIF `UserComment` 原始字节（支持 `UNICODE\0` UTF-16BE/LE、`ASCII\0\0\0` UTF-8、`JIS\0\0\0\0\0`）。 */
+    internal fun decodeExifUserCommentBytes(bytes: ByteArray): String? {
+        if (bytes.isEmpty()) return null
+        val decoded = when {
+            bytes.startsWithBytes(EXIF_HEADER_UNICODE) -> decodeUtf16Payload(bytes, offset = 8)
+            bytes.startsWithBytes(EXIF_HEADER_ASCII) ->
+                String(bytes, 8, bytes.size - 8, StandardCharsets.UTF_8)
+            bytes.startsWithBytes(EXIF_HEADER_JIS) -> {
+                val charset = runCatching { Charset.forName("Shift_JIS") }
+                    .getOrDefault(StandardCharsets.UTF_8)
+                String(bytes, 8, bytes.size - 8, charset)
+            }
+            bytes.startsWithBytes(EXIF_HEADER_UNDEFINED) -> decodeUnknownPayload(bytes, offset = 8)
+            else -> decodeUnknownPayload(bytes, offset = 0)
+        }
+        return decoded.replace("\u0000", "").trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun ByteArray.startsWithBytes(prefix: ByteArray): Boolean {
+        if (size < prefix.size) return false
+        for (i in prefix.indices) {
+            if (this[i] != prefix[i]) return false
+        }
+        return true
+    }
+
+    private fun decodeUtf16Payload(bytes: ByteArray, offset: Int): String {
+        var start = offset
+        var len = bytes.size - start
+        if (len <= 0) return ""
+        val charset = when {
+            len >= 2 && bytes[start] == 0xFE.toByte() && bytes[start + 1] == 0xFF.toByte() -> {
+                start += 2
+                len -= 2
+                StandardCharsets.UTF_16BE
+            }
+            len >= 2 && bytes[start] == 0xFF.toByte() && bytes[start + 1] == 0xFE.toByte() -> {
+                start += 2
+                len -= 2
+                StandardCharsets.UTF_16LE
+            }
+            else -> {
+                val (bePairs, lePairs) = countUtf16AsciiPairs(bytes, start, len)
+                if (lePairs > bePairs) StandardCharsets.UTF_16LE else StandardCharsets.UTF_16BE
+            }
+        }
+        if (len <= 0) return ""
+        val effectiveLen = if (len % 2 == 1 && bytes[start + len - 1] == 0.toByte()) len - 1 else len
+        if (effectiveLen <= 0) return ""
+        return String(bytes, start, effectiveLen, charset)
+    }
+
+    private fun decodeUnknownPayload(bytes: ByteArray, offset: Int): String {
+        val len = bytes.size - offset
+        if (len <= 0) return ""
+        if (len >= 2) {
+            val b0 = bytes[offset]
+            val b1 = bytes[offset + 1]
+            if ((b0 == 0xFE.toByte() && b1 == 0xFF.toByte()) ||
+                (b0 == 0xFF.toByte() && b1 == 0xFE.toByte())
+            ) {
+                return decodeUtf16Payload(bytes, offset)
+            }
+        }
+        if (len >= 4) {
+            val (bePairs, lePairs) = countUtf16AsciiPairs(bytes, offset, len)
+            val totalPairs = len / 2
+            if (bePairs + lePairs >= maxOf(2, totalPairs / 2)) {
+                return decodeUtf16Payload(bytes, offset)
+            }
+        }
+        return String(bytes, offset, len, StandardCharsets.UTF_8)
+    }
+
+    private fun isAsciiTextByte(b: Byte): Boolean {
+        val v = b.toInt() and 0xFF
+        return v in 0x20..0x7E || v == 0x09 || v == 0x0A || v == 0x0D
+    }
+
+    private fun countUtf16AsciiPairs(bytes: ByteArray, offset: Int, len: Int): Pair<Int, Int> {
+        var bePairs = 0
+        var lePairs = 0
+        var i = offset
+        val end = offset + len - 1
+        while (i < end) {
+            val b0 = bytes[i]
+            val b1 = bytes[i + 1]
+            if (b0 == 0.toByte() && isAsciiTextByte(b1)) {
+                bePairs++
+            } else if (isAsciiTextByte(b0) && b1 == 0.toByte()) {
+                lePairs++
+            }
+            i += 2
+        }
+        return bePairs to lePairs
+    }
+
+    /** 纯 Kotlin 可测的 EXIF 属性解析入口（UserComment / ImageDescription）。 */
+    internal fun extractFromExifAttributes(
+        userComment: String?,
+        imageDescription: String?,
+    ): AigcMetadata? {
+        val comment = userComment
+            ?.removePrefix("UNICODE\u0000")
+            ?.removePrefix("ASCII\u0000\u0000\u0000")
+            ?.removePrefix("JIS\u0000\u0000\u0000\u0000\u0000")
+            ?.replace("\u0000", "")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val description = imageDescription
+            ?.replace("\u0000", "")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+        if (comment != null) {
+            val parsedFromComment = when {
+                comment.startsWith("{") && comment.contains("\"class_type\"") -> parseComfyUiPrompt(comment)
+                comment.startsWith("{") && comment.contains("\"uc\"") -> parseNovelAi(description, comment, source = null)
+                else -> parseWebUiParameters(comment)
+            }
+            if (parsedFromComment != null) return parsedFromComment
+        }
+        if (description != null) {
+            return when {
+                description.startsWith("{") && description.contains("\"class_type\"") -> parseComfyUiPrompt(description)
+                else -> parseWebUiParameters(description)
+            }
+        }
+        return null
     }
 
     /** 便于纯 JVM 单元测试的字节数组入口。 */
@@ -115,9 +280,10 @@ object AigcMetadataExtractor {
             // 遇到图像像素流或结束块即停止，避免读取数十 MB 像素数据
             if (type == "IDAT" || type == "IEND") break
 
-            if (length < 0 || length > MAX_CHUNK_BYTES) {
+            if (length < 0) break
+            if (length > MAX_CHUNK_BYTES) {
                 // 跳过异常超大块（+4 字节 CRC）
-                if (length > 0) skipFullySafe(dis, length.toLong() + 4L)
+                skipFullySafe(dis, length.toLong() + 4L)
                 continue
             }
 
@@ -222,14 +388,14 @@ object AigcMetadataExtractor {
 
             // LoRA 名称
             (inputs["lora_name"] as? String)?.takeIf { it.isNotBlank() }?.let {
-                loras += cleanAssetName(it)
+                cleanAssetName(it)?.let { cleaned -> loras += cleaned }
             }
             for ((k, v) in inputs) {
                 if (k.contains("lora", ignoreCase = true) && v is String && v.isNotBlank() &&
                     !v.equals("None", ignoreCase = true) && !v.equals("off", ignoreCase = true)
                 ) {
                     if (v.contains('.') || k.endsWith("name", ignoreCase = true)) {
-                        loras += cleanAssetName(v)
+                        cleanAssetName(v)?.let { cleaned -> loras += cleaned }
                     }
                 }
             }
@@ -239,23 +405,21 @@ object AigcMetadataExtractor {
                 classType.contains("Prompt", ignoreCase = true) ||
                 classType.contains("Text", ignoreCase = true)
             ) {
-                val text = (inputs["text"] as? String)
-                    ?: (inputs["text_g"] as? String)
-                    ?: (inputs["text_l"] as? String)
-                    ?: (inputs["prompt"] as? String)
-                    ?: (inputs["string"] as? String)
-                if (!text.isNullOrBlank()) {
-                    textCandidates += id to text.trim()
+                val text = TEXT_INPUT_KEYS.firstNotNullOfOrNull { key ->
+                    (inputs[key] as? String)?.trim()?.takeIf(String::isNotEmpty)
+                }
+                if (text != null) {
+                    textCandidates += id to text
                 }
             }
         }
 
-        val positiveText = resolveTextFromRef(positiveNodeId, nodes, mutableSetOf())
+        val positiveText = resolveTextFromRef(positiveNodeId, nodes)
             ?: textCandidates.firstOrNull { (id, text) ->
                 id != negativeNodeId && !looksLikeNegativePrompt(text)
             }?.second
             ?: textCandidates.firstOrNull()?.second
-        val negativeText = resolveTextFromRef(negativeNodeId, nodes, mutableSetOf())
+        val negativeText = resolveTextFromRef(negativeNodeId, nodes)
             ?: textCandidates.firstOrNull { (_, text) -> looksLikeNegativePrompt(text) }?.second
 
         if (positiveText.isNullOrBlank() && modelName.isNullOrBlank() && loras.isEmpty()) {
@@ -287,14 +451,15 @@ object AigcMetadataExtractor {
     internal fun parseWebUiParameters(raw: String): AigcMetadata? {
         val text = raw.trim()
         if (text.isEmpty()) return null
-        val negIdx = text.indexOf("Negative prompt:")
-        val stepsIdx = Regex("""(^|\n)Steps:\s*\d+""").find(text)?.range?.first ?: -1
+        val negMatch = WEBUI_NEG_PROMPT_REGEX.find(text)
+        val negIdx = negMatch?.range?.first ?: -1
+        val stepsIdx = WEBUI_STEPS_REGEX.find(text)?.range?.first ?: -1
 
         val positiveEnd = listOf(negIdx, stepsIdx).filter { it >= 0 }.minOrNull() ?: text.length
         val positive = text.substring(0, positiveEnd).trim().takeIf { it.isNotEmpty() }
 
-        val negative = if (negIdx >= 0) {
-            val negStart = negIdx + "Negative prompt:".length
+        val negative = if (negMatch != null) {
+            val negStart = negMatch.range.last + 1
             val negEnd = if (stepsIdx > negStart) stepsIdx else text.length
             text.substring(negStart, negEnd).trim().takeIf { it.isNotEmpty() }
         } else {
@@ -302,16 +467,24 @@ object AigcMetadataExtractor {
         }
 
         val footer = if (stepsIdx >= 0) text.substring(stepsIdx) else text
-        val model = Regex("""Model:\s*([^,\n]+)""").find(footer)?.groupValues?.getOrNull(1)
-            ?.trim()?.let(::cleanAssetName)
-        val loras = Regex("""<lora:([^:>\n]+)""").findAll(text)
+        val hasWebUiFooter = stepsIdx >= 0 || WEBUI_FOOTER_MARKER_REGEX.containsMatchIn(footer)
+        val model = if (hasWebUiFooter || negIdx >= 0) {
+            WEBUI_MODEL_REGEX.find(footer)?.groupValues?.getOrNull(1)
+                ?.trim()?.let(::cleanAssetName)
+        } else {
+            null
+        }
+        val loras = WEBUI_LORA_REGEX.findAll(text)
             .mapNotNull { it.groupValues.getOrNull(1)?.trim()?.takeIf(String::isNotEmpty) }
             .distinct()
             .toList()
 
-        // 避免把普通非 AIGC 注释误判为 WebUI 参数：需命中 Steps/Model/Negative prompt 或 LoRA 标记之一
-        val looksLikeWebUi = stepsIdx >= 0 || negIdx >= 0 || model != null || loras.isNotEmpty()
+        // 避免把普通非 AIGC 相机/人像描述（如 "Camera Model: Canon EOS R5"、"Size: 1920x1080, Model: Sony A7IV"）
+        // 误判为 WebUI 参数：孤立的 Model: 或通用 Size: 不足以判定，必须命中行首 Steps / Negative prompt /
+        // LoRA，或 Model: 与明确扩散参数键共现，且至少解析出一个有效字段。
+        val looksLikeWebUi = stepsIdx >= 0 || negIdx >= 0 || loras.isNotEmpty() || (model != null && hasWebUiFooter)
         if (!looksLikeWebUi) return null
+        if (positive == null && negative == null && model == null && loras.isEmpty()) return null
 
         return AigcMetadata(
             prompt = positive,
@@ -338,24 +511,32 @@ object AigcMetadataExtractor {
     }
 
     private fun resolveTextFromRef(
-        nodeId: String?,
+        startNodeId: String?,
         nodes: Map<String, Map<String, Any?>>,
-        visited: MutableSet<String>,
     ): String? {
-        if (nodeId == null || !visited.add(nodeId)) return null
-        val node = nodes[nodeId] ?: return null
-        @Suppress("UNCHECKED_CAST")
-        val inputs = node["inputs"] as? Map<String, Any?> ?: return null
-        val direct = (inputs["text"] as? String)
-            ?: (inputs["text_g"] as? String)
-            ?: (inputs["text_l"] as? String)
-            ?: (inputs["prompt"] as? String)
-            ?: (inputs["string"] as? String)
-        if (!direct.isNullOrBlank()) return direct.trim()
-        // 递归追踪常见中转节点（如 FluxGuidance / ConditioningCombine / StringInput）
-        for (key in listOf("conditioning", "positive", "text", "prompt", "string")) {
-            val childRef = extractNodeRef(inputs[key]) ?: continue
-            resolveTextFromRef(childRef, nodes, visited)?.let { return it }
+        if (startNodeId == null) return null
+        val visited = HashSet<String>()
+        val stack = ArrayDeque<String>()
+        stack.addLast(startNodeId)
+        var hops = 0
+        while (stack.isNotEmpty() && hops < MAX_REF_HOPS) {
+            val currentId = stack.removeLast()
+            if (!visited.add(currentId)) continue
+            hops++
+            val node = nodes[currentId] ?: continue
+            @Suppress("UNCHECKED_CAST")
+            val inputs = node["inputs"] as? Map<String, Any?> ?: continue
+            val direct = TEXT_INPUT_KEYS.firstNotNullOfOrNull { key ->
+                (inputs[key] as? String)?.trim()?.takeIf(String::isNotEmpty)
+            }
+            if (direct != null) return direct
+            // 反向压栈以保持 DFS 优先级（conditioning -> conditioning_1/2 -> positive -> text -> prompt -> string），防止超长链栈溢出。
+            for (i in REF_CHILD_KEYS.lastIndex downTo 0) {
+                val childRef = extractNodeRef(inputs[REF_CHILD_KEYS[i]]) ?: continue
+                if (childRef !in visited) {
+                    stack.addLast(childRef)
+                }
+            }
         }
         return null
     }
@@ -374,15 +555,16 @@ object AigcMetadataExtractor {
             lower.startsWith("lowres")
     }
 
-    private fun cleanAssetName(raw: String): String {
-        val normalized = raw.replace('\\', '/')
-        val fileName = normalized.substringAfterLast('/')
+    private fun cleanAssetName(raw: String): String? {
+        val normalized = raw.trim().replace('\\', '/')
+        val fileName = normalized.substringAfterLast('/').trim()
         return fileName
             .removeSuffix(".safetensors")
             .removeSuffix(".ckpt")
             .removeSuffix(".gguf")
             .removeSuffix(".pt")
             .trim()
+            .takeIf { it.isNotEmpty() }
     }
 
     // ---- PNG 文本块解析 ----
@@ -410,6 +592,7 @@ object AigcMetadataExtractor {
         if (sep1 <= 0 || sep1 + 3 >= data.size) return null
         val key = String(data, 0, sep1, StandardCharsets.ISO_8859_1)
         val compressionFlag = data[sep1 + 1].toInt() and 0xFF
+        if (compressionFlag != 0 && compressionFlag != 1) return null
         val compressionMethod = data[sep1 + 2].toInt() and 0xFF
         // 跳过 languageTag\0translatedKeyword\0
         var pos = sep1 + 3
@@ -475,20 +658,23 @@ object AigcMetadataExtractor {
         private var pos = 0
 
         companion object {
+            private const val MAX_DEPTH = 64
+
             @Suppress("UNCHECKED_CAST")
             fun parseObject(json: String): Map<String, Any?>? = runCatching {
                 val parser = JsonLite(json)
                 parser.skipWs()
-                parser.parseValue() as? Map<String, Any?>
+                parser.parseValue(depth = 0) as? Map<String, Any?>
             }.getOrNull()
         }
 
-        private fun parseValue(): Any? {
+        private fun parseValue(depth: Int): Any? {
+            if (depth > MAX_DEPTH) throw IllegalStateException("max_json_depth_exceeded")
             skipWs()
             if (pos >= s.length) return null
             return when (s[pos]) {
-                '{' -> parseObj()
-                '[' -> parseArr()
+                '{' -> parseObj(depth + 1)
+                '[' -> parseArr(depth + 1)
                 '"' -> parseStr()
                 't' -> { expectLiteral("true"); true }
                 'f' -> { expectLiteral("false"); false }
@@ -497,7 +683,8 @@ object AigcMetadataExtractor {
             }
         }
 
-        private fun parseObj(): Map<String, Any?> {
+        private fun parseObj(depth: Int): Map<String, Any?> {
+            if (depth > MAX_DEPTH) throw IllegalStateException("max_json_depth_exceeded")
             pos++ // '{'
             val map = LinkedHashMap<String, Any?>()
             skipWs()
@@ -507,10 +694,12 @@ object AigcMetadataExtractor {
             }
             while (pos < s.length) {
                 skipWs()
+                if (pos >= s.length || s[pos] != '"') break
                 val key = parseStr()
                 skipWs()
-                if (pos < s.length && s[pos] == ':') pos++
-                val value = parseValue()
+                if (pos >= s.length || s[pos] != ':') break
+                pos++
+                val value = parseValue(depth)
                 map[key] = value
                 skipWs()
                 if (pos < s.length && s[pos] == ',') {
@@ -525,7 +714,8 @@ object AigcMetadataExtractor {
             return map
         }
 
-        private fun parseArr(): List<Any?> {
+        private fun parseArr(depth: Int): List<Any?> {
+            if (depth > MAX_DEPTH) throw IllegalStateException("max_json_depth_exceeded")
             pos++ // '['
             val list = ArrayList<Any?>()
             skipWs()
@@ -534,7 +724,7 @@ object AigcMetadataExtractor {
                 return list
             }
             while (pos < s.length) {
-                list += parseValue()
+                list += parseValue(depth)
                 skipWs()
                 if (pos < s.length && s[pos] == ',') {
                     pos++
@@ -580,6 +770,7 @@ object AigcMetadataExtractor {
         private fun parseNum(): Number {
             val start = pos
             while (pos < s.length && s[pos] in "0123456789+-.eE") pos++
+            if (pos == start) throw IllegalArgumentException("unexpected_json_token")
             val token = s.substring(start, pos)
             return token.toLongOrNull() ?: token.toDoubleOrNull() ?: 0
         }

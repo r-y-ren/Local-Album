@@ -21,10 +21,12 @@ object DeletionFailurePolicy {
     }
 
     fun sanitizeMessage(message: String?, filePath: String): String {
-        val withoutPath = message.orEmpty().replace(filePath, "[path]")
+        val raw = message.orEmpty()
+        val withoutPath = if (filePath.isNotEmpty()) raw.replace(filePath, "[path]") else raw
         return withoutPath
-            .replace(Regex("(?:/[^\\s:]+)+"), "[path]")
             .replace(Regex("content://[^\\s]+"), "[uri]")
+            .replace(Regex("file://[^\\s]+"), "[uri]")
+            .replace(Regex("(?:/[^\\s:]+)+"), "[path]")
             .take(160)
             .ifBlank { "文件删除失败（详情已脱敏）" }
     }

@@ -26,59 +26,96 @@ object FacePrototypePolicy {
         val accepted: Boolean,
     )
 
-    fun nearest(sample: FloatArray, prototypes: List<Prototype>): Pair<Prototype, Float>? =
-        prototypes.asSequence()
-            .filter { it.embedding.size == sample.size }
+    fun isValidEmbedding(embedding: FloatArray): Boolean {
+        if (embedding.isEmpty()) return false
+        var normSq = 0.0
+        for (value in embedding) {
+            if (!value.isFinite()) return false
+            val d = value.toDouble()
+            normSq += d * d
+        }
+        return normSq.isFinite() && sqrt(normSq) > 1e-6
+    }
+
+    fun nearest(sample: FloatArray, prototypes: List<Prototype>): Pair<Prototype, Float>? {
+        if (!isValidEmbedding(sample)) return null
+        return prototypes.asSequence()
+            .filter { it.embedding.size == sample.size && isValidEmbedding(it.embedding) }
             .map { it to cosineDistance(sample, it.embedding) }
-            .minByOrNull { it.second }
+            .minWithOrNull(compareBy<Pair<Prototype, Float>> { it.second }.thenBy { it.first.index })
+    }
 
     fun update(sample: FloatArray, current: List<Prototype>): Update {
         require(current.size <= MAX_PROTOTYPES_PER_CLUSTER)
-        val nearest = nearest(sample, current)
-        if (nearest == null) {
+        if (!isValidEmbedding(sample)) return Update(current, null, false)
+        val validCurrent = current.filter { isValidEmbedding(it.embedding) }
+        if (validCurrent.isEmpty()) {
             val created = Prototype(0, normalize(sample), 1)
             return Update(listOf(created), created.index, true)
         }
+        val nearest = nearest(sample, validCurrent) ?: return Update(current, null, false)
         val (prototype, distance) = nearest
-        if (distance <= MATCH_EPS || (current.size >= MAX_PROTOTYPES_PER_CLUSTER && distance <= UPDATE_EPS)) {
+        if (distance <= MATCH_EPS || (validCurrent.size >= MAX_PROTOTYPES_PER_CLUSTER && distance <= UPDATE_EPS)) {
             val replacement = prototype.copy(
                 embedding = weightedMean(prototype.embedding, prototype.sampleCount, sample),
                 sampleCount = prototype.sampleCount + 1,
             )
-            return Update(current.map { if (it.index == prototype.index) replacement else it }, prototype.index, true)
+            return Update(validCurrent.map { if (it.index == prototype.index) replacement else it }, prototype.index, true)
         }
-        if (current.size < MAX_PROTOTYPES_PER_CLUSTER) {
-            val nextIndex = (current.maxOfOrNull { it.index } ?: -1) + 1
-            return Update(current + Prototype(nextIndex, normalize(sample), 1), nextIndex, true)
+        if (validCurrent.size < MAX_PROTOTYPES_PER_CLUSTER) {
+            val usedIndices = validCurrent.mapTo(HashSet()) { it.index }
+            val nextIndex = (0 until MAX_PROTOTYPES_PER_CLUSTER).firstOrNull { it !in usedIndices }
+                ?: return Update(current, null, false)
+            return Update(validCurrent + Prototype(nextIndex, normalize(sample), 1), nextIndex, true)
         }
         return Update(current, null, false)
     }
 
     fun cosineDistance(a: FloatArray, b: FloatArray): Float {
-        if (a.size != b.size) return 2f
-        var dot = 0f
-        var aa = 0f
-        var bb = 0f
+        if (a.isEmpty() || a.size != b.size) return 2f
+        var dot = 0.0
+        var aa = 0.0
+        var bb = 0.0
         for (i in a.indices) {
-            dot += a[i] * b[i]
-            aa += a[i] * a[i]
-            bb += b[i] * b[i]
+            val ai = a[i].toDouble()
+            val bi = b[i].toDouble()
+            if (!ai.isFinite() || !bi.isFinite()) return 2f
+            dot += ai * bi
+            aa += ai * ai
+            bb += bi * bi
         }
-        val denominator = sqrt(aa) * sqrt(bb)
-        return if (denominator <= 1e-6f) 2f else (1f - dot / denominator).coerceIn(0f, 2f)
+        val lenA = sqrt(aa)
+        val lenB = sqrt(bb)
+        if (!lenA.isFinite() || !lenB.isFinite() || lenA <= 1e-6 || lenB <= 1e-6) return 2f
+        val denom = lenA * lenB
+        if (!denom.isFinite() || denom <= 0.0) return 2f
+        val cosine = (dot / denom).toFloat()
+        if (!cosine.isFinite()) return 2f
+        return (1f - cosine).coerceIn(0f, 2f)
     }
 
     private fun weightedMean(existing: FloatArray, count: Long, sample: FloatArray): FloatArray {
         val safeCount = count.coerceAtLeast(1).coerceAtMost(MAX_EFFECTIVE_SAMPLE_COUNT)
-        val result = FloatArray(existing.size) { index ->
-            ((existing[index] * safeCount) + sample[index]) / (safeCount + 1)
+        val normExisting = normalize(existing)
+        val normSample = normalize(sample)
+        val result = FloatArray(normExisting.size) { index ->
+            (((normExisting[index].toDouble() * safeCount) + normSample[index].toDouble()) / (safeCount + 1)).toFloat()
         }
         return normalize(result)
     }
 
     private fun normalize(input: FloatArray): FloatArray {
-        val norm = sqrt(input.sumOf { (it * it).toDouble() }).toFloat()
-        return if (norm <= 1e-6f) input.copyOf() else FloatArray(input.size) { input[it] / norm }
+        var normSq = 0.0
+        for (value in input) {
+            val d = value.toDouble()
+            normSq += d * d
+        }
+        val norm = sqrt(normSq)
+        return if (!norm.isFinite() || norm <= 1e-6) {
+            input.copyOf()
+        } else {
+            FloatArray(input.size) { (input[it].toDouble() / norm).toFloat() }
+        }
     }
 
     private const val MAX_EFFECTIVE_SAMPLE_COUNT = 10_000L

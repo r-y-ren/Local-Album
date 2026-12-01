@@ -1,5 +1,6 @@
 import com.android.build.api.dsl.ApplicationExtension
 import com.google.devtools.ksp.gradle.KspExtension
+import org.gradle.api.tasks.testing.Test
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 apply(plugin = "com.android.application")
@@ -178,7 +179,10 @@ extensions.configure<ApplicationExtension>("android") {
     }
 
     testOptions {
-        unitTests.isReturnDefaultValues = true
+        unitTests {
+            isReturnDefaultValues = true
+            isIncludeAndroidResources = true
+        }
     }
 }
 
@@ -213,6 +217,22 @@ tasks.withType<KotlinCompile>().configureEach {
     }
 }
 
+val excludeE2e = providers.gradleProperty("excludeE2e")
+    .map { it.isBlank() || it.equals("true", ignoreCase = true) }
+    .getOrElse(false)
+
+tasks.withType<Test>().configureEach {
+    maxHeapSize = "2048m"
+    // Enable authentic Android WRAP_CONTENT dialog window sizing in Robolectric so Material3
+    // AlertDialogs do not oscillate between config_prefDialogWidth (320dp) and full display width
+    // across ViewRootImpl.measureHierarchy() and performTraversals(), which otherwise causes
+    // Compose CoreTextField's SimpleLayout to loop in MeasureAndLayoutDelegate.lookaheadAndAncestorPlaceSet.
+    systemProperty("robolectric.windowManager.useRequestedSize", "true")
+    if (excludeE2e) {
+        exclude("**/e2e/**")
+    }
+}
+
 dependencies {
     // 依赖坐标统一由 gradle/libs.versions.toml（Version Catalog）管理；
     // 版本与迁移前字符串声明完全一致，未夹带任何升级。
@@ -232,6 +252,7 @@ dependencies {
 
     add("implementation", composeBom)
     add("androidTestImplementation", composeBom)
+    add("testImplementation", composeBom)
 
     add("implementation", libs.androidx.compose.ui)
     add("implementation", libs.androidx.compose.ui.tooling.preview)
@@ -296,8 +317,15 @@ dependencies {
     add("testImplementation", libs.json)
     add("testImplementation", libs.mockito.core)
     add("testImplementation", libs.opencv.desktop)
+    add("testImplementation", libs.androidx.compose.ui.test.junit4)
+    add("testImplementation", libs.androidx.test.core.ktx)
+    add("testImplementation", libs.androidx.test.ext.junit)
+    add("testImplementation", libs.androidx.room.testing)
+    add("testImplementation", libs.androidx.work.testing)
+    add("testImplementation", libs.robolectric)
 
     add("androidTestImplementation", libs.androidx.test.ext.junit)
 
     add("debugImplementation", libs.androidx.compose.ui.tooling)
+    add("debugImplementation", libs.androidx.compose.ui.test.manifest)
 }

@@ -1,6 +1,6 @@
 # Version Catalog — Phase 2 依赖审计迁移（plans/phase2-dependency-audit.md §4/§5）
 # 版本策略：与迁移前 build.gradle.kts 中的现状完全一致，不夹带任何升级。
-# 已删除的无用依赖（runtime-livedata/espresso-core/ui-test-junit4/ui-test-manifest）不收录。
+# 已删除的无用依赖（runtime-livedata/espresso-core）不收录；ui-test-junit4/ui-test-manifest 仅用于 JVM/Debug 模拟用户 E2E 测试。
 # 2026-10 起根脚本回归 plugins DSL（KGP 2.2 下不再需要 buildscript classpath 绕行）。
 
 [versions]
@@ -48,6 +48,8 @@ junit = "4.13.2"
 json = "20240303"
 mockito = "5.5.0"
 androidxTestExtJunit = "1.2.1"
+androidxTestCore = "1.6.1"
+robolectric = "4.18.1"
 # 仅 JVM 单测使用：桌面版 OpenCV，用于与纯 Kotlin 对齐数学对拍验证等价性
 opencvDesktop = "4.9.0-0"
 
@@ -66,6 +68,8 @@ androidx-compose-ui-tooling = { group = "androidx.compose.ui", name = "ui-toolin
 androidx-compose-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
 androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3" }
 androidx-compose-material-icons-extended = { group = "androidx.compose.material", name = "material-icons-extended" }
+androidx-compose-ui-test-junit4 = { group = "androidx.compose.ui", name = "ui-test-junit4" }
+androidx-compose-ui-test-manifest = { group = "androidx.compose.ui", name = "ui-test-manifest" }
 google-material = { group = "com.google.android.material", name = "material", version.ref = "googleMaterial" }
 
 # ── 数据 / 后台 ──
@@ -77,6 +81,7 @@ androidx-room-paging = { group = "androidx.room", name = "room-paging", version.
 androidx-room-compiler = { group = "androidx.room", name = "room-compiler", version.ref = "room" }
 androidx-room-testing = { group = "androidx.room", name = "room-testing", version.ref = "room" }
 androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "work" }
+androidx-work-testing = { group = "androidx.work", name = "work-testing", version.ref = "work" }
 androidx-paging-runtime-ktx = { group = "androidx.paging", name = "paging-runtime-ktx", version.ref = "paging" }
 androidx-paging-compose = { group = "androidx.paging", name = "paging-compose", version.ref = "paging" }
 
@@ -115,6 +120,8 @@ junit = { group = "junit", name = "junit", version.ref = "junit" }
 json = { group = "org.json", name = "json", version.ref = "json" }
 mockito-core = { group = "org.mockito", name = "mockito-core", version.ref = "mockito" }
 androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxTestExtJunit" }
+androidx-test-core-ktx = { group = "androidx.test", name = "core-ktx", version.ref = "androidxTestCore" }
+robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }
 opencv-desktop = { group = "org.openpnp", name = "opencv", version.ref = "opencvDesktop" }
 
 [bundles]

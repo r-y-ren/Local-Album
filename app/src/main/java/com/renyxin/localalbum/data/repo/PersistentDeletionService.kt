@@ -8,6 +8,10 @@ class PersistentDeletionService(
     private val dao: DeletionTombstoneDao,
     private val coordinator: MediaDeletionCoordinator,
 ) {
+    private companion object {
+        const val CHUNK_SIZE = MediaDeletionCoordinator.CHUNK_SIZE
+    }
+
     suspend fun delete(
         paths: Collection<String>,
         operation: String,
@@ -17,8 +21,10 @@ class PersistentDeletionService(
         val distinct = paths.distinct()
         if (distinct.isEmpty()) return emptyList()
         val now = System.currentTimeMillis()
-        val existing = dao.getByPaths(distinct).associateBy { it.filePath }
-        dao.upsertAll(distinct.map { path ->
+        val existing = distinct.chunked(CHUNK_SIZE)
+            .flatMap { chunk -> dao.getByPaths(chunk) }
+            .associateBy { it.filePath }
+        distinct.map { path ->
             existing[path]?.copy(operation = operation, updatedAt = now) ?: DeletionTombstoneEntity(
                 pathKey = DeletionFailurePolicy.pathKey(path),
                 filePath = path,
@@ -28,16 +34,22 @@ class PersistentDeletionService(
                 createdAt = now,
                 updatedAt = now,
             )
-        })
+        }.chunked(CHUNK_SIZE).forEach { chunk ->
+            dao.upsertAll(chunk)
+        }
         return execute(distinct)
     }
 
     suspend fun retryClaimed(items: List<DeletionTombstoneEntity>): Int = execute(items.map { it.filePath }).size
 
     private suspend fun execute(paths: List<String>): List<String> {
-        val result = PhysicalFileDeletion.delete(paths)
+        val distinct = paths.distinct()
+        if (distinct.isEmpty()) return emptyList()
+        val result = PhysicalFileDeletion.delete(distinct)
         val now = System.currentTimeMillis()
-        val byPath = dao.getByPaths(paths).associateBy { it.filePath }
+        val byPath = distinct.chunked(CHUNK_SIZE)
+            .flatMap { chunk -> dao.getByPaths(chunk) }
+            .associateBy { it.filePath }
         val completed = mutableListOf<String>()
         result.items.forEach { item ->
             val record = byPath[item.path] ?: return@forEach
@@ -60,11 +72,17 @@ class PersistentDeletionService(
         }
         // 物理失败路径永不进入 purge。持久删除均源于显式用户删除/回收站策略，
         // 成功项必须与 canonical 关联数据一起从当前主页快照原子移除。
-        coordinator.purge(completed, removeFromHomeSnapshot = true)
+        if (completed.isNotEmpty()) {
+            coordinator.purge(completed, removeFromHomeSnapshot = true)
+        }
         return completed
     }
 
     suspend fun restore(paths: List<String>) {
-        dao.clearForRestore(paths)
+        val distinct = paths.distinct()
+        if (distinct.isEmpty()) return
+        distinct.chunked(CHUNK_SIZE).forEach { chunk ->
+            dao.clearForRestore(chunk)
+        }
     }
 }

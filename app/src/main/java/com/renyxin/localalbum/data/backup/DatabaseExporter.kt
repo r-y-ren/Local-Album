@@ -126,7 +126,7 @@ class DatabaseExporter(
                         { it.faceId }, { facesToJsonArray(listOf(it)).getJSONObject(0) }),
                     "embeddings.ndjson" to writeNdjsonFile<MediaEmbedding, String?>(tempDir, "embeddings.ndjson", null,
                         { cursor -> embeddingDao?.getPagedAfter(cursor, EXPORT_PAGE_SIZE) ?: emptyList() },
-                        { it.filePath }, { embeddingsToJsonArray(listOf(it)).getJSONObject(0) }),
+                        { it.filePath }, { embeddingsToJsonArray(listOf(it), includeLegacyCsvFallback = false).getJSONObject(0) }),
                     "fts.ndjson" to writeNdjsonFile<MediaFts, String?>(tempDir, "fts.ndjson", null,
                         { cursor -> mediaDao.getFtsEntriesAfter(cursor, EXPORT_PAGE_SIZE) },
                         { it.filePath }, { ftsToJsonArray(listOf(it)).getJSONObject(0) }),
@@ -152,7 +152,7 @@ class DatabaseExporter(
                     }) }
                 })
                 put("excludedTables", JSONArray(BackupContract.excludedTables))
-                put("exportedAt", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.getDefault()).format(Date()))
+                put("exportedAt", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date()))
                 put("deviceModel", deviceModel)
                 put("counts", JSONObject().apply {
                     put("media", metadata.getValue("media.ndjson").lineCount)
@@ -252,7 +252,7 @@ class DatabaseExporter(
                 digest.update(buffer, 0, read)
             }
         }
-        return EntryMetadata(count, file.length(), digest.digest().joinToString("") { "%02x".format(it) })
+        return EntryMetadata(count, file.length(), digest.digest().joinToString("") { "%02x".format(Locale.US, it) })
     }
 
     private fun writeSqlTableNdjson(
@@ -261,7 +261,7 @@ class DatabaseExporter(
         db: androidx.sqlite.db.SupportSQLiteDatabase,
     ): EntryMetadata {
         val file = File(directory, table.entry)
-        var afterRowId = 0L
+        var afterRowId = Long.MIN_VALUE
         var count = 0
         file.outputStream().buffered().use { output ->
             BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8)).use { writer ->
@@ -280,7 +280,7 @@ class DatabaseExporter(
                                     android.database.Cursor.FIELD_TYPE_NULL -> obj.put(name, JSONObject.NULL)
                                     android.database.Cursor.FIELD_TYPE_INTEGER -> obj.put(name, cursor.getLong(index))
                                     android.database.Cursor.FIELD_TYPE_FLOAT -> obj.put(name, cursor.getDouble(index))
-                                    android.database.Cursor.FIELD_TYPE_BLOB -> obj.put(name, android.util.Base64.encodeToString(cursor.getBlob(index), android.util.Base64.NO_WRAP))
+                                    android.database.Cursor.FIELD_TYPE_BLOB -> obj.put(name, java.util.Base64.getEncoder().encodeToString(cursor.getBlob(index)))
                                     else -> obj.put(name, cursor.getString(index))
                                 }
                             }
@@ -298,7 +298,7 @@ class DatabaseExporter(
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
             while (true) { val read = input.read(buffer); if (read < 0) break; digest.update(buffer, 0, read) }
         }
-        return EntryMetadata(count, file.length(), digest.digest().joinToString("") { "%02x".format(it) })
+        return EntryMetadata(count, file.length(), digest.digest().joinToString("") { "%02x".format(Locale.US, it) })
     }
 
     /**
@@ -318,7 +318,7 @@ class DatabaseExporter(
 
         val root = JSONObject()
         root.put("version", EXPORT_FORMAT_VERSION)
-        root.put("exportedAt", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.getDefault()).format(Date()))
+        root.put("exportedAt", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date()))
         root.put("deviceModel", deviceModel)
 
         val counts = JSONObject()
@@ -330,7 +330,7 @@ class DatabaseExporter(
 
         root.put("mediaItems", mediaItemsToJsonArray(mediaItems))
         root.put("faces", facesToJsonArray(faces))
-        root.put("embeddings", embeddingsToJsonArray(embeddings))
+        root.put("embeddings", embeddingsToJsonArray(embeddings, includeLegacyCsvFallback = true))
         root.put("ftsEntries", ftsToJsonArray(ftsEntries))
 
         root.toString(2) // 缩进 2 空格，便于可读
@@ -410,20 +410,29 @@ class DatabaseExporter(
     /**
      * 将语义嵌入实体列表序列化为 JSON 数组。
      */
-    private fun embeddingsToJsonArray(embeddings: List<MediaEmbedding>): JSONArray {
+    private fun embeddingsToJsonArray(
+        embeddings: List<MediaEmbedding>,
+        includeLegacyCsvFallback: Boolean = true,
+    ): JSONArray {
         val arr = JSONArray()
         for (emb in embeddings) {
             val obj = JSONObject()
             obj.put("filePath", emb.filePath)
-            val legacyCsv = emb.embedding.ifBlank {
-                emb.embeddingBlob?.let { blob ->
-                    com.renyxin.localalbum.core.search.EmbeddingCodec.decode(blob)
-                        ?.joinToString(",") { "%.6f".format(java.util.Locale.US, it) }
-                }.orEmpty()
+            val legacyCsv = if (includeLegacyCsvFallback) {
+                emb.embedding.ifBlank {
+                    emb.embeddingBlob?.let { blob ->
+                        runCatching {
+                            com.renyxin.localalbum.core.search.EmbeddingCodec.decode(blob)
+                                ?.joinToString(",") { "%.6f".format(Locale.US, it) }
+                        }.getOrNull()
+                    }.orEmpty()
+                }
+            } else {
+                emb.embedding
             }
             obj.put("embedding", legacyCsv)
             // BLOB 作为 Base64 保存到文本 NDJSON；旧 JSON 读取端会忽略该字段。
-            emb.embeddingBlob?.let { obj.put("embeddingBlob", android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)) }
+            emb.embeddingBlob?.let { obj.put("embeddingBlob", java.util.Base64.getEncoder().encodeToString(it)) }
             obj.put("modelVersion", emb.modelVersion)
             obj.put("generatedAtMs", emb.generatedAtMs)
             obj.put("source", emb.source)

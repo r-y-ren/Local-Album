@@ -65,13 +65,31 @@ internal object ScanMediaCodec {
     fun merge(mediaStoreJson: String?, fileSystemJson: String?): MediaItem {
         val mediaStore = mediaStoreJson?.let(::decode)
         val fileSystem = fileSystemJson?.let(::decode)
-        if (mediaStore == null) return requireNotNull(fileSystem)
-        if (fileSystem == null) return mediaStore
+        if (mediaStore == null) {
+            val fs = requireNotNull(fileSystem)
+            return if (fs.capturedAt.toEpochMilli() <= 0L && fs.modifiedAt.toEpochMilli() > 0L) {
+                fs.copy(capturedAt = fs.modifiedAt)
+            } else {
+                fs
+            }
+        }
+        if (fileSystem == null) {
+            return if (mediaStore.capturedAt.toEpochMilli() <= 0L && mediaStore.modifiedAt.toEpochMilli() > 0L) {
+                mediaStore.copy(capturedAt = mediaStore.modifiedAt)
+            } else {
+                mediaStore
+            }
+        }
         return mediaStore.copy(
             // File enumeration is the high-resolution physical identity source. MediaStore-only
             // rows keep their provider metadata because they have no filesystem counterpart here.
+            capturedAt = resolveCapturedAt(mediaStore, fileSystem),
             modifiedAt = fileSystem.modifiedAt,
             fileSize = fileSystem.fileSize,
+            width = if (mediaStore.width > 0) mediaStore.width else fileSystem.width,
+            height = if (mediaStore.height > 0) mediaStore.height else fileSystem.height,
+            durationMs = if (mediaStore.durationMs > 0L) mediaStore.durationMs else fileSystem.durationMs,
+            mimeType = mediaStore.mimeType.ifBlank { fileSystem.mimeType },
             latitude = mediaStore.latitude ?: fileSystem.latitude,
             longitude = mediaStore.longitude ?: fileSystem.longitude,
             make = mediaStore.make?.ifBlank { fileSystem.make } ?: fileSystem.make,
@@ -85,6 +103,14 @@ internal object ScanMediaCodec {
             aigcPrompt = mediaStore.aigcPrompt ?: fileSystem.aigcPrompt,
             aigcModel = mediaStore.aigcModel ?: fileSystem.aigcModel,
         )
+    }
+
+    private fun resolveCapturedAt(mediaStore: MediaItem, fileSystem: MediaItem): Instant = when {
+        mediaStore.capturedAt.toEpochMilli() > 0L -> mediaStore.capturedAt
+        fileSystem.capturedAt.toEpochMilli() > 0L -> fileSystem.capturedAt
+        fileSystem.modifiedAt.toEpochMilli() > 0L -> fileSystem.modifiedAt
+        mediaStore.modifiedAt.toEpochMilli() > 0L -> mediaStore.modifiedAt
+        else -> mediaStore.capturedAt
     }
 
     private fun JSONObject.nullableString(key: String): String? =

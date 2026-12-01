@@ -52,4 +52,31 @@ class PhysicalFileDeletionTest {
         assertTrue(result.deletedOrMissing.isEmpty())
         assertEquals(listOf(existing.absolutePath), result.failed)
     }
+
+    @Test
+    fun `directory path fails with NOT_FILE and remains intact`() {
+        val dir = java.nio.file.Files.createTempDirectory("localalbum-dir-test").toFile()
+        try {
+            val result = PhysicalFileDeletion.delete(listOf(dir.absolutePath))
+
+            assertTrue(result.deletedOrMissing.isEmpty())
+            assertEquals(listOf(dir.absolutePath), result.failed)
+            assertEquals("NOT_FILE", result.items.single().errorCode)
+            assertTrue(dir.exists() && dir.isDirectory)
+        } finally {
+            dir.delete()
+        }
+    }
+
+    @Test
+    fun `anonymous exception falls back to non-blank errorType`() {
+        val existing = File.createTempFile("localalbum-anon-ex", ".jpg").apply { deleteOnExit() }
+
+        val result = PhysicalFileDeletion.delete(listOf(existing.absolutePath)) {
+            throw object : RuntimeException("boom") {}
+        }
+
+        assertEquals(listOf(existing.absolutePath), result.failed)
+        assertEquals("Exception", result.items.single().errorType)
+    }
 }

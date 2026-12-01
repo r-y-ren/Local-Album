@@ -3,6 +3,8 @@ package com.renyxin.localalbum.core.exif
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
+import java.util.Locale
+import kotlin.math.abs
 
 /**
  * EXIF 元数据提取器：从图片文件中读取完整 EXIF 信息。
@@ -55,10 +57,20 @@ object ExifExtractor {
                 iso = exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY),
                 exposureTime = formatExposure(exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)),
                 dateTimeOriginal = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
-                gpsLatitude = formatDms(exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE)),
-                gpsLongitude = formatDms(exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE)),
-                gpsAltitude = formatRationalField(exif.getAttribute(ExifInterface.TAG_GPS_ALTITUDE))
-                    ?.let { "$it m" },
+                gpsLatitude = formatGpsCoordinate(
+                    raw = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE),
+                    ref = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE_REF),
+                    negativeRef = "S",
+                ),
+                gpsLongitude = formatGpsCoordinate(
+                    raw = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE),
+                    ref = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF),
+                    negativeRef = "W",
+                ),
+                gpsAltitude = formatGpsAltitude(
+                    raw = exif.getAttribute(ExifInterface.TAG_GPS_ALTITUDE),
+                    ref = exif.getAttribute(ExifInterface.TAG_GPS_ALTITUDE_REF),
+                ),
                 software = exif.getAttribute(ExifInterface.TAG_SOFTWARE),
                 orientation = exif.getAttribute(ExifInterface.TAG_ORIENTATION),
                 whiteBalance = exif.getAttribute(ExifInterface.TAG_WHITE_BALANCE),
@@ -72,26 +84,33 @@ object ExifExtractor {
 
     // ---- EXIF 有理数解析（审计 F-P2-5） ----
 
-    /** "a/b" 或纯数字 → Double；分母为 0 或格式异常返回 null。 */
-    private fun rationalToDouble(raw: String?): Double? {
+    /** "a/b" 或纯数字 → Double；分母为 0、非有限值或格式异常返回 null。 */
+    internal fun rationalToDouble(raw: String?): Double? {
         if (raw.isNullOrBlank()) return null
         val trimmed = raw.trim()
         return try {
             val slash = trimmed.indexOf('/')
-            if (slash <= 0) {
+            val result = if (slash <= 0) {
                 trimmed.toDouble()
             } else {
                 val numerator = trimmed.substring(0, slash).trim().toDouble()
                 val denominator = trimmed.substring(slash + 1).trim().toDouble()
                 if (denominator == 0.0) null else numerator / denominator
             }
-        } catch (e: NumberFormatException) {
+            result?.takeIf { it.isFinite() }
+        } catch (_: NumberFormatException) {
             null
         }
     }
 
-    private fun formatNumber(value: Double): String =
-        if (value == value.toLong().toDouble()) value.toLong().toString() else String.format("%.1f", value)
+    private fun formatNumber(value: Double): String {
+        val normalized = if (value == 0.0) 0.0 else value
+        if (normalized == normalized.toLong().toDouble()) {
+            return normalized.toLong().toString()
+        }
+        val formatted = String.format(Locale.US, "%.1f", normalized)
+        return if (formatted == "-0.0") "0.0" else formatted
+    }
 
     private fun formatRationalField(raw: String?): String? =
         rationalToDouble(raw)?.let { formatNumber(it) } ?: raw?.takeIf { it.isNotBlank() }
@@ -99,18 +118,43 @@ object ExifExtractor {
     private fun formatExposure(raw: String?): String? {
         val seconds = rationalToDouble(raw) ?: return raw?.takeIf { it.isNotBlank() }
         return when {
-            seconds > 0 && seconds < 1 -> "1/${Math.round(1.0 / seconds)} s"
+            seconds > 0 && seconds < 1 -> {
+                val denom = Math.round(1.0 / seconds)
+                if (denom >= 1L) "1/$denom s" else "${formatNumber(seconds)} s"
+            }
             seconds >= 1 -> "${formatNumber(seconds)} s"
-            else -> raw
+            else -> raw?.takeIf { it.isNotBlank() }
         }
     }
 
-    /** 度分秒有理数（"deg/1,min/1,sec/100"）→ 十进制度；解析失败原样返回。 */
-    private fun formatDms(raw: String?): String? {
-        val parts = raw?.split(',', ' ')?.mapNotNull { rationalToDouble(it) } ?: return null
-        if (parts.size < 3) return raw
-        val decimal = parts[0] + parts[1] / 60.0 + parts[2] / 3600.0
-        return String.format("%.5f", decimal)
+    /** 度分秒有理数（"deg/1,min/1,sec/100"）结合半球参考位（N/S/E/W）→ 带符号十进制度。 */
+    internal fun formatGpsCoordinate(
+        raw: String?,
+        ref: String?,
+        negativeRef: String,
+    ): String? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim()
+        val parts = trimmed.split(',', ' ')
+            .filter { it.isNotEmpty() }
+            .mapNotNull { rationalToDouble(it) }
+        if (parts.size < 3) return trimmed
+        val rawSign = if (java.lang.Double.doubleToRawLongBits(parts[0]) < 0L) -1.0 else 1.0
+        val magnitude = abs(parts[0]) + abs(parts[1]) / 60.0 + abs(parts[2]) / 3600.0
+        if (!magnitude.isFinite()) return null
+        val isNegRef = ref?.trim()?.equals(negativeRef, ignoreCase = true) == true
+        val signed = if (isNegRef || rawSign < 0.0) -magnitude else magnitude
+        val normalized = if (abs(signed) < 0.000005) 0.0 else signed
+        return String.format(Locale.US, "%.5f", normalized)
+    }
+
+    /** GPS 海拔有理数结合参考位（"1" 表示海平面以下）→ 带符号米制字符串。 */
+    internal fun formatGpsAltitude(raw: String?, ref: String?): String? {
+        val value = rationalToDouble(raw)
+            ?: return raw?.trim()?.takeIf { it.isNotEmpty() }?.let { "$it m" }
+        val signed = if (ref?.trim() == "1" && value > 0.0) -value else value
+        val normalized = if (signed == 0.0) 0.0 else signed
+        return "${formatNumber(normalized)} m"
     }
 
     fun formatExifInfo(info: ExifInfo): List<Pair<String, String>> {        val result = mutableListOf<Pair<String, String>>()
@@ -144,9 +188,9 @@ object ExifExtractor {
         val mb = kb / 1024.0
         val gb = mb / 1024.0
         return when {
-            gb >= 1 -> String.format("%.2f GB", gb)
-            mb >= 1 -> String.format("%.2f MB", mb)
-            kb >= 1 -> String.format("%.1f KB", kb)
+            gb >= 1 -> String.format(Locale.US, "%.2f GB", gb)
+            mb >= 1 -> String.format(Locale.US, "%.2f MB", mb)
+            kb >= 1 -> String.format(Locale.US, "%.1f KB", kb)
             else -> "$bytes B"
         }
     }

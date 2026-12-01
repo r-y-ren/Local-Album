@@ -2,7 +2,7 @@ package com.renyxin.localalbum.core.analysis
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.PointF
 import android.graphics.RectF
 import android.util.Log
 import com.google.mlkit.vision.common.InputImage
@@ -11,11 +11,14 @@ import com.google.mlkit.vision.face.FaceContour
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.face.FaceLandmark
+import com.renyxin.localalbum.core.image.AnalysisBitmapResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.math.sqrt
 
 /**
  * 人脸检测器（Phase 3.3 人脸聚类）。
@@ -33,9 +36,56 @@ import kotlin.coroutines.resume
  * 该方案对同一人不同表情/角度的鲁棒性有限，但完全离线、零额外模型体积，
  * 适合作为 v1 基线；后续可替换为 TFLite FaceNet 模型以提升精度。
  */
-class FaceDetector(
-    private val context: Context,
+class FaceDetector internal constructor(
+    @Suppress("unused") private val context: Context,
+    private val extractEmbeddings: Boolean,
+    private val bitmapDecoder: suspend (File) -> Bitmap?,
+    private val clientFactory: () -> MlKitFaceClient,
 ) {
+    @JvmOverloads
+    constructor(
+        context: Context,
+        extractEmbeddings: Boolean = true,
+    ) : this(
+        context = context,
+        extractEmbeddings = extractEmbeddings,
+        bitmapDecoder = ::defaultDecodeBitmap,
+        clientFactory = { RealMlKitFaceClient(createMlKitDetector(extractEmbeddings)) },
+    )
+
+    internal interface MlKitFaceClient : AutoCloseable {
+        suspend fun detect(bitmap: Bitmap): List<Face>
+    }
+
+    private class RealMlKitFaceClient(
+        private val delegate: com.google.mlkit.vision.face.FaceDetector,
+    ) : MlKitFaceClient {
+        override suspend fun detect(bitmap: Bitmap): List<Face> {
+            val image = InputImage.fromBitmap(bitmap, 0)
+            return suspendCancellableCoroutine { cont ->
+                delegate.process(image)
+                    .addOnSuccessListener { faces -> if (cont.isActive) cont.resume(faces) }
+                    .addOnFailureListener { e ->
+                        Log.w(TAG, "ML Kit 人脸检测失败", e)
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+                    .addOnCanceledListener {
+                        if (cont.isActive) cont.cancel()
+                    }
+            }
+        }
+
+        override fun close() {
+            delegate.close()
+        }
+    }
+
+    private class ClientLease(val client: MlKitFaceClient) {
+        var inFlight: Int = 0
+        var closePending: Boolean = false
+        var closed: Boolean = false
+    }
+
     companion object {
         private const val TAG = "FaceDetector"
 
@@ -44,17 +94,262 @@ class FaceDetector(
 
         /** 输入图像最大边长（控制内存与精度平衡） */
         private const val MAX_INPUT_DIM = 640
+
+        /** ML Kit MobileVisionBase.processBase 要求的最小宽高（像素） */
+        internal const val MIN_INPUT_DIM = 32
+
+        private suspend fun defaultDecodeBitmap(file: File): Bitmap? =
+            AnalysisBitmapResolver.decodeForAnalysis(
+                originalFile = file,
+                maxDim = MAX_INPUT_DIM,
+                minAcceptableCacheDim = MAX_INPUT_DIM,
+                allowVideoPoster = true,
+                allowCroppedGridFallback = false,
+            )
+
+        private fun createMlKitDetector(extractEmbeddings: Boolean): com.google.mlkit.vision.face.FaceDetector =
+            FaceDetection.getClient(
+                FaceDetectorOptions.Builder()
+                    .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                    .setLandmarkMode(
+                        if (extractEmbeddings) {
+                            FaceDetectorOptions.LANDMARK_MODE_ALL
+                        } else {
+                            FaceDetectorOptions.LANDMARK_MODE_NONE
+                        },
+                    )
+                    .setContourMode(
+                        if (extractEmbeddings) {
+                            FaceDetectorOptions.CONTOUR_MODE_ALL
+                        } else {
+                            FaceDetectorOptions.CONTOUR_MODE_NONE
+                        },
+                    )
+                    .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
+                    .setMinFaceSize(0.15f)
+                    .build(),
+            )
+
+        internal fun createRectF(left: Float, top: Float, right: Float, bottom: Float): RectF =
+            RectF(left, top, right, bottom).apply {
+                this.left = left
+                this.top = top
+                this.right = right
+                this.bottom = bottom
+            }
+
+        internal fun normalizePixelBox(
+            left: Float,
+            top: Float,
+            right: Float,
+            bottom: Float,
+            imgW: Float,
+            imgH: Float,
+        ): RectF? {
+            if (
+                !left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite() ||
+                !imgW.isFinite() || !imgH.isFinite() || imgW <= 0f || imgH <= 0f
+            ) {
+                return null
+            }
+            val nLeft = (left / imgW).coerceIn(0f, 1f)
+            val nTop = (top / imgH).coerceIn(0f, 1f)
+            val nRight = (right / imgW).coerceIn(0f, 1f)
+            val nBottom = (bottom / imgH).coerceIn(0f, 1f)
+            if (nRight <= nLeft || nBottom <= nTop) return null
+            return createRectF(nLeft, nTop, nRight, nBottom)
+        }
+
+        internal fun extractGeometricEmbedding(
+            boxLeft: Float,
+            boxTop: Float,
+            boxRight: Float,
+            boxBottom: Float,
+            leftEye: PointF?,
+            rightEye: PointF?,
+            noseBase: PointF?,
+            mouthLeft: PointF?,
+            mouthRight: PointF?,
+            leftEar: PointF?,
+            rightEar: PointF?,
+            contourPoints: List<PointF>?,
+        ): FloatArray {
+            val safeLeft = if (boxLeft.isFinite()) boxLeft else 0f
+            val safeTop = if (boxTop.isFinite()) boxTop else 0f
+            val safeRight = if (boxRight.isFinite()) boxRight else safeLeft
+            val safeBottom = if (boxBottom.isFinite()) boxBottom else safeTop
+            val boxW = (safeRight - safeLeft).coerceAtLeast(1e-3f)
+            val boxH = (safeBottom - safeTop).coerceAtLeast(1e-3f)
+
+            // 归一化关键点坐标（相对像素级人脸框）
+            val le = normalizePoint(leftEye, safeLeft, safeTop, boxW, boxH)
+            val re = normalizePoint(rightEye, safeLeft, safeTop, boxW, boxH)
+            val n = normalizePoint(noseBase, safeLeft, safeTop, boxW, boxH)
+            val ml = normalizePoint(mouthLeft, safeLeft, safeTop, boxW, boxH)
+            val mr = normalizePoint(mouthRight, safeLeft, safeTop, boxW, boxH)
+            val lear = normalizePoint(leftEar, safeLeft, safeTop, boxW, boxH)
+            val rear = normalizePoint(rightEar, safeLeft, safeTop, boxW, boxH)
+
+            // 关键点间距离比例
+            val eyeDist = distance(le, re)
+            val mouthWidth = distance(ml, mr)
+            val noseToMouth = distance(n, midpoint(ml, mr))
+            val earDist = distance(lear, rear)
+            val eyeToNose = (distance(le, n) + distance(re, n)) / 2f
+            val rawAspect = boxW / boxH
+            val boxAspect = if (rawAspect.isFinite()) rawAspect.coerceIn(0.1f, 10f) else 1f
+
+            // 轮廓统计特征
+            val contourStats = computeContourStats(contourPoints, safeLeft, safeTop, boxW, boxH)
+
+            val embedding = FloatArray(EMBEDDING_DIM)
+            var idx = 0
+            // 5 个关键点归一化坐标（左眼·右眼·鼻·嘴左·嘴右 = 10 维）
+            idx = put(embedding, idx, le)
+            idx = put(embedding, idx, re)
+            idx = put(embedding, idx, n)
+            idx = put(embedding, idx, ml)
+            idx = put(embedding, idx, mr)
+            // 距离比例特征（6 维）
+            embedding[idx++] = eyeDist
+            embedding[idx++] = mouthWidth
+            embedding[idx++] = noseToMouth
+            embedding[idx++] = earDist
+            embedding[idx++] = eyeToNose
+            embedding[idx++] = boxAspect
+            // 轮廓统计（4 维）
+            embedding[idx++] = contourStats[0]
+            embedding[idx++] = contourStats[1]
+            embedding[idx++] = contourStats[2]
+            embedding[idx] = contourStats[3]
+
+            // L2 归一化（保留 EMBEDDING_DIM = 21 兼容性）
+            return l2Normalize(embedding)
+        }
+
+        internal fun computeContourStats(
+            points: List<PointF>?,
+            boxLeft: Float,
+            boxTop: Float,
+            boxW: Float,
+            boxH: Float,
+        ): FloatArray {
+            if (points.isNullOrEmpty()) return floatArrayOf(0.5f, 0.5f, 0.1f, 0.1f)
+            val xs = DoubleArray(points.size)
+            val ys = DoubleArray(points.size)
+            var sumX = 0.0
+            var sumY = 0.0
+            for (i in points.indices) {
+                val p = points[i]
+                val nx = normalizeAxis(p.x, boxLeft, boxW).toDouble()
+                val ny = normalizeAxis(p.y, boxTop, boxH).toDouble()
+                xs[i] = nx
+                ys[i] = ny
+                sumX += nx
+                sumY += ny
+            }
+            val count = points.size.toDouble()
+            val meanX = sumX / count
+            val meanY = sumY / count
+            var varX = 0.0
+            var varY = 0.0
+            for (i in points.indices) {
+                val dx = xs[i] - meanX
+                val dy = ys[i] - meanY
+                varX += dx * dx
+                varY += dy * dy
+            }
+            return floatArrayOf(
+                meanX.toFloat(),
+                meanY.toFloat(),
+                (varX / count).toFloat(),
+                (varY / count).toFloat(),
+            )
+        }
+
+        internal fun l2Normalize(vec: FloatArray): FloatArray {
+            var sumSq = 0.0
+            for (i in vec.indices) {
+                val v = vec[i]
+                if (!v.isFinite()) {
+                    vec[i] = 0f
+                } else {
+                    val d = v.toDouble()
+                    sumSq += d * d
+                }
+            }
+            val norm = sqrt(sumSq)
+            if (!norm.isFinite() || norm <= 1e-6) {
+                return FloatArray(vec.size)
+            }
+            for (i in vec.indices) {
+                vec[i] = (vec[i].toDouble() / norm).toFloat()
+            }
+            return vec
+        }
+
+        private fun normalizeAxis(coord: Float, origin: Float, span: Float): Float {
+            if (!coord.isFinite() || !origin.isFinite() || !span.isFinite() || span <= 0f) return 0.5f
+            val normalized = (coord - origin) / span
+            return if (normalized.isFinite()) normalized.coerceIn(0f, 1f) else 0.5f
+        }
+
+        private fun normalizePoint(
+            pos: PointF?,
+            boxLeft: Float,
+            boxTop: Float,
+            boxW: Float,
+            boxH: Float,
+        ): FloatArray {
+            if (pos == null) return floatArrayOf(0.5f, 0.5f)
+            return floatArrayOf(
+                normalizeAxis(pos.x, boxLeft, boxW),
+                normalizeAxis(pos.y, boxTop, boxH),
+            )
+        }
+
+        private fun distance(a: FloatArray, b: FloatArray): Float {
+            val dx = (a[0] - b[0]).toDouble()
+            val dy = (a[1] - b[1]).toDouble()
+            val dist = sqrt(dx * dx + dy * dy).toFloat()
+            return if (dist.isFinite()) dist else 0f
+        }
+
+        private fun midpoint(a: FloatArray, b: FloatArray): FloatArray =
+            floatArrayOf((a[0] + b[0]) / 2f, (a[1] + b[1]) / 2f)
+
+        private fun put(target: FloatArray, offset: Int, point: FloatArray): Int {
+            target[offset] = point[0]
+            target[offset + 1] = point[1]
+            return offset + 2
+        }
     }
 
-    private val detector = FaceDetection.getClient(
-        FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
-            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.15f)
-            .build()
-    )
+    private val detectorLock = Any()
+    private var activeLease: ClientLease? = null
+
+    private fun acquireLease(): ClientLease = synchronized(detectorLock) {
+        val lease = activeLease?.takeIf { !it.closePending } ?: ClientLease(clientFactory()).also {
+            activeLease = it
+        }
+        lease.inFlight++
+        lease
+    }
+
+    private fun releaseLease(lease: ClientLease) {
+        val shouldClose = synchronized(detectorLock) {
+            lease.inFlight = (lease.inFlight - 1).coerceAtLeast(0)
+            if (lease.closePending && lease.inFlight == 0 && !lease.closed) {
+                lease.closed = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldClose) {
+            runCatching { lease.client.close() }
+        }
+    }
 
     /**
      * 单张图片的人脸检测结果。
@@ -65,6 +360,11 @@ class FaceDetector(
     data class DetectionResult(
         val filePath: String,
         val faces: List<DetectedFace>,
+    )
+
+    internal data class DetectionWithSource(
+        val result: DetectionResult,
+        val sourceBitmap: Bitmap?,
     )
 
     /**
@@ -82,206 +382,101 @@ class FaceDetector(
      * 检测单张图片中的人脸。
      *
      * @param file 图片文件
-     * @return 检测结果，若文件无法解码或无脸则返回空 faces 列表
+     * @return 检测结果，若文件不存在或无法解码则返回空 faces 列表；ML Kit 推理或取消异常将向上传播
      */
-    suspend fun detect(file: File): DetectionResult = withContext(Dispatchers.IO) {
+    suspend fun detect(file: File): DetectionResult = detectWithSource(file).result
+
+    internal suspend fun detectWithSource(file: File): DetectionWithSource = withContext(Dispatchers.IO) {
         val filePath = file.absolutePath
         if (!file.exists()) {
-            return@withContext DetectionResult(filePath, emptyList())
+            return@withContext DetectionWithSource(DetectionResult(filePath, emptyList()), null)
         }
 
-        val bitmap = decodeBitmap(file) ?: run {
+        val bitmap = bitmapDecoder(file) ?: run {
             Log.w(TAG, "无法解码图片: $filePath")
-            return@withContext DetectionResult(filePath, emptyList())
+            return@withContext DetectionWithSource(DetectionResult(filePath, emptyList()), null)
+        }
+        if (bitmap.isRecycled || bitmap.width < MIN_INPUT_DIM || bitmap.height < MIN_INPUT_DIM) {
+            return@withContext DetectionWithSource(DetectionResult(filePath, emptyList()), null)
         }
 
-        try {
-            val image = InputImage.fromBitmap(bitmap, 0)
-            val mlFaces = detectAsync(image)
+        val mlFaces = detectAsync(bitmap)
 
-            val imgW = bitmap.width.toFloat()
-            val imgH = bitmap.height.toFloat()
+        val imgW = bitmap.width.toFloat()
+        val imgH = bitmap.height.toFloat()
 
-            val detected = mlFaces.map { face ->
-                val bb = face.boundingBox
-                val box = RectF(
-                    bb.left / imgW,
-                    bb.top / imgH,
-                    bb.right / imgW,
-                    bb.bottom / imgH,
-                )
-                val embedding = extractEmbedding(face, box)
-                DetectedFace(box, embedding)
-            }
+        val detected = mlFaces.mapNotNull { face ->
+            val bb = face.boundingBox
+            val pixelLeft = bb.left.toFloat()
+            val pixelTop = bb.top.toFloat()
+            val pixelRight = bb.right.toFloat()
+            val pixelBottom = bb.bottom.toFloat()
+            if (pixelRight <= pixelLeft || pixelBottom <= pixelTop) return@mapNotNull null
 
-            DetectionResult(filePath, detected)
-        } catch (e: Exception) {
-            Log.w(TAG, "人脸检测失败: $filePath", e)
-            DetectionResult(filePath, emptyList())
-        } finally {
-            bitmap.recycle()
-        }
-    }
-
-    
-    /**
-     * 从 ML Kit [Face] 对象提取特征向量。
-     */
-    private fun extractEmbedding(face: Face, box: RectF): FloatArray {
-        val boxW = (box.right - box.left).coerceAtLeast(1e-6f)
-        val boxH = (box.bottom - box.top).coerceAtLeast(1e-6f)
-
-        // 归一化关键点坐标（相对人脸框）
-        val le = normalizeLandmark(face.getLandmark(FaceLandmark.LEFT_EYE), box, boxW, boxH)
-        val re = normalizeLandmark(face.getLandmark(FaceLandmark.RIGHT_EYE), box, boxW, boxH)
-        val n = normalizeLandmark(face.getLandmark(FaceLandmark.NOSE_BASE), box, boxW, boxH)
-        val ml = normalizeLandmark(face.getLandmark(FaceLandmark.MOUTH_LEFT), box, boxW, boxH)
-        val mr = normalizeLandmark(face.getLandmark(FaceLandmark.MOUTH_RIGHT), box, boxW, boxH)
-        val lear = normalizeLandmark(face.getLandmark(FaceLandmark.LEFT_EAR), box, boxW, boxH)
-        val rear = normalizeLandmark(face.getLandmark(FaceLandmark.RIGHT_EAR), box, boxW, boxH)
-
-        // 关键点间距离比例
-        val eyeDist = distance(le, re)
-        val mouthWidth = distance(ml, mr)
-        val noseToMouth = distance(n, midpoint(ml, mr))
-        val earDist = distance(lear, rear)
-        val eyeToNose = (distance(le, n) + distance(re, n)) / 2f
-        val boxAspect = boxW / boxH
-
-        // 轮廓统计特征
-        val faceContour = face.getContour(FaceContour.FACE)?.points
-        val contourStats = computeContourStats(faceContour, box, boxW, boxH)
-
-        val embedding = FloatArray(EMBEDDING_DIM)
-        var idx = 0
-        // 5 个关键点归一化坐标（左眼·右眼·鼻·嘴左·嘴右 = 10 维）
-        idx = put(embedding, idx, le)
-        idx = put(embedding, idx, re)
-        idx = put(embedding, idx, n)
-        idx = put(embedding, idx, ml)
-        idx = put(embedding, idx, mr)
-        // 距离比例特征（6 维）
-        embedding[idx++] = eyeDist
-        embedding[idx++] = mouthWidth
-        embedding[idx++] = noseToMouth
-        embedding[idx++] = earDist
-        embedding[idx++] = eyeToNose
-        embedding[idx++] = boxAspect
-        // 轮廓统计（4 维）
-        embedding[idx++] = contourStats[0]
-        embedding[idx++] = contourStats[1]
-        embedding[idx++] = contourStats[2]
-        embedding[idx] = contourStats[3]
-
-        // L2 归一化
-        return l2Normalize(embedding)
-    }
-
-    /**
-     * 归一化关键点坐标。使用类型推断避免直接引用 ML Kit Point 类。
-     */
-    private fun normalizeLandmark(
-        landmark: FaceLandmark?,
-        box: RectF,
-        boxW: Float,
-        boxH: Float,
-    ): FloatArray {
-        val pos = landmark?.position ?: return floatArrayOf(0.5f, 0.5f)
-        val x = ((pos.x - box.left) / boxW).coerceIn(0f, 1f)
-        val y = ((pos.y - box.top) / boxH).coerceIn(0f, 1f)
-        return floatArrayOf(x, y)
-    }
-
-    private fun distance(a: FloatArray, b: FloatArray): Float {
-        val dx = a[0] - b[0]
-        val dy = a[1] - b[1]
-        return kotlin.math.sqrt(dx * dx + dy * dy)
-    }
-
-    private fun midpoint(a: FloatArray, b: FloatArray): FloatArray {
-        return floatArrayOf((a[0] + b[0]) / 2f, (a[1] + b[1]) / 2f)
-    }
-
-    private fun put(target: FloatArray, offset: Int, point: FloatArray): Int {
-        target[offset] = point[0]
-        target[offset + 1] = point[1]
-        return offset + 2
-    }
-
-    /**
-     * 计算轮廓点统计特征。使用通配类型避免直接引用 ML Kit Point 类。
-     */
-    private fun computeContourStats(
-        points: List<*>?,
-        box: RectF,
-        boxW: Float,
-        boxH: Float,
-    ): FloatArray {
-        if (points.isNullOrEmpty()) return floatArrayOf(0.5f, 0.5f, 0.1f, 0.1f)
-        val xs = FloatArray(points.size)
-        val ys = FloatArray(points.size)
-        for (i in points.indices) {
-            val p = points[i]
-            if (p != null) {
-                // 使用反射式访问 x/y 属性，避免直接引用 Point 类
-                val px = p.javaClass.getMethod("getX").invoke(p) as? Float ?: 0f
-                val py = p.javaClass.getMethod("getY").invoke(p) as? Float ?: 0f
-                xs[i] = ((px - box.left) / boxW).coerceIn(0f, 1f)
-                ys[i] = ((py - box.top) / boxH).coerceIn(0f, 1f)
+            val normalizedBox = normalizePixelBox(pixelLeft, pixelTop, pixelRight, pixelBottom, imgW, imgH)
+                ?: return@mapNotNull null
+            val embedding = if (extractEmbeddings) {
+                val pixelBox = createRectF(pixelLeft, pixelTop, pixelRight, pixelBottom)
+                extractEmbedding(face, pixelBox)
             } else {
-                xs[i] = 0.5f
-                ys[i] = 0.5f
+                FloatArray(0)
             }
-        }
-        val meanX = xs.average().toFloat()
-        val meanY = ys.average().toFloat()
-        val varX = xs.map { (it - meanX) * (it - meanX) }.average().toFloat()
-        val varY = ys.map { (it - meanY) * (it - meanY) }.average().toFloat()
-        return floatArrayOf(meanX, meanY, varX, varY)
-    }
-
-    private fun l2Normalize(vec: FloatArray): FloatArray {
-        var norm = 0f
-        for (v in vec) norm += v * v
-        norm = kotlin.math.sqrt(norm)
-        if (norm < 1e-6f) return vec
-        for (i in vec.indices) vec[i] /= norm
-        return vec
-    }
-
-    private suspend fun detectAsync(image: InputImage): List<Face> =
-        suspendCancellableCoroutine { cont ->
-            detector.process(image)
-                .addOnSuccessListener { faces -> if (cont.isActive) cont.resume(faces) }
-                .addOnFailureListener { e ->
-                    Log.w(TAG, "ML Kit 人脸检测失败", e)
-                    if (cont.isActive) cont.resume(emptyList())
-                }
+            DetectedFace(normalizedBox, embedding)
         }
 
-    private fun decodeBitmap(file: File): Bitmap? {
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, opts)
-        val srcW = opts.outWidth
-        val srcH = opts.outHeight
-        if (srcW <= 0 || srcH <= 0) return null
-
-        var sample = 1
-        while (srcW / sample > MAX_INPUT_DIM || srcH / sample > MAX_INPUT_DIM) {
-            sample *= 2
-        }
-        // 16-bit PNG 会解码为 RGBA_F16，强制 8 位（详见 InsightFaceProvider）
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        return BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+        DetectionWithSource(
+            result = DetectionResult(filePath, detected),
+            sourceBitmap = if (detected.isNotEmpty()) bitmap else null,
+        )
     }
 
     /**
-     * 释放检测器资源。
+     * 从 ML Kit [Face] 对象提取特征向量（[pixelBox] 必须为与 ML Kit 关键点/轮廓一致的像素坐标系）。
+     */
+    private fun extractEmbedding(face: Face, pixelBox: RectF): FloatArray {
+        return extractGeometricEmbedding(
+            boxLeft = pixelBox.left,
+            boxTop = pixelBox.top,
+            boxRight = pixelBox.right,
+            boxBottom = pixelBox.bottom,
+            leftEye = face.getLandmark(FaceLandmark.LEFT_EYE)?.position,
+            rightEye = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position,
+            noseBase = face.getLandmark(FaceLandmark.NOSE_BASE)?.position,
+            mouthLeft = face.getLandmark(FaceLandmark.MOUTH_LEFT)?.position,
+            mouthRight = face.getLandmark(FaceLandmark.MOUTH_RIGHT)?.position,
+            leftEar = face.getLandmark(FaceLandmark.LEFT_EAR)?.position,
+            rightEar = face.getLandmark(FaceLandmark.RIGHT_EAR)?.position,
+            contourPoints = face.getContour(FaceContour.FACE)?.points,
+        )
+    }
+
+    private suspend fun detectAsync(bitmap: Bitmap): List<Face> {
+        val lease = acquireLease()
+        return try {
+            lease.client.detect(bitmap)
+        } finally {
+            releaseLease(lease)
+        }
+    }
+
+    /**
+     * 释放检测器资源；若有并发检测仍在执行，将延迟至最后一次在途推理结束后关闭旧客户端，
+     * 后续再次调用 [detect] 时将按需惰性重建新客户端。
      */
     fun close() {
-        detector.close()
+        val leaseToClose = synchronized(detectorLock) {
+            val current = activeLease ?: return@synchronized null
+            activeLease = null
+            current.closePending = true
+            if (current.inFlight == 0 && !current.closed) {
+                current.closed = true
+                current
+            } else {
+                null
+            }
+        }
+        if (leaseToClose != null) {
+            runCatching { leaseToClose.client.close() }
+        }
     }
 }

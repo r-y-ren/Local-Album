@@ -10,8 +10,9 @@ import com.renyxin.localalbum.data.db.entity.FaceEntity
 import com.renyxin.localalbum.data.db.entity.toImportStaging
 import com.renyxin.localalbum.data.db.entity.MediaEmbedding
 import com.renyxin.localalbum.data.db.entity.MediaEntity
+import com.renyxin.localalbum.core.search.FtsTextCodec
 import com.renyxin.localalbum.data.db.entity.MediaFts
-import com.renyxin.localalbum.data.db.entity.indexedMediaFts
+import com.renyxin.localalbum.data.db.entity.indexedMediaFtsOf
 import com.renyxin.localalbum.data.db.entity.BackupImportStagingEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -58,6 +59,7 @@ class DatabaseImporter(
         private const val TAG = "DatabaseImporter"
         /** 同时规避 SQLite 绑定变量上限及导入大备份时的单次事务内存峰值。 */
         private const val INSERT_BATCH_SIZE = 500
+        private const val FTS_REBUILD_PAGE_SIZE = 250
         private const val MAX_MANIFEST_BYTES = 1L * 1024 * 1024
         private const val MAX_ENTRY_BYTES = 512L * 1024 * 1024
         private const val MAX_TOTAL_BYTES = 1024L * 1024 * 1024
@@ -154,6 +156,7 @@ class DatabaseImporter(
                 return@forEach
             }
             var lineNumber = 0L
+            var importedRows = 0
             val batch = ArrayList<BackupImportStagingEntity>(INSERT_BATCH_SIZE)
             zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).useLines { lines ->
                 lines.forEach lineLoop@{ raw ->
@@ -163,9 +166,17 @@ class DatabaseImporter(
                     val obj = try { JSONObject(raw) } catch (e: Exception) {
                         throw BackupException(BackupError(table.entry, lineNumber, type = BackupErrorType.JSON_SYNTAX, messageCode = "bad_json"), e)
                     }
+                    if (table.table == "media_items") {
+                        val rawType = if (obj.has("mediaType") && !obj.isNull("mediaType")) obj.optString("mediaType", "") else ""
+                        if (rawType.isEmpty() || runCatching { MediaType.valueOf(rawType) }.isFailure) {
+                            throw BackupException(
+                                BackupError(table.entry, lineNumber, type = BackupErrorType.ENUM_VALUE, messageCode = "invalid_media_type"),
+                            )
+                        }
+                    }
                     table.blobColumns.forEach { column ->
                         if (obj.has(column) && !obj.isNull(column)) try {
-                            android.util.Base64.decode(obj.getString(column), android.util.Base64.NO_WRAP)
+                            java.util.Base64.getDecoder().decode(obj.getString(column))
                         } catch (e: Exception) {
                             throw BackupException(BackupError(table.entry, lineNumber, type = BackupErrorType.BASE64, messageCode = "bad_base64"), e)
                         }
@@ -173,17 +184,24 @@ class DatabaseImporter(
                     val path = obj.optString("filePath", "")
                     val safe = if (path.isEmpty()) obj.optString("pathKey", "line:$lineNumber") else BackupError.pathHash(path)
                     batch += BackupImportStagingEntity(generation, table.entry, lineNumber, safe, obj.toString())
+                    importedRows++
                     if (batch.size == INSERT_BATCH_SIZE) { staging.insertAll(batch); batch.clear() }
                 }
             }
             if (batch.isNotEmpty()) staging.insertAll(batch)
-            counts[table.entry] = lineNumber.toInt()
+            counts[table.entry] = importedRows
         }
-        switchGenericStaging(generation, declaredEntries)
-        return ImportResult(true, counts["media.ndjson"] ?: 0, counts["faces.ndjson"] ?: 0, counts["embeddings.ndjson"] ?: 0, counts["fts.ndjson"] ?: 0)
+        val rebuiltFtsCount = switchGenericStaging(generation, declaredEntries)
+        return ImportResult(
+            true,
+            counts["media.ndjson"] ?: 0,
+            counts["faces.ndjson"] ?: 0,
+            counts["embeddings.ndjson"] ?: 0,
+            rebuiltFtsCount ?: (counts["fts.ndjson"] ?: 0),
+        )
     }
 
-    private suspend fun switchGenericStaging(generation: String, declaredEntries: Set<String>) = requireNotNull(database).withTransaction {
+    private suspend fun switchGenericStaging(generation: String, declaredEntries: Set<String>): Int? = requireNotNull(database).withTransaction {
         val db = database.openHelper.writableDatabase
         // 子表优先清空。排除表也在同一最终事务清理，失败会完整回滚。
         // maintenance_runs 必须在恢复声明行之前整体清空；否则同库覆盖恢复时，已有
@@ -194,51 +212,101 @@ class DatabaseImporter(
             "semantic_cluster_generations", "semantic_index_meta", "plugin_manifest", "deletion_tombstones",
             "maintenance_runs", "media_items")
             .forEach { db.execSQL("DELETE FROM $it") }
+        val tableColumnsCache = HashMap<String, List<String>>()
         BackupContract.tables.filter { it.entry in declaredEntries }.forEach { table ->
             var after = 0L
             while (true) {
                 val rows = database.backupStagingDao().getAfter(generation, table.entry, after, INSERT_BATCH_SIZE)
                 if (rows.isEmpty()) break
-                rows.forEach { row -> insertJsonRow(db, table, JSONObject(row.payload)) }
+                val cachedColumns = if (table.table == "media_items_fts") {
+                    emptyList()
+                } else {
+                    tableColumnsCache.getOrPut(table.table) { loadTableColumns(db, table.table) }
+                }
+                rows.forEach { row ->
+                    try {
+                        insertJsonRow(db, table, JSONObject(row.payload), cachedColumns, row.lineNumber)
+                    } catch (e: BackupException) {
+                        throw e
+                    } catch (e: Exception) {
+                        throw BackupException(
+                            BackupError(table.entry, row.lineNumber, type = BackupErrorType.SWITCH, messageCode = "switch_row_failed"),
+                            e,
+                        )
+                    }
+                }
                 after = rows.last().lineNumber
             }
         }
-        // 瞬态与可再生表明确不恢复；租约、设备身份映射、半成品和重复结果不可跨设备继承。
+        val rebuiltFtsCount = if ("fts.ndjson" !in declaredEntries) {
+            rebuildFtsFromRestoredMedia(database.mediaDao())
+        } else {
+            null
+        }
+        // 瞬态与可再生表明确不恢复；租约、设备身份映射、目录快照、半成品和重复结果不可跨设备继承。
         // maintenance_runs 已在导入前清空，只有备份显式声明的 FACE_PROTOTYPES 快照会被恢复。
-        listOf("thumbnail_cache_entries", "thumbnail_tasks", "analysis_tasks", "enhancement_outbox", "scan_staging", "scan_runs",
-            "media_change_events", "media_store_references", "semantic_maintenance_runs",
-            "duplicate_hash_staging", "duplicate_members", "duplicate_groups")
-            .forEach { db.execSQL("DELETE FROM $it") }
+        clearExcludedTransientTables(db)
         resetThumbnailWakeHandshake(db)
         // semantic 只允许激活具有同 space 向量的 metadata/cluster generation。
         db.execSQL("UPDATE semantic_index_meta SET isActive = 0 WHERE NOT EXISTS (SELECT 1 FROM media_embeddings e WHERE e.spaceId = semantic_index_meta.spaceId)")
         db.execSQL("UPDATE semantic_cluster_generations SET isActive = 0 WHERE NOT EXISTS (SELECT 1 FROM media_embeddings e WHERE e.spaceId = semantic_cluster_generations.spaceId)")
         publishImportedBaselineAndRequireValidation(db)
+        rebuiltFtsCount
     }
 
-    private fun insertJsonRow(db: androidx.sqlite.db.SupportSQLiteDatabase, table: BackupContract.Table, obj: JSONObject) {
+    private fun insertJsonRow(
+        db: androidx.sqlite.db.SupportSQLiteDatabase,
+        table: BackupContract.Table,
+        obj: JSONObject,
+        cachedColumns: List<String> = emptyList(),
+        lineNumber: Long? = null,
+    ) = insertJsonRowWithColumns(db, table, obj, cachedColumns, lineNumber)
+
+    internal fun insertJsonRowWithColumns(
+        db: androidx.sqlite.db.SupportSQLiteDatabase,
+        table: BackupContract.Table,
+        obj: JSONObject,
+        cachedColumns: List<String> = emptyList(),
+        lineNumber: Long? = null,
+    ) {
         if (table.table == "media_items_fts") {
             insertFtsJsonRow(db, obj)
             return
         }
-        val columns = mutableListOf<String>()
-        db.query("PRAGMA table_info(${table.table})").use { cursor -> while (cursor.moveToNext()) columns += cursor.getString(cursor.getColumnIndexOrThrow("name")) }
+        val columns = cachedColumns.ifEmpty { loadTableColumns(db, table.table) }
         val present = columns.filter { obj.has(it) }
+        if (present.isEmpty()) {
+            throw BackupException(
+                BackupError(
+                    table.entry,
+                    line = lineNumber,
+                    type = BackupErrorType.FIELD_TYPE,
+                    messageCode = "empty_row_columns",
+                ),
+            )
+        }
         val values = present.map { name ->
-            if (obj.isNull(name)) null else if (name in table.blobColumns) android.util.Base64.decode(obj.getString(name), android.util.Base64.NO_WRAP)
-            else obj.get(name).let { if (it is Boolean) if (it) 1L else 0L else it }
+            if (obj.isNull(name)) {
+                null
+            } else if (name in table.blobColumns) {
+                java.util.Base64.getDecoder().decode(obj.getString(name))
+            } else {
+                obj.get(name).let { if (it is Boolean) if (it) 1L else 0L else it }
+            }
         }.toTypedArray()
-        val sql = "INSERT INTO ${table.table}(${present.joinToString()}) VALUES(${present.joinToString { "?" }})"
+        val sql = "INSERT INTO `${table.table}`(${present.joinToString(",") { "`$it`" }}) VALUES(${present.joinToString(",") { "?" }})"
         db.execSQL(sql, values)
     }
 
-    /** v31 及更早备份没有 FTS parentPath；以已恢复媒体表为可信回填源。 */
+    /** v31 及更早备份没有 FTS parentPath；以已恢复媒体表为可信回填源，仅对原始路径应用 FTS 编码。 */
     private fun insertFtsJsonRow(db: androidx.sqlite.db.SupportSQLiteDatabase, obj: JSONObject) {
         val filePath = obj.getString("filePath")
-        val parentPath = obj.optStringOrNull("parentPath") ?: db.query(
-            "SELECT parentPath FROM media_items WHERE filePath = ? LIMIT 1",
-            arrayOf(filePath),
-        ).use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else inferParentPath(filePath) }
+        val parentPath = obj.optStringOrNull("parentPath") ?: FtsTextCodec.indexable(
+            db.query(
+                "SELECT parentPath FROM media_items WHERE filePath = ? LIMIT 1",
+                arrayOf(filePath),
+            ).use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else inferParentPath(filePath) },
+        )
         db.execSQL(
             "INSERT INTO media_items_fts(filePath,fileName,parentPath,ocrText,make,model) VALUES(?,?,?,?,?,?)",
             arrayOf(
@@ -252,14 +320,53 @@ class DatabaseImporter(
         )
     }
 
+    private suspend fun rebuildFtsFromRestoredMedia(dao: MediaDao): Int {
+        var afterPath: String? = null
+        var rebuilt = 0
+        while (true) {
+            val page = dao.getExportPageAfter(afterPath, FTS_REBUILD_PAGE_SIZE)
+            if (page.isEmpty()) break
+            dao.rebuildFtsRowsFromEntities(page)
+            rebuilt += page.size
+            afterPath = page.last().filePath
+            if (page.size < FTS_REBUILD_PAGE_SIZE) break
+        }
+        return rebuilt
+    }
+
+    internal fun loadTableColumns(
+        db: androidx.sqlite.db.SupportSQLiteDatabase,
+        tableName: String,
+    ): List<String> = buildList {
+        db.query("PRAGMA table_info(`$tableName`)").use { cursor ->
+            val nameIdx = cursor.getColumnIndexOrThrow("name")
+            while (cursor.moveToNext()) add(cursor.getString(nameIdx))
+        }
+    }
+
+    internal fun clearExcludedTransientTables(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        listOf(
+            "thumbnail_cache_entries", "thumbnail_tasks", "analysis_tasks", "enhancement_outbox",
+            "scan_staging", "scan_runs", "media_change_events", "media_store_references",
+            "album_snapshot_directories", "album_snapshot_meta",
+            "semantic_maintenance_runs", "duplicate_hash_staging", "duplicate_members", "duplicate_groups",
+        ).forEach { table -> db.execSQL("DELETE FROM $table") }
+    }
+
     private suspend fun importFromZipWithoutStaging(inputFile: File): ImportResult = ZipFile(inputFile).use { zip ->
         val validation = validateStreamingZip(zip)
-        if (validation.first == null) return@use ImportResult(false, errorMessage = validation.second)
+        val manifest = validation.first ?: return@use ImportResult(false, errorMessage = validation.second)
+        val declared = manifest.getJSONArray("tables")
+        val declaredEntries = (0 until declared.length()).map { declared.getJSONObject(it).getString("entry") }.toSet()
         mediaDao.clearAll(); mediaDao.clearAllFts(); faceDao?.clearAll(); embeddingDao?.clearAll()
         val media = importNdjson(zip, "media.ndjson", ::parseMediaItem) { mediaDao.insertAll(it) }
         val faces = importNdjson(zip, "faces.ndjson", ::parseFace) { faceDao?.insertFaces(it) }
         val embeddings = importNdjson(zip, "embeddings.ndjson", ::parseEmbedding) { embeddingDao?.insertEmbeddings(it) }
-        val fts = importNdjson(zip, "fts.ndjson", ::parseFtsEntry) { mediaDao.insertFtsAll(it) }
+        val fts = if ("fts.ndjson" in declaredEntries) {
+            importNdjson(zip, "fts.ndjson", ::parseFtsEntry) { mediaDao.insertFtsAll(it) }
+        } else {
+            rebuildFtsFromRestoredMedia(mediaDao)
+        }
         ImportResult(true, media, faces, embeddings, fts)
     }
 
@@ -331,7 +438,24 @@ class DatabaseImporter(
             val faces = parseFaces(root.optJSONArray("faces"))
             val embeddings = parseEmbeddings(root.optJSONArray("embeddings"))
             val parentPaths = mediaItems.associate { it.filePath to it.parentPath }
-            val ftsEntries = parseFtsEntries(root.optJSONArray("ftsEntries"), parentPaths)
+            val rawFtsArray = root.optJSONArray("ftsEntries")
+            val ftsEntries = if (rawFtsArray != null) {
+                parseFtsEntries(rawFtsArray, parentPaths)
+            } else if (mediaItems.isNotEmpty()) {
+                val personNamesByPath = faces
+                    .asSequence()
+                    .filter { !it.personName.isNullOrBlank() }
+                    .groupBy({ it.filePath }, { it.personName!!.trim() })
+                    .mapValues { (_, names) -> names.distinct().joinToString(" ") }
+                mediaItems.map { entity ->
+                    indexedMediaFtsOf(
+                        entity = entity,
+                        personNames = personNamesByPath[entity.filePath],
+                    )
+                }
+            } else {
+                emptyList()
+            }
 
             if (database != null) return importParsedViaStaging(mediaItems, faces, embeddings, ftsEntries)
 
@@ -361,6 +485,8 @@ class DatabaseImporter(
             )
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
+        } catch (e: BackupException) {
+            return ImportResult(success = false, errorMessage = e.backupError.friendlyMessage())
         } catch (e: Exception) {
             return ImportResult(success = false, errorMessage = e.message)
         }
@@ -414,12 +540,8 @@ class DatabaseImporter(
         db.execSQL("UPDATE semantic_index_meta SET isActive = 0")
         db.execSQL("UPDATE semantic_cluster_generations SET isActive = 0")
         db.execSQL("""INSERT INTO media_items_fts(filePath,fileName,parentPath,ocrText,make,model) SELECT filePath,fileName,parentPath,ocrText,make,model FROM import_fts_staging WHERE generation = ?""", arrayOf(generation))
-        // 瞬态与可再生表明确不恢复；租约、设备身份映射、半成品和重复结果不可跨设备继承。
-        listOf(
-            "thumbnail_cache_entries", "thumbnail_tasks", "analysis_tasks", "enhancement_outbox",
-            "scan_staging", "scan_runs", "media_change_events", "media_store_references",
-            "semantic_maintenance_runs", "duplicate_hash_staging", "duplicate_members", "duplicate_groups",
-        ).forEach { table -> db.execSQL("DELETE FROM $table") }
+        // 瞬态与可再生表明确不恢复；租约、设备身份映射、目录快照、半成品和重复结果不可跨设备继承。
+        clearExcludedTransientTables(db)
         resetThumbnailWakeHandshake(db)
         publishImportedBaselineAndRequireValidation(db)
     }
@@ -442,11 +564,12 @@ class DatabaseImporter(
      * restored canonical rows in the same production-table switch transaction. The imported index
      * remains visible with stable placeholders, while root traversal requires explicit confirmation.
      */
-    private fun publishImportedBaselineAndRequireValidation(
+    internal fun publishImportedBaselineAndRequireValidation(
         db: androidx.sqlite.db.SupportSQLiteDatabase,
         now: Long = System.currentTimeMillis(),
     ) {
         db.execSQL("UPDATE media_items SET thumbnailPath = NULL")
+        db.execSQL("UPDATE faces SET thumbnailPath = NULL")
         db.execSQL("DELETE FROM home_media_snapshot")
         db.execSQL(
             """INSERT INTO home_media_snapshot(
@@ -526,20 +649,34 @@ class DatabaseImporter(
         if (names.any { it.startsWith("/") || it.startsWith("\\") || it.split('/', '\\').any { part -> part == ".." } })
             return null to BackupError(type = BackupErrorType.ZIP_SLIP, messageCode = "zip_slip").friendlyMessage()
         val manifestEntry = zip.getEntry("manifest.json") ?: return null to "备份缺少 manifest.json"
-        if (manifestEntry.size !in 0..MAX_MANIFEST_BYTES) return null to "manifest.json 超过大小上限"
-        val manifestText = zip.getInputStream(manifestEntry).use { input ->
-            val bytes = input.readBytes(); if (bytes.size > MAX_MANIFEST_BYTES) return null to "manifest.json 超过大小上限"
-            bytes.toString(Charsets.UTF_8)
+        if (manifestEntry.size > MAX_MANIFEST_BYTES ||
+            (manifestEntry.compressedSize > 0 && manifestEntry.size > manifestEntry.compressedSize * MAX_COMPRESSION_RATIO)
+        ) {
+            return null to BackupError("manifest.json", type = BackupErrorType.ZIP_BOMB, messageCode = "manifest_limit").friendlyMessage()
         }
-        val manifest = JSONObject(manifestText)
+        val manifestText = readBoundedEntryText(zip, manifestEntry, MAX_MANIFEST_BYTES)
+            ?: return null to BackupError("manifest.json", type = BackupErrorType.ZIP_BOMB, messageCode = "manifest_limit").friendlyMessage()
+        val manifest = try {
+            JSONObject(manifestText)
+        } catch (_: org.json.JSONException) {
+            return null to BackupError("manifest.json", type = BackupErrorType.FORMAT, messageCode = "bad_manifest_json").friendlyMessage()
+        }
         if (manifest.optInt("version", -1) != BackupContract.VERSION || manifest.optString("format") != BackupContract.FORMAT)
             return null to BackupError(type = BackupErrorType.VERSION, messageCode = "unsupported_version").friendlyMessage()
         val capabilities = manifest.optJSONArray("capabilities") ?: return null to "备份清单缺少 capabilities"
-        val capabilitySet = (0 until capabilities.length()).map { capabilities.getString(it) }.toSet()
+        val capabilitySet = try {
+            (0 until capabilities.length()).map { capabilities.getString(it) }.toSet()
+        } catch (_: org.json.JSONException) {
+            return null to BackupError("manifest.json", type = BackupErrorType.FORMAT, messageCode = "bad_manifest_capabilities").friendlyMessage()
+        }
         if ((capabilitySet - BackupContract.knownCapabilities).isNotEmpty() || !capabilitySet.containsAll(BackupContract.requiredCapabilities))
             return null to BackupError(type = BackupErrorType.CAPABILITY, messageCode = "unsupported_capability").friendlyMessage()
         val tables = manifest.optJSONArray("tables") ?: return null to "备份清单缺少 tables"
-        val declared = (0 until tables.length()).map { tables.getJSONObject(it).getString("entry") }.toSet()
+        val declared = try {
+            (0 until tables.length()).map { tables.getJSONObject(it).getString("entry") }.toSet()
+        } catch (_: org.json.JSONException) {
+            return null to BackupError("manifest.json", type = BackupErrorType.FORMAT, messageCode = "bad_manifest_tables").friendlyMessage()
+        }
         val profileRequired = if (manifest.optString("profile") == "complete") REQUIRED_ENTRIES else listOf("media.ndjson", "faces.ndjson", "embeddings.ndjson")
         if (!declared.containsAll(profileRequired)) return null to BackupError(type = BackupErrorType.MISSING_ENTRY, messageCode = "required_entry_not_declared").friendlyMessage()
         if ((declared - BackupContract.byEntry.keys).isNotEmpty() || (names.toSet() - declared - "manifest.json").isNotEmpty())
@@ -558,18 +695,47 @@ class DatabaseImporter(
                 while (true) {
                     val read = input.read(buffer); if (read < 0) break
                     bytes += read; totalBytes += read
-                    if (bytes > MAX_ENTRY_BYTES || totalBytes > MAX_TOTAL_BYTES) return null to BackupError(name, type = BackupErrorType.ZIP_BOMB, messageCode = "expanded_limit").friendlyMessage()
+                    if (bytes > MAX_ENTRY_BYTES ||
+                        totalBytes > MAX_TOTAL_BYTES ||
+                        (entry.compressedSize > 0 && bytes > entry.compressedSize * MAX_COMPRESSION_RATIO)
+                    ) {
+                        return null to BackupError(name, type = BackupErrorType.ZIP_BOMB, messageCode = "expanded_limit").friendlyMessage()
+                    }
                     digest.update(buffer, 0, read)
                     for (index in 0 until read) if (buffer[index] == '\n'.code.toByte()) { lines++; lineBytes = 0 } else if (++lineBytes > MAX_LINE_BYTES)
                         return null to BackupError(name, (lines + 1).toLong(), type = BackupErrorType.LINE_TOO_LONG, messageCode = "line_limit").friendlyMessage()
                 }
             }
             if (lineBytes > 0) lines++
-            val hash = digest.digest().joinToString("") { "%02x".format(it) }
+            val hash = digest.digest().joinToString("") { "%02x".format(java.util.Locale.US, it) }
             if (bytes != expected.optLong("bytes", -1) || lines != expected.optInt("lines", -1) || hash != expected.optString("sha256"))
                 return null to BackupError(name, type = BackupErrorType.HASH_MISMATCH, messageCode = "entry_integrity").friendlyMessage()
         }
         return manifest to null
+    }
+
+    private fun readBoundedEntryText(
+        zip: ZipFile,
+        entry: java.util.zip.ZipEntry,
+        maxBytes: Long,
+    ): String? {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var total = 0L
+        zip.getInputStream(entry).buffered().use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > maxBytes ||
+                    (entry.compressedSize > 0 && total > entry.compressedSize * MAX_COMPRESSION_RATIO)
+                ) {
+                    return null
+                }
+                out.write(buffer, 0, read)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     // ---- JSON 解析 ----
@@ -578,11 +744,18 @@ class DatabaseImporter(
         val list = mutableListOf<MediaEntity>()
         for (i in 0 until arr.length()) {
             val obj = arr.getJSONObject(i)
+            val rawType = if (obj.has("mediaType") && !obj.isNull("mediaType")) obj.optString("mediaType", "") else ""
+            val mediaType = runCatching { MediaType.valueOf(rawType) }.getOrElse {
+                throw BackupException(
+                    BackupError("media.ndjson", type = BackupErrorType.ENUM_VALUE, messageCode = "invalid_media_type"),
+                    it,
+                )
+            }
             list.add(
                 MediaEntity(
                     filePath = obj.getString("filePath"),
                     fileName = obj.getString("fileName"),
-                    mediaType = MediaType.valueOf(obj.getString("mediaType")),
+                    mediaType = mediaType,
                     capturedAtMs = obj.getLong("capturedAtMs"),
                     modifiedAtMs = obj.getLong("modifiedAtMs"),
                     indexedAtMs = obj.optLong("indexedAtMs", System.currentTimeMillis()),
@@ -604,7 +777,7 @@ class DatabaseImporter(
                     exposureTime = obj.optStringOrNull("exposureTime"),
                     orientation = obj.optInt("orientation", 0),
                     sceneType = obj.optStringOrNull("sceneType"),
-                    thumbnailPath = obj.optStringOrNull("thumbnailPath"),
+                    thumbnailPath = null,
                     fingerprintHead = obj.optStringOrNull("fingerprintHead"),
                     perceptualHash = obj.optLong("perceptualHash", 0L),
                     ocrText = obj.optStringOrNull("ocrText"),
@@ -638,7 +811,7 @@ class DatabaseImporter(
                     boxTop = obj.optDouble("boxTop", 0.0).toFloat(),
                     boxRight = obj.optDouble("boxRight", 0.0).toFloat(),
                     boxBottom = obj.optDouble("boxBottom", 0.0).toFloat(),
-                    thumbnailPath = obj.optStringOrNull("thumbnailPath"),
+                    thumbnailPath = null,
                     detectedAtMs = obj.optLong("detectedAtMs", System.currentTimeMillis()),
                 ),
             )
@@ -658,8 +831,15 @@ class DatabaseImporter(
                     modelVersion = obj.optInt("modelVersion", 1),
                     generatedAtMs = obj.optLong("generatedAtMs", System.currentTimeMillis()),
                     source = obj.optString("source", "concept"),
-                    embeddingBlob = obj.optStringOrNull("embeddingBlob")?.let {
-                        android.util.Base64.decode(it, android.util.Base64.NO_WRAP)
+                    embeddingBlob = obj.optStringOrNull("embeddingBlob")?.let { encoded ->
+                        try {
+                            java.util.Base64.getDecoder().decode(encoded)
+                        } catch (e: Exception) {
+                            throw BackupException(
+                                BackupError("embeddings.ndjson", type = BackupErrorType.BASE64, messageCode = "bad_base64"),
+                                e,
+                            )
+                        }
                     },
                     providerId = obj.optString("providerId", "legacy"),
                     modelId = obj.optString("modelId", "legacy"),
@@ -683,13 +863,17 @@ class DatabaseImporter(
         for (i in 0 until arr.length()) {
             val obj = arr.getJSONObject(i)
             val filePath = obj.getString("filePath")
+            // 备份中的 FTS 列（fileName / parentPath / ocrText）已经是 FtsTextCodec 编码后的内容，
+            // 严禁再次调用 indexedMediaFts 造成 CJK 二次编码破坏 bigram 相邻性；
+            // 仅在回填 v31 及更早备份缺失的原始 parentPath 时进行一次编码。
+            val storedParentPath = obj.optStringOrNull("parentPath")
+            val resolvedParentPath = storedParentPath
+                ?: FtsTextCodec.indexable(parentPaths[filePath] ?: inferParentPath(filePath))
             list.add(
-                indexedMediaFts(
+                MediaFts(
                     filePath = filePath,
                     fileName = obj.getString("fileName"),
-                    parentPath = obj.optStringOrNull("parentPath")
-                        ?: parentPaths[filePath]
-                        ?: inferParentPath(filePath),
+                    parentPath = resolvedParentPath,
                     ocrText = obj.optStringOrNull("ocrText"),
                     make = obj.optStringOrNull("make"),
                     model = obj.optStringOrNull("model"),

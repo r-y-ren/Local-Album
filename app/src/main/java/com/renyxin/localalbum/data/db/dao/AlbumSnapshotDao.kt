@@ -57,7 +57,9 @@ abstract class AlbumSnapshotDao {
         updatedAtMs: Long,
     ) {
         val affected = affectedDirectoryPaths.distinct()
-        if (affected.isNotEmpty()) deleteDirectories(affected)
+        affected.chunked(SQL_CHUNK_SIZE).forEach { chunk ->
+            deleteDirectories(chunk)
+        }
         if (entries.isNotEmpty()) insertDirectories(entries)
         putMeta(
             AlbumSnapshotMetaEntity(
@@ -65,5 +67,9 @@ abstract class AlbumSnapshotDao {
                 updatedAtMs = updatedAtMs,
             ),
         )
+    }
+
+    companion object {
+        internal const val SQL_CHUNK_SIZE = 500
     }
 }

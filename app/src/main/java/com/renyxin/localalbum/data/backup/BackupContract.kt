@@ -67,14 +67,18 @@ object BackupContract {
 
     /** 明确写入 manifest，审计时不依赖代码中的隐式约定。 */
     /**
-     * 重建责任：导入事务清空 thumbnail task/cache/lane 与 thumbnailPath，发布 PLACEHOLDER
-     * home baseline；启动 repair 重新 seed 完整身份任务和双 lane。pipeline/home snapshot 也不跨库恢复。
+     * 重建责任：导入事务清空 thumbnail task/cache/lane、album snapshot 与 media/face thumbnailPath，
+     * 发布 PLACEHOLDER home baseline；启动 repair 重新 seed 完整身份任务和双 lane。
+     * pipeline/home/album snapshot 与导入 staging 均不跨库恢复。
      */
     val excludedTables = listOf(
         "thumbnail_cache_entries", "thumbnail_tasks", "thumbnail_lane_wake",
-        "library_pipeline", "home_media_snapshot", "analysis_tasks", "enhancement_outbox", "scan_runs", "scan_staging",
+        "library_pipeline", "home_media_snapshot",
+        "album_snapshot_directories", "album_snapshot_meta",
+        "analysis_tasks", "enhancement_outbox", "scan_runs", "scan_staging",
         "media_change_events", "media_store_references",
         "import_media_staging", "import_face_staging", "import_embedding_staging", "import_fts_staging",
+        "backup_import_staging",
         "semantic_maintenance_runs", "duplicate_hash_staging", "duplicate_groups", "duplicate_members",
         "maintenance_runs:DUPLICATE_EXACT",
     )
@@ -127,7 +131,7 @@ data class BackupError(
         fun pathHash(path: String): String = MessageDigest.getInstance("SHA-256")
             .digest(path.toByteArray(Charsets.UTF_8))
             .take(8)
-            .joinToString("") { "%02x".format(it) }
+            .joinToString("") { "%02x".format(java.util.Locale.US, it) }
     }
 }
 

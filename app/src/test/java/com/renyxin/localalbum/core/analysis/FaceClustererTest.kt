@@ -146,4 +146,179 @@ class FaceClustererTest {
         assertEquals(0, result.clusterCount)
         assertEquals(1, result.noiseCount)
     }
+
+    @Test
+    fun `serializeEmbedding and parseEmbedding round-trip under comma-decimal Locales`() {
+        val original = floatArrayOf(0.123456f, -0.789012f, 0.345678f, 1.0f, 0.0f)
+        val previousLocale = java.util.Locale.getDefault()
+        try {
+            for (locale in listOf(java.util.Locale.GERMANY, java.util.Locale.FRANCE)) {
+                java.util.Locale.setDefault(locale)
+                val serialized = clusterer.serializeEmbedding(original)
+                assertEquals(
+                    "Locale ${locale.toLanguageTag()} should produce dot decimals and exact token count",
+                    original.size,
+                    serialized.split(",").size,
+                )
+                assertTrue("Serialized vector should use dot decimals: $serialized", serialized.contains("."))
+                val parsed = clusterer.parseEmbedding(serialized)
+                assertEquals(original.size, parsed.size)
+                for (i in original.indices) {
+                    assertEquals(original[i], parsed[i], 1e-5f)
+                }
+            }
+        } finally {
+            java.util.Locale.setDefault(previousLocale)
+        }
+    }
+
+    @Test
+    fun `parseEmbedding rejects empty blank embedded-empty NaN Infinity and malformed strings`() {
+        val invalidInputs = listOf(
+            "",
+            "   ",
+            ",,,",
+            "0.1,,0.2",
+            ",0.1,0.2",
+            "0.1,0.2,",
+            "NaN,0.5",
+            "Infinity,0.0",
+            "-Infinity,0.0",
+            "abc,1.0",
+        )
+        for (raw in invalidInputs) {
+            var failed = false
+            try {
+                clusterer.parseEmbedding(raw)
+            } catch (_: IllegalArgumentException) {
+                failed = true
+            }
+            assertTrue("Expected IllegalArgumentException for input: '$raw'", failed)
+        }
+    }
+
+    @Test
+    fun `serializeEmbedding rejects NaN and Infinity values`() {
+        val invalidVectors = listOf(
+            floatArrayOf(0.5f, Float.NaN),
+            floatArrayOf(Float.POSITIVE_INFINITY, 0.1f),
+            floatArrayOf(0.1f, Float.NEGATIVE_INFINITY),
+        )
+        for (vec in invalidVectors) {
+            var failed = false
+            try {
+                clusterer.serializeEmbedding(vec)
+            } catch (_: IllegalArgumentException) {
+                failed = true
+            }
+            assertTrue("Expected IllegalArgumentException for non-finite vector", failed)
+        }
+    }
+
+    @Test
+    fun `cosineDistance returns 2f and never NaN for invalid inputs and avoids Float square overflow`() {
+        assertEquals(2f, clusterer.cosineDistance(floatArrayOf(), floatArrayOf()), 0f)
+        assertEquals(2f, clusterer.cosineDistance(floatArrayOf(1f, 0f), floatArrayOf(1f)), 0f)
+        assertEquals(2f, clusterer.cosineDistance(floatArrayOf(0f, 0f), floatArrayOf(1f, 0f)), 0f)
+        assertEquals(2f, clusterer.cosineDistance(floatArrayOf(Float.NaN, 1f), floatArrayOf(1f, 0f)), 0f)
+        assertEquals(2f, clusterer.cosineDistance(floatArrayOf(Float.POSITIVE_INFINITY, 0f), floatArrayOf(1f, 0f)), 0f)
+        assertEquals(2f, clusterer.cosineDistance(floatArrayOf(1f, 0f), floatArrayOf(Float.NEGATIVE_INFINITY, 0f)), 0f)
+
+        // Large finite magnitudes (>1e19f) would overflow Float*Float to Infinity without Double accumulation.
+        val huge = floatArrayOf(1e20f, 0f)
+        val distSameHuge = clusterer.cosineDistance(huge, huge.copyOf())
+        assertTrue("Expected finite distance for huge identical vectors, got $distSameHuge", distSameHuge.isFinite())
+        assertEquals(0f, distSameHuge, 1e-5f)
+    }
+
+    @Test
+    fun `cluster keeps zero-norm empty and NaN embeddings as noise even when minPts is 1`() {
+        val singleClusterer = FaceClusterer(eps = 0.4f, minPts = 1)
+        val samples = listOf(
+            FaceClusterer.FaceSample(id = 1, embedding = floatArrayOf(0f, 0f, 0f)),
+            FaceClusterer.FaceSample(id = 2, embedding = floatArrayOf(Float.NaN, 1f, 0f)),
+            FaceClusterer.FaceSample(id = 3, embedding = floatArrayOf()),
+            FaceClusterer.FaceSample(id = 4, embedding = floatArrayOf(Float.POSITIVE_INFINITY, 0f, 0f)),
+            FaceClusterer.FaceSample(id = 5, embedding = floatArrayOf(1f, 0f, 0f)),
+        )
+
+        val result = singleClusterer.cluster(samples)
+
+        assertEquals(1, result.clusterCount)
+        assertEquals(listOf(5L), result.clusters.single().sampleIds)
+        assertEquals(setOf(1L, 2L, 3L, 4L), result.noise.toSet())
+    }
+
+    @Test
+    fun `cluster handles dimension mismatch and identical duplicates across FaceGroupingStrictness presets`() {
+        for (strictness in FaceGroupingStrictness.entries) {
+            val c = FaceClusterer(eps = strictness.clusterEps, minPts = 2)
+            val samples = listOf(
+                FaceClusterer.FaceSample(id = 1, embedding = floatArrayOf(1f, 0f, 0f)),
+                FaceClusterer.FaceSample(id = 2, embedding = floatArrayOf(1f, 0f, 0f)),
+                FaceClusterer.FaceSample(id = 3, embedding = floatArrayOf(1f, 0f)), // mismatched dim
+            )
+            val result = c.cluster(samples)
+            assertEquals(1, result.clusterCount)
+            assertEquals(setOf(1L, 2L), result.clusters.single().sampleIds.toSet())
+            assertEquals(listOf(3L), result.noise)
+        }
+    }
+
+    @Test
+    fun `cosineDistance and cluster validate each vector norm individually against 1e-6`() {
+        // 1. Small valid vector (norm = 1e-4 > 1e-6): self-distance must be 0f and identical pair must cluster together
+        val smallValid = floatArrayOf(1e-4f, 0f, 0f, 0f)
+        assertTrue(FacePrototypePolicy.isValidEmbedding(smallValid))
+        assertEquals(0f, clusterer.cosineDistance(smallValid, smallValid.copyOf()), 1e-5f)
+
+        val smallResult = clusterer.cluster(
+            listOf(
+                FaceClusterer.FaceSample(id = 1L, embedding = smallValid.copyOf()),
+                FaceClusterer.FaceSample(id = 2L, embedding = smallValid.copyOf()),
+            ),
+        )
+        assertEquals(1, smallResult.clusterCount)
+        assertEquals(setOf(1L, 2L), smallResult.clusters.single().sampleIds.toSet())
+        assertEquals(0, smallResult.noiseCount)
+
+        // 2. Large valid vector vs invalid near-zero vector (norm = 1e-12 <= 1e-6): distance must be 2f and tiny must never be absorbed
+        val big = floatArrayOf(1e10f, 0f, 0f, 0f)
+        val tiny = floatArrayOf(1e-12f, 0f, 0f, 0f)
+        assertTrue(FacePrototypePolicy.isValidEmbedding(big))
+        assertTrue(!FacePrototypePolicy.isValidEmbedding(tiny))
+        assertEquals(2f, clusterer.cosineDistance(big, tiny), 0f)
+        assertEquals(2f, clusterer.cosineDistance(tiny, big), 0f)
+
+        val mixedResult = clusterer.cluster(
+            listOf(
+                FaceClusterer.FaceSample(id = 10L, embedding = big),
+                FaceClusterer.FaceSample(id = 11L, embedding = tiny),
+            ),
+        )
+        assertEquals(0, mixedResult.clusterCount)
+        assertEquals(setOf(10L, 11L), mixedResult.noise.toSet())
+
+        // Even at minPts = 1, tiny stays noise and is never absorbed into big's cluster
+        val minPts1Result = FaceClusterer(eps = 0.4f, minPts = 1).cluster(
+            listOf(
+                FaceClusterer.FaceSample(id = 10L, embedding = big),
+                FaceClusterer.FaceSample(id = 11L, embedding = tiny),
+            ),
+        )
+        assertEquals(1, minPts1Result.clusterCount)
+        assertEquals(listOf(10L), minPts1Result.clusters.single().sampleIds)
+        assertEquals(listOf(11L), minPts1Result.noise)
+    }
+
+    @Test
+    fun `serializeEmbedding rejects empty FloatArray for round-trip symmetry with parseEmbedding`() {
+        var threw = false
+        try {
+            clusterer.serializeEmbedding(floatArrayOf())
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("Expected serializeEmbedding(floatArrayOf()) to throw IllegalArgumentException", threw)
+    }
 }

@@ -22,12 +22,17 @@ class MlKitFaceDetector(
     override val detectorId = "builtin:mlkit"
     override val displayName = "ML Kit 人脸检测"
 
-    private val detector = FaceDetector(context)
+    private val detector = FaceDetector(context, extractEmbeddings = false)
 
     override suspend fun detect(file: File): List<RectF> {
         val result = detector.detect(file)
         return result.faces.map { face ->
-            RectF(face.box)
+            FaceDetector.createRectF(
+                face.box.left,
+                face.box.top,
+                face.box.right,
+                face.box.bottom,
+            )
         }
     }
 

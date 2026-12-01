@@ -2,14 +2,11 @@ package com.renyxin.localalbum.core.plugin.demo
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
-import android.graphics.Rect
 import android.graphics.RectF
+import com.renyxin.localalbum.core.image.RobustImageDecode
 import com.renyxin.localalbum.core.plugin.GenerativePlugin
 import com.renyxin.localalbum.core.plugin.PluginContext
 import com.renyxin.localalbum.core.plugin.PluginInput
@@ -31,6 +28,10 @@ import java.io.File
  * 清单参数使用真实 ReActor/InSwapper 模型格式，方便用户替换为真实模型。
  */
 class DemoFaceSwapPlugin : GenerativePlugin {
+
+    companion object {
+        private const val MAX_DECODE_DIM = 1024
+    }
 
     private lateinit var manifest: PluginManifest
     private var ready = false
@@ -93,6 +94,7 @@ class DemoFaceSwapPlugin : GenerativePlugin {
         }
 
         val sourcePath = imageInput.filePath
+        val bitmapWasSupplied = imageInput.bitmap != null
         val bitmap = imageInput.bitmap ?: decodeBitmap(sourcePath)
             ?: return@withContext PluginOutput.ImageOutput(null, sourcePath = sourcePath)
 
@@ -105,7 +107,17 @@ class DemoFaceSwapPlugin : GenerativePlugin {
             else -> null
         }
 
-        val result = simulateFaceSwap(bitmap, sourceEmbedding)
+        val result = try {
+            simulateFaceSwap(bitmap, sourceEmbedding)
+        } catch (t: Throwable) {
+            if (!bitmapWasSupplied && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+            throw t
+        }
+        if (!bitmapWasSupplied && result !== bitmap && !bitmap.isRecycled) {
+            bitmap.recycle()
+        }
 
         PluginOutput.ImageOutput(bitmap = result, sourcePath = sourcePath)
     }
@@ -115,23 +127,23 @@ class DemoFaceSwapPlugin : GenerativePlugin {
     }
 
     /**
-     * 模拟换脸：中心椭圆区域颜色迁移 + 羽化边缘
+     * 模拟换脸：中心椭圆区域颜色迁移 + 羽化边缘（全内存 IntArray 混合，避免逐像素 JNI 绘制）
      */
     private fun simulateFaceSwap(source: Bitmap, embedding: FloatArray?): Bitmap {
         val w = source.width
         val h = source.height
-        val result = source.copy(Bitmap.Config.ARGB_8888, true)
-        val canvas = Canvas(result)
+        if (source.isRecycled || w <= 0 || h <= 0) return source
+        val result = source.copy(Bitmap.Config.ARGB_8888, true) ?: return source
 
         // 从嵌入向量推导色调偏移
-        val hueShift = if (embedding != null && embedding.size >= 3) {
-            floatArrayOf(
-                (embedding[0].coerceIn(-1f, 1f) * 30f),
-                (embedding[1].coerceIn(-1f, 1f) * 20f),
-                (embedding[2].coerceIn(-1f, 1f) * 15f),
+        val hueShift = if (embedding != null && embedding.size >= 3 && (0 until 3).all { embedding[it].isFinite() }) {
+            intArrayOf(
+                (embedding[0].coerceIn(-1f, 1f) * 30f).toInt(),
+                (embedding[1].coerceIn(-1f, 1f) * 20f).toInt(),
+                (embedding[2].coerceIn(-1f, 1f) * 15f).toInt(),
             )
         } else {
-            floatArrayOf(15f, -5f, -10f) // 默认暖色调偏移
+            intArrayOf(15, -5, -10) // 默认暖色调偏移
         }
 
         // 中心椭圆区域 (人脸位置假设)
@@ -140,72 +152,79 @@ class DemoFaceSwapPlugin : GenerativePlugin {
         val rx = w * 0.2f
         val ry = h * 0.25f
 
-        // 创建羽化蒙版
-        val maskBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val maskCanvas = Canvas(maskBitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.FILL
-        }
-        maskCanvas.drawOval(RectF(cx - rx, cy - ry, cx + rx, cy + ry), paint)
+        var maskBitmap: Bitmap? = null
+        var blurredMask: Bitmap? = null
+        try {
+            // 创建羽化蒙版
+            maskBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val maskCanvas = Canvas(maskBitmap)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                style = Paint.Style.FILL
+            }
+            maskCanvas.drawOval(RectF(cx - rx, cy - ry, cx + rx, cy + ry), paint)
 
-        // 高斯模糊蒙版实现羽化 (使用简单缩放模糊近似)
-        val blurredMask = simpleBlur(maskBitmap, (w * 0.08f).toInt().coerceAtLeast(5))
-        maskBitmap.recycle()
+            // 高斯模糊蒙版实现羽化 (使用简单缩放模糊近似)
+            blurredMask = simpleBlur(maskBitmap, (w * 0.08f).toInt().coerceAtLeast(5))
+            if (blurredMask !== maskBitmap && !maskBitmap.isRecycled) maskBitmap.recycle()
+            maskBitmap = null
 
-        // 颜色迁移层
-        val colorLayer = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val pixels = IntArray(w * h)
-        source.getPixels(pixels, 0, w, 0, 0, w, h)
-        for (i in pixels.indices) {
-            val p = pixels[i]
-            val r = ((p shr 16) and 0xFF) + hueShift[0].toInt()
-            val g = ((p shr 8) and 0xFF) + hueShift[1].toInt()
-            val b = (p and 0xFF) + hueShift[2].toInt()
-            pixels[i] = (0xFF shl 24) or
-                (r.coerceIn(0, 255) shl 16) or
-                (g.coerceIn(0, 255) shl 8) or
-                b.coerceIn(0, 255)
-        }
-        colorLayer.setPixels(pixels, 0, w, 0, 0, w, h)
+            val pixelCount = w * h
+            val srcPixels = IntArray(pixelCount)
+            val maskPixels = IntArray(pixelCount)
+            result.getPixels(srcPixels, 0, w, 0, 0, w, h)
+            blurredMask.getPixels(maskPixels, 0, w, 0, 0, w, h)
 
-        // 使用蒙版混合
-        val blendPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        val maskPixels = IntArray(w * h)
-        blurredMask.getPixels(maskPixels, 0, w, 0, 0, w, h)
-        blurredMask.recycle()
-
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val idx = y * w + x
-                val maskAlpha = (maskPixels[idx] and 0xFF) / 255f
-                if (maskAlpha > 0.01f) {
-                    blendPaint.alpha = (maskAlpha * 200f).toInt().coerceIn(0, 255)
-                    canvas.drawBitmap(colorLayer,
-                        Rect(x, y, x + 1, y + 1),
-                        RectF(x.toFloat(), y.toFloat(), (x + 1).toFloat(), (y + 1).toFloat()),
-                        blendPaint,
-                    )
+            val dr = hueShift[0]
+            val dg = hueShift[1]
+            val db = hueShift[2]
+            for (i in 0 until pixelCount) {
+                val maskVal = maskPixels[i] and 0xFF
+                if (maskVal > 2) {
+                    val alpha = (maskVal * 200f / 255f / 255f).coerceIn(0f, 1f)
+                    val invAlpha = 1f - alpha
+                    val p = srcPixels[i]
+                    val a = (p ushr 24) and 0xFF
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    val sr = (r + dr).coerceIn(0, 255)
+                    val sg = (g + dg).coerceIn(0, 255)
+                    val sb = (b + db).coerceIn(0, 255)
+                    val outR = (sr * alpha + r * invAlpha).toInt().coerceIn(0, 255)
+                    val outG = (sg * alpha + g * invAlpha).toInt().coerceIn(0, 255)
+                    val outB = (sb * alpha + b * invAlpha).toInt().coerceIn(0, 255)
+                    srcPixels[i] = (a shl 24) or (outR shl 16) or (outG shl 8) or outB
                 }
             }
+            result.setPixels(srcPixels, 0, w, 0, 0, w, h)
+            return result
+        } catch (t: Throwable) {
+            if (!result.isRecycled) result.recycle()
+            throw t
+        } finally {
+            blurredMask?.let { if (!it.isRecycled) it.recycle() }
+            maskBitmap?.let { if (!it.isRecycled) it.recycle() }
         }
-        colorLayer.recycle()
-        return result
     }
 
     private fun simpleBlur(source: Bitmap, radius: Int): Bitmap {
-        val scaled = Bitmap.createScaledBitmap(source,
-            (source.width / radius).coerceAtLeast(1),
-            (source.height / radius).coerceAtLeast(1), true)
-        return Bitmap.createScaledBitmap(scaled, source.width, source.height, true)
+        val safeRadius = radius.coerceAtLeast(1)
+        val scaledW = (source.width / safeRadius).coerceAtLeast(1)
+        val scaledH = (source.height / safeRadius).coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(source, scaledW, scaledH, true)
+        return try {
+            Bitmap.createScaledBitmap(scaled, source.width, source.height, true)
+        } finally {
+            if (scaled !== source && !scaled.isRecycled) scaled.recycle()
+        }
     }
 
     private fun decodeBitmap(path: String): Bitmap? {
         return try {
-            val opts = BitmapFactory.Options().apply {
-                inSampleSize = if (File(path).length() > 5 * 1024 * 1024) 2 else 1
-            }
-            BitmapFactory.decodeFile(path, opts)
-        } catch (_: Exception) { null }
+            RobustImageDecode.decodeFileWithExif(File(path), maxDim = MAX_DECODE_DIM)
+        } catch (_: Exception) {
+            null
+        }
     }
 }

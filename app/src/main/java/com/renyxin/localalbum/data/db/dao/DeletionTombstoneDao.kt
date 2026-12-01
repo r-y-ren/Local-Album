@@ -16,7 +16,14 @@ abstract class DeletionTombstoneDao {
     abstract suspend fun upsertAll(items: List<DeletionTombstoneEntity>)
 
     @Query("SELECT * FROM deletion_tombstones WHERE filePath IN (:paths)")
-    abstract suspend fun getByPaths(paths: List<String>): List<DeletionTombstoneEntity>
+    protected abstract suspend fun getByPathsChunk(paths: List<String>): List<DeletionTombstoneEntity>
+
+    open suspend fun getByPaths(paths: List<String>): List<DeletionTombstoneEntity> {
+        val distinct = paths.distinct()
+        if (distinct.isEmpty()) return emptyList()
+        if (distinct.size <= SQL_CHUNK_SIZE) return getByPathsChunk(distinct)
+        return distinct.chunked(SQL_CHUNK_SIZE).flatMap { chunk -> getByPathsChunk(chunk) }
+    }
 
     @Query("SELECT * FROM deletion_tombstones WHERE pathKey = :pathKey LIMIT 1")
     abstract suspend fun getByKey(pathKey: String): DeletionTombstoneEntity?
@@ -63,7 +70,14 @@ abstract class DeletionTombstoneDao {
     }
 
     @Query("DELETE FROM deletion_tombstones WHERE filePath IN (:paths)")
-    abstract suspend fun clearForRestore(paths: List<String>): Int
+    protected abstract suspend fun clearForRestoreChunk(paths: List<String>): Int
+
+    @Transaction
+    open suspend fun clearForRestore(paths: List<String>): Int {
+        val distinct = paths.distinct()
+        if (distinct.isEmpty()) return 0
+        return distinct.chunked(SQL_CHUNK_SIZE).sumOf { chunk -> clearForRestoreChunk(chunk) }
+    }
 
     @Query(
         """UPDATE deletion_tombstones SET state = 'COMPLETED', attemptCount = attemptCount + 1,
@@ -127,7 +141,13 @@ abstract class DeletionTombstoneDao {
         releaseExpiredLeases(now)
         val keys = dueKeys(now, limit)
         if (keys.isEmpty()) return emptyList()
-        leaseKeys(keys, now, now + leaseMs, leaseToken)
+        keys.chunked(SQL_CHUNK_SIZE).forEach { chunk ->
+            leaseKeys(chunk, now, now + leaseMs, leaseToken)
+        }
         return leasedByToken(leaseToken)
+    }
+
+    companion object {
+        internal const val SQL_CHUNK_SIZE = 500
     }
 }

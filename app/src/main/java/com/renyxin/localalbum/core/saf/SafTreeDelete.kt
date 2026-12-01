@@ -15,45 +15,93 @@ import androidx.documentfile.provider.DocumentFile
  */
 object SafTreeDelete {
 
+    private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
+
     data class Outcome(val deleted: List<String>, val notFound: List<String>)
 
-    /** 授权树是否覆盖该文件（按主存储分段匹配，树根名须与文件首段一致）。 */
+    internal data class VolumePath(
+        val volumeId: String,
+        val segments: List<String>,
+    )
+
+    /** 授权树是否覆盖该文件（按外部存储 treeDocumentId 卷与完整路径分段精确前缀匹配，零 Binder IPC）。 */
     fun covers(context: Context, treeUri: Uri, filePath: String): Boolean {
-        val segments = primarySegments(filePath) ?: return false
-        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return false
-        val rootName = root.name ?: return false
-        return segments.isNotEmpty() && segments.first() == rootName
+        val treeDocId = extractExternalTreeDocumentId(treeUri) ?: return false
+        return relativeSegmentsUnderTree(treeDocId, filePath) != null
     }
 
     /**
-     * 删除授权树下的一批文件。逐级 findFile 定位；找不到的文件归入
-     * [Outcome.notFound]（可能已被其他途径删除，调用方可按 MISSING 清库）。
+     * 删除授权树下的一批文件。按目录缓存 [DocumentFile.listFiles] 避免 O(N) Binder IPC；
+     * 找不到的文件归入 [Outcome.notFound]（可能已被其他途径删除，调用方可按 MISSING 清库）。
      */
     fun deleteUnderTree(context: Context, treeUri: Uri, paths: List<String>): Outcome {
+        val distinct = paths.distinct()
+        val treeDocId = extractExternalTreeDocumentId(treeUri)
+            ?: return Outcome(emptyList(), distinct)
         val root = DocumentFile.fromTreeUri(context, treeUri)
-            ?: return Outcome(emptyList(), paths)
+            ?: return Outcome(emptyList(), distinct)
+        return deleteUnderTree(treeDocId, root, distinct)
+    }
+
+    internal fun deleteUnderTree(
+        treeDocumentId: String,
+        root: DocumentFile,
+        paths: List<String>,
+    ): Outcome {
         val deleted = mutableListOf<String>()
         val notFound = mutableListOf<String>()
+        val dirNodes = HashMap<List<String>, DocumentFile?>()
+        val dirChildren = HashMap<List<String>, Map<String, List<DocumentFile>>>()
+        dirNodes[emptyList()] = root
+
+        fun childrenOf(dirPath: List<String>, dir: DocumentFile): Map<String, List<DocumentFile>> =
+            dirChildren.getOrPut(dirPath) {
+                val listed = runCatching { dir.listFiles() }.getOrNull().orEmpty()
+                val grouped = HashMap<String, MutableList<DocumentFile>>()
+                for (child in listed) {
+                    val name = child.name ?: continue
+                    grouped.getOrPut(name) { ArrayList(1) }.add(child)
+                }
+                grouped
+            }
+
+        fun resolveDirectory(parentSegments: List<String>): DocumentFile? {
+            if (dirNodes.containsKey(parentSegments)) return dirNodes[parentSegments]
+            var currentDir: DocumentFile = root
+            val prefix = ArrayList<String>(parentSegments.size)
+            for (segment in parentSegments) {
+                val parentPrefix = prefix.toList()
+                prefix += segment
+                val nextKey = prefix.toList()
+                if (dirNodes.containsKey(nextKey)) {
+                    val cached = dirNodes[nextKey] ?: return null
+                    currentDir = cached
+                    continue
+                }
+                val children = childrenOf(parentPrefix, currentDir)
+                val nextDir = children[segment]?.firstOrNull { it.isDirectory }
+                dirNodes[nextKey] = nextDir
+                if (nextDir == null) return null
+                currentDir = nextDir
+            }
+            return currentDir
+        }
+
         for (path in paths.distinct()) {
-            val segments = primarySegments(path)
-            if (segments == null || segments.isEmpty() ||
-                segments.first() != (root.name ?: "")
-            ) {
+            val relativeSegments = relativeSegmentsUnderTree(treeDocumentId, path)
+            if (relativeSegments.isNullOrEmpty()) {
                 notFound += path
                 continue
             }
-            var node: DocumentFile = root
-            var resolved = true
-            // 树根已匹配首段，从第二段开始下钻
-            for (segment in segments.drop(1)) {
-                val next = node.findFile(segment)
-                if (next == null) {
-                    resolved = false
-                    break
-                }
-                node = next
+            val parentSegments = relativeSegments.dropLast(1)
+            val parentDir = resolveDirectory(parentSegments)
+            if (parentDir == null) {
+                notFound += path
+                continue
             }
-            if (resolved && node.isFile && node.delete()) {
+            val target = childrenOf(parentSegments, parentDir)[relativeSegments.last()]
+                ?.firstOrNull { it.isFile }
+            if (target != null && runCatching { target.delete() }.getOrDefault(false)) {
                 deleted += path
             } else {
                 notFound += path
@@ -62,20 +110,59 @@ object SafTreeDelete {
         return Outcome(deleted, notFound)
     }
 
-    /** /storage/emulated/0/… → [DCIM, APictures, …, file.jpg]；其他卷返回 null。 */
-    private fun primarySegments(filePath: String): List<String>? {
-        val marker = "/storage/emulated/0/"
-        if (!filePath.startsWith(marker)) return null
-        return filePath.removePrefix(marker)
-            .split('/')
-            .filter { it.isNotEmpty() }
-            .takeIf { it.isNotEmpty() }
+    internal fun parseTreeDocumentId(treeDocumentId: String): VolumePath? {
+        val colonIdx = treeDocumentId.indexOf(':')
+        if (colonIdx <= 0) return null
+        val rawVolume = treeDocumentId.substring(0, colonIdx).trim()
+        if (rawVolume.isEmpty() || '/' in rawVolume || '\\' in rawVolume) return null
+        val rawRel = treeDocumentId.substring(colonIdx + 1)
+        val relSegments = rawRel.split('/').filter { it.isNotEmpty() }
+        if (relSegments.any { it == "." || it == ".." }) return null
+        return when {
+            rawVolume.equals("primary", ignoreCase = true) -> VolumePath("primary", relSegments)
+            rawVolume.equals("home", ignoreCase = true) -> VolumePath("primary", listOf("Documents") + relSegments)
+            else -> VolumePath(rawVolume, relSegments)
+        }
+    }
+
+    internal fun parseStorageFilePath(filePath: String): VolumePath? {
+        if (!filePath.startsWith("/")) return null
+        val parts = filePath.split('/').filter { it.isNotEmpty() }
+        if (parts.isEmpty() || parts.any { it == "." || it == ".." }) return null
+        return when {
+            parts.size >= 4 && parts[0] == "storage" && parts[1] == "emulated" && parts[2].all(Char::isDigit) ->
+                VolumePath("primary", parts.drop(3))
+            parts.size >= 4 && parts[0] == "storage" && parts[1] == "self" && parts[2] == "primary" ->
+                VolumePath("primary", parts.drop(3))
+            parts.size >= 2 && parts[0] == "sdcard" ->
+                VolumePath("primary", parts.drop(1))
+            parts.size >= 3 && parts[0] == "storage" && parts[1] != "emulated" && parts[1] != "self" ->
+                VolumePath(parts[1], parts.drop(2))
+            else -> null
+        }
+    }
+
+    internal fun relativeSegmentsUnderTree(treeDocumentId: String, filePath: String): List<String>? {
+        val tree = parseTreeDocumentId(treeDocumentId) ?: return null
+        val file = parseStorageFilePath(filePath) ?: return null
+        if (!tree.volumeId.equals(file.volumeId, ignoreCase = true)) return null
+        // 严格要求文件位于树根之下，不匹配树根目录本身或更短路径。
+        if (file.segments.size <= tree.segments.size) return null
+        for (i in tree.segments.indices) {
+            if (file.segments[i] != tree.segments[i]) return null
+        }
+        return file.segments.drop(tree.segments.size)
+    }
+
+    private fun extractExternalTreeDocumentId(treeUri: Uri): String? {
+        if (treeUri.authority != EXTERNAL_STORAGE_AUTHORITY) return null
+        return runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
     }
 
     /** 构造 ACTION_OPEN_DOCUMENT_TREE 的初始位置提示（尽力而为，失败不影响选择）。 */
     fun initialUriHint(): Uri? = runCatching {
         DocumentsContract.buildDocumentUri(
-            "com.android.externalstorage.documents",
+            EXTERNAL_STORAGE_AUTHORITY,
             "primary:",
         )
     }.getOrNull()

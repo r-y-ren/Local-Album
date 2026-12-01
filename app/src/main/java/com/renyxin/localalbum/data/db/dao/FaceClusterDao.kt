@@ -77,7 +77,7 @@ abstract class FaceClusterDao {
     abstract suspend fun latestStatus(clusterId: String): String?
 
     @Query("UPDATE face_cluster_meta SET personName = :name, updatedAt = :now WHERE clusterId = :clusterId")
-    protected abstract suspend fun updateNameInAllGenerations(clusterId: String, name: String?, now: Long)
+    protected abstract suspend fun updateNameInAllGenerations(clusterId: String, name: String?, now: Long): Int
 
     @Query("UPDATE face_cluster_meta SET status = :status, updatedAt = :now WHERE clusterId = :clusterId")
     protected abstract suspend fun updateStatusInAllGenerations(clusterId: String, status: String, now: Long): Int
@@ -91,10 +91,47 @@ abstract class FaceClusterDao {
     @Query("DELETE FROM face_cluster_meta WHERE clusterId = :clusterId")
     abstract suspend fun deleteMetaForCluster(clusterId: String)
 
-    /** 人工名称双写稳定 metadata 与 v22 faces 兼容字段。 */
+    /**
+     * 返回当前 active generation；若尚无已发布 generation（如全新安装首次扫描），
+     * 在单事务内原子创建并激活一个初始 COMPLETED generation，避免首次扫描按批次碎片化。
+     */
+    @Transaction
+    open suspend fun ensureActiveGeneration(now: Long = System.currentTimeMillis()): Long {
+        activeRun()?.let { return it.generation }
+        val nextGeneration = maxGeneration(MaintenanceRunEntity.TASK_FACE_PROTOTYPES) + 1L
+        insertRun(
+            MaintenanceRunEntity(
+                taskType = MaintenanceRunEntity.TASK_FACE_PROTOTYPES,
+                generation = nextGeneration,
+                status = MaintenanceRunEntity.STATUS_COMPLETED,
+                startedAt = now,
+                updatedAt = now,
+                completedAt = now,
+                isActive = true,
+            ),
+        )
+        return nextGeneration
+    }
+
+    /** 人工名称双写稳定 metadata 与 v22 faces 兼容字段；若尚无 metadata 行（首次维护前）则补写一条记录。 */
     @Transaction
     open suspend fun setPersonName(clusterId: String, name: String?, now: Long = System.currentTimeMillis()) {
-        updateNameInAllGenerations(clusterId, name, now)
+        val updated = updateNameInAllGenerations(clusterId, name, now)
+        if (updated == 0 && name != null) {
+            val gen = activeRun()?.generation ?: 0L
+            upsertMeta(
+                FaceClusterMetaEntity(
+                    generation = gen,
+                    clusterId = clusterId,
+                    personName = name,
+                    status = latestStatus(clusterId) ?: FaceClusterMetaEntity.STATUS_ACTIVE,
+                    providerScope = "manual",
+                    modelScope = "manual",
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+            )
+        }
         updateLegacyFaceNames(clusterId, name)
     }
 
@@ -145,8 +182,8 @@ abstract class FaceClusterDao {
     @Query("UPDATE maintenance_runs SET status = 'FAILED', error = :error, updatedAt = :now WHERE taskType = :taskType AND generation = :generation AND status IN ('RUNNING','FINALIZING')")
     abstract suspend fun markFailed(generation: Long, error: String, now: Long, taskType: String = MaintenanceRunEntity.TASK_FACE_PROTOTYPES): Int
 
-    @Query("UPDATE maintenance_runs SET isActive = 0 WHERE taskType = :taskType AND isActive = 1")
-    protected abstract suspend fun deactivateActive(taskType: String)
+    @Query("UPDATE maintenance_runs SET isActive = 0 WHERE taskType = :taskType AND isActive = 1 AND generation != :activeGeneration")
+    protected abstract suspend fun deactivateOtherActive(taskType: String, activeGeneration: Long)
 
     @Query("""
         UPDATE maintenance_runs SET status = 'COMPLETED', isActive = 1, error = NULL,
@@ -155,11 +192,12 @@ abstract class FaceClusterDao {
     """)
     protected abstract suspend fun activate(generation: Long, now: Long, taskType: String): Int
 
-    /** 短事务原子切换 active generation；旧 generation 原型不会混入常规读取。 */
+    /** 短事务原子切换 active generation；先校验新 generation 激活成功再停用旧 active，避免发布失败导致无 active run。 */
     @Transaction
     open suspend fun publish(generation: Long, now: Long = System.currentTimeMillis()): Boolean {
         val taskType = MaintenanceRunEntity.TASK_FACE_PROTOTYPES
-        deactivateActive(taskType)
-        return activate(generation, now, taskType) == 1
+        if (activate(generation, now, taskType) != 1) return false
+        deactivateOtherActive(taskType, generation)
+        return true
     }
 }

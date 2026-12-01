@@ -1,5 +1,6 @@
 package com.renyxin.localalbum.core.analysis
 
+import java.util.Locale
 import kotlin.math.sqrt
 
 /**
@@ -25,6 +26,11 @@ class FaceClusterer(
     private val eps: Float = DEFAULT_EPS,
     private val minPts: Int = DEFAULT_MIN_PTS,
 ) {
+    init {
+        require(eps.isFinite() && eps >= 0f) { "eps must be finite and >= 0: $eps" }
+        require(minPts >= 1) { "minPts must be >= 1: $minPts" }
+    }
+
     companion object {
         const val DEFAULT_EPS = 0.4f
         const val DEFAULT_MIN_PTS = 2
@@ -162,8 +168,9 @@ class FaceClusterer(
      * 计算样本 i 的 eps 邻域（余弦距离 ≤ eps 的所有样本索引）。
      */
     private fun regionQuery(i: Int, samples: List<FaceSample>): List<Int> {
-        val result = mutableListOf<Int>()
         val embI = samples[i].embedding
+        if (!FacePrototypePolicy.isValidEmbedding(embI)) return emptyList()
+        val result = mutableListOf<Int>()
         for (j in samples.indices) {
             if (i == j) {
                 result.add(j)
@@ -181,18 +188,25 @@ class FaceClusterer(
      * 范围 [0, 2]，0 表示完全相同，2 表示完全相反。
      */
     fun cosineDistance(a: FloatArray, b: FloatArray): Float {
-        if (a.size != b.size) return 2f
-        var dot = 0f
-        var normA = 0f
-        var normB = 0f
+        if (a.isEmpty() || a.size != b.size) return 2f
+        var dot = 0.0
+        var normA = 0.0
+        var normB = 0.0
         for (i in a.indices) {
-            dot += a[i] * b[i]
-            normA += a[i] * a[i]
-            normB += b[i] * b[i]
+            val ai = a[i].toDouble()
+            val bi = b[i].toDouble()
+            if (!ai.isFinite() || !bi.isFinite()) return 2f
+            dot += ai * bi
+            normA += ai * ai
+            normB += bi * bi
         }
-        val denom = sqrt(normA) * sqrt(normB)
-        if (denom < 1e-6f) return 2f
-        val cosine = dot / denom
+        val lenA = sqrt(normA)
+        val lenB = sqrt(normB)
+        if (!lenA.isFinite() || !lenB.isFinite() || lenA <= 1e-6 || lenB <= 1e-6) return 2f
+        val denom = lenA * lenB
+        if (!denom.isFinite() || denom <= 0.0) return 2f
+        val cosine = (dot / denom).toFloat()
+        if (!cosine.isFinite()) return 2f
         return (1f - cosine).coerceIn(0f, 2f)
     }
 
@@ -200,16 +214,26 @@ class FaceClusterer(
      * 将特征向量从逗号分隔字符串解析为 FloatArray。
      */
     fun parseEmbedding(embeddingStr: String): FloatArray {
-        return embeddingStr.split(",")
-            .filter { it.isNotBlank() }
-            .map { it.trim().toFloat() }
-            .toFloatArray()
+        val trimmed = embeddingStr.trim()
+        require(trimmed.isNotEmpty()) { "Embedding string is empty" }
+        val parts = trimmed.split(",")
+        return FloatArray(parts.size) { index ->
+            val token = parts[index].trim()
+            require(token.isNotEmpty()) { "Empty token at index $index in embedding" }
+            val value = token.toFloat()
+            require(value.isFinite()) { "Non-finite value at index $index in embedding: $token" }
+            value
+        }
     }
 
     /**
      * 将 FloatArray 序列化为逗号分隔字符串（用于数据库存储）。
      */
     fun serializeEmbedding(embedding: FloatArray): String {
-        return embedding.joinToString(",") { "%.6f".format(it) }
+        require(embedding.isNotEmpty()) { "Embedding must not be empty" }
+        return embedding.joinToString(",") { value ->
+            require(value.isFinite()) { "Embedding contains non-finite value: $value" }
+            "%.6f".format(Locale.US, value)
+        }
     }
 }

@@ -39,9 +39,15 @@ import java.security.MessageDigest
 import java.util.regex.Pattern
 import java.time.Instant
 import java.time.LocalDateTime
+import java.time.OffsetDateTime
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeFormatterBuilder
+import java.time.format.ResolverStyle
+import java.time.temporal.ChronoField
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -131,6 +137,7 @@ class MediaSource(
         val resolver = requireNotNull(context) { "MediaStore 解析需要 Android Context" }.contentResolver
         val roots = ScanRootPolicy.normalize(rootPaths)
         val compiledIgnore = IgnorePatternMatcher.compile(ignorePatterns)
+        val directoryDecisionCache = HashMap<String, Boolean>()
         val resolved = ArrayList<ResolvedMediaStoreItem>(identities.size)
 
         identities.distinct().groupBy { it.volumeName to it.mediaType }.forEach { (group, groupItems) ->
@@ -189,7 +196,7 @@ class MediaSource(
                         )
                         continue
                     }
-                    if (!isAllowedDeltaFile(file, roots, allowNomedia, compiledIgnore)) {
+                    if (!isAllowedDeltaFile(file, roots, allowNomedia, compiledIgnore, directoryDecisionCache)) {
                         resolved += ResolvedMediaStoreItem(
                             identity = identity,
                             contentUri = contentUri,
@@ -229,32 +236,79 @@ class MediaSource(
         MediaType.VIDEO -> arrayOf(MediaStore.Video.Media._ID, MediaStore.Video.Media.DATA)
     }
 
+    internal fun isAllowedMediaFile(
+        file: File,
+        normalizedRoots: List<String>,
+        allowNomedia: Boolean,
+        compiledIgnore: List<Pattern>,
+        directoryDecisionCache: MutableMap<String, Boolean>? = null,
+    ): Boolean {
+        if (normalizedRoots.isEmpty()) return false
+        if (shouldIgnoreFile(file.name, compiledIgnore)) return false
+        val parentDir = file.parentFile ?: return false
+        val rawParentKey = parentDir.path
+        directoryDecisionCache?.get(rawParentKey)?.let { return it }
+
+        val canonicalParent = runCatching { parentDir.canonicalPath }.getOrElse { parentDir.absolutePath }
+        directoryDecisionCache?.get(canonicalParent)?.let { cached ->
+            directoryDecisionCache[rawParentKey] = cached
+            return cached
+        }
+
+        // 选择最深（最长）的匹配扫描根，避免外层根的忽略/.nomedia 规则误杀显式配置的嵌套子根，
+        // 同时绝不拒绝扫描根本身及其上层祖先（例如位于隐藏临时目录之下的根目录）。
+        val matchingRoot = normalizedRoots
+            .filter { root -> isPathUnderRoot(canonicalParent, root) }
+            .maxByOrNull { it.length }
+        if (matchingRoot == null) {
+            directoryDecisionCache?.put(rawParentKey, false)
+            directoryDecisionCache?.put(canonicalParent, false)
+            return false
+        }
+
+        val walked = ArrayList<String>()
+        var current: File? = File(canonicalParent)
+        var allowed = true
+        while (current != null && current.path != matchingRoot) {
+            val path = current.path
+            val cached = directoryDecisionCache?.get(path)
+            if (cached != null) {
+                allowed = cached
+                break
+            }
+            walked += path
+            if (shouldIgnoreDir(current.name, compiledIgnore) || hasNoMedia(current, allowNomedia)) {
+                allowed = false
+                break
+            }
+            current = current.parentFile
+        }
+        directoryDecisionCache?.let { cache ->
+            walked.forEach { cache[it] = allowed }
+            cache[rawParentKey] = allowed
+            cache[canonicalParent] = allowed
+        }
+        return allowed
+    }
+
+    private fun isPathUnderRoot(path: String, root: String): Boolean =
+        path == root ||
+            (root == File.separator && path.startsWith(File.separator)) ||
+            path.startsWith("$root${File.separator}")
+
     private fun isAllowedDeltaFile(
         file: File,
         roots: List<String>,
         allowNomedia: Boolean,
         ignorePatterns: List<Pattern>,
-    ): Boolean {
-        if (shouldIgnoreFile(file.name, ignorePatterns)) return false
-        val canonicalPath = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
-        val matchingRoot = roots.firstOrNull { root ->
-            canonicalPath == root || canonicalPath.startsWith("$root${File.separator}")
-        } ?: return false
-        var parent = file.parentFile
-        while (parent != null) {
-            val currentParent = parent
-            val parentPath = runCatching { currentParent.canonicalPath }
-                .getOrElse { currentParent.absolutePath }
-            if (parentPath == matchingRoot) break
-            if (shouldIgnoreDir(currentParent.name, ignorePatterns) ||
-                (!allowNomedia && File(currentParent, ".nomedia").exists())
-            ) {
-                return false
-            }
-            parent = currentParent.parentFile
-        }
-        return true
-    }
+        directoryDecisionCache: MutableMap<String, Boolean>? = null,
+    ): Boolean = isAllowedMediaFile(
+        file = file,
+        normalizedRoots = roots,
+        allowNomedia = allowNomedia,
+        compiledIgnore = ignorePatterns,
+        directoryDecisionCache = directoryDecisionCache,
+    )
 
     /**
      * 为索引器提供不构造 DirectoryNode 树的有界批次枚举。
@@ -456,13 +510,13 @@ class MediaSource(
         return File(dir, ".nomedia").exists()
     }
 
-    private fun buildMediaItem(
+    internal fun buildMediaItem(
         file: File,
         type: MediaType,
         cache: MediaMetadataCache?,
         scanCache: ScanRunCache? = null,
     ): MediaItem {
-        val modifiedMs = file.lastModified()
+        val modifiedMs = file.lastModified().coerceAtLeast(0L)
 
         // F1: 扫描阶段跳过损坏检测。
         // isFileCorrupted 对图片用 BitmapFactory.decodeFile、对视频用 MediaMetadataRetriever，
@@ -478,12 +532,14 @@ class MediaSource(
         val exifData: Map<String, String>
         val videoMeta: Map<String, String>
         val capturedAt: Instant
+        val aigcMeta: com.renyxin.localalbum.core.exif.AigcMetadataExtractor.AigcMetadata?
 
         when (type) {
             MediaType.IMAGE -> {
                 // GIF/BMP 不被 androidx ExifInterface 支持，打开只白付一次文件嗅探 I/O；
                 // 跳过后用等价的全默认值映射，字段级结果与真实解析完全一致。
-                val skipExif = file.extension.lowercase() in NO_EXIF_EXTENSIONS
+                val ext = file.extension.lowercase()
+                val skipExif = ext in NO_EXIF_EXTENSIONS
                 val exif = if (skipExif) null
                     else runCatching { ExifInterface(file.absolutePath) }.getOrNull()
                 capturedAt = if (cachedCapturedAtMs != null) {
@@ -497,6 +553,14 @@ class MediaSource(
                     exif?.let { readAllExifData(it, file) } ?: emptyMap()
                 }
                 videoMeta = emptyMap()
+                // 零算力提取 PNG / WebP / JPEG 的 AIGC 生成参数（JPEG/WebP 复用已打开的 ExifInterface，零二次打开）
+                aigcMeta = when (ext) {
+                    "png" -> com.renyxin.localalbum.core.exif.AigcMetadataExtractor.extract(file.absolutePath)
+                    "webp", "jpg", "jpeg" -> exif?.let {
+                        com.renyxin.localalbum.core.exif.AigcMetadataExtractor.extractFromExif(it)
+                    }
+                    else -> null
+                }
             }
             MediaType.VIDEO -> {
                 // F2+F3: 单次 MediaMetadataRetriever 读取全部字段（带超时保护与扫描内黑名单）
@@ -508,14 +572,8 @@ class MediaSource(
                 }
                 exifData = emptyMap()
                 videoMeta = meta?.toMap() ?: emptyMap()
+                aigcMeta = null
             }
-        }
-
-        // 零算力提取 PNG / WebP 的 AIGC 生成参数（遇到 IDAT 即停，单图 < 1ms）
-        val aigcMeta = if (type == MediaType.IMAGE && file.extension.lowercase() in setOf("png", "webp")) {
-            com.renyxin.localalbum.core.exif.AigcMetadataExtractor.extract(file.absolutePath)
-        } else {
-            null
         }
 
         // 生成缩略图（仅返回已缓存路径，新文件交给 ThumbnailWorker 异步补齐）
@@ -528,7 +586,7 @@ class MediaSource(
             type = type,
             capturedAt = capturedAt,
             modifiedAt = Instant.ofEpochMilli(modifiedMs),
-            fileSize = file.length(),
+            fileSize = file.length().coerceAtLeast(0L),
             isFavorite = false,
             width = exifData["width"]?.toIntOrNull() ?: videoMeta["width"]?.toIntOrNull() ?: 0,
             height = exifData["height"]?.toIntOrNull() ?: videoMeta["height"]?.toIntOrNull() ?: 0,
@@ -555,32 +613,40 @@ class MediaSource(
      * - 图片：使用 [BitmapFactory] 的 inJustDecodeBounds 尝试解码边界，失败则视为损坏
      * - 视频：使用 [MediaMetadataRetriever] 尝试提取元数据，抛异常则视为损坏
      */
-    fun isFileCorrupted(file: File, type: MediaType? = null): Boolean {
+    fun isFileCorrupted(file: File, type: MediaType? = null): Boolean = isFileCorrupted(
+        file = file,
+        type = type,
+        probeImageReadable = { target ->
+            val options = android.graphics.BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            android.graphics.BitmapFactory.decodeFile(target.absolutePath, options)
+            options.outWidth > 0 && options.outHeight > 0
+        },
+        probeVideoReadable = { target ->
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(target.absolutePath)
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE) != null
+            } finally {
+                retriever.release()
+            }
+        },
+    )
+
+    internal fun isFileCorrupted(
+        file: File,
+        type: MediaType? = null,
+        probeImageReadable: (File) -> Boolean,
+        probeVideoReadable: (File) -> Boolean,
+    ): Boolean {
         if (!file.exists() || !file.isFile || file.length() == 0L) return true
         val detectedType = type ?: detectMediaType(file.name) ?: return false
-        return when (detectedType) {
-            MediaType.IMAGE -> {
-                runCatching {
-                    val options = android.graphics.BitmapFactory.Options().apply {
-                        inJustDecodeBounds = true
-                    }
-                    android.graphics.BitmapFactory.decodeFile(file.absolutePath, options)
-                    // 解码后 outWidth > 0 说明文件可读
-                    options.outWidth > 0
-                }.getOrElse { false }
-            }
-            MediaType.VIDEO -> {
-                runCatching {
-                    val retriever = MediaMetadataRetriever()
-                    try {
-                        retriever.setDataSource(file.absolutePath)
-                        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE) != null
-                    } finally {
-                        retriever.release()
-                    }
-                }.getOrElse { false }
-            }
+        val readable = when (detectedType) {
+            MediaType.IMAGE -> runCatching { probeImageReadable(file) }.getOrDefault(false)
+            MediaType.VIDEO -> runCatching { probeVideoReadable(file) }.getOrDefault(false)
         }
+        return !readable
     }
 
     // ---- EXIF 提取（F2: 接收已打开的 ExifInterface 实例，避免重复打开文件） ----
@@ -676,7 +742,7 @@ class MediaSource(
                 try {
                     retriever.setDataSource(file.absolutePath)
                     val dateStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)
-                    val capturedAt = dateStr?.let { parseExifDateTime(it) }
+                    val capturedAt = dateStr?.let { parseVideoMetadataDate(it) }
                     VideoMeta(
                         width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH) ?: "0",
                         height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT) ?: "0",
@@ -750,8 +816,8 @@ class MediaSource(
         PhysicalSourceSignature(
             canonicalPath = canonical,
             mediaType = type.name,
-            modifiedAtMs = stat.st_mtim.tv_sec * 1_000L + stat.st_mtim.tv_nsec / 1_000_000L,
-            fileSize = stat.st_size,
+            modifiedAtMs = (stat.st_mtim.tv_sec * 1_000L + stat.st_mtim.tv_nsec / 1_000_000L).coerceAtLeast(0L),
+            fileSize = stat.st_size.coerceAtLeast(0L),
             fileKey = "${stat.st_dev}:${stat.st_ino}",
             fingerprintHead = fingerprintHead(File(canonical)),
         )
@@ -767,8 +833,8 @@ class MediaSource(
         PhysicalSourceSignature(
             canonicalPath = canonicalPath,
             mediaType = type.name,
-            modifiedAtMs = stat.st_mtim.tv_sec * 1_000L + stat.st_mtim.tv_nsec / 1_000_000L,
-            fileSize = stat.st_size,
+            modifiedAtMs = (stat.st_mtim.tv_sec * 1_000L + stat.st_mtim.tv_nsec / 1_000_000L).coerceAtLeast(0L),
+            fileSize = stat.st_size.coerceAtLeast(0L),
             fileKey = "${stat.st_dev}:${stat.st_ino}",
             fingerprintHead = fingerprintHead(source),
         )
@@ -950,6 +1016,7 @@ class MediaSource(
         } catch (e: java.util.concurrent.ExecutionException) {
             null
         } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
             null
         }
     }
@@ -962,7 +1029,7 @@ class MediaSource(
 
     private fun sha256Hex(value: String): String = MessageDigest.getInstance("SHA-256")
         .digest(value.toByteArray(Charsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
+        .joinToString("") { "%02x".format(Locale.US, it) }
 
     internal fun fingerprintHead(file: File): String? =
         runCatching { HeadFingerprint.compute(file) }.getOrNull()
@@ -972,32 +1039,43 @@ class MediaSource(
         runCatching { HeadFingerprint.compute(source) }.getOrNull()
 
     internal fun encodeThumbnail(bitmap: Bitmap, targetFile: File, sizeClass: String): String {
-        val (encodedWidth, encodedHeight) = ThumbnailSpec.encodedSize(
-            bitmap.width,
-            bitmap.height,
-            sizeClass,
-        )
-        val encoded = if (sizeClass == ThumbnailSpec.SIZE_GRID) {
-            // 网格单元需要统一方形尺寸，允许居中裁剪。
-            ThumbnailUtils.extractThumbnail(bitmap, encodedWidth, encodedHeight)
-        } else if (bitmap.width != encodedWidth || bitmap.height != encodedHeight) {
-            // 查看器预览必须完整保留原图宽高比，不能复用方形裁剪逻辑。
-            Bitmap.createScaledBitmap(bitmap, encodedWidth, encodedHeight, true)
-        } else {
-            bitmap
-        }
+        var encoded: Bitmap? = null
         // 缩略图是可再生缓存：原子 move + 读回校验已保证一致性，
         // 逐文件 fsync 在慢闪存上单次可达数百毫秒，不值得为掉电窗口付这个代价。
-        FileOutputStream(targetFile).use { out ->
-            check(encoded.compress(Bitmap.CompressFormat.WEBP_LOSSY, 80, out))
+        try {
+            val (encodedWidth, encodedHeight) = ThumbnailSpec.encodedSize(
+                bitmap.width,
+                bitmap.height,
+                sizeClass,
+            )
+            encoded = if (sizeClass == ThumbnailSpec.SIZE_GRID) {
+                // 网格单元需要统一方形尺寸，允许居中裁剪。
+                ThumbnailUtils.extractThumbnail(bitmap, encodedWidth, encodedHeight)
+                    ?: error("extract_thumbnail_returned_null")
+            } else if (bitmap.width != encodedWidth || bitmap.height != encodedHeight) {
+                // 查看器预览必须完整保留原图宽高比，不能复用方形裁剪逻辑。
+                Bitmap.createScaledBitmap(bitmap, encodedWidth, encodedHeight, true)
+            } else {
+                bitmap
+            }
+            val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                @Suppress("DEPRECATION")
+                Bitmap.CompressFormat.WEBP
+            }
+            FileOutputStream(targetFile).use { out ->
+                check(encoded.compress(format, 80, out))
+            }
+            return targetFile.absolutePath
+        } finally {
+            if (encoded != null && encoded !== bitmap && !encoded.isRecycled) encoded.recycle()
+            if (!bitmap.isRecycled) bitmap.recycle()
         }
-        if (bitmap !== encoded) bitmap.recycle()
-        encoded.recycle()
-        return targetFile.absolutePath
     }
 
     /** 以源身份、尺寸档和格式版本构成缓存文件名。 */
-    private fun thumbnailCacheFileName(
+    internal fun thumbnailCacheFileName(
         file: File,
         sizeClass: String,
         scanCache: ScanRunCache? = null,
@@ -1005,8 +1083,8 @@ class MediaSource(
         thumbnailCacheFileName(
             ThumbnailIdentity.canonicalizePath(file.absolutePath),
             ThumbnailSpec.sourceVersion(
-                file.lastModified(),
-                file.length(),
+                file.lastModified().coerceAtLeast(0L),
+                file.length().coerceAtLeast(0L),
                 scanCache?.fingerprintHead(file.absolutePath) ?: fingerprintHead(file),
             ),
             detectMediaType(file.name)?.name ?: ThumbnailIdentity.MEDIA_IMAGE,
@@ -1041,22 +1119,43 @@ class MediaSource(
 
     // ---- 工具方法 ----
 
-    private fun parseExifDateTime(value: String): Instant? {
-        // 尝试解析 "yyyy:MM:dd HH:mm:ss"
-        val first = value.indexOf(':')
-        val second = if (first >= 0) value.indexOf(':', first + 1) else -1
-        val normalised = if (first in 4..4 && second in 7..7) {
-            value.substring(0, first) + '-' +
-                value.substring(first + 1, second) + '-' +
-                value.substring(second + 1)
+    internal fun parseVideoMetadataDate(value: String): Instant? {
+        val cleaned = value.replace("\u0000", "").trim()
+        if (cleaned.isEmpty()) return null
+        val parsed = runCatching {
+            OffsetDateTime.parse(cleaned, VIDEO_ISO_BASIC_OFFSET_FMT).toInstant()
+        }.getOrNull()
+            ?: runCatching {
+                LocalDateTime.parse(cleaned, VIDEO_ISO_BASIC_LOCAL_FMT).toInstant(ZoneOffset.UTC)
+            }.getOrNull()
+            ?: runCatching {
+                OffsetDateTime.parse(cleaned, VIDEO_ISO_EXT_OFFSET_FMT).toInstant()
+            }.getOrNull()
+            ?: runCatching {
+                LocalDateTime.parse(cleaned, VIDEO_ISO_EXT_LOCAL_FMT).toInstant(ZoneOffset.UTC)
+            }.getOrNull()
+            ?: parseExifDateTime(cleaned)
+        // 过滤 MP4/Stagefright 1904-01-01 及 Unix 1970-01-01 零值哨兵，让调用方回退到文件修改时间。
+        return parsed?.takeIf { it.toEpochMilli() > 0L }
+    }
+
+    internal fun parseExifDateTime(value: String): Instant? {
+        val cleaned = value.replace("\u0000", "").trim()
+        if (cleaned.isEmpty()) return null
+        // 尝试解析 "yyyy:MM:dd HH:mm:ss" 或 "yyyy-MM-dd HH:mm:ss"
+        val first = cleaned.indexOf(':')
+        val second = if (first >= 0) cleaned.indexOf(':', first + 1) else -1
+        val normalised = if (first == 4 && second == 7) {
+            cleaned.substring(0, first) + '-' +
+                cleaned.substring(first + 1, second) + '-' +
+                cleaned.substring(second + 1)
         } else {
-            value
+            cleaned
         }
-        val pattern = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
         return runCatching {
-            val ldt = LocalDateTime.parse(normalised, pattern)
+            val ldt = LocalDateTime.parse(normalised, EXIF_DATE_TIME_FMT)
             val zdt = ZonedDateTime.of(ldt, ZoneId.systemDefault())
-            zdt.toInstant()
+            zdt.toInstant().takeIf { it.toEpochMilli() > 0L }
         }.getOrNull()
     }
 
@@ -1106,5 +1205,43 @@ class MediaSource(
             "thumbnail", "thumbnails",
             ".git", ".svn",
         )
+
+        private val EXIF_DATE_TIME_FMT: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", Locale.US)
+                .withResolverStyle(ResolverStyle.STRICT)
+
+        private val VIDEO_ISO_BASIC_OFFSET_FMT: DateTimeFormatter = DateTimeFormatterBuilder()
+            .appendPattern("uuuuMMdd'T'HHmmss")
+            .optionalStart()
+            .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+            .optionalEnd()
+            .appendPattern("[XXX][XX][X]")
+            .toFormatter(Locale.US)
+            .withResolverStyle(ResolverStyle.STRICT)
+
+        private val VIDEO_ISO_BASIC_LOCAL_FMT: DateTimeFormatter = DateTimeFormatterBuilder()
+            .appendPattern("uuuuMMdd'T'HHmmss")
+            .optionalStart()
+            .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+            .optionalEnd()
+            .toFormatter(Locale.US)
+            .withResolverStyle(ResolverStyle.STRICT)
+
+        private val VIDEO_ISO_EXT_OFFSET_FMT: DateTimeFormatter = DateTimeFormatterBuilder()
+            .appendPattern("uuuu-MM-dd'T'HH:mm:ss")
+            .optionalStart()
+            .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+            .optionalEnd()
+            .appendPattern("[XXX][XX][X]")
+            .toFormatter(Locale.US)
+            .withResolverStyle(ResolverStyle.STRICT)
+
+        private val VIDEO_ISO_EXT_LOCAL_FMT: DateTimeFormatter = DateTimeFormatterBuilder()
+            .appendPattern("uuuu-MM-dd'T'HH:mm:ss")
+            .optionalStart()
+            .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+            .optionalEnd()
+            .toFormatter(Locale.US)
+            .withResolverStyle(ResolverStyle.STRICT)
     }
 }
