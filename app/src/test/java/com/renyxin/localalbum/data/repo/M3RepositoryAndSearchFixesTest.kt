@@ -46,6 +46,9 @@ class M3RepositoryAndSearchFixesTest {
             .allowMainThreadQueries()
             .build()
         settingsRepo = Mockito.mock(SettingsRepository::class.java)
+        Mockito.`when`(settingsRepo.state).thenReturn(
+            kotlinx.coroutines.flow.flowOf(SettingsState(scanRoots = emptyList(), ignoreDirNames = emptyList())),
+        )
     }
 
     @After
@@ -439,6 +442,63 @@ class M3RepositoryAndSearchFixesTest {
         assertTrue(db.userTagDao().getTagsWithCounts().isEmpty())
         assertEquals(false, db.mediaDao().getByFilePathLight(p1.filePath)?.isTrashed)
         assertEquals(false, db.mediaDao().getByFilePathLight(p2.filePath)?.isTrashed)
+        repo.dispose()
+    }
+
+    @Test
+    fun `semanticSearchResults prune on trash and sync isFavorite on batch favorite`() = runBlocking {
+        val p1 = sampleMedia("/DCIM/sunset_lake.jpg", fileName = "sunset_lake.jpg", capturedAtMs = 1_000L)
+        val p2 = sampleMedia("/DCIM/sunset_hill.jpg", fileName = "sunset_hill.jpg", capturedAtMs = 2_000L)
+        db.mediaDao().insertAll(listOf(p1, p2))
+        db.mediaDao().rebuildFtsRowsFromEntities(listOf(p1, p2))
+
+        val repo = AlbumRepository(
+            mediaDao = db.mediaDao(),
+            settingsRepository = settingsRepo,
+            faceDao = db.faceDao(),
+            embeddingDao = db.embeddingDao(),
+            customAlbumDao = db.customAlbumDao(),
+            userTagDao = db.userTagDao(),
+            database = db,
+            context = context,
+            semanticSearchEnabled = true,
+            keywordSearchProfile = KeywordSearchProfile.FULL,
+        ).also { createdRepos.add(it) }
+
+        repo.semanticSearch("sunset")
+        assertEquals(
+            setOf(p1.filePath, p2.filePath),
+            repo.semanticSearchResults.value.map { it.mediaItem.filePath }.toSet(),
+        )
+
+        repo.batchSetFavorite(listOf(p1.filePath), true)
+        assertEquals(
+            true,
+            repo.semanticSearchResults.value.first { it.mediaItem.filePath == p1.filePath }.mediaItem.isFavorite,
+        )
+
+        repo.deleteMediaItems(listOf(p2.filePath))
+        assertEquals(
+            listOf(p1.filePath),
+            repo.semanticSearchResults.value.map { it.mediaItem.filePath },
+        )
+        repo.dispose()
+    }
+
+    @Test
+    fun `timelineMonthBuckets respects optional mediaType filter`() = runBlocking {
+        val img = sampleMedia("/DCIM/b_img.jpg", capturedAtMs = 1_700_000_000_000L)
+        val vid = sampleMedia("/DCIM/b_vid.mp4", capturedAtMs = 1_700_000_100_000L).copy(mediaType = MediaType.VIDEO)
+        db.mediaDao().insertAll(listOf(img, vid))
+
+        val repo = newRepo()
+        val tag = repo.createOrGetUserTag("混排", "#42A5F5", pinned = false)!!
+        repo.applyBatchTagChanges(listOf(img.filePath, vid.filePath), setOf(tag.tagId), emptySet())
+
+        val allBuckets = repo.getTimelineMonthBuckets(tagIds = listOf(tag.tagId))
+        val imageBuckets = repo.getTimelineMonthBuckets(tagIds = listOf(tag.tagId), mediaType = MediaType.IMAGE)
+        assertEquals(2, allBuckets.sumOf { it.cnt })
+        assertEquals(1, imageBuckets.sumOf { it.cnt })
         repo.dispose()
     }
 }

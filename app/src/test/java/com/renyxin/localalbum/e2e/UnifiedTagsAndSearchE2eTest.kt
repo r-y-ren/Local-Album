@@ -351,4 +351,79 @@ class UnifiedTagsAndSearchE2eTest {
         ComposeE2eUtils.pressBack(composeRule)
         ComposeE2eUtils.waitUntilText(composeRule, "输入关键词或点选下方标签查找媒体").assertIsDisplayed()
     }
+
+    @Test
+    fun viewerToTagDetail_deleteTag_popsOnlyOnceBackToMediaViewer() {
+        val h = createHarness()
+        val photo = runBlocking {
+            val p = h.seeder.seedPhoto("DCIM/Travel/mt_fuji.png", color = Color.CYAN)
+            h.seeder.seedUserTag("旅拍", colorHex = "#42A5F5", pinned = true, filePaths = listOf(p.filePath))
+            h.seeder.commitAndPublish()
+            p
+        }
+
+        h.mountPhoneApp(composeRule)
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, photo.fileName).performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, photo.fileName).assertIsDisplayed()
+
+        // Open Info dialog -> click custom tag chip "旅拍" -> navigates to TagDetailScreen (stack: Main -> Viewer -> TagDetail)
+        composeRule.onNodeWithContentDescription("详细信息").performClick()
+        ComposeE2eUtils.scrollDialogListToText(composeRule, "旅拍").performClick()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, "更多操作").assertIsDisplayed()
+
+        // Delete tag from TagDetailScreen -> must pop ONLY ONCE back to MediaViewer (NOT double-pop to Main!)
+        composeRule.onNodeWithContentDescription("更多操作").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "删除标签").performClick()
+        ComposeE2eUtils.waitUntilExists(
+            composeRule,
+            hasText("删除标签") and androidx.compose.ui.test.hasClickAction() and hasAnyAncestor(isDialog()),
+        ).performClick()
+
+        // Wait past AnimatedContent exit transition + Room async deletion
+        ComposeE2eUtils.pumpAndSettle(composeRule, advanceMs = 600L, cycles = 4)
+        ComposeE2eUtils.waitUntilCondition(composeRule, description = "tag 旅拍 deleted in Room") {
+            runBlocking { h.database.userTagDao().getByNormalizedName("旅拍") == null }
+        }
+        ComposeE2eUtils.pumpAndSettle(composeRule, advanceMs = 400L, cycles = 3)
+
+        // Must still be on MediaViewer showing photo.fileName and "1 / 1", NOT bounced all the way to Home!
+        ComposeE2eUtils.waitUntilText(composeRule, "1 / 1").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, photo.fileName).assertIsDisplayed()
+    }
+
+    @Test
+    fun searchSelectedTag_whenLastTagDeletedInTagsHub_clearsStaleNumericChip() {
+        val h = createHarness()
+        runBlocking {
+            val p = h.seeder.seedPhoto("DCIM/Solo/only_one.png", color = Color.GREEN)
+            h.seeder.seedUserTag("独苗", colorHex = "#66BB6A", pinned = true, filePaths = listOf(p.filePath))
+            h.seeder.commitAndPublish()
+        }
+
+        h.mountPhoneApp(composeRule)
+        ComposeE2eUtils.selectMainTab(composeRule, "搜索")
+        ComposeE2eUtils.waitUntilText(composeRule, "独苗 1").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "#独苗").assertIsDisplayed()
+
+        // Jump to TagsHub via filter drawer "管理" and delete the sole tag
+        composeRule.onNodeWithContentDescription("过滤").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "管理").performClick()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, "标签操作").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "删除标签").performClick()
+        ComposeE2eUtils.waitUntilExists(
+            composeRule,
+            hasText("删除标签") and androidx.compose.ui.test.hasClickAction() and hasAnyAncestor(isDialog()),
+        ).performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "还没有自定义标签").assertIsDisplayed()
+
+        // Switch back to Search tab -> stale "#1" chip must be pruned and Search returns cleanly to landing!
+        ComposeE2eUtils.selectMainTab(composeRule, "搜索")
+        ComposeE2eUtils.waitUntilText(composeRule, "输入关键词或点选下方标签查找媒体").assertIsDisplayed()
+        assertTrue(
+            "Deleted last tag must not leave stale #id chip in Search Active Filter Strip",
+            composeRule.onAllNodes(hasText("#", substring = true))
+                .fetchSemanticsNodes(atLeastOneRootRequired = false)
+                .isEmpty(),
+        )
+    }
 }

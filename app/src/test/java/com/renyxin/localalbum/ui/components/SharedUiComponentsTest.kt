@@ -9,7 +9,11 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.automirrored.filled.Label
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.LayoutDirection
+import com.renyxin.localalbum.ui.mainScaffoldContentWindowInsets
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -128,5 +132,30 @@ class SharedUiComponentsTest {
         ComposeE2eUtils.waitUntilText(composeRule, "已存在同名标签").assertIsDisplayed()
         composeRule.onNodeWithText("编辑标签").assertIsDisplayed()
         assertTrue(!dismissed)
+    }
+
+    @Test
+    fun mainScaffoldContentWindowInsets_clearsBottomInsetDuringPhoneSelection() {
+        val base = WindowInsets(left = 0, top = 40, right = 0, bottom = 80)
+        var phoneSelectingBottom = -1
+        var phoneSelectingTop = -1
+        var phoneIdleBottom = -1
+        var tabletSelectingBottom = -1
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val phoneSelecting = mainScaffoldContentWindowInsets(isTablet = false, hasActiveSelection = true, base = base)
+            val phoneIdle = mainScaffoldContentWindowInsets(isTablet = false, hasActiveSelection = false, base = base)
+            val tabletSelecting = mainScaffoldContentWindowInsets(isTablet = true, hasActiveSelection = true, base = base)
+            phoneSelectingBottom = phoneSelecting.getBottom(density)
+            phoneSelectingTop = phoneSelecting.getTop(density)
+            phoneIdleBottom = phoneIdle.getBottom(density)
+            tabletSelectingBottom = tabletSelecting.getBottom(density)
+        }
+
+        assertEquals(0, phoneSelectingBottom)
+        assertEquals(40, phoneSelectingTop)
+        assertEquals(80, phoneIdleBottom)
+        assertEquals(80, tabletSelectingBottom)
     }
 }

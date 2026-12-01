@@ -177,12 +177,23 @@ fun SearchScreen(
     val selectedSmartTag = remember(selectedSmartTagName) {
         selectedSmartTagName?.let { runCatching { SmartTagKey.valueOf(it) }.getOrNull() }
     }
-    val validTagIds = remember(selectedTagIds, userTags) {
-        if (selectedTagIds.isEmpty()) emptyList()
-        else if (userTags.isEmpty()) selectedTagIds
-        else {
-            val existing = userTags.mapTo(HashSet()) { it.tagId }
-            selectedTagIds.filter { it in existing }
+    var sawNonEmptyUserTags by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(userTags) {
+        if (userTags.isNotEmpty()) sawNonEmptyUserTags = true
+    }
+    val validTagIds = remember(selectedTagIds, userTags, initialTagId, sawNonEmptyUserTags) {
+        when {
+            selectedTagIds.isEmpty() -> emptyList()
+            userTags.isEmpty() && initialTagId != null && !sawNonEmptyUserTags -> selectedTagIds
+            else -> {
+                val existing = userTags.mapTo(HashSet()) { it.tagId }
+                selectedTagIds.filter { it in existing }
+            }
+        }
+    }
+    LaunchedEffect(validTagIds, selectedTagIds) {
+        if (validTagIds != selectedTagIds) {
+            selectedTagIds = validTagIds
         }
     }
     val domainFilter = selectedSmartTag?.mediaDomain

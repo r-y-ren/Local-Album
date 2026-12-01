@@ -629,6 +629,7 @@ class AlbumRepository(
     }
 
     suspend fun getTimelineMonthBuckets(
+        mediaType: MediaType? = null,
         mediaDomain: String? = null,
         onlyAigc: Boolean = false,
         excludeScreenshotsAndDocs: Boolean = false,
@@ -638,6 +639,7 @@ class AlbumRepository(
         val cleanTagIds = tagIds.distinct()
         val hasTags = cleanTagIds.isNotEmpty()
         mediaDao.getMonthBuckets(
+            mediaType = mediaType?.name,
             mediaDomain = mediaDomain,
             onlyAigc = onlyAigc,
             excludeScreenshotsAndDocs = excludeScreenshotsAndDocs,
@@ -1289,7 +1291,9 @@ class AlbumRepository(
         } else {
             mediaDao.moveToTrash(distinct, deletedAt)
         }
-        removeFromMemoryTree(distinct.toSet())
+        val removedSet = distinct.toSet()
+        removeFromMemoryTree(removedSet)
+        pruneSemanticSearchResults(removedSet)
         refreshStats()
     }
 
@@ -1361,7 +1365,9 @@ class AlbumRepository(
                 mediaDao.moveToTrash(chunk, deletedAt)
             }
         }
-        removeFromMemoryTree(distinct.toSet())
+        val removedSet = distinct.toSet()
+        removeFromMemoryTree(removedSet)
+        pruneSemanticSearchResults(removedSet)
         refreshStats()
     }
 
@@ -1386,7 +1392,9 @@ class AlbumRepository(
             com.renyxin.localalbum.data.db.entity.DeletionTombstoneEntity.OP_USER_PERMANENT,
         )
         if (physicallyDeleted.isNotEmpty()) {
-            removeFromMemoryTree(physicallyDeleted.toSet())
+            val removedSet = physicallyDeleted.toSet()
+            removeFromMemoryTree(removedSet)
+            pruneSemanticSearchResults(removedSet)
             refreshStats()
         }
         appContext?.let { com.renyxin.localalbum.data.worker.DeletionRetryWorker.enqueue(it) }
@@ -2887,11 +2895,35 @@ class AlbumRepository(
         }
     }
 
+    private fun pruneSemanticSearchResults(removedPaths: Set<String>) {
+        if (removedPaths.isEmpty()) return
+        val current = _semanticSearchResults.value
+        if (current.isEmpty()) return
+        val filtered = current.filterNot { it.mediaItem.filePath in removedPaths }
+        if (filtered.size != current.size) {
+            _semanticSearchResults.value = filtered
+        }
+    }
+
     private fun updateFavoriteInMemory(
-        @Suppress("UNUSED_PARAMETER") path: String,
-        @Suppress("UNUSED_PARAMETER") favorite: Boolean,
+        path: String,
+        favorite: Boolean,
     ) {
-        // 轻量目录树不缓存媒体收藏状态；PagingSource 由 Room 写入自动失效刷新。
+        // 轻量目录树不缓存媒体收藏状态；仅同步内存中的语义搜索结果，避免多选收藏后语义结果过期。
+        val current = _semanticSearchResults.value
+        if (current.isEmpty()) return
+        var changed = false
+        val updated = current.map { result ->
+            if (result.mediaItem.filePath == path && result.mediaItem.isFavorite != favorite) {
+                changed = true
+                result.copy(mediaItem = result.mediaItem.copy(isFavorite = favorite))
+            } else {
+                result
+            }
+        }
+        if (changed) {
+            _semanticSearchResults.value = updated
+        }
     }
 
     // ---- 实体映射 ----

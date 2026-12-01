@@ -267,7 +267,7 @@ fun CustomAlbumDetailScreen(
         AlertDialog(
             onDismissRequest = { showTrashConfirm = false },
             title = { Text("移入回收站") },
-            text = { Text("确定将选中的 ${paths.size} 项移入回收站？如果只想从当前分类移除，请点击顶栏的「移出分类」图标。") },
+            text = { Text("确定将选中的 ${paths.size} 项移入回收站？如果只想从当前分类移除，请点击底栏的「移出分类」按钮。") },
             confirmButton = {
                 TextButton(
                     onClick = {

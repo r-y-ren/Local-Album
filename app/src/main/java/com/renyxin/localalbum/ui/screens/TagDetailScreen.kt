@@ -1,9 +1,13 @@
 package com.renyxin.localalbum.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,9 +15,11 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -46,16 +52,20 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -63,11 +73,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -80,6 +94,7 @@ import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaQueryContext
 import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.model.SmartTagKey
+import com.renyxin.localalbum.data.db.dao.MediaDao
 import com.renyxin.localalbum.data.repo.MediaSearchQuery
 import com.renyxin.localalbum.ui.components.DisplayMenuOption
 import com.renyxin.localalbum.ui.components.DisplayMenuSection
@@ -92,7 +107,10 @@ import com.renyxin.localalbum.ui.components.TagCreateEditDialog
 import com.renyxin.localalbum.ui.shareMultipleMediaFiles
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import java.io.File
+import java.time.ZoneId
+import kotlin.math.roundToInt
 
 /**
  * 独立全功能标签详情页（支持用户自定义标签与只读智能标签）：
@@ -122,6 +140,15 @@ fun TagDetailScreen(
         tagId?.let { id -> userTags.firstOrNull { it.tagId == id } }
     }
 
+    // 一次性返回保护：防止删除标签后 AnimatedContent 退场期间 LaunchedEffect 再次触发二次 pop
+    var hasNavigatedBack by remember(tagId, smartTagKey) { mutableStateOf(false) }
+    fun exitOnce() {
+        if (!hasNavigatedBack) {
+            hasNavigatedBack = true
+            onBack()
+        }
+    }
+
     // 外部或页内删除当前自定义标签后自动安全退回上一页，避免停留在无效空页
     var sawTag by remember(tagId) { mutableStateOf(false) }
     LaunchedEffect(currentTag, isCustomTag) {
@@ -129,7 +156,7 @@ fun TagDetailScreen(
         if (currentTag != null) {
             sawTag = true
         } else if (sawTag) {
-            onBack()
+            exitOnce()
         }
     }
 
@@ -157,6 +184,17 @@ fun TagDetailScreen(
     val pagedItems = remember(searchQuery) { viewModel.pagedSearch(searchQuery) }.collectAsLazyPagingItems()
     val loadedItems = pagedItems.itemSnapshotList.items
     val viewerContext = remember(searchQuery) { MediaQueryContext.Search(searchQuery) }
+
+    var monthBuckets by remember(stateKey) { mutableStateOf<List<MediaDao.MonthBucket>>(emptyList()) }
+    LaunchedEffect(searchQuery, pagedItems.itemCount) {
+        monthBuckets = viewModel.getTimelineMonthBuckets(
+            mediaType = searchQuery.mediaType,
+            mediaDomain = searchQuery.mediaDomain,
+            onlyAigc = searchQuery.onlyAigc,
+            tagIds = searchQuery.tagIds,
+            tagMatchAll = searchQuery.tagMatchAll,
+        )
+    }
 
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
     val defaultColumns = remember(screenWidthDp) {
@@ -235,7 +273,7 @@ fun TagDetailScreen(
                     onClick = {
                         viewModel.deleteUserTag(currentTag.tagId)
                         showDeleteTagDialog = false
-                        onBack()
+                        exitOnce()
                     },
                 ) {
                     Text("删除标签", color = MaterialTheme.colorScheme.error)
@@ -347,7 +385,7 @@ fun TagDetailScreen(
                         }
                     },
                     navigationIcon = {
-                        IconButton(onClick = onBack) {
+                        IconButton(onClick = { exitOnce() }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                         }
                     },
@@ -586,53 +624,204 @@ fun TagDetailScreen(
             return@Scaffold
         }
 
-        LazyVerticalGrid(
-            state = gridState,
-            columns = GridCells.Fixed(columns),
+        val coroutineScope = rememberCoroutineScope()
+        val bucketRanges = remember(monthBuckets) {
+            var acc = 0
+            monthBuckets.map { bucket ->
+                val start = acc
+                acc += bucket.cnt
+                Triple(bucket.yearMonth, start, acc)
+            }
+        }
+        val totalBucketCount = remember(bucketRanges) { bucketRanges.lastOrNull()?.third ?: 0 }
+        var isDraggingFastScroll by remember { mutableStateOf(false) }
+        var dragFraction by remember { mutableFloatStateOf(0f) }
+        var trackHeightPx by remember { mutableIntStateOf(1) }
+
+        val activeScrollFraction by remember(pagedItems.itemCount) {
+            derivedStateOf {
+                if (isDraggingFastScroll) {
+                    dragFraction
+                } else {
+                    val count = (pagedItems.itemCount - 1).coerceAtLeast(1)
+                    val first = gridState.firstVisibleItemIndex.coerceIn(0, count)
+                    (first.toFloat() / count.toFloat()).coerceIn(0f, 1f)
+                }
+            }
+        }
+        val floatingDateLabel by remember(bucketRanges, totalBucketCount, pagedItems.itemCount) {
+            derivedStateOf {
+                if (isDraggingFastScroll) {
+                    val loadedCount = pagedItems.itemCount
+                    val useFullBuckets = totalBucketCount > 0 && bucketRanges.isNotEmpty() && loadedCount >= totalBucketCount
+                    if (useFullBuckets) {
+                        val targetIndex = (dragFraction * (totalBucketCount - 1)).roundToInt().coerceIn(0, totalBucketCount - 1)
+                        val matched = bucketRanges.firstOrNull { targetIndex in it.second until it.third } ?: bucketRanges.last()
+                        formatTagYearMonth(matched.first)
+                    } else {
+                        val targetIndex = (dragFraction * (loadedCount - 1).coerceAtLeast(0))
+                            .roundToInt()
+                            .coerceIn(0, (loadedCount - 1).coerceAtLeast(0))
+                        val item = if (targetIndex < loadedCount) pagedItems.peek(targetIndex) else null
+                        item?.capturedAt?.atZone(ZoneId.systemDefault())?.let { "${it.year}年${it.monthValue}月" }
+                    }
+                } else {
+                    val idx = gridState.firstVisibleItemIndex.coerceAtLeast(0)
+                    val item = if (idx < pagedItems.itemCount) pagedItems.peek(idx) else null
+                    item?.capturedAt?.atZone(ZoneId.systemDefault())?.let { "${it.year}年${it.monthValue}月" }
+                }
+            }
+        }
+        val showFastScrollOverlay = isDraggingFastScroll || gridState.isScrollInProgress
+
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(2.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            items(
-                count = pagedItems.itemCount,
-                key = pagedItems.itemKey { it.filePath },
-            ) { index ->
-                val item = pagedItems[index] ?: return@items
-                val isSelected = item.filePath in selectedPaths
-                TagDetailMediaCell(
-                    item = item,
-                    isSelectionMode = isSelectionMode,
-                    isSelected = isSelected,
-                    onClick = {
-                        if (isSelectionMode) {
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Fixed(columns),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                items(
+                    count = pagedItems.itemCount,
+                    key = pagedItems.itemKey { it.filePath },
+                ) { index ->
+                    val item = pagedItems[index] ?: return@items
+                    val isSelected = item.filePath in selectedPaths
+                    TagDetailMediaCell(
+                        item = item,
+                        isSelectionMode = isSelectionMode,
+                        isSelected = isSelected,
+                        onClick = {
+                            if (isSelectionMode) {
+                                selectedPaths = if (isSelected) selectedPaths - item.filePath else selectedPaths + item.filePath
+                            } else {
+                                onMediaClick(item, viewerContext)
+                            }
+                        },
+                        onLongClick = {
                             selectedPaths = if (isSelected) selectedPaths - item.filePath else selectedPaths + item.filePath
-                        } else {
-                            onMediaClick(item, viewerContext)
+                        },
+                        modifier = Modifier.animateItem(),
+                    )
+                }
+                if (pagedItems.loadState.append is LoadState.Loading) {
+                    item(span = { GridItemSpan(columns) }) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp))
                         }
-                    },
-                    onLongClick = {
-                        selectedPaths = if (isSelected) selectedPaths - item.filePath else selectedPaths + item.filePath
-                    },
-                    modifier = Modifier.animateItem(),
-                )
+                    }
+                }
             }
-            if (pagedItems.loadState.append is LoadState.Loading) {
-                item(span = { GridItemSpan(columns) }) {
-                    Box(
+
+            // 右侧年月快滚条与悬浮日期胶囊（条目超过 40 张时启用）
+            if (pagedItems.itemCount > 40) {
+                val thumbHeightPx = with(LocalDensity.current) { 44.dp.toPx() }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .fillMaxHeight()
+                        .width(36.dp)
+                        .padding(vertical = 24.dp)
+                        .onSizeChanged { trackHeightPx = it.height.coerceAtLeast(1) }
+                        .pointerInput(totalBucketCount, pagedItems.itemCount) {
+                            detectVerticalDragGestures(
+                                onDragStart = { offset ->
+                                    isDraggingFastScroll = true
+                                    dragFraction = (offset.y / trackHeightPx.toFloat()).coerceIn(0f, 1f)
+                                    val targetCount = if (totalBucketCount > 0 && pagedItems.itemCount >= totalBucketCount) {
+                                        totalBucketCount
+                                    } else {
+                                        pagedItems.itemCount
+                                    }
+                                    val target = (dragFraction * (targetCount - 1)).roundToInt()
+                                        .coerceIn(0, (pagedItems.itemCount - 1).coerceAtLeast(0))
+                                    coroutineScope.launch { gridState.scrollToItem(target) }
+                                },
+                                onVerticalDrag = { change, _ ->
+                                    change.consume()
+                                    dragFraction = (change.position.y / trackHeightPx.toFloat()).coerceIn(0f, 1f)
+                                    val targetCount = if (totalBucketCount > 0 && pagedItems.itemCount >= totalBucketCount) {
+                                        totalBucketCount
+                                    } else {
+                                        pagedItems.itemCount
+                                    }
+                                    val target = (dragFraction * (targetCount - 1)).roundToInt()
+                                        .coerceIn(0, (pagedItems.itemCount - 1).coerceAtLeast(0))
+                                    coroutineScope.launch { gridState.scrollToItem(target) }
+                                },
+                                onDragEnd = { isDraggingFastScroll = false },
+                                onDragCancel = { isDraggingFastScroll = false },
+                            )
+                        },
+                ) {
+                    val maxOffsetY = (trackHeightPx - thumbHeightPx).coerceAtLeast(0f)
+                    val thumbOffsetY = (activeScrollFraction * maxOffsetY).roundToInt()
+                    AnimatedVisibility(
+                        visible = showFastScrollOverlay,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        contentAlignment = Alignment.Center,
+                            .align(Alignment.TopEnd)
+                            .offset { IntOffset(x = 0, y = thumbOffsetY) },
                     ) {
-                        CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .width(6.dp)
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)),
+                        )
+                    }
+                }
+
+                val label = floatingDateLabel
+                AnimatedVisibility(
+                    visible = showFastScrollOverlay && !label.isNullOrBlank(),
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 44.dp, top = 24.dp),
+                ) {
+                    val maxOffsetY = (trackHeightPx - thumbHeightPx).coerceAtLeast(0f)
+                    val bubbleOffsetY = (activeScrollFraction * maxOffsetY).roundToInt()
+                    Surface(
+                        color = MaterialTheme.colorScheme.inverseSurface,
+                        contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                        shape = RoundedCornerShape(18.dp),
+                        shadowElevation = 4.dp,
+                        modifier = Modifier.offset { IntOffset(x = 0, y = bubbleOffsetY) },
+                    ) {
+                        Text(
+                            text = label.orEmpty(),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
                     }
                 }
             }
         }
     }
+}
+
+private fun formatTagYearMonth(yearMonth: String): String {
+    val parts = yearMonth.split("-")
+    if (parts.size != 2) return yearMonth
+    val month = parts[1].toIntOrNull() ?: return yearMonth
+    return "${parts[0]}年${month}月"
 }
 
 @OptIn(ExperimentalFoundationApi::class)

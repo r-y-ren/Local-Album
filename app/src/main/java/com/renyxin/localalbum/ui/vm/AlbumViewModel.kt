@@ -179,6 +179,7 @@ class AlbumViewModel(
     suspend fun getSearchAigcModels(): List<String> = repository.getSearchAigcModels()
 
     suspend fun getTimelineMonthBuckets(
+        mediaType: com.renyxin.localalbum.core.model.MediaType? = null,
         mediaDomain: String? = null,
         onlyAigc: Boolean = false,
         excludeScreenshotsAndDocs: Boolean = false,
@@ -186,6 +187,7 @@ class AlbumViewModel(
         tagMatchAll: Boolean = true,
     ): List<com.renyxin.localalbum.data.db.dao.MediaDao.MonthBucket> =
         repository.getTimelineMonthBuckets(
+            mediaType = mediaType,
             mediaDomain = mediaDomain,
             onlyAigc = onlyAigc,
             excludeScreenshotsAndDocs = excludeScreenshotsAndDocs,

@@ -22,11 +22,13 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -1103,6 +1105,11 @@ fun LocalAlbumApp(
             val tabStateHolder = rememberSaveableStateHolder()
 
             Scaffold(
+                contentWindowInsets = mainScaffoldContentWindowInsets(
+                    isTablet = isTablet,
+                    hasActiveSelection = hasActiveMainTabSelection,
+                    base = androidx.compose.material3.ScaffoldDefaults.contentWindowInsets,
+                ),
                 topBar = {
                     // 无标题头部：内容直接顶到状态栏下方，仅保留 4dp 扫描进度条。
                     // 当前 Tab 由底部导航标识，不需要页顶大标题；已有全局进度浮层。
@@ -1353,6 +1360,21 @@ internal fun shouldShowGlobalProgressIndicator(
     showAnalysisProgressUi: Boolean,
     hasProgressManager: Boolean,
 ): Boolean = showAnalysisProgressUi && hasProgressManager
+
+/**
+ * 手机端主 Tab 进入多选模式时隐藏了 `NavigationBar`，由 `MediaSelectionBottomBar` 自行处理
+ * `navigationBarsPadding()`；此处移除外层 Scaffold 的底部系统栏 inset，避免底栏悬空留白。
+ */
+internal fun mainScaffoldContentWindowInsets(
+    isTablet: Boolean,
+    hasActiveSelection: Boolean,
+    base: androidx.compose.foundation.layout.WindowInsets,
+): androidx.compose.foundation.layout.WindowInsets =
+    if (!isTablet && hasActiveSelection) {
+        base.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+    } else {
+        base
+    }
 
 
 @Composable

@@ -172,6 +172,10 @@ class MultiLevelAlbumsE2eTest {
         ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasText("已选 1 项"))
 
         composeRule.onNodeWithContentDescription(travelDirectPhoto.fileName).performTouchInput { longClick() }
+        // Verify trash dialog points users to bottom bar ("底栏") rather than old top bar, then cancel & remove virtually
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, "移入回收站").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "底栏", substring = true).assertIsDisplayed()
+        ComposeE2eUtils.waitUntilExists(composeRule, hasText("取消") and hasAnyAncestor(isDialog())).performClick()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "移出当前分类").performClick()
         ComposeE2eUtils.waitUntilText(composeRule, "该分类下暂无媒体").assertIsDisplayed()
 

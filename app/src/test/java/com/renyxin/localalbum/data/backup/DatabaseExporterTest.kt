@@ -142,6 +142,7 @@ class DatabaseExporterTest {
         override fun observeMediaDomainCounts(): Flow<List<MediaDao.DomainCount>> = flowOf(emptyList())
         override fun observeAigcCount(): Flow<Int> = flowOf(0)
         override suspend fun getMonthBuckets(
+            mediaType: String?,
             mediaDomain: String?,
             onlyAigc: Boolean,
             excludeScreenshotsAndDocs: Boolean,

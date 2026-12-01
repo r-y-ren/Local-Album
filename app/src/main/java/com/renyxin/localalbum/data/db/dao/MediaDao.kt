@@ -307,6 +307,7 @@ interface MediaDao {
                COUNT(*) AS cnt
         FROM media_items m
         WHERE m.isTrashed = 0
+          AND (:mediaType IS NULL OR m.mediaType = :mediaType)
           AND (:mediaDomain IS NULL OR m.mediaDomain = :mediaDomain)
           AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
           AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
@@ -318,6 +319,7 @@ interface MediaDao {
         ORDER BY yearMonth DESC
     """)
     suspend fun getMonthBuckets(
+        mediaType: String? = null,
         mediaDomain: String? = null,
         onlyAigc: Boolean = false,
         excludeScreenshotsAndDocs: Boolean = false,
