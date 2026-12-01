@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -143,10 +144,11 @@ fun SearchScreen(
     val domainFilter = selectedSmartTag?.mediaDomain
     val onlyAigc = selectedSmartTag?.onlyAigc == true
 
-    // 关键词与纯筛选由 Room Paging 直接响应；可选模式去重并防查看器返回闪白重搜。
-    LaunchedEffect(query, optionalModeActive) {
+    // 关键词与纯筛选由 Room Paging 直接响应；仅在无自定义标签回退时触发可选搜索模式，并防查看器返回闪白重搜。
+    val shouldRunOptionalSearch = optionalModeActive && validTagIds.isEmpty()
+    LaunchedEffect(query, shouldRunOptionalSearch) {
         val trimmed = query.trim()
-        if (optionalModeActive && trimmed.isNotBlank()) {
+        if (shouldRunOptionalSearch && trimmed.isNotBlank()) {
             val alreadyLoadedSameQuery = optionalSearchMode.lastQuery == trimmed &&
                 optionalSearchMode.status in setOf(
                     OptionalSearchStatus.SUCCESS,
@@ -167,10 +169,10 @@ fun SearchScreen(
     }
 
     // 可选索引在后台按批次发布；仅对 NO_INDEX 做有界重试（最多 5 次），绝不对 SPACE_MISMATCH 死循环。
-    LaunchedEffect(query, optionalModeActive, optionalSearchMode.status) {
+    LaunchedEffect(query, shouldRunOptionalSearch, optionalSearchMode.status) {
         val trimmed = query.trim()
         if (
-            optionalModeActive &&
+            shouldRunOptionalSearch &&
             trimmed.isNotBlank() &&
             optionalSearchMode.status == OptionalSearchStatus.NO_INDEX
         ) {
@@ -270,20 +272,20 @@ fun SearchScreen(
         count
     }
 
-    // 有文字输入、未勾选自定义标签且开启可选模式时展示语义结果；勾选标签或纯筛选统一走 Room 分页。
+    // 有文字输入、未勾选自定义标签且开启可选模式时展示可选搜索结果；勾选标签或纯筛选统一走 Room 分页。
     val useOptionalResults = optionalModeActive && query.isNotBlank() && validTagIds.isEmpty()
 
-    // Date picker dialogs
+    // Date picker dialogs（Material 3 DatePicker 使用 UTC 零点毫秒，必须按 ZoneOffset.UTC 互转，避免负偏移时区少一天）
     if (showDateFromPicker) {
         val datePickerState = rememberDatePickerState(
-            initialSelectedDateMillis = dateFrom?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
+            initialSelectedDateMillis = dateFrom?.atStartOfDay(java.time.ZoneOffset.UTC)?.toInstant()?.toEpochMilli()
         )
         DatePickerDialog(
             onDismissRequest = { showDateFromPicker = false },
             confirmButton = {
                 TextButton(onClick = {
                     datePickerState.selectedDateMillis?.let { millis ->
-                        dateFrom = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalDate()
+                        dateFrom = Instant.ofEpochMilli(millis).atZone(java.time.ZoneOffset.UTC).toLocalDate()
                     }
                     showDateFromPicker = false
                 }) { Text("确定") }
@@ -298,14 +300,14 @@ fun SearchScreen(
 
     if (showDateToPicker) {
         val datePickerState = rememberDatePickerState(
-            initialSelectedDateMillis = dateTo?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
+            initialSelectedDateMillis = dateTo?.atStartOfDay(java.time.ZoneOffset.UTC)?.toInstant()?.toEpochMilli()
         )
         DatePickerDialog(
             onDismissRequest = { showDateToPicker = false },
             confirmButton = {
                 TextButton(onClick = {
                     datePickerState.selectedDateMillis?.let { millis ->
-                        dateTo = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalDate()
+                        dateTo = Instant.ofEpochMilli(millis).atZone(java.time.ZoneOffset.UTC).toLocalDate()
                     }
                     showDateToPicker = false
                 }) { Text("确定") }
@@ -340,10 +342,10 @@ fun SearchScreen(
                             modifier = Modifier.weight(1f),
                             placeholder = {
                                 Text(
-                                    if (optionalModeActive) {
-                                        requireNotNull(optionalSearchMode.copy).activePlaceholder
-                                    } else {
-                                        "搜索文件名、标签、人物、OCR、AIGC…"
+                                    when {
+                                        optionalModeActive -> requireNotNull(optionalSearchMode.copy).activePlaceholder
+                                        optionalSearchMode.enabled -> "搜索文件名、标签、人物、OCR、AIGC…"
+                                        else -> "搜索文件名、标签、机型、路径…"
                                     },
                                 )
                             },
@@ -450,7 +452,7 @@ fun SearchScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(340.dp)
+                                    .heightIn(max = 340.dp)
                                     .verticalScroll(rememberScrollState())
                                     .padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -942,7 +944,7 @@ private fun SearchMediaThumbnail(
         val thumbPath = item.thumbnailPath ?: item.filePath
         val thumbRequest = remember(thumbPath) {
             ImageRequest.Builder(context)
-                .data(thumbPath)
+                .data(java.io.File(thumbPath))
                 .size(256, 256)
                 .allowRgb565(true)
                 .memoryCacheKey("grid:$thumbPath")

@@ -53,8 +53,9 @@ class SettingsViewModel(
     fun setShowAnalysisProgressUi(show: Boolean) = viewModelScope.launch {
         repository.setShowAnalysisProgressUi(show)
     }
-    fun setAlbumSortMode(mode: Int) = viewModelScope.launch {
+    fun setAlbumSortMode(mode: Int, onSaved: () -> Unit = {}) = viewModelScope.launch {
         repository.setAlbumSortMode(mode)
+        onSaved()
     }
     fun setGestureGuideShown(shown: Boolean) = viewModelScope.launch {
         repository.setGestureGuideShown(shown)

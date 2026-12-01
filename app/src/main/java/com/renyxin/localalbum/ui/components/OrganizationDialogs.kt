@@ -328,7 +328,7 @@ fun TagPickerDialog(
 fun TagManagerDialog(
     tags: List<UserTagDao.TagWithCount>,
     onCreateTag: suspend (name: String, colorHex: String?, pinned: Boolean) -> UserTagEntity?,
-    onUpdateTag: (tagId: Long, newName: String, colorHex: String?, pinned: Boolean) -> Unit,
+    onUpdateTag: suspend (tagId: Long, newName: String, colorHex: String?, pinned: Boolean) -> Boolean,
     onTogglePin: (tagId: Long, pinned: Boolean) -> Unit,
     onDeleteTag: (tagId: Long) -> Unit,
     onDismiss: () -> Unit,
@@ -342,15 +342,22 @@ fun TagManagerDialog(
     editingTag?.let { target ->
         var editName by remember(target.tagId) { mutableStateOf(target.name) }
         var editColor by remember(target.tagId) { mutableStateOf(target.colorHex ?: PRESET_TAG_COLORS.first()) }
+        var editError by remember(target.tagId) { mutableStateOf<String?>(null) }
+        var saving by remember(target.tagId) { mutableStateOf(false) }
         AlertDialog(
-            onDismissRequest = { editingTag = null },
+            onDismissRequest = { if (!saving) editingTag = null },
             title = { Text("编辑标签") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = editName,
-                        onValueChange = { editName = it },
+                        onValueChange = {
+                            editName = it
+                            editError = null
+                        },
                         label = { Text("标签名称") },
+                        isError = editError != null,
+                        supportingText = editError?.let { err -> { Text(err) } },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -383,15 +390,23 @@ fun TagManagerDialog(
             },
             confirmButton = {
                 TextButton(
-                    enabled = UserTagEntity.displayName(editName).isNotEmpty(),
+                    enabled = !saving && UserTagEntity.displayName(editName).isNotEmpty(),
                     onClick = {
-                        onUpdateTag(target.tagId, editName, editColor, target.pinned)
-                        editingTag = null
+                        saving = true
+                        scope.launch {
+                            val ok = onUpdateTag(target.tagId, editName, editColor, target.pinned)
+                            saving = false
+                            if (ok) {
+                                editingTag = null
+                            } else {
+                                editError = "已存在同名标签"
+                            }
+                        }
                     },
                 ) { Text("保存") }
             },
             dismissButton = {
-                TextButton(onClick = { editingTag = null }) { Text("取消") }
+                TextButton(enabled = !saving, onClick = { editingTag = null }) { Text("取消") }
             },
         )
     }

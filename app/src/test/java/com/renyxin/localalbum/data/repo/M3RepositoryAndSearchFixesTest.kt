@@ -37,6 +37,8 @@ class M3RepositoryAndSearchFixesTest {
     private lateinit var settingsRepo: SettingsRepository
     private val faceCodec = FaceClusterer()
 
+    private val createdRepos = mutableListOf<AlbumRepository>()
+
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
@@ -48,6 +50,8 @@ class M3RepositoryAndSearchFixesTest {
 
     @After
     fun tearDown() {
+        createdRepos.forEach { it.dispose() }
+        createdRepos.clear()
         db.close()
     }
 
@@ -65,7 +69,7 @@ class M3RepositoryAndSearchFixesTest {
         context = context,
         keywordSearchProfile = profile,
         ocrProviderFactory = ocrProviderFactory,
-    )
+    ).also { createdRepos.add(it) }
 
     private fun sampleMedia(
         path: String,

@@ -303,7 +303,13 @@ class AlbumRepository(
         )
     }
     /** 与 Repository 生命周期绑定的协程作用域，替代 GlobalScope */
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(
+        SupervisorJob() +
+            Dispatchers.IO +
+            kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
+                Log.w(TAG, "AlbumRepository 后台协程异常（已隔离）: ${throwable.message}")
+            },
+    )
 
     /** 应用上下文（用于构造分析管道） */
     private val appContext: android.content.Context? = context

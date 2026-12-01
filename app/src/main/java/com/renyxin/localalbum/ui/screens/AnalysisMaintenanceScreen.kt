@@ -122,6 +122,7 @@ fun AnalysisMaintenanceScreen(
             visible = running,
             enter = androidx.compose.animation.expandVertically(),
             exit = androidx.compose.animation.shrinkVertically(),
+            modifier = Modifier.padding(padding),
         ) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }

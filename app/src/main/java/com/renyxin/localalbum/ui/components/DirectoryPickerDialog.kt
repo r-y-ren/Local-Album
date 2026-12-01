@@ -28,10 +28,13 @@ fun DirectoryPickerDialog(
         mutableStateOf(File(Environment.getExternalStorageDirectory().absolutePath)) 
     }
     
-    val subDirs = remember(currentDir) {
-        currentDir.listFiles { file -> file.isDirectory && !file.name.startsWith(".") }
-            ?.sortedBy { it.name.lowercase() }
-            ?: emptyList()
+    var subDirs by remember { mutableStateOf<List<File>>(emptyList()) }
+    LaunchedEffect(currentDir) {
+        subDirs = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            currentDir.listFiles { file -> file.isDirectory && !file.name.startsWith(".") }
+                ?.sortedBy { it.name.lowercase() }
+                ?: emptyList()
+        }
     }
 
     Dialog(

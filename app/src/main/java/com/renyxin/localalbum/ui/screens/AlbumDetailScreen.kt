@@ -132,6 +132,11 @@ fun AlbumDetailScreen(
     val selectedPaths = remember { mutableStateMapOf<String, Boolean>() }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
+    androidx.activity.compose.BackHandler(enabled = isSelectionMode) {
+        selectedPaths.clear()
+        isSelectionMode = false
+    }
+
     val directoryQuery = remember(album.directoryPath, sortMode, filter) {
         DirectoryMediaQuery(
             directoryPath = album.directoryPath,
@@ -417,6 +422,8 @@ fun AlbumDetailScreen(
             )
             ViewMode.DATE_GROUP -> DateGroupedView(
                 items = pagedItems,
+                childAlbums = album.children,
+                onChildAlbumClick = onChildAlbumClick,
                 isSelectionMode = isSelectionMode,
                 selectedPaths = selectedPaths,
                 onMediaClick = clickItem,
@@ -453,60 +460,10 @@ private fun MediaGrid(
     ) {
         if (childAlbums.isNotEmpty() && onChildAlbumClick != null) {
             item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(3) }, key = "child-folders-section") {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = "子相册 (${childAlbums.size})",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                    childAlbums.chunked(2).forEach { pair ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            pair.forEach { child ->
-                                androidx.compose.material3.Surface(
-                                    onClick = { onChildAlbumClick(child) },
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                    tonalElevation = 1.dp,
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        AlbumCover(album = child, size = 40.dp)
-                                        Spacer(Modifier.width(8.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = child.name,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Text(
-                                                text = "${child.totalMediaCount} 项",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.outline,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            if (pair.size == 1) Spacer(Modifier.weight(1f))
-                        }
-                    }
-                }
+                ChildSubAlbumsHeader(
+                    childAlbums = childAlbums,
+                    onChildAlbumClick = onChildAlbumClick,
+                )
             }
         }
         items(
@@ -525,49 +482,125 @@ private fun MediaGrid(
     }
 }
 
+@Composable
+private fun ChildSubAlbumsHeader(
+    childAlbums: List<Album>,
+    onChildAlbumClick: (Album) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text = "子相册 (${childAlbums.size})",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 6.dp),
+        )
+        childAlbums.chunked(2).forEach { pair ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                pair.forEach { child ->
+                    androidx.compose.material3.Surface(
+                        onClick = { onChildAlbumClick(child) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        tonalElevation = 1.dp,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            AlbumCover(album = child, size = 40.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = child.name,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${child.totalMediaCount} 项",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.outline,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (pair.size == 1) Spacer(Modifier.weight(1f))
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DateGroupedView(
     items: LazyPagingItems<MediaItem>,
+    childAlbums: List<Album> = emptyList(),
+    onChildAlbumClick: ((Album) -> Unit)? = null,
     isSelectionMode: Boolean,
     selectedPaths: Map<String, Boolean>,
     onMediaClick: (MediaItem) -> Unit,
     onLongClick: (MediaItem) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    if (items.itemCount == 0) {
+    if (items.itemCount == 0 && childAlbums.isEmpty()) {
         EmptyAlbumContent(modifier)
         return
     }
 
-    // 仅做展示分组，不改变数据库返回的全局顺序；跨页同日允许出现续接标题。
-    val loaded = items.itemSnapshotList.items
-    val grouped = remember(loaded) {
-        loaded.groupBy {
-            LocalDate.ofInstant(it.capturedAt, ZoneId.systemDefault())
-        }.toList()
-    }
-
+    val zoneId = remember { ZoneId.systemDefault() }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(8.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        grouped.forEach { (date, dateItems) ->
-            item(key = "header-$date") {
-                Text(
-                    text = formatDateHeader(date),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+        if (childAlbums.isNotEmpty() && onChildAlbumClick != null) {
+            item(key = "child-folders-section") {
+                ChildSubAlbumsHeader(
+                    childAlbums = childAlbums,
+                    onChildAlbumClick = onChildAlbumClick,
                 )
             }
-            items(
-                count = dateItems.size,
-                key = { index -> dateItems[index].filePath },
-            ) { index ->
-                val item = dateItems[index]
+        }
+        // 通过 items[index] 触发 Paging 3 持续翻页加载，并在相邻条目日期变化时内联渲染日期分组标题
+        items(
+            count = items.itemCount,
+            key = items.itemKey { it.filePath },
+        ) { index ->
+            val item = items[index] ?: return@items
+            val itemDate = LocalDate.ofInstant(item.capturedAt, zoneId)
+            val prevDate = if (index > 0) {
+                items.peek(index - 1)?.let { LocalDate.ofInstant(it.capturedAt, zoneId) }
+            } else {
+                null
+            }
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (index == 0 || itemDate != prevDate) {
+                    Text(
+                        text = formatDateHeader(itemDate),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(
+                            start = 4.dp,
+                            end = 4.dp,
+                            top = if (index == 0) 4.dp else 12.dp,
+                            bottom = 4.dp,
+                        ),
+                    )
+                }
                 SelectableDateGroupMediaRow(
                     item = item,
                     isSelected = selectedPaths.containsKey(item.filePath),
@@ -617,7 +650,7 @@ private fun SelectableDateGroupMediaRow(
             val thumbPath = item.thumbnailPath ?: item.filePath
             val listThumbRequest = remember(thumbPath) {
                 ImageRequest.Builder(context)
-                    .data(thumbPath)
+                    .data(java.io.File(thumbPath))
                     .size(120, 120)
                     .allowRgb565(true)
                     .memoryCacheKey("list:$thumbPath")
@@ -680,13 +713,12 @@ fun MediaThumbnail(
                     onLongClick = onLongClick,
                 )
             ),
-        contentAlignment = Alignment.BottomEnd,
     ) {
         val context = LocalContext.current
         val thumbPath = item.thumbnailPath ?: item.filePath
         val gridThumbRequest = remember(thumbPath) {
             ImageRequest.Builder(context)
-                .data(thumbPath)
+                .data(java.io.File(thumbPath))
                 .size(256, 256)
                 .allowRgb565(true)
                 .memoryCacheKey("grid:$thumbPath")
@@ -700,10 +732,11 @@ fun MediaThumbnail(
                 .background(MaterialTheme.colorScheme.surfaceVariant),
             contentScale = ContentScale.Crop,
         )
-        // 多选模式下的选择指示器
+        // 多选模式下的选择指示器（右上角，与右下角视频角标互不重叠）
         if (isSelectionMode) {
             Box(
                 modifier = Modifier
+                    .align(Alignment.TopEnd)
                     .padding(4.dp)
                     .size(24.dp)
                     .background(
@@ -724,6 +757,7 @@ fun MediaThumbnail(
         if (item.type == MediaType.VIDEO) {
             Box(
                 modifier = Modifier
+                    .align(Alignment.BottomEnd)
                     .padding(4.dp)
                     .size(24.dp)
                     .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(4.dp)),

@@ -164,6 +164,11 @@ fun FailedTasksScreen(
         )
     }
 
+    androidx.activity.compose.BackHandler(enabled = isSelectionMode) {
+        selectedPaths.clear()
+        isSelectionMode = false
+    }
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
@@ -239,6 +244,7 @@ fun FailedTasksScreen(
             visible = operationInFlight,
             enter = androidx.compose.animation.expandVertically(),
             exit = androidx.compose.animation.shrinkVertically(),
+            modifier = Modifier.padding(padding),
         ) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
@@ -395,7 +401,7 @@ private fun FailedTaskRow(
                 } else {
                     coil.compose.AsyncImage(
                         model = coil.request.ImageRequest.Builder(LocalContext.current)
-                            .data(item.filePath)
+                            .data(java.io.File(item.filePath))
                             .size(128)
                             .build(),
                         contentDescription = item.fileName,

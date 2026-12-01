@@ -125,26 +125,38 @@ fun FaceSwapScreen(
         }
     }
 
-    // SAF 选图 launcher
+    // SAF 选图 launcher（拷贝与位图解码下放 Dispatchers.IO，避免主线程卡顿）
     val sourcePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            val file = copyUriToCache(context, uri, "faceswap_source")
-            if (file != null) {
-                sourcePreview?.let { if (!it.isRecycled) it.recycle() }
-                sourceFile?.delete()
-                sourceFile = file
-                sourcePreview = decodeSampledBitmap(file, 512)
+            scope.launch {
+                val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val file = copyUriToCache(context, uri, "faceswap_source") ?: return@withContext null
+                    file to decodeSampledBitmap(file, 512)
+                }
+                if (loaded != null) {
+                    val (file, preview) = loaded
+                    sourcePreview?.let { if (!it.isRecycled) it.recycle() }
+                    sourceFile?.delete()
+                    sourceFile = file
+                    sourcePreview = preview
+                }
             }
         }
     }
     val targetPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            val file = copyUriToCache(context, uri, "faceswap_target")
-            if (file != null) {
-                targetPreview?.let { if (!it.isRecycled) it.recycle() }
-                targetFile?.delete()
-                targetFile = file
-                targetPreview = decodeSampledBitmap(file, 512)
+            scope.launch {
+                val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val file = copyUriToCache(context, uri, "faceswap_target") ?: return@withContext null
+                    file to decodeSampledBitmap(file, 512)
+                }
+                if (loaded != null) {
+                    val (file, preview) = loaded
+                    targetPreview?.let { if (!it.isRecycled) it.recycle() }
+                    targetFile?.delete()
+                    targetFile = file
+                    targetPreview = preview
+                }
             }
         }
     }

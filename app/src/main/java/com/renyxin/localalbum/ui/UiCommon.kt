@@ -132,3 +132,11 @@ internal fun formatInstant(instant: Instant): String {
     return formatter.format(instant)
 }
 
+/**
+ * 将本地绝对路径安全编码为 `file://` [android.net.Uri]（通过 [java.io.File] 正确转义 `#`、`?`、`%` 等保留字符），
+ * 避免原始 `Uri.parse("file://$path")` 在特殊字符文件名上截断 fragment/query。
+ */
+internal fun localFileUri(path: String): android.net.Uri =
+    android.net.Uri.fromFile(java.io.File(path))
+
+

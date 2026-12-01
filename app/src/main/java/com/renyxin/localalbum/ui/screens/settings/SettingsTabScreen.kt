@@ -82,6 +82,14 @@ internal fun SettingsTab(
             )
         }
 
+        // Section 0.5: 外观主题（支持引导后随时切换跟随系统/浅色/深色）
+        item {
+            ThemeSection(
+                persistedThemeMode = state.themeMode,
+                viewModel = viewModel,
+            )
+        }
+
         // Section 1: Scan Roots
         item {
             ScanRootsSection(
@@ -112,6 +120,7 @@ internal fun SettingsTab(
             ProgressUiToggleSection(
                 showAnalysisProgressUi = state.showAnalysisProgressUi,
                 viewModel = viewModel,
+                showPeopleAlbums = editionFeatures.showPeopleAlbums,
             )
         }
 

@@ -393,7 +393,7 @@ private fun DuplicatePhotoThumb(
     ) {
         AsyncImage(
             model = ImageRequest.Builder(context)
-                .data(android.net.Uri.parse("file://$path"))
+                .data(java.io.File(path))
                 .crossfade(true)
                 .size(256)
                 .build(),

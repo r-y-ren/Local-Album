@@ -84,6 +84,7 @@ import com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder
 import com.renyxin.localalbum.data.repo.ScanState
 import com.renyxin.localalbum.ui.EmptyStateView
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_COVER
+import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_GRID
 import com.renyxin.localalbum.ui.components.AlbumSyncStatusBanner
 import com.renyxin.localalbum.ui.components.CustomAlbumNameDialog
 import com.renyxin.localalbum.ui.components.PickTargetCustomAlbumDialog
@@ -175,7 +176,12 @@ internal fun AlbumsTab(
             customAlbumTree = customTree,
             excludedAlbumIds = excluded,
             allowRootOption = true,
-            onSelect = { newParentId -> viewModel.moveCustomAlbum(node.albumId, newParentId) },
+            onSelect = { newParentId ->
+                viewModel.moveCustomAlbum(node.albumId, newParentId)
+                if (node.albumId in customDrillStack) {
+                    customDrillStack = customDrillStack.takeWhile { it != node.albumId }
+                }
+            },
             onDismiss = { movingNode = null },
         )
     }
@@ -1233,6 +1239,7 @@ internal fun AlbumPathsCover(
             .clip(RoundedCornerShape(8.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHighest),
     ) {
+        val requestSize = if (size != null && size <= 64.dp) THUMB_REQUEST_SIZE_COVER else THUMB_REQUEST_SIZE_GRID
         if (coverPaths.isEmpty()) {
             Icon(
                 imageVector = Icons.Default.Folder,
@@ -1245,9 +1252,9 @@ internal fun AlbumPathsCover(
         } else if (coverPaths.size == 1) {
             AsyncImage(
                 model = coil.request.ImageRequest.Builder(context)
-                    .data(android.net.Uri.parse("file://${coverPaths[0]}"))
+                    .data(java.io.File(coverPaths[0]))
                     .crossfade(true)
-                    .size(THUMB_REQUEST_SIZE_COVER)
+                    .size(requestSize)
                     .build(),
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
@@ -1265,9 +1272,9 @@ internal fun AlbumPathsCover(
                         rowPaths.forEach { path ->
                             AsyncImage(
                                 model = coil.request.ImageRequest.Builder(context)
-                                    .data(android.net.Uri.parse("file://$path"))
+                                    .data(java.io.File(path))
                                     .crossfade(true)
-                                    .size(THUMB_REQUEST_SIZE_COVER)
+                                    .size(requestSize)
                                     .build(),
                                 contentDescription = null,
                                 modifier = Modifier

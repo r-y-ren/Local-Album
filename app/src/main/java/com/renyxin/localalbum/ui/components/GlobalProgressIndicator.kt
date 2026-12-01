@@ -40,6 +40,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -160,13 +161,15 @@ fun GlobalProgressIndicator(
                         message = scanMessage ?: scanMessageFor(pipelineState.stage),
                         processed = pipelineState.progressCompleted,
                         total = pipelineState.progressTotal,
+                        onCancel = onCancel,
                     )
                 ProgressOverlayMode.THUMBNAILS ->
                     ThumbnailProgressCard(
                         completed = pipelineState.progressCompleted,
                         total = pipelineState.progressTotal,
+                        onCancel = onCancel,
                     )
-                ProgressOverlayMode.WAITING -> WaitingBatchCard()
+                ProgressOverlayMode.WAITING -> WaitingBatchCard(onCancel = onCancel)
                 ProgressOverlayMode.HIDDEN -> Unit
             }
         }
@@ -311,6 +314,7 @@ private fun ScanProgressCard(
     message: String,
     processed: Int,
     total: Int,
+    onCancel: (() -> Unit)? = null,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -351,6 +355,9 @@ private fun ScanProgressCard(
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
+                if (onCancel != null) {
+                    TextButton(onClick = onCancel) { Text("暂停") }
+                }
             }
             if (total > 0) {
                 LinearProgressIndicator(
@@ -379,7 +386,11 @@ private fun ScanProgressCard(
 
 /** 首次/增量主页缩略图与原子发布阶段。 */
 @Composable
-private fun ThumbnailProgressCard(completed: Int, total: Int) {
+private fun ThumbnailProgressCard(
+    completed: Int,
+    total: Int,
+    onCancel: (() -> Unit)? = null,
+) {
     Card(
         modifier = Modifier.fillMaxWidth().padding(12.dp),
         shape = RoundedCornerShape(18.dp),
@@ -392,16 +403,27 @@ private fun ThumbnailProgressCard(completed: Int, total: Int) {
             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            Text(
-                text = "正在准备主页缩略图",
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(
-                text = if (total > 0) "$completed / $total" else "正在生成缩略图并准备发布…",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "正在准备主页缩略图",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = if (total > 0) "$completed / $total" else "正在生成缩略图并准备发布…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (onCancel != null) {
+                    TextButton(onClick = onCancel) { Text("暂停") }
+                }
+            }
             if (total > 0) {
                 LinearProgressIndicator(
                     progress = { (completed.toFloat() / total).coerceIn(0f, 1f) },
@@ -424,7 +446,7 @@ private fun ThumbnailProgressCard(completed: Int, total: Int) {
 
 /** 真实 Analysis 阶段识别批次间空窗的等待卡片。 */
 @Composable
-private fun WaitingBatchCard() {
+private fun WaitingBatchCard(onCancel: (() -> Unit)? = null) {
     Card(
         modifier = Modifier.fillMaxWidth().padding(12.dp),
         shape = RoundedCornerShape(18.dp),
@@ -455,6 +477,9 @@ private fun WaitingBatchCard() {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+            if (onCancel != null) {
+                TextButton(onClick = onCancel) { Text("暂停") }
             }
         }
     }

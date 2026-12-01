@@ -197,7 +197,7 @@ private fun ProgressThumbnail(
         // 缩略图
         AsyncImage(
             model = ImageRequest.Builder(context)
-                .data(android.net.Uri.parse("file://$filePath"))
+                .data(java.io.File(filePath))
                 .crossfade(true)
                 .size(128)
                 .build(),

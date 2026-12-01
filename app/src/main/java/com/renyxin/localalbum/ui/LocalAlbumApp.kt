@@ -580,8 +580,12 @@ fun LocalAlbumApp(
 
     fun goBackTo(target: Screen) {
         val resolved = resolveEditionScreen(target, editionFeatures)
-        // 回到指定的来源页面（弹出到该页面）
-        val idx = backStack.indexOfLast { it.javaClass == resolved.javaClass }
+        // 在当前页之前的栈帧中查找来源页面（优先精确匹配，再按类型回退），
+        // 避免嵌套同类型页面（如 MediaViewer_1 -> 找相似 -> MediaViewer_2）匹配到栈顶自身导致返回键失效。
+        val priorStack = backStack.dropLast(1)
+        val idx = priorStack.indexOfLast { it == resolved }
+            .takeIf { it >= 0 }
+            ?: priorStack.indexOfLast { it.javaClass == resolved.javaClass }
         if (idx >= 0) {
             backStack = backStack.take(idx + 1)
         } else {
@@ -771,7 +775,9 @@ fun LocalAlbumApp(
         }
 
         is Screen.Timeline -> {
-            goBack()
+            LaunchedEffect(Unit) {
+                goBack()
+            }
         }
 
         is Screen.Trash -> {
@@ -837,6 +843,7 @@ fun LocalAlbumApp(
                 com.renyxin.localalbum.ui.screen.PagedTimelineScreen(
                     pagedItems = pagedFavorites,
                     onThumbnailWindowChanged = albumViewModel::requestGridThumbnails,
+                    enableMultiSelect = true,
                     onItemClick = { item ->
                         navigateTo(
                             Screen.MediaViewer(
@@ -846,11 +853,17 @@ fun LocalAlbumApp(
                             )
                         )
                     },
+                    onBatchSetFavorite = { paths, favorite ->
+                        albumViewModel.batchSetFavorite(paths, favorite)
+                    },
                     onBatchTag = { paths ->
                         if (paths.isNotEmpty()) batchTagPaths = paths
                     },
                     onBatchAddToAlbum = { paths ->
                         if (paths.isNotEmpty()) batchAlbumPaths = paths
+                    },
+                    onBatchTrash = { paths ->
+                        if (paths.isNotEmpty()) albumViewModel.deleteMediaItems(paths)
                     },
                     modifier = Modifier.padding(padding),
                 )
@@ -860,7 +873,10 @@ fun LocalAlbumApp(
         is Screen.Recommendations -> {
             RecommendationTab(
                 viewModel = albumViewModel,
-                onNavigateToSettings = { goBack() },
+                onNavigateToSettings = {
+                    currentTab = MainTabIndex.SETTINGS
+                    backStack = listOf(Screen.Main)
+                },
                 onBack = { goBack() },
                 onRecommendationClick = { recommendation ->
                     navigateTo(Screen.RecommendationDetail(recommendation))
@@ -1168,7 +1184,7 @@ fun LocalAlbumApp(
                 albumViewModel.createOrGetUserTag(name, colorHex, pinned)
             },
             onUpdateTag = { tagId, newName, colorHex, pinned ->
-                albumViewModel.updateUserTag(tagId, newName, colorHex, pinned)
+                albumViewModel.updateUserTagAndAwait(tagId, newName, colorHex, pinned)
             },
             onTogglePin = { tagId, pinned ->
                 albumViewModel.setUserTagPinned(tagId, pinned)

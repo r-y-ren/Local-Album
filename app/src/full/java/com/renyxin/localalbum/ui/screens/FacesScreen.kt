@@ -110,7 +110,7 @@ fun FacesScreen(
     showAnalysisProgressUi: Boolean = true,
 ) {
     var namingClusterId by remember { mutableStateOf<String?>(null) }
-    var selectedClusterId by remember { mutableStateOf<String?>(null) }
+    var selectedClusterId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
     var menuClusterId by remember { mutableStateOf<String?>(null) }
     var mergingSourceClusterId by remember { mutableStateOf<String?>(null) }
     var showHiddenDialog by remember { mutableStateOf(false) }
@@ -382,7 +382,7 @@ fun FacesScreen(
                                 if (thumb != null) {
                                     AsyncImage(
                                         model = ImageRequest.Builder(LocalContext.current)
-                                            .data(android.net.Uri.parse("file://$thumb"))
+                                            .data(java.io.File(thumb))
                                             .size(128)
                                             .build(),
                                         contentDescription = null,
@@ -439,7 +439,7 @@ fun FacesScreen(
                                 if (thumb != null) {
                                     AsyncImage(
                                         model = ImageRequest.Builder(LocalContext.current)
-                                            .data(android.net.Uri.parse("file://$thumb"))
+                                            .data(java.io.File(thumb))
                                             .size(128)
                                             .build(),
                                         contentDescription = null,
@@ -586,7 +586,7 @@ private fun FaceClusterDetailContent(
             ) {
                 AsyncImage(
                     model = ImageRequest.Builder(context)
-                        .data(android.net.Uri.parse("file://${item.thumbnailPath ?: item.filePath}"))
+                        .data(java.io.File(item.thumbnailPath ?: item.filePath))
                         .crossfade(true)
                         .size(256)
                         .build(),
@@ -627,19 +627,18 @@ private fun FaceClusterCard(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // 人脸代表图（圆形）
+            // 人脸代表图（圆形）：不叠加内层 clickable，确保长按头像也可触发外层卡片快捷菜单
             Box(
                 modifier = Modifier
                     .size(88.dp)
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                    .clickable(onClick = onClick),
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
             ) {
                 val thumbPath = cluster.representativeThumb
                 if (thumbPath != null) {
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(android.net.Uri.parse("file://$thumbPath"))
+                            .data(java.io.File(thumbPath))
                             .crossfade(true)
                             .size(256)
                             .build(),
@@ -653,7 +652,7 @@ private fun FaceClusterCard(
                     // 回退到照片本身
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(android.net.Uri.parse("file://${cluster.filePaths.first()}"))
+                            .data(java.io.File(cluster.filePaths.first()))
                             .crossfade(true)
                             .size(256)
                             .build(),

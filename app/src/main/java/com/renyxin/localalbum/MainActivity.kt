@@ -200,10 +200,13 @@ private fun PermissionGate(onRequest: () -> Unit) {
             verticalArrangement = Arrangement.Center,
         ) {
             Text(
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    "需要“照片和视频”权限以扫描本地媒体"
-                } else {
-                    "需要“所有文件访问权限”以扫描本地媒体"
+                when {
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                        "需要“照片和视频”权限以扫描本地媒体"
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                        "需要“所有文件访问权限”以扫描本地媒体"
+                    else ->
+                        "需要“存储读取权限”以扫描本地媒体"
                 },
                 style = MaterialTheme.typography.bodyLarge,
             )

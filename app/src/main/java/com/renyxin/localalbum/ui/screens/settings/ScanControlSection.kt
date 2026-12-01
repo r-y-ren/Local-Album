@@ -142,6 +142,16 @@ internal fun ScanControlSection(
                 )
             }
 
+            if (coreScanActive) {
+                OutlinedButton(
+                    onClick = albumViewModel::cancelTask,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text("暂停扫描")
+                }
+            }
+
             // 用户暂停后的恢复入口；CoreScanState.PAUSED 的状态文案由上方状态行显示。
             // 持久标记覆盖"暂停时无活动运行行"的场景（纯分析任务期间暂停）。
             val corePauseRequested by albumViewModel.corePauseRequested.collectAsStateWithLifecycle()

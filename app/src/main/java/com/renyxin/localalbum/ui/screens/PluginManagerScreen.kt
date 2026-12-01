@@ -101,7 +101,7 @@ fun PluginManagerScreen(
             item {
                 SectionHeader(
                     title = "核心功能模型状态",
-                    subtitle = "查看四大核心 AI 功能的模型是否正常可用",
+                    subtitle = "查看核心 AI 功能的模型是否正常可用",
                 )
             }
 

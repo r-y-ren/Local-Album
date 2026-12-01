@@ -54,8 +54,9 @@ internal fun AlbumSortSection(
                     FilterChip(
                         selected = albumSortMode == mode,
                         onClick = {
-                            viewModel.setAlbumSortMode(mode)
-                            albumViewModel.rebuildAlbumTree()
+                            viewModel.setAlbumSortMode(mode) {
+                                albumViewModel.rebuildAlbumTree()
+                            }
                         },
                         label = { Text(label) },
                     )

@@ -66,6 +66,7 @@ internal fun NomediaToggleSection(
 internal fun ProgressUiToggleSection(
     showAnalysisProgressUi: Boolean,
     viewModel: SettingsViewModel,
+    showPeopleAlbums: Boolean = true,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -82,12 +83,16 @@ internal fun ProgressUiToggleSection(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "显示扫描识别进度",
+                    text = if (showPeopleAlbums) "显示扫描识别进度" else "显示扫描进度",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "控制全局进度浮层及人物页逐文件进度。关闭后扫描与 AI 识别仍会在后台继续。",
+                    text = if (showPeopleAlbums) {
+                        "控制全局进度浮层及人物页逐文件进度。关闭后扫描与 AI 识别仍会在后台继续。"
+                    } else {
+                        "控制全局扫描与缩略图处理进度浮层。关闭后扫描任务仍会在后台继续。"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.outline,
                 )

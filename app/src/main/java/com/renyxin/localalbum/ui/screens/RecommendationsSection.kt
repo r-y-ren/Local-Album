@@ -239,7 +239,7 @@ internal fun RecommendationDetailScreen(
                 ) {
                     AsyncImage(
                         model = coil.request.ImageRequest.Builder(context)
-                            .data(android.net.Uri.parse("file://${item.thumbnailPath ?: item.filePath}"))
+                            .data(java.io.File(item.thumbnailPath ?: item.filePath))
                             .crossfade(true)
                             .size(THUMB_REQUEST_SIZE_GRID)
                             .build(),
@@ -445,7 +445,7 @@ private fun RecommendationThumbnailGrid(
             // 仅 1 张，全幅显示
             AsyncImage(
                 model = coil.request.ImageRequest.Builder(context)
-                    .data(android.net.Uri.parse("file://${thumbnailPaths[0]}"))
+                    .data(java.io.File(thumbnailPaths[0]))
                     .crossfade(true)
                     .size(THUMB_REQUEST_SIZE_GRID)
                     .build(),
@@ -459,7 +459,7 @@ private fun RecommendationThumbnailGrid(
                 thumbnailPaths.forEach { path ->
                     AsyncImage(
                         model = coil.request.ImageRequest.Builder(context)
-                            .data(android.net.Uri.parse("file://$path"))
+                            .data(java.io.File(path))
                             .crossfade(true)
                             .size(THUMB_REQUEST_SIZE_CARD)
                             .build(),
@@ -484,7 +484,7 @@ private fun RecommendationThumbnailGrid(
                         rowPaths.forEach { path ->
                             AsyncImage(
                                 model = coil.request.ImageRequest.Builder(context)
-                                    .data(android.net.Uri.parse("file://$path"))
+                                    .data(java.io.File(path))
                                     .crossfade(true)
                                     .size(THUMB_REQUEST_SIZE_CARD)
                                     .build(),

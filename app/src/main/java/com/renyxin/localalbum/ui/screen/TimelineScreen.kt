@@ -124,7 +124,36 @@ fun PagedTimelineScreen(
 
     // 多选状态（仅保存已勾选的 filePath 集合，不镜像实体）
     var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingTrashPaths by remember { mutableStateOf<List<String>?>(null) }
     val isSelectionMode = enableMultiSelect && selectedPaths.isNotEmpty()
+
+    androidx.activity.compose.BackHandler(enabled = isSelectionMode) {
+        selectedPaths = emptySet()
+    }
+
+    pendingTrashPaths?.let { pathsToTrash ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingTrashPaths = null },
+            title = { Text("移入回收站") },
+            text = { Text("确定要将选中的 ${pathsToTrash.size} 项移入回收站吗？30 天内可在回收站恢复。") },
+            confirmButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        onBatchTrash?.invoke(pathsToTrash)
+                        selectedPaths = emptySet()
+                        pendingTrashPaths = null
+                    },
+                ) {
+                    Text("移入回收站", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { pendingTrashPaths = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
 
     LaunchedEffect(gridState, pagedItems, headerOffset) {
         snapshotFlow { gridState.layoutInfo.visibleItemsInfo.map { it.index } }
@@ -140,7 +169,7 @@ fun PagedTimelineScreen(
             }
     }
 
-    // 右侧快滚条：将按月计数折算为累积偏移区间，支持万张图毫秒级年月穿越
+    // 右侧快滚条：将按月计数折算为累积偏移区间，并与已加载窗口保持气泡/定位严格一致
     val bucketRanges = remember(monthBuckets) {
         var acc = 0
         monthBuckets.map { bucket ->
@@ -160,20 +189,32 @@ fun PagedTimelineScreen(
             if (isDraggingFastScroll) {
                 dragFraction
             } else {
-                val count = pagedItems.itemCount.coerceAtLeast(1)
-                val firstMedia = (gridState.firstVisibleItemIndex - headerOffset).coerceIn(0, count - 1)
+                val count = (pagedItems.itemCount - 1).coerceAtLeast(1)
+                val firstMedia = (gridState.firstVisibleItemIndex - headerOffset).coerceIn(0, count)
                 (firstMedia.toFloat() / count.toFloat()).coerceIn(0f, 1f)
             }
         }
     }
 
-    val floatingDateLabel by remember(bucketRanges, totalBucketCount, headerOffset) {
+    val floatingDateLabel by remember(bucketRanges, totalBucketCount, pagedItems.itemCount, headerOffset) {
         derivedStateOf {
-            if (isDraggingFastScroll && totalBucketCount > 0 && bucketRanges.isNotEmpty()) {
-                val targetIndex = (dragFraction * (totalBucketCount - 1)).roundToInt().coerceIn(0, totalBucketCount - 1)
-                val matched = bucketRanges.firstOrNull { targetIndex in it.second until it.third }
-                    ?: bucketRanges.last()
-                formatYearMonthLabel(matched.first)
+            if (isDraggingFastScroll) {
+                val loadedCount = pagedItems.itemCount
+                val useFullBuckets = totalBucketCount > 0 && bucketRanges.isNotEmpty() && loadedCount >= totalBucketCount
+                if (useFullBuckets) {
+                    val targetIndex = (dragFraction * (totalBucketCount - 1)).roundToInt().coerceIn(0, totalBucketCount - 1)
+                    val matched = bucketRanges.firstOrNull { targetIndex in it.second until it.third }
+                        ?: bucketRanges.last()
+                    formatYearMonthLabel(matched.first)
+                } else {
+                    val targetIndex = (dragFraction * (loadedCount - 1).coerceAtLeast(0))
+                        .roundToInt()
+                        .coerceIn(0, (loadedCount - 1).coerceAtLeast(0))
+                    val item = if (targetIndex < loadedCount) pagedItems.peek(targetIndex) else null
+                    item?.capturedAt?.atZone(ZoneId.systemDefault())?.let { dt ->
+                        "${dt.year}年${dt.monthValue}月"
+                    }
+                }
             } else {
                 val idx = (gridState.firstVisibleItemIndex - headerOffset).coerceAtLeast(0)
                 val item = if (idx < pagedItems.itemCount) pagedItems.peek(idx) else null
@@ -290,7 +331,11 @@ fun PagedTimelineScreen(
                                 onDragStart = { offset ->
                                     isDraggingFastScroll = true
                                     dragFraction = (offset.y / trackHeightPx.toFloat()).coerceIn(0f, 1f)
-                                    val targetCount = if (totalBucketCount > 0) totalBucketCount else pagedItems.itemCount
+                                    val targetCount = if (totalBucketCount > 0 && pagedItems.itemCount >= totalBucketCount) {
+                                        totalBucketCount
+                                    } else {
+                                        pagedItems.itemCount
+                                    }
                                     val target = (dragFraction * (targetCount - 1)).roundToInt()
                                         .coerceIn(0, (pagedItems.itemCount - 1).coerceAtLeast(0))
                                     coroutineScope.launch { gridState.scrollToItem(headerOffset + target) }
@@ -298,7 +343,11 @@ fun PagedTimelineScreen(
                                 onVerticalDrag = { change, _ ->
                                     change.consume()
                                     dragFraction = (change.position.y / trackHeightPx.toFloat()).coerceIn(0f, 1f)
-                                    val targetCount = if (totalBucketCount > 0) totalBucketCount else pagedItems.itemCount
+                                    val targetCount = if (totalBucketCount > 0 && pagedItems.itemCount >= totalBucketCount) {
+                                        totalBucketCount
+                                    } else {
+                                        pagedItems.itemCount
+                                    }
                                     val target = (dragFraction * (targetCount - 1)).roundToInt()
                                         .coerceIn(0, (pagedItems.itemCount - 1).coerceAtLeast(0))
                                     coroutineScope.launch { gridState.scrollToItem(headerOffset + target) }
@@ -439,8 +488,7 @@ fun PagedTimelineScreen(
                         if (onBatchTrash != null) {
                             IconButton(
                                 onClick = {
-                                    onBatchTrash(selectedPaths.toList())
-                                    selectedPaths = emptySet()
+                                    pendingTrashPaths = selectedPaths.toList()
                                 },
                             ) {
                                 Icon(Icons.Default.Delete, contentDescription = "批量移入回收站", tint = MaterialTheme.colorScheme.error)
@@ -496,7 +544,7 @@ private fun PagedThumbnailCell(
     val thumbPath = item.thumbnailPath ?: item.filePath
     val imageRequest = remember(thumbPath) {
         ImageRequest.Builder(context)
-            .data(android.net.Uri.parse("file://$thumbPath"))
+            .data(java.io.File(thumbPath))
             .size(256, 256)
             .allowRgb565(true)
             .memoryCacheKey("grid:$thumbPath")

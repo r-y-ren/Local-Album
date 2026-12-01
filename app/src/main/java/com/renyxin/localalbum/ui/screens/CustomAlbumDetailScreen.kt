@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -79,6 +81,7 @@ import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaQueryContext
 import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_COVER
+import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_GRID
 import com.renyxin.localalbum.ui.components.CustomAlbumNameDialog
 import com.renyxin.localalbum.ui.components.PickTargetCustomAlbumDialog
 import com.renyxin.localalbum.ui.components.TagPickerDialog
@@ -127,6 +130,11 @@ fun CustomAlbumDetailScreen(
 
     var isSelectionMode by remember { mutableStateOf(false) }
     val selectedPaths = remember { mutableStateMapOf<String, Boolean>() }
+
+    androidx.activity.compose.BackHandler(enabled = isSelectionMode) {
+        selectedPaths.clear()
+        isSelectionMode = false
+    }
     var showMoreMenu by remember { mutableStateOf(false) }
     var showCreateChildDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
@@ -466,11 +474,12 @@ fun CustomAlbumDetailScreen(
                 }
             }
 
-            // 2. 筛选控制条（含子分类开关 + 媒体类型过滤）
+            // 2. 筛选控制条（含子分类开关 + 媒体类型过滤，窄屏可横向滚动）
             item(span = { GridItemSpan(3) }) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 12.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -538,7 +547,7 @@ fun CustomAlbumDetailScreen(
                         val file = File(item.thumbnailPath ?: item.filePath)
                         ImageRequest.Builder(context)
                             .data(file)
-                            .size(THUMB_REQUEST_SIZE_COVER)
+                            .size(THUMB_REQUEST_SIZE_GRID)
                             .crossfade(false)
                             .build()
                     }

@@ -57,6 +57,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -152,7 +153,36 @@ fun MediaViewerScreen(
     onFilterByTag: ((tagId: Long) -> Unit)? = null,
 ) {
     val mediaItems = mediaPaging.collectAsLazyPagingItems()
-    if (mediaItems.itemCount == 0) return
+    var hadMediaItems by remember(initialPath) { mutableStateOf(false) }
+    LaunchedEffect(mediaItems.itemCount) {
+        if (mediaItems.itemCount > 0) hadMediaItems = true
+    }
+    if (mediaItems.itemCount == 0) {
+        val refreshSettled = mediaItems.loadState.refresh is androidx.paging.LoadState.NotLoading
+        if (hadMediaItems || refreshSettled) {
+            LaunchedEffect(Unit) { onBack() }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(8.dp),
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "返回",
+                    tint = Color.White,
+                )
+            }
+        }
+        return
+    }
     val snapshot = mediaItems.itemSnapshotList
     val initialIndex = snapshot.items.indexOfFirst { it.filePath == initialPath }
         .takeIf { it >= 0 }
@@ -195,7 +225,9 @@ fun MediaViewerScreen(
     val dismissThreshold = screenHeight * 0.2f
     val bgAlpha = (1f - (abs(dismissOffset.value) / dismissThreshold)).coerceIn(0f, 1f)
 
-    val currentItem = mediaItems[pagerState.currentPage]
+    val safeCurrentPage = pagerState.currentPage.coerceIn(0, (mediaItems.itemCount - 1).coerceAtLeast(0))
+    val currentItem = mediaItems[safeCurrentPage]
+    val latestCurrentPath = rememberUpdatedState(currentItem?.filePath)
     var resolvedPreviewPath by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(currentItem?.filePath, currentItem?.modifiedAt, currentItem?.fileSize) {
         resolvedPreviewPath = null
@@ -333,7 +365,7 @@ fun MediaViewerScreen(
                                 gridItems(similarItems, key = { it.filePath }) { simItem ->
                                     AsyncImage(
                                         model = ImageRequest.Builder(context)
-                                            .data(android.net.Uri.parse("file://${simItem.thumbnailPath ?: simItem.filePath}"))
+                                            .data(File(simItem.thumbnailPath ?: simItem.filePath))
                                             .size(256)
                                             .crossfade(true)
                                             .build(),
@@ -406,7 +438,7 @@ fun MediaViewerScreen(
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     AsyncImage(
                                         model = ImageRequest.Builder(context)
-                                            .data(android.net.Uri.parse("file://${face.avatarPath ?: item.filePath}"))
+                                            .data(File(face.avatarPath ?: item.filePath))
                                             .size(128)
                                             .build(),
                                         contentDescription = face.personName,
@@ -593,32 +625,34 @@ fun MediaViewerScreen(
                         )
                     }
 
-                    // ---- OCR 文字识别 ----
-                    Spacer(Modifier.height(4.dp))
-                    Text("识别文字 (OCR)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    // ---- OCR 文字识别（Lite 无按需识别且无缓存 OCR 时隐藏空占位） ----
                     val ocrText = item.ocrText
-                    if (!ocrText.isNullOrBlank()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            SelectionContainer {
-                                Text(
-                                    ocrText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(8.dp),
-                                )
+                    if (!ocrText.isNullOrBlank() || onRecognizeOcr != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Text("识别文字 (OCR)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                        if (!ocrText.isNullOrBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                SelectionContainer {
+                                    Text(
+                                        ocrText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(8.dp),
+                                    )
+                                }
                             }
+                        } else {
+                            Text(
+                                if (item.type == MediaType.IMAGE) "未识别到文字（可在顶栏点击提取文字图标按需识别）"
+                                else "视频不支持 OCR 文字识别",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.outline,
+                            )
                         }
-                    } else {
-                        Text(
-                            if (item.type == MediaType.IMAGE) "未识别到文字（可在顶栏点击提取文字图标按需识别）"
-                            else "视频不支持 OCR 文字识别",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.outline,
-                        )
                     }
 
                     // ---- 路径信息 ----
@@ -689,6 +723,7 @@ fun MediaViewerScreen(
                     durationMs = item.durationMs,
                     isCurrentPage = (page == pagerState.currentPage),
                     chromeVisible = showOverlay,
+                    onShowChrome = { showOverlay = true },
                     onToggleChrome = { showOverlay = !showOverlay },
                     onChromeAutoHide = { showOverlay = false },
                     onPlaybackActiveChanged = { videoPlaybackActive = it },
@@ -733,8 +768,11 @@ fun MediaViewerScreen(
                                 ocrLoading = true
                                 val targetPath = currentItem.filePath
                                 coroutineScope.launch {
-                                    ocrLiveText = runCatching { onRecognizeOcr(targetPath) }.getOrNull()
-                                    ocrLoading = false
+                                    val recognized = runCatching { onRecognizeOcr(targetPath) }.getOrNull()
+                                    if (latestCurrentPath.value == targetPath) {
+                                        ocrLiveText = recognized
+                                        ocrLoading = false
+                                    }
                                 }
                             }
                         }) {
@@ -745,16 +783,19 @@ fun MediaViewerScreen(
                             )
                         }
                     }
-                    // 找相似（以图搜图）按钮
-                    if (onFindSimilar != null) {
+                    // 找相似（以图搜图）按钮（仅图片支持语义相似度检索）
+                    if (currentItem.type == MediaType.IMAGE && onFindSimilar != null) {
                         IconButton(onClick = {
                             showSimilarDialog = true
                             similarItems = emptyList()
                             similarLoading = true
                             val targetPath = currentItem.filePath
                             coroutineScope.launch {
-                                similarItems = runCatching { onFindSimilar(targetPath) }.getOrDefault(emptyList())
-                                similarLoading = false
+                                val found = runCatching { onFindSimilar(targetPath) }.getOrDefault(emptyList())
+                                if (latestCurrentPath.value == targetPath) {
+                                    similarItems = found
+                                    similarLoading = false
+                                }
                             }
                         }) {
                             Icon(
@@ -805,7 +846,7 @@ fun MediaViewerScreen(
                     }
                 }
                 Text(
-                    text = "${pagerState.currentPage + 1} / ${mediaItems.itemCount}",
+                    text = "${safeCurrentPage + 1} / ${mediaItems.itemCount}",
                     color = Color.White,
                     fontSize = 14.sp,
                 )
@@ -1051,6 +1092,7 @@ private fun VideoContent(
     durationMs: Long,
     isCurrentPage: Boolean = true,
     chromeVisible: Boolean,
+    onShowChrome: () -> Unit,
     onToggleChrome: () -> Unit,
     onChromeAutoHide: () -> Unit,
     onPlaybackActiveChanged: (Boolean) -> Unit,
@@ -1069,9 +1111,11 @@ private fun VideoContent(
     // 标记用户是否正在拖拽进度条，避免轮询与手动拖拽冲突导致位置跳变
     var isUserSeeking by remember { mutableStateOf(false) }
 
-    // 播放态上报父级：仅 PLAYING 为 true（海报/重播均为"详情语义"，元数据栏回归）
-    LaunchedEffect(playbackState) {
-        onPlaybackActiveChanged(playbackState == VideoPlaybackState.PLAYING)
+    // 播放态上报父级：仅当前页为 PLAYING 时为 true（避免离屏页翻回时错乱触发）
+    LaunchedEffect(isCurrentPage, playbackState) {
+        if (isCurrentPage) {
+            onPlaybackActiveChanged(playbackState == VideoPlaybackState.PLAYING)
+        }
     }
 
     // 播放器懒创建：海报态零解码器；进入播放态才 build（remember 键含 playbackState 的"已开始"位）
@@ -1087,7 +1131,7 @@ private fun VideoContent(
             )
             // 拔出耳机自动暂停（Media3 官方推荐）
             setHandleAudioBecomingNoisy(true)
-            setMediaItem(Media3Item.fromUri(filePath))
+            setMediaItem(Media3Item.fromUri(com.renyxin.localalbum.ui.localFileUri(filePath)))
             prepare()
             playWhenReady = true
         }
@@ -1163,7 +1207,7 @@ private fun VideoContent(
         // ---- 海报（详情态 / 重播前的底图） ----
         if (playbackState == VideoPlaybackState.POSTER) {
             AsyncImage(
-                model = filePath,
+                model = File(filePath),
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Fit,
@@ -1204,10 +1248,10 @@ private fun VideoContent(
                     detectTapGestures(
                         onTap = {
                             when (playbackState) {
-                                // 详情态：点击海报开始播放并显示 chrome
+                                // 详情态：点击海报开始播放并显式展示 chrome
                                 VideoPlaybackState.POSTER -> {
                                     playbackState = VideoPlaybackState.PLAYING
-                                    onToggleChrome()
+                                    onShowChrome()
                                 }
                                 // 播放态：切换整套 chrome（顶栏+控制栏同显同隐）
                                 VideoPlaybackState.PLAYING -> onToggleChrome()
@@ -1235,7 +1279,7 @@ private fun VideoContent(
                         when (playbackState) {
                             VideoPlaybackState.POSTER -> {
                                 playbackState = VideoPlaybackState.PLAYING
-                                onToggleChrome()
+                                onShowChrome()
                             }
                             VideoPlaybackState.ENDED -> {
                                 player?.seekTo(0L)
@@ -1411,7 +1455,7 @@ private fun formatMediaDomain(domain: String): String {
         "illustration" -> "二次元 / 插画"
         "comic" -> "漫画 / 分镜"
         "cosplay" -> "Cosplay"
-        "3d_cg" -> "3D / CG"
+        "render3d", "3d_cg" -> "3D渲染"
         "screenshot" -> "屏幕截图"
         "document" -> "文档 / 资料"
         else -> domain

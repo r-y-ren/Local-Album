@@ -114,6 +114,11 @@ fun TrashScreen(
         paths.forEach { pendingDeletePaths.remove(it) }
     }
 
+    androidx.activity.compose.BackHandler(enabled = isSelectionMode) {
+        selectedPaths.clear()
+        isSelectionMode = false
+    }
+
     val safTreeLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
@@ -122,6 +127,7 @@ fun TrashScreen(
         pendingSafPaths = emptyList()
         safClearTrash = false
         if (uri == null) {
+            clearPendingDelete(paths)
             scope.launch { snackbarHostState.showSnackbar("已取消文件夹授权") }
             return@rememberLauncherForActivityResult
         }
@@ -139,8 +145,12 @@ fun TrashScreen(
                 com.renyxin.localalbum.core.saf.SafTreeDelete.deleteUnderTree(context, uri, paths)
             }
             if (outcome.deleted.isNotEmpty()) {
-                // SAF 已物理删除；走仓库清库链路（文件不存在 → MISSING → 原子清理）
-                if (clear) onClearTrash() else onPermanentlyDelete(outcome.deleted)
+                // SAF 已物理删除；仅在整批全部删除时调用 onClearTrash，部分删除仅清理已删路径避免波及未授权目录文件
+                if (clear && outcome.deleted.size == paths.size) {
+                    onClearTrash()
+                } else {
+                    onPermanentlyDelete(outcome.deleted)
+                }
             }
             deleteFlowBusy = false
             clearPendingDelete(paths)
@@ -159,9 +169,10 @@ fun TrashScreen(
      * 先消费已持久化的目录授权：覆盖到的文件直接删除，不再弹任何选择器/说明框。
      * 返回仍未删除的路径（无覆盖授权或授权树下已找不到）。
      */
-    suspend fun deleteViaPersistedTrees(paths: List<String>): List<String> =
+    suspend fun deleteViaPersistedTrees(paths: List<String>, clear: Boolean): List<String> =
         withContext(Dispatchers.IO) {
             var remaining = paths.distinct()
+            val deletedAll = mutableListOf<String>()
             val granted = context.contentResolver.persistedUriPermissions
                 .filter { it.isWritePermission }
             for (perm in granted) {
@@ -174,27 +185,34 @@ fun TrashScreen(
                     context, perm.uri, covered,
                 )
                 if (outcome.deleted.isNotEmpty()) {
-                    if (safClearTrash) onClearTrash() else onPermanentlyDelete(outcome.deleted)
+                    deletedAll.addAll(outcome.deleted)
                 }
                 remaining = remaining - outcome.deleted.toSet()
+            }
+            if (deletedAll.isNotEmpty()) {
+                if (clear && remaining.isEmpty()) onClearTrash() else onPermanentlyDelete(deletedAll)
             }
             remaining
         }
 
     fun offerSafFor(paths: List<String>, clear: Boolean) {
         scope.launch {
+            safClearTrash = clear
             deleteFlowBusy = true
             // 已授权目录能覆盖的直接删；剩下没有授权覆盖的才引导用户授权
-            val remaining = deleteViaPersistedTrees(paths)
+            val remaining = deleteViaPersistedTrees(paths, clear)
             deleteFlowBusy = false
             if (remaining.isEmpty()) {
                 clearPendingDelete(paths)
+                safClearTrash = false
                 snackbarHostState.showSnackbar("已删除 ${paths.size} 项", duration = SnackbarDuration.Long)
             } else if (remaining.size < paths.size) {
                 clearPendingDelete(paths - remaining.toSet())
-                snackbarHostState.showSnackbar(
-                    "已删除 ${paths.size - remaining.size} 项；${remaining.size} 项需要新的文件夹授权",
-                )
+                scope.launch {
+                    snackbarHostState.showSnackbar(
+                        "已删除 ${paths.size - remaining.size} 项；${remaining.size} 项需要新的文件夹授权",
+                    )
+                }
                 pendingSafPaths = remaining
                 safClearTrash = clear
                 showSafOffer = true
@@ -218,8 +236,12 @@ fun TrashScreen(
         pendingUnresolvedCount = 0
         pendingUnresolvedPaths = emptyList()
         if (result.resultCode == Activity.RESULT_OK) {
-            // 系统已删除文件；Repository 将其识别为 MISSING 并原子清理关联数据。
-            if (clear) onClearTrash() else onPermanentlyDelete(paths)
+            // 系统已删除文件；若有未解析项待走 SAF，先只清理已通过 MediaStore 删除的 paths，避免并发清空未授权项。
+            if (clear && unresolvedPaths.isEmpty()) {
+                onClearTrash()
+            } else if (paths.isNotEmpty()) {
+                onPermanentlyDelete(paths)
+            }
             if (unresolvedPaths.isNotEmpty()) {
                 // 未解析项优先消费已有目录授权，无覆盖授权才引导新的 SAF 授权
                 offerSafFor(unresolvedPaths, clear)
@@ -243,10 +265,12 @@ fun TrashScreen(
         }
         // 即将删除的文件立即进入待删态：缩略图转圈 + 行加深 + 行内操作禁用
         distinct.forEach { pendingDeletePaths[it] = true }
-        // 路径解析与后续授权链路可能耗时：先亮指示条并给出文字反馈
+        // 路径解析与后续授权链路可能耗时：先亮指示条并给出非阻塞文字反馈
         deleteFlowBusy = true
         scope.launch {
             snackbarHostState.showSnackbar("正在处理删除…", duration = SnackbarDuration.Short)
+        }
+        scope.launch {
             // 逐路径反查 MediaStore 是每路径一次 query：清空回收站时可达数千条，
             // 必须离开主线程执行；启动系统授权弹窗仍回主线程。
             val request = withContext(Dispatchers.IO) {
@@ -293,7 +317,12 @@ fun TrashScreen(
     // SAF 文件夹授权引导：MediaStore 解析不到的文件在 Android 13+ 上唯一的删除途径
     if (showSafOffer && pendingSafPaths.isNotEmpty()) {
         AlertDialog(
-            onDismissRequest = { showSafOffer = false },
+            onDismissRequest = {
+                showSafOffer = false
+                clearPendingDelete(pendingSafPaths)
+                pendingSafPaths = emptyList()
+                safClearTrash = false
+            },
             icon = {
                 Icon(
                     Icons.Default.DeleteForever,
@@ -320,9 +349,12 @@ fun TrashScreen(
             dismissButton = {
                 TextButton(onClick = {
                     showSafOffer = false
-                    // 用户拒绝授权：仍走仓库链路尽力删（多数会 MISSING/FAILED 落墓碑）
-                    if (safClearTrash) onClearTrash() else onPermanentlyDelete(pendingSafPaths)
+                    val paths = pendingSafPaths
+                    val clear = safClearTrash
                     pendingSafPaths = emptyList()
+                    safClearTrash = false
+                    // 用户拒绝授权：仍走仓库链路尽力删（多数会 MISSING/FAILED 落墓碑）
+                    if (clear) onClearTrash() else onPermanentlyDelete(paths)
                 }) { Text("暂不授权") }
             },
         )
@@ -331,8 +363,12 @@ fun TrashScreen(
     // 永久删除确认对话框
     if (showDeleteConfirm) {
         val count = selectedPaths.size
+        val dismissDeleteDialog = {
+            showDeleteConfirm = false
+            if (!isSelectionMode) selectedPaths.clear()
+        }
         AlertDialog(
-            onDismissRequest = { showDeleteConfirm = false },
+            onDismissRequest = dismissDeleteDialog,
             icon = {
                 Icon(
                     Icons.Default.DeleteForever,
@@ -355,7 +391,7 @@ fun TrashScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) {
+                TextButton(onClick = dismissDeleteDialog) {
                     Text("取消")
                 }
             },
@@ -489,6 +525,7 @@ fun TrashScreen(
             visible = anyDeleteBusy,
             enter = expandVertically(),
             exit = shrinkVertically(),
+            modifier = Modifier.padding(padding),
         ) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
@@ -684,7 +721,7 @@ private fun TrashItemRow(
             Box(modifier = Modifier.size(56.dp)) {
                 AsyncImage(
                     model = ImageRequest.Builder(LocalContext.current)
-                        .data(item.thumbnailPath ?: item.filePath)
+                        .data(java.io.File(item.thumbnailPath ?: item.filePath))
                         .crossfade(true)
                         .size(112)
                         .build(),

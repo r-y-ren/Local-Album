@@ -973,6 +973,13 @@ class AlbumViewModel(
         }
     }
 
+    suspend fun updateUserTagAndAwait(
+        tagId: Long,
+        newName: String,
+        colorHex: String?,
+        pinned: Boolean,
+    ): Boolean = repository.updateUserTag(tagId, newName, colorHex, pinned)
+
     fun setUserTagPinned(tagId: Long, pinned: Boolean) {
         viewModelScope.launch { repository.setUserTagPinned(tagId, pinned) }
     }

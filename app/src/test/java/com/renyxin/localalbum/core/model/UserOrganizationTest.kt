@@ -126,28 +126,31 @@ class UserOrganizationTest {
             customAlbumDao = customAlbumDao,
             userTagDao = userTagDao,
         )
+        try {
+            // 不允许将父相册移动到自己的子相册下
+            assertFalse(repo.moveCustomAlbum(1L, 2L))
+            Mockito.verify(customAlbumDao, Mockito.never()).updateParent(Mockito.anyLong(), Mockito.any(), Mockito.anyLong())
 
-        // 不允许将父相册移动到自己的子相册下
-        assertFalse(repo.moveCustomAlbum(1L, 2L))
-        Mockito.verify(customAlbumDao, Mockito.never()).updateParent(Mockito.anyLong(), Mockito.any(), Mockito.anyLong())
+            // 允许将子相册提升到顶层
+            assertTrue(repo.moveCustomAlbum(2L, null))
+            Mockito.verify(customAlbumDao).updateParent(Mockito.eq(2L), Mockito.isNull(), Mockito.anyLong())
 
-        // 允许将子相册提升到顶层
-        assertTrue(repo.moveCustomAlbum(2L, null))
-        Mockito.verify(customAlbumDao).updateParent(Mockito.eq(2L), Mockito.isNull(), Mockito.anyLong())
+            // 从父相册（含子分类视图）虚拟移动到子相册 2：插入 2，仅从 1 和 3 移除，绝不把刚插入的 2 删掉
+            val paths = listOf("/a.jpg", "/b.jpg")
+            repo.moveMediaBetweenCustomAlbums(fromAlbumId = 1L, toAlbumId = 2L, filePaths = paths, includeSubAlbums = true)
+            Mockito.verify(customAlbumDao).insertMembers(Mockito.anyList())
+            Mockito.verify(customAlbumDao).removeMembers(1L, paths)
+            Mockito.verify(customAlbumDao).removeMembers(3L, paths)
+            Mockito.verify(customAlbumDao, Mockito.never()).removeMembers(2L, paths)
 
-        // 从父相册（含子分类视图）虚拟移动到子相册 2：插入 2，仅从 1 和 3 移除，绝不把刚插入的 2 删掉
-        val paths = listOf("/a.jpg", "/b.jpg")
-        repo.moveMediaBetweenCustomAlbums(fromAlbumId = 1L, toAlbumId = 2L, filePaths = paths, includeSubAlbums = true)
-        Mockito.verify(customAlbumDao).insertMembers(Mockito.anyList())
-        Mockito.verify(customAlbumDao).removeMembers(1L, paths)
-        Mockito.verify(customAlbumDao).removeMembers(3L, paths)
-        Mockito.verify(customAlbumDao, Mockito.never()).removeMembers(2L, paths)
-
-        // 删除父分类会级联删除子树索引（1, 2, 3），不会触发任何 mediaDao 删除
-        repo.deleteCustomAlbum(1L)
-        Mockito.verify(customAlbumDao).deleteMembersByAlbumIds(listOf(1L, 2L, 3L))
-        Mockito.verify(customAlbumDao).deleteAlbumsByIds(listOf(1L, 2L, 3L))
-        Mockito.verify(mediaDao, Mockito.never()).deleteByPaths(Mockito.anyList())
+            // 删除父分类会级联删除子树索引（1, 2, 3），不会触发任何 mediaDao 删除
+            repo.deleteCustomAlbum(1L)
+            Mockito.verify(customAlbumDao).deleteMembersByAlbumIds(listOf(1L, 2L, 3L))
+            Mockito.verify(customAlbumDao).deleteAlbumsByIds(listOf(1L, 2L, 3L))
+            Mockito.verify(mediaDao, Mockito.never()).deleteByPaths(Mockito.anyList())
+        } finally {
+            repo.dispose()
+        }
         Unit
     }
 
@@ -172,21 +175,24 @@ class UserOrganizationTest {
             settingsRepository = settingsRepo,
             userTagDao = userTagDao,
         )
+        try {
+            val states = repo.getBatchTagStates(files)
+            assertEquals(BatchSelectionState.ON, states[10L])
+            assertEquals(BatchSelectionState.INDETERMINATE, states[20L])
+            assertEquals(null, states[30L])
 
-        val states = repo.getBatchTagStates(files)
-        assertEquals(BatchSelectionState.ON, states[10L])
-        assertEquals(BatchSelectionState.INDETERMINATE, states[20L])
-        assertEquals(null, states[30L])
+            repo.applyBatchTagChanges(files, addedTagIds = setOf(20L), removedTagIds = setOf(10L))
+            Mockito.verify(userTagDao).insertRefs(Mockito.anyList())
+            Mockito.verify(userTagDao).deleteRefsForTagAndFiles(10L, files)
+            Mockito.verify(mediaDao).syncFtsRowsFromMainTable(files)
 
-        repo.applyBatchTagChanges(files, addedTagIds = setOf(20L), removedTagIds = setOf(10L))
-        Mockito.verify(userTagDao).insertRefs(Mockito.anyList())
-        Mockito.verify(userTagDao).deleteRefsForTagAndFiles(10L, files)
-        Mockito.verify(mediaDao).syncFtsRowsFromMainTable(files)
-
-        repo.deleteUserTag(10L)
-        Mockito.verify(userTagDao).deleteRefsByTagId(10L)
-        Mockito.verify(userTagDao).deleteTagById(10L)
-        Mockito.verify(mediaDao, Mockito.times(2)).syncFtsRowsFromMainTable(files)
+            repo.deleteUserTag(10L)
+            Mockito.verify(userTagDao).deleteRefsByTagId(10L)
+            Mockito.verify(userTagDao).deleteTagById(10L)
+            Mockito.verify(mediaDao, Mockito.times(2)).syncFtsRowsFromMainTable(files)
+        } finally {
+            repo.dispose()
+        }
         Unit
     }
 

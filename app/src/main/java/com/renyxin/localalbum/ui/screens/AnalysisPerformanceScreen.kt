@@ -57,8 +57,8 @@ fun AnalysisPerformanceScreen(
     val context = LocalContext.current
     val capabilities = remember { AnalysisDeviceCapabilityDetector.detect(context) }
     val recommended = remember(capabilities) { AnalysisSchedulingResolver.recommend(capabilities) }
-    var pendingMode by remember { mutableStateOf(selectedMode) }
-    var savedMode by remember { mutableStateOf(selectedMode) }
+    var pendingMode by remember(selectedMode) { mutableStateOf(selectedMode) }
+    var savedMode by remember(selectedMode) { mutableStateOf(selectedMode) }
     var unpluggedOverrideActive by remember {
         mutableStateOf(AnalysisResumePrefs.hasActiveUnpluggedOverride(context))
     }

@@ -141,7 +141,7 @@ internal fun PhotosTab(
         TagManagerDialog(
             tags = userTags,
             onCreateTag = { name, color, pinned -> viewModel.createOrGetUserTag(name, color, pinned) },
-            onUpdateTag = { id, name, color, pinned -> viewModel.updateUserTag(id, name, color, pinned) },
+            onUpdateTag = { id, name, color, pinned -> viewModel.updateUserTagAndAwait(id, name, color, pinned) },
             onTogglePin = viewModel::setUserTagPinned,
             onDeleteTag = viewModel::deleteUserTag,
             onDismiss = { showTagManager = false },
