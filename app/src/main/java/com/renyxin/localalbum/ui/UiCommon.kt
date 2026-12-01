@@ -40,6 +40,13 @@ internal object MainTabIndex {
     const val SETTINGS = 3
 }
 
+/** 相册 Tab 三段整理维度（本地文件夹 / 自定义分类 / 标签）。 */
+internal enum class AlbumSourceTab(val label: String) {
+    FOLDERS("文件夹"),
+    CUSTOM("分类"),
+    TAGS("标签"),
+}
+
 /** 主外部存储根目录（默认主存储设备的约定路径；预设目录仅在该设备布局上成立）。 */
 internal const val PRIMARY_EXTERNAL_STORAGE_ROOT = "/storage/emulated/0"
 
@@ -138,5 +145,39 @@ internal fun formatInstant(instant: Instant): String {
  */
 internal fun localFileUri(path: String): android.net.Uri =
     android.net.Uri.fromFile(java.io.File(path))
+
+/** 多选媒体系统分享（支持单张与多张，跳过缺失文件并安全捕获 Activity 启动异常）。 */
+internal fun shareMultipleMediaFiles(context: android.content.Context, paths: List<String>) {
+    val uris = ArrayList(
+        paths.mapNotNull { path ->
+            val file = java.io.File(path)
+            if (!file.exists()) return@mapNotNull null
+            runCatching {
+                androidx.core.content.FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file,
+                )
+            }.getOrNull()
+        },
+    )
+    if (uris.isEmpty()) return
+    val intent = if (uris.size == 1) {
+        android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = "*/*"
+            putExtra(android.content.Intent.EXTRA_STREAM, uris.first())
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    } else {
+        android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "*/*"
+            putParcelableArrayListExtra(android.content.Intent.EXTRA_STREAM, uris)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+    runCatching {
+        context.startActivity(android.content.Intent.createChooser(intent, "分享 ${uris.size} 项媒体"))
+    }
+}
 
 

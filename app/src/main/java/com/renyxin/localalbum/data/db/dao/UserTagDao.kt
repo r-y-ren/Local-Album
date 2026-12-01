@@ -17,6 +17,7 @@ interface UserTagDao {
         val colorHex: String?,
         val pinned: Boolean,
         val mediaCount: Int,
+        val latestCoverPath: String? = null,
     )
 
     data class FileTagPair(
@@ -29,13 +30,19 @@ interface UserTagDao {
         val tagName: String,
     )
 
-    /** 实时观察全部用户标签及其未回收媒体数量（置顶优先 → 频次降序 → 名称升序）。 */
+    /** 实时观察全部用户标签及其未回收媒体数量与最新封面缩略图（置顶优先 → 频次降序 → 名称升序）。 */
     @Query("""
         SELECT t.tagId AS tagId,
                t.name AS name,
                t.colorHex AS colorHex,
                t.pinned AS pinned,
-               COUNT(DISTINCT m.filePath) AS mediaCount
+               COUNT(DISTINCT m.filePath) AS mediaCount,
+               (SELECT COALESCE(m2.thumbnailPath, m2.filePath)
+                FROM media_tag_refs r2
+                INNER JOIN media_items m2 ON m2.filePath = r2.filePath AND m2.isTrashed = 0
+                WHERE r2.tagId = t.tagId
+                ORDER BY m2.capturedAtMs DESC, m2.filePath ASC
+                LIMIT 1) AS latestCoverPath
         FROM user_tags t
         LEFT JOIN media_tag_refs r ON r.tagId = t.tagId
         LEFT JOIN media_items m ON m.filePath = r.filePath AND m.isTrashed = 0
@@ -49,7 +56,13 @@ interface UserTagDao {
                t.name AS name,
                t.colorHex AS colorHex,
                t.pinned AS pinned,
-               COUNT(DISTINCT m.filePath) AS mediaCount
+               COUNT(DISTINCT m.filePath) AS mediaCount,
+               (SELECT COALESCE(m2.thumbnailPath, m2.filePath)
+                FROM media_tag_refs r2
+                INNER JOIN media_items m2 ON m2.filePath = r2.filePath AND m2.isTrashed = 0
+                WHERE r2.tagId = t.tagId
+                ORDER BY m2.capturedAtMs DESC, m2.filePath ASC
+                LIMIT 1) AS latestCoverPath
         FROM user_tags t
         LEFT JOIN media_tag_refs r ON r.tagId = t.tagId
         LEFT JOIN media_items m ON m.filePath = r.filePath AND m.isTrashed = 0

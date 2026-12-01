@@ -988,6 +988,11 @@ class AlbumViewModel(
         viewModelScope.launch { repository.deleteUserTag(tagId) }
     }
 
+    fun deleteUserTags(tagIds: List<Long>) {
+        if (tagIds.isEmpty()) return
+        viewModelScope.launch { repository.deleteUserTags(tagIds) }
+    }
+
     suspend fun getBatchTagStates(
         filePaths: List<String>,
     ): Map<Long, com.renyxin.localalbum.core.model.BatchSelectionState> =

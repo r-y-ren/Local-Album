@@ -393,4 +393,52 @@ class M3RepositoryAndSearchFixesTest {
             tmpFile.delete()
         }
     }
+
+    @Test
+    fun `tagWithCount latestCoverPath picks newest non-trashed thumbnail or path`() = runBlocking {
+        val older = sampleMedia("/DCIM/old_view.jpg", capturedAtMs = 1_000L).copy(thumbnailPath = "/cache/old_thumb.jpg")
+        val newer = sampleMedia("/DCIM/new_view.jpg", capturedAtMs = 2_000L).copy(thumbnailPath = "/cache/new_thumb.jpg")
+        db.mediaDao().insertAll(listOf(older, newer))
+
+        val repo = newRepo()
+        val tag = repo.createOrGetUserTag("风景", "#42A5F5", pinned = false)!!
+        repo.applyBatchTagChanges(
+            filePaths = listOf(older.filePath, newer.filePath),
+            addedTagIds = setOf(tag.tagId),
+            removedTagIds = emptySet(),
+        )
+
+        val initial = db.userTagDao().getTagsWithCounts().single { it.tagId == tag.tagId }
+        assertEquals(2, initial.mediaCount)
+        assertEquals("/cache/new_thumb.jpg", initial.latestCoverPath)
+
+        // Move newer photo to Trash -> cover must exclude trashed row and fall back to older photo
+        db.mediaDao().moveToTrash(listOf(newer.filePath), deletedAtMs = 5_000L)
+        val afterTrash = db.userTagDao().getTagsWithCounts().single { it.tagId == tag.tagId }
+        assertEquals(1, afterTrash.mediaCount)
+        assertEquals("/cache/old_thumb.jpg", afterTrash.latestCoverPath)
+
+        repo.dispose()
+    }
+
+    @Test
+    fun `deleteUserTags batch deletes tags and refs without touching media items`() = runBlocking {
+        val p1 = sampleMedia("/DCIM/t1.jpg", capturedAtMs = 1_000L)
+        val p2 = sampleMedia("/DCIM/t2.jpg", capturedAtMs = 2_000L)
+        db.mediaDao().insertAll(listOf(p1, p2))
+
+        val repo = newRepo()
+        val tag1 = repo.createOrGetUserTag("标签甲", "#EF5350", pinned = true)!!
+        val tag2 = repo.createOrGetUserTag("标签乙", "#66BB6A", pinned = false)!!
+        repo.applyBatchTagChanges(listOf(p1.filePath, p2.filePath), setOf(tag1.tagId, tag2.tagId), emptySet())
+
+        assertEquals(2, db.userTagDao().getTagsWithCounts().size)
+
+        repo.deleteUserTags(listOf(tag1.tagId, tag2.tagId))
+
+        assertTrue(db.userTagDao().getTagsWithCounts().isEmpty())
+        assertEquals(false, db.mediaDao().getByFilePathLight(p1.filePath)?.isTrashed)
+        assertEquals(false, db.mediaDao().getByFilePathLight(p2.filePath)?.isTrashed)
+        repo.dispose()
+    }
 }

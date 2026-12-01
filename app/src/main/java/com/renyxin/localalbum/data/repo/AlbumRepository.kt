@@ -2813,6 +2813,11 @@ class AlbumRepository(
         affectedPages.forEach { batch -> mediaDao.syncFtsRowsFromMainTable(batch) }
     }
 
+    /** 批量删除多个用户标签及其关联（仅删标签索引，不动磁盘原文件）。 */
+    suspend fun deleteUserTags(tagIds: List<Long>) = withContext(Dispatchers.IO) {
+        tagIds.distinct().forEach { id -> deleteUserTag(id) }
+    }
+
     suspend fun getBatchTagStates(
         filePaths: List<String>,
     ): Map<Long, com.renyxin.localalbum.core.model.BatchSelectionState> = withContext(Dispatchers.IO) {
