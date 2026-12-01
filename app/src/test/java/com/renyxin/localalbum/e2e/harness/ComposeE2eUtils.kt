@@ -284,11 +284,8 @@ object ComposeE2eUtils {
         timeoutMs: Long = 10_000L,
     ) {
         val tagBarAnchor = hasAnyDescendant(hasText("全部")) or
-            hasAnyDescendant(hasText("隐藏截图")) or
-            hasAnyDescendant(hasText("密度")) or
-            hasAnyDescendant(hasText("标签")) or
-            hasAnyDescendant(hasContentDescription("管理自定义标签")) or
-            hasAnyDescendant(hasContentDescription("切换网格列数"))
+            hasAnyDescendant(hasText("标签页")) or
+            hasAnyDescendant(hasContentDescription("进入标签页"))
         val rowMatcher = hasHorizontalScrollAxis() and tagBarAnchor
         scrollLazyRowToKey(composeRule, rowMatcher, key, timeoutMs)
     }

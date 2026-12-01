@@ -8,9 +8,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -232,22 +234,23 @@ class SmokeE2eTest {
         h.mountPhoneApp(composeRule)
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "photo_a.png").assertIsDisplayed()
 
-        // Scroll Home tag bar to "manage-tags" and open TagManagerDialog
+        // Scroll Home tag bar to "manage-tags" ("标签页") -> jumps to AlbumsTab TagsHub -> create tag
         ComposeE2eUtils.scrollHomeTagBarToKey(composeRule, "manage-tags")
-        ComposeE2eUtils.waitUntilText(composeRule, "标签").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "标签页").performClick()
 
-        ComposeE2eUtils.waitUntilText(composeRule, "管理自定义标签").assertIsDisplayed()
-        ComposeE2eUtils.waitUntilExists(composeRule, hasSetTextAction()).performTextInput("风景")
+        ComposeE2eUtils.waitUntilText(composeRule, "还没有自定义标签").assertIsDisplayed()
+        composeRule.onNodeWithText("新建第一个标签").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "新建标签").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilExists(composeRule, hasSetTextAction() and hasAnyAncestor(isDialog()))
+            .performTextInput("风景")
         ComposeE2eUtils.pumpAndSettle(composeRule)
-        composeRule.onNodeWithContentDescription("创建标签").performClick()
+        ComposeE2eUtils.waitUntilExists(composeRule, hasText("创建") and hasAnyAncestor(isDialog())).performClick()
 
-        // Wait for tag row to appear inside dialog (after TextField clears), then close dialog
-        ComposeE2eUtils.waitUntilContentDescription(composeRule, "置顶到首页").assertIsDisplayed()
+        // Wait for tag card to appear in TagsHub, then return to Home ("照片") tab
         ComposeE2eUtils.waitUntilText(composeRule, "风景").assertIsDisplayed()
-        composeRule.onNodeWithText("完成").performClick()
-        ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasText("管理自定义标签"))
+        ComposeE2eUtils.selectMainTab(composeRule, "照片")
 
-        // Verify chip appears in Home UnifiedHomeTagAndDensityBar
+        // Verify chip appears in Home tag bar
         ComposeE2eUtils.scrollHomeTagBarToKey(composeRule, "tag-all")
         ComposeE2eUtils.waitUntilText(composeRule, "风景").assertIsDisplayed()
 

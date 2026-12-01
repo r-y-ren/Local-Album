@@ -2,6 +2,9 @@ package com.renyxin.localalbum.e2e
 
 import android.app.Application
 import android.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
@@ -99,43 +102,49 @@ class UnifiedTagsAndSearchE2eTest {
         ComposeE2eUtils.waitUntilContentDescription(composeRule, photoTravel.fileName).assertIsDisplayed()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, photoScreen.fileName).assertIsDisplayed()
 
-        // 1. Filter by custom tag "旅行 1"
+        // 1. Filter by custom tag "旅行 1" -> system Back clears filter cleanly back to "全部"
         ComposeE2eUtils.waitUntilText(composeRule, "旅行 1").performClick()
         ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasContentDescription(photoScreen.fileName))
         ComposeE2eUtils.waitUntilContentDescription(composeRule, photoTravel.fileName).assertIsDisplayed()
 
-        // Clear back to "全部"
-        ComposeE2eUtils.scrollHomeTagBarToKey(composeRule, "tag-all")
-        composeRule.onNodeWithText("全部").performClick()
+        ComposeE2eUtils.pressBack(composeRule)
         ComposeE2eUtils.waitUntilContentDescription(composeRule, photoScreen.fileName).assertIsDisplayed()
 
-        // 2. Toggle "隐藏截图" clutter filter
-        ComposeE2eUtils.scrollHomeTagBarToKey(composeRule, "hide-clutter")
-        ComposeE2eUtils.waitUntilText(composeRule, "隐藏截图").performClick()
+        // 2. Toggle "隐藏截图与文档" via fixed right-side DisplayOptionsButton -> system Back clears it
+        composeRule.onNodeWithContentDescription("显示方式").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "隐藏截图与文档").performClick()
         ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasContentDescription(photoScreen.fileName))
         ComposeE2eUtils.waitUntilContentDescription(composeRule, photoTravel.fileName).assertIsDisplayed()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, photoAigc.fileName).assertIsDisplayed()
 
-        // Clear back to "全部"
-        ComposeE2eUtils.scrollHomeTagBarToKey(composeRule, "tag-all")
-        composeRule.onNodeWithText("全部").performClick()
+        ComposeE2eUtils.pressBack(composeRule)
         ComposeE2eUtils.waitUntilContentDescription(composeRule, photoScreen.fileName).assertIsDisplayed()
 
-        // 3. H21: TagManagerDialog rename conflict shows inline error and keeps edit dialog open
-        ComposeE2eUtils.scrollHomeTagBarToKey(composeRule, "manage-tags")
-        ComposeE2eUtils.waitUntilText(composeRule, "标签").performClick()
-        ComposeE2eUtils.waitUntilText(composeRule, "管理自定义标签").assertIsDisplayed()
+        // 3. Jump to TagsHub via DisplayOptionsButton -> "管理全部标签" -> test rename conflict inline error
+        composeRule.onNodeWithContentDescription("显示方式").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "管理全部标签").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "旅行").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "精选").assertIsDisplayed()
 
-        // Click first "编辑" icon inside TagManagerDialog and rename to the other existing tag
-        ComposeE2eUtils.waitUntilExists(
-            composeRule,
-            hasContentDescription("编辑") and hasAnyAncestor(isDialog()),
-        ).performClick()
-        ComposeE2eUtils.waitUntilText(composeRule, "编辑标签").assertIsDisplayed()
+        // Verify Smart Tags section appears when library has smart tag hits & SmartTagDetail is read-only
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "智能识别标签").assertIsDisplayed()
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "AIGC").performClick()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, photoAigc.fileName).assertIsDisplayed()
+        assertTrue(
+            "SmartTagDetail must hide custom tag MoreVert menu",
+            composeRule.onAllNodes(hasContentDescription("更多操作"))
+                .fetchSemanticsNodes(atLeastOneRootRequired = false)
+                .isEmpty(),
+        )
+        composeRule.onNodeWithContentDescription("返回").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "旅行").assertIsDisplayed()
+
+        // Open first tag's "标签操作" menu -> "编辑标签" -> collide with the other existing tag
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, "标签操作").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "编辑标签").performClick()
 
         val nameFieldMatcher = hasText("标签名称") and hasSetTextAction() and hasAnyAncestor(isDialog())
         val nameField = ComposeE2eUtils.waitUntilExists(composeRule, nameFieldMatcher)
-        // Determine which tag is being edited so we deliberately collide with the other tag
         val isEditingTravel = composeRule.onAllNodes(hasText("旅行") and nameFieldMatcher)
             .fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
         val collidingName = if (isEditingTravel) "精选" else "旅行"
@@ -149,20 +158,23 @@ class UnifiedTagsAndSearchE2eTest {
         composeRule.onNodeWithText("编辑标签").assertIsDisplayed()
         composeRule.onNodeWithText("取消").performClick()
         ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasText("编辑标签"))
-        composeRule.onNodeWithText("完成").performClick()
-        ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasText("管理自定义标签"))
 
-        // 4. H21: Long-press enters multi-select -> BackHandler exits -> re-enter -> batch trash requires confirmation
+        // Return to Photos tab and verify multi-select hides phone NavigationBar & Back restores it
+        ComposeE2eUtils.selectMainTab(composeRule, "照片")
         ComposeE2eUtils.waitUntilContentDescription(composeRule, photoScreen.fileName)
             .performTouchInput { longClick() }
         ComposeE2eUtils.waitUntilText(composeRule, "已选 1 项").assertIsDisplayed()
 
+        val albumsNavTabMatcher = hasText("相册") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+        ComposeE2eUtils.waitUntilDoesNotExist(composeRule, albumsNavTabMatcher)
+
         ComposeE2eUtils.pressBack(composeRule)
         ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasText("已选 1 项"))
+        ComposeE2eUtils.waitUntilExists(composeRule, albumsNavTabMatcher).assertIsDisplayed()
 
+        // Re-enter multi-select -> batch trash requires confirmation
         composeRule.onNodeWithContentDescription(photoScreen.fileName).performTouchInput { longClick() }
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "批量移入回收站").performClick()
-        // Must show confirmation dialog instead of immediately trashing!
         ComposeE2eUtils.waitUntilText(composeRule, "确定要将选中的 1 项移入回收站吗？", substring = true).assertIsDisplayed()
         assertFalse(
             "Photo must not be trashed before user confirms dialog",
@@ -174,6 +186,7 @@ class UnifiedTagsAndSearchE2eTest {
         ).performClick()
 
         ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasContentDescription(photoScreen.fileName))
+        ComposeE2eUtils.waitUntilExists(composeRule, albumsNavTabMatcher).assertIsDisplayed()
         assertTrue(
             "Photo must be trashed in Room after confirming dialog",
             runBlocking { h.database.mediaDao().getByFilePathLight(photoScreen.filePath)?.isTrashed == true },

@@ -96,17 +96,18 @@ class MultiLevelAlbumsE2eTest {
         ComposeE2eUtils.waitUntilContentDescription(composeRule, tokyoPhoto.fileName).assertIsDisplayed()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, tripVideo.fileName).assertIsDisplayed()
 
-        // 2. H4: Switch to DateGroupedView and confirm BOTH child sub-album Japan AND photos render
-        composeRule.onNodeWithContentDescription("切换视图").performClick()
+        // 2. H4: Switch to DateGroupedView via unified DisplayOptionsButton and confirm BOTH child sub-album Japan AND photos render
+        composeRule.onNodeWithContentDescription("显示方式").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "按日期分组").performClick()
         ComposeE2eUtils.waitUntilText(composeRule, "子相册 (1)").assertIsDisplayed()
         ComposeE2eUtils.waitUntilText(composeRule, "Japan").assertIsDisplayed()
         ComposeE2eUtils.waitUntilText(composeRule, tokyoPhoto.fileName).assertIsDisplayed()
 
         // 3. H21: Enter multi-select in AlbumDetailScreen and exit via BackHandler
         composeRule.onNodeWithText(tokyoPhoto.fileName).performTouchInput { longClick() }
-        ComposeE2eUtils.waitUntilText(composeRule, "已选择 1 项").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "已选 1 项").assertIsDisplayed()
         ComposeE2eUtils.pressBack(composeRule)
-        ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasText("已选择 1 项"))
+        ComposeE2eUtils.waitUntilDoesNotExist(composeRule, hasText("已选 1 项"))
 
         // 4. Drill into child sub-album Japan directly from DateGroupedView header!
         composeRule.onNodeWithText("Japan").performClick()
@@ -213,9 +214,15 @@ class MultiLevelAlbumsE2eTest {
         ComposeE2eUtils.selectMainTab(composeRule, "相册")
         ComposeE2eUtils.waitUntilText(composeRule, "标签").performClick()
 
-        // 1. Both custom tags appear in TagsHub; create a 3rd tag via top-bar "+"
+        // 1. Both custom tags appear in TagsHub, while smart tags section stays hidden when 0 smart hits exist
         ComposeE2eUtils.waitUntilText(composeRule, "日出").assertIsDisplayed()
         ComposeE2eUtils.waitUntilText(composeRule, "海风").assertIsDisplayed()
+        assertTrue(
+            "TagsHub must hide 智能识别标签 section when library has 0 smart tag hits",
+            composeRule.onAllNodes(hasText("智能识别标签"))
+                .fetchSemanticsNodes(atLeastOneRootRequired = false)
+                .isEmpty(),
+        )
         composeRule.onNodeWithContentDescription("新建标签").performClick()
         ComposeE2eUtils.waitUntilText(composeRule, "新建标签").assertIsDisplayed()
         ComposeE2eUtils.waitUntilExists(composeRule, hasSetTextAction() and hasAnyAncestor(isDialog()))
