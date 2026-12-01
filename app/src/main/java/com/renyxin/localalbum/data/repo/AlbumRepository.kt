@@ -292,6 +292,15 @@ class AlbumRepository(
 
         /** 失败任务页每条车道（分析/缩略图）的最大展示行数。 */
         private const val FAILURE_LIST_LIMIT = 200
+
+        /** 按需单图 OCR 纵深防御：拒绝将旧版或第三方错误哨兵文本写入 ocrText/FTS。 */
+        private val OCR_ERROR_SENTINEL_PREFIXES = listOf(
+            "OCR检测模型未就绪",
+            "OCR识别模型未就绪",
+            "模型未就绪",
+            "OCR失败",
+            "OCR识别失败",
+        )
     }
     /** 与 Repository 生命周期绑定的协程作用域，替代 GlobalScope */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -534,55 +543,73 @@ class AlbumRepository(
         pagingSourceFactory = { mediaDao.faceClusterPagingSource(clusterId) },
     ).flow.map { data -> data.map { it.toMediaItem() } }
 
+    private fun escapeLikePattern(raw: String): String =
+        raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    private fun normalizedEscapedTagKeyword(trimmedText: String): String? =
+        com.renyxin.localalbum.data.db.entity.UserTagEntity.normalizeName(trimmedText)
+            .takeIf { it.isNotEmpty() }
+            ?.let(::escapeLikePattern)
+
     /** P1-A + Phase 8 + 统一标签：关键词、自定义多标签（AND/OR）与智能标签筛选全部下推 Room。 */
-    fun pagedSearch(query: MediaSearchQuery): Flow<PagingData<MediaItem>> {
+    internal fun createSearchPagingSource(query: MediaSearchQuery): androidx.paging.PagingSource<Int, MediaEntity>? {
         val trimmedText = query.text.trim()
         val fts = toFtsQueryOrNull(trimmedText)
-        val tagKeyword = com.renyxin.localalbum.data.db.entity.UserTagEntity.normalizeName(trimmedText)
-            .takeIf { it.isNotEmpty() && !it.contains(' ') }
-        if (fts == null && !query.hasActiveFilters) {
-            return kotlinx.coroutines.flow.flowOf(PagingData.empty())
+        val escapedTagKeyword = normalizedEscapedTagKeyword(trimmedText)
+        if (fts == null && escapedTagKeyword == null && !query.hasActiveFilters) {
+            return null
         }
         val cleanTagIds = query.tagIds.distinct()
         val hasTags = cleanTagIds.isNotEmpty()
         val sqlTagIds = if (hasTags) cleanTagIds else listOf(-1L)
         val requiredTagCount = if (query.tagMatchAll) cleanTagIds.size.coerceAtLeast(1) else 1
+        return if (fts != null) {
+            mediaDao.searchPagingSource(
+                ftsQuery = fts,
+                mediaType = query.mediaType?.name,
+                startMs = query.startMs,
+                endMs = query.endMs,
+                model = query.model,
+                mediaDomain = query.mediaDomain,
+                aigcModel = query.aigcModel,
+                onlyAigc = query.onlyAigc,
+                onlyFavorite = query.onlyFavorite,
+                excludeScreenshotsAndDocs = query.excludeScreenshotsAndDocs,
+                hasTags = hasTags,
+                tagIds = sqlTagIds,
+                requiredTagCount = requiredTagCount,
+                tagKeyword = escapedTagKeyword,
+            )
+        } else {
+            mediaDao.filteredSearchPagingSource(
+                mediaType = query.mediaType?.name,
+                startMs = query.startMs,
+                endMs = query.endMs,
+                model = query.model,
+                mediaDomain = query.mediaDomain,
+                aigcModel = query.aigcModel,
+                onlyAigc = query.onlyAigc,
+                onlyFavorite = query.onlyFavorite,
+                excludeScreenshotsAndDocs = query.excludeScreenshotsAndDocs,
+                hasTags = hasTags,
+                tagIds = sqlTagIds,
+                requiredTagCount = requiredTagCount,
+                tagKeyword = escapedTagKeyword,
+            )
+        }
+    }
+
+    fun pagedSearch(query: MediaSearchQuery): Flow<PagingData<MediaItem>> {
+        val trimmedText = query.text.trim()
+        val fts = toFtsQueryOrNull(trimmedText)
+        val escapedTagKeyword = normalizedEscapedTagKeyword(trimmedText)
+        if (fts == null && escapedTagKeyword == null && !query.hasActiveFilters) {
+            return kotlinx.coroutines.flow.flowOf(PagingData.empty())
+        }
         return Pager(
             config = mediaPagingConfig,
             pagingSourceFactory = {
-                if (fts != null) {
-                    mediaDao.searchPagingSource(
-                        ftsQuery = fts,
-                        mediaType = query.mediaType?.name,
-                        startMs = query.startMs,
-                        endMs = query.endMs,
-                        model = query.model,
-                        mediaDomain = query.mediaDomain,
-                        aigcModel = query.aigcModel,
-                        onlyAigc = query.onlyAigc,
-                        onlyFavorite = query.onlyFavorite,
-                        excludeScreenshotsAndDocs = query.excludeScreenshotsAndDocs,
-                        hasTags = hasTags,
-                        tagIds = sqlTagIds,
-                        requiredTagCount = requiredTagCount,
-                        tagKeyword = tagKeyword,
-                    )
-                } else {
-                    mediaDao.filteredSearchPagingSource(
-                        mediaType = query.mediaType?.name,
-                        startMs = query.startMs,
-                        endMs = query.endMs,
-                        model = query.model,
-                        mediaDomain = query.mediaDomain,
-                        aigcModel = query.aigcModel,
-                        onlyAigc = query.onlyAigc,
-                        onlyFavorite = query.onlyFavorite,
-                        excludeScreenshotsAndDocs = query.excludeScreenshotsAndDocs,
-                        hasTags = hasTags,
-                        tagIds = sqlTagIds,
-                        requiredTagCount = requiredTagCount,
-                    )
-                }
+                requireNotNull(createSearchPagingSource(query))
             },
         ).flow.map { data -> data.map { it.toMediaItem() } }
     }
@@ -627,13 +654,18 @@ class AlbumRepository(
                 return@flow
             }
             if (context is MediaQueryContext.StablePaths) {
-                // 快速首帧：先渲染被点击项，完整路径表随后接管（查看器会在
-                // 首个多元素快照上重新定位，见 MediaViewerScreen 的定位副作用）
+                // 快速首帧：先渲染被点击项，随后持续订阅 Room，确保查看器内移入回收站/收藏即时收敛
                 emit(PagingData.from(listOf(initial.toMediaItem())))
-                val entities = if (context.paths.isEmpty()) emptyList()
-                else mediaDao.getByFilePathsLight(context.paths)
-                val byPath = entities.associateBy { it.filePath }
-                emit(PagingData.from(context.paths.mapNotNull(byPath::get).map { it.toMediaItem() }))
+                if (context.paths.isEmpty()) {
+                    emit(PagingData.from(emptyList()))
+                    return@flow
+                }
+                emitAll(
+                    mediaDao.observeNonTrashedByFilePaths(context.paths).map { entities ->
+                        val byPath = entities.associateBy { it.filePath }
+                        PagingData.from(context.paths.mapNotNull(byPath::get).map { it.toMediaItem() })
+                    },
+                )
                 return@flow
             }
 
@@ -651,8 +683,7 @@ class AlbumRepository(
                 is MediaQueryContext.Search -> with(context.query) {
                     val trimmedText = text.trim()
                     val fts = toFtsQueryOrNull(trimmedText)
-                    val tagKeyword = com.renyxin.localalbum.data.db.entity.UserTagEntity.normalizeName(trimmedText)
-                        .takeIf { it.isNotEmpty() && !it.contains(' ') }
+                    val escapedTagKeyword = normalizedEscapedTagKeyword(trimmedText)
                     val cleanTagIds = tagIds.distinct()
                     val hasTags = cleanTagIds.isNotEmpty()
                     val sqlTagIds = if (hasTags) cleanTagIds else listOf(-1L)
@@ -674,7 +705,7 @@ class AlbumRepository(
                             hasTags = hasTags,
                             tagIds = sqlTagIds,
                             requiredTagCount = requiredTagCount,
-                            tagKeyword = tagKeyword,
+                            tagKeyword = escapedTagKeyword,
                         )
                     } else {
                         mediaDao.filteredSearchOffset(
@@ -692,6 +723,7 @@ class AlbumRepository(
                             hasTags = hasTags,
                             tagIds = sqlTagIds,
                             requiredTagCount = requiredTagCount,
+                            tagKeyword = escapedTagKeyword,
                         )
                     }
                 }
@@ -727,8 +759,7 @@ class AlbumRepository(
                     with(context.query) {
                         val trimmedText = text.trim()
                         val fts = toFtsQueryOrNull(trimmedText)
-                        val tagKeyword = com.renyxin.localalbum.data.db.entity.UserTagEntity.normalizeName(trimmedText)
-                            .takeIf { it.isNotEmpty() && !it.contains(' ') }
+                        val escapedTagKeyword = normalizedEscapedTagKeyword(trimmedText)
                         val cleanTagIds = tagIds.distinct()
                         val hasTags = cleanTagIds.isNotEmpty()
                         val sqlTagIds = if (hasTags) cleanTagIds else listOf(-1L)
@@ -748,7 +779,7 @@ class AlbumRepository(
                                 hasTags = hasTags,
                                 tagIds = sqlTagIds,
                                 requiredTagCount = requiredTagCount,
-                                tagKeyword = tagKeyword,
+                                tagKeyword = escapedTagKeyword,
                             )
                         } else {
                             mediaDao.filteredSearchPagingSource(
@@ -764,6 +795,7 @@ class AlbumRepository(
                                 hasTags = hasTags,
                                 tagIds = sqlTagIds,
                                 requiredTagCount = requiredTagCount,
+                                tagKeyword = escapedTagKeyword,
                             )
                         }
                     }
@@ -1284,13 +1316,19 @@ class AlbumRepository(
         val now = System.currentTimeMillis()
         val superseded = if (database != null) {
             database.withTransaction {
-                mediaDao.markCorruptedBatch(distinct)
-                database.analysisTaskDao().supersedeByPaths(distinct, now) +
-                    database.thumbnailTaskDao().supersedeByPaths(distinct, now) +
-                    database.enhancementOutboxDao().supersedeByPaths(distinct, now)
+                var total = 0
+                distinct.chunked(MediaDeletionCoordinator.CHUNK_SIZE).forEach { chunk ->
+                    mediaDao.markCorruptedBatch(chunk)
+                    total += database.analysisTaskDao().supersedeByPaths(chunk, now) +
+                        database.thumbnailTaskDao().supersedeByPaths(chunk, now) +
+                        database.enhancementOutboxDao().supersedeByPaths(chunk, now)
+                }
+                total
             }
         } else {
-            mediaDao.markCorruptedBatch(distinct)
+            distinct.chunked(MediaDeletionCoordinator.CHUNK_SIZE).forEach { chunk ->
+                mediaDao.markCorruptedBatch(chunk)
+            }
             0
         }
         superseded
@@ -1307,13 +1345,15 @@ class AlbumRepository(
                 distinct.chunked(MediaDeletionCoordinator.CHUNK_SIZE).forEach { chunk ->
                     mediaDao.moveToTrash(chunk, deletedAt)
                     database.homeMediaSnapshotDao().deleteByPaths(chunk)
+                    database.analysisTaskDao().supersedeByPaths(chunk, now)
+                    database.thumbnailTaskDao().supersedeByPaths(chunk, now)
+                    database.enhancementOutboxDao().supersedeByPaths(chunk, now)
                 }
-                database.analysisTaskDao().supersedeByPaths(distinct, now)
-                database.thumbnailTaskDao().supersedeByPaths(distinct, now)
-                database.enhancementOutboxDao().supersedeByPaths(distinct, now)
             }
         } else {
-            mediaDao.moveToTrash(distinct, deletedAt)
+            distinct.chunked(MediaDeletionCoordinator.CHUNK_SIZE).forEach { chunk ->
+                mediaDao.moveToTrash(chunk, deletedAt)
+            }
         }
         removeFromMemoryTree(distinct.toSet())
         refreshStats()
@@ -1467,6 +1507,9 @@ class AlbumRepository(
 
         _semanticSearchState.value = SemanticSearchState.SEARCHING
         val searchPreferences = com.renyxin.localalbum.core.analysis.AiAnalysisPreferencesRuntime.current
+        val requestedLimit = searchPreferences.semanticSearchResultCount.coerceAtLeast(1)
+        val trashPadding = trashedCount.value.coerceIn(0, requestedLimit)
+        val fetchTopK = requestedLimit + trashPadding
 
         // 1. FTS4 有界关键词召回（命中文件名、OCR、人物名、AI 标签、AIGC 提示词与模型）
         val ftsQuery = toFtsQueryOrNull(trimmed)
@@ -1480,7 +1523,7 @@ class AlbumRepository(
         val searcher = buildSemanticSearcher()
         val diagnostics = searcher?.searchDetailed(
             query = trimmed,
-            topK = searchPreferences.semanticSearchResultCount,
+            topK = fetchTopK,
             minSimilarity = searchPreferences.semanticSearchStrictness.minSimilarity,
         )
 
@@ -1488,7 +1531,7 @@ class AlbumRepository(
         val fused = com.renyxin.localalbum.core.search.HybridSearchRanker.fuse(
             semanticHits = diagnostics?.results?.map { it.filePath to it.similarity }.orEmpty(),
             keywordPaths = keywordPaths,
-            limit = searchPreferences.semanticSearchResultCount,
+            limit = fetchTopK,
         )
 
         if (fused.isEmpty()) {
@@ -1521,7 +1564,7 @@ class AlbumRepository(
                 mediaItem = entity.toMediaItem(),
                 similarity = hit.displayScore,
             )
-        }
+        }.take(requestedLimit)
         _lastSemanticQuery.value = trimmed
         _semanticSearchResults.value = semanticResults
         _semanticSearchState.value = if (semanticResults.isNotEmpty()) SemanticSearchState.SUCCESS else SemanticSearchState.NO_RESULTS
@@ -1538,9 +1581,11 @@ class AlbumRepository(
      */
     suspend fun findSimilarMedia(filePath: String, topK: Int = 30): List<MediaItem> = withContext(Dispatchers.IO) {
         if (!semanticSearchEnabled) return@withContext emptyList()
+        val requestedLimit = topK.coerceAtLeast(1)
+        val fetchTopK = requestedLimit + trashedCount.value.coerceIn(0, requestedLimit)
         val searcher = buildSemanticSearcher() ?: return@withContext emptyList()
         val hits = runCatching {
-            searcher.findSimilar(filePath = filePath, topK = topK, excludeSelf = true)
+            searcher.findSimilar(filePath = filePath, topK = fetchTopK, excludeSelf = true)
         }.getOrDefault(emptyList())
         if (hits.isEmpty()) return@withContext emptyList()
 
@@ -1550,7 +1595,7 @@ class AlbumRepository(
                 if (!entity.isTrashed) entityMap[entity.filePath] = entity
             }
         }
-        hits.mapNotNull { entityMap[it.filePath]?.toMediaItem() }
+        hits.mapNotNull { entityMap[it.filePath]?.toMediaItem() }.take(requestedLimit)
     }
 
     /**
@@ -1608,22 +1653,38 @@ class AlbumRepository(
     /**
      * 查看器单图按需 OCR（"提取文字"）：在后台默认仅对文档/截图跑 OCR 时，
      * 允许用户对任意单张图片即点即识别，并将结果写回主表与 FTS 索引。
+     * 经 [EnhancementResourceGate.withInteractiveAi] 序列化交互推理，过滤错误哨兵，并在结束后释放模型会话。
      */
     suspend fun recognizeOcrOnDemand(filePath: String): String? = withContext(Dispatchers.IO) {
-        val existing = mediaDao.getByFilePathLight(filePath)?.ocrText?.takeIf { it.isNotBlank() }
+        val existing = mediaDao.getByFilePathLight(filePath)?.ocrText
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && !isOcrErrorSentinel(it) }
         if (existing != null) return@withContext existing
         val provider = ocrProviderFactory?.invoke() ?: return@withContext null
         val file = java.io.File(filePath)
         if (!file.isFile) return@withContext null
-        val text = runCatching { provider.recognize(file).fullText.trim().take(2000) }
-            .onFailure { Log.w(TAG, "按需单图 OCR 失败: $filePath", it) }
-            .getOrNull()
-            ?.takeIf { it.isNotBlank() }
-            ?: return@withContext null
+        val text = try {
+            com.renyxin.localalbum.core.concurrent.EnhancementResourceGate.withInteractiveAi {
+                runCatching { provider.recognize(file) }
+                    .onFailure { Log.w(TAG, "按需单图 OCR 失败: $filePath", it) }
+                    .getOrNull()
+                    ?.let { result ->
+                        val candidate = result.fullText.trim()
+                        val isSentinel = result.blocks.isEmpty() && result.averageConfidence <= 0f &&
+                            isOcrErrorSentinel(candidate)
+                        if (candidate.isBlank() || isSentinel) null else candidate.take(2000)
+                    }
+            }
+        } finally {
+            runCatching { provider.release() }
+        } ?: return@withContext null
         mediaDao.setOcrText(filePath, text)
         mediaDao.syncFtsRowsFromMainTable(listOf(filePath))
         text
     }
+
+    private fun isOcrErrorSentinel(text: String): Boolean =
+        OCR_ERROR_SENTINEL_PREFIXES.any { text.startsWith(it) }
 
     
     // ---- 数据库导入导出 (Phase 4.2) ----
@@ -1882,7 +1943,7 @@ class AlbumRepository(
         }
     }
 
-    /** 隐藏或取消隐藏指定人物聚类（保留数据不删除，支持随时恢复）。 */
+    /** 隐藏或取消隐藏指定人物聚类（保留数据不删除，支持随时恢复），并同步 FTS 索引避免隐藏人物残留检索命中。 */
     suspend fun setFaceClusterHidden(clusterId: String, hidden: Boolean) = withContext(Dispatchers.IO) {
         val status = if (hidden) {
             com.renyxin.localalbum.data.db.entity.FaceClusterMetaEntity.STATUS_HIDDEN
@@ -1890,13 +1951,19 @@ class AlbumRepository(
             com.renyxin.localalbum.data.db.entity.FaceClusterMetaEntity.STATUS_ACTIVE
         }
         database?.faceClusterDao()?.setClusterStatus(clusterId, status)
+        val affectedPaths = faceDao?.getFilePathsForCluster(clusterId).orEmpty()
+        affectedPaths.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
+            mediaDao.syncFtsRowsFromMainTable(chunk)
+        }
     }
 
     /**
      * 将 [sourceClusterId] 合并入 [targetClusterId]：
-     * - 迁移所有 faces.clusterId 与 media_items.faceClusterId；
-     * - 若目标尚未命名而源已有名称，自动继承源名称；
-     * - 清理源聚类原型与元数据，并同步受影响照片的 FTS 索引。
+     * - 迁移所有 faces.clusterId，并仅改写原本指向 sourceClusterId（或空）的 media_items.faceClusterId，
+     *   避免覆盖合照上第三人的主聚类；
+     * - 若目标尚未命名而源已有名称，自动继承源名称（兼容 face_cluster_meta 与 legacy faces.personName）；
+     * - 在上限内把源聚类原型迁入目标聚类，再清理源聚类原型与元数据；
+     * - 同步受影响照片的 FTS 索引（继承名称时同时刷新目标原有照片）。
      */
     suspend fun mergeFaceClusters(sourceClusterId: String, targetClusterId: String): Boolean =
         withContext(Dispatchers.IO) {
@@ -1905,23 +1972,56 @@ class AlbumRepository(
             val db = database ?: return@withContext false
             val fcDao = db.faceClusterDao()
             val affectedPaths = fDao.getFilePathsForCluster(sourceClusterId)
-            val sourceName = fcDao.latestPersonName(sourceClusterId)
-            val targetName = fcDao.latestPersonName(targetClusterId)
+            val sourceName = fcDao.latestPersonName(sourceClusterId)?.takeIf { it.isNotBlank() }
+                ?: fDao.getPersonNameForCluster(sourceClusterId)?.takeIf { it.isNotBlank() }
+            val targetName = fcDao.latestPersonName(targetClusterId)?.takeIf { it.isNotBlank() }
+                ?: fDao.getPersonNameForCluster(targetClusterId)?.takeIf { it.isNotBlank() }
+            val willInheritSourceName = targetName == null && sourceName != null
+            val targetPathsBeforeMerge = if (willInheritSourceName) {
+                fDao.getFilePathsForCluster(targetClusterId)
+            } else {
+                emptyList()
+            }
 
             db.withTransaction {
                 fDao.reassignCluster(sourceClusterId, targetClusterId)
                 affectedPaths.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
-                    mediaDao.updateFaceClusterId(chunk, targetClusterId)
+                    mediaDao.updateFaceClusterIdWhereMatches(chunk, sourceClusterId, targetClusterId)
                 }
-                if (targetName.isNullOrBlank() && !sourceName.isNullOrBlank()) {
+                if (willInheritSourceName) {
                     fcDao.setPersonName(targetClusterId, sourceName)
-                } else if (!targetName.isNullOrBlank()) {
+                } else if (targetName != null) {
                     fDao.setPersonName(targetClusterId, targetName)
+                }
+                val activeGen = fcDao.activeRun()?.generation
+                if (activeGen != null) {
+                    val maxProtos = com.renyxin.localalbum.core.analysis.FacePrototypePolicy.MAX_PROTOTYPES_PER_CLUSTER
+                    val targetProtos = fcDao.prototypesForCluster(activeGen, targetClusterId, maxProtos)
+                    val remainingSlots = (maxProtos - targetProtos.size).coerceAtLeast(0)
+                    if (remainingSlots > 0) {
+                        val sourceProtos = fcDao.prototypesForCluster(activeGen, sourceClusterId, remainingSlots)
+                        val usedIndices = targetProtos.map { it.prototypeIndex }.toMutableSet()
+                        val migrated = buildList {
+                            for (proto in sourceProtos) {
+                                val nextIndex = (0 until maxProtos).firstOrNull { it !in usedIndices } ?: break
+                                usedIndices += nextIndex
+                                add(proto.copy(clusterId = targetClusterId, prototypeIndex = nextIndex))
+                            }
+                        }
+                        if (migrated.isNotEmpty()) {
+                            fcDao.upsertPrototypes(migrated)
+                        }
+                    }
                 }
                 fcDao.deletePrototypesForCluster(sourceClusterId)
                 fcDao.deleteMetaForCluster(sourceClusterId)
             }
-            affectedPaths.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
+            val pathsToSync = if (willInheritSourceName) {
+                (affectedPaths + targetPathsBeforeMerge).distinct()
+            } else {
+                affectedPaths
+            }
+            pathsToSync.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
                 mediaDao.syncFtsRowsFromMainTable(chunk)
             }
             true
@@ -2026,6 +2126,7 @@ class AlbumRepository(
         val sceneStats = mediaDao.getSceneTypeStats().associate { it.sceneType to it.cnt }
         _stats.value = AlbumStats(
             totalCount = mediaDao.getCount(),
+            favoriteCount = mediaDao.getFavoriteCount(),
             // P2-3: 使用 COUNT 查询替代 getTrashed().size，避免全量加载回收站行
             trashedCount = mediaDao.getTrashedCount(),
             sceneTypeCounts = sceneStats,
@@ -2378,12 +2479,20 @@ class AlbumRepository(
             @Suppress("USELESS_ELVIS")
             val statsFlow = dao.observeDirectStats() ?: flowOf(emptyList())
             @Suppress("USELESS_ELVIS")
+            val subtreeCountsFlow = dao.observeSubtreeCounts() ?: flowOf(emptyList())
+            @Suppress("USELESS_ELVIS")
             val sortFlow = settingsRepository.state?.map { it.albumSortMode } ?: flowOf(0)
-            kotlinx.coroutines.flow.combine(albumsFlow, statsFlow, sortFlow) { albums, stats, sortMode ->
+            kotlinx.coroutines.flow.combine(
+                albumsFlow,
+                statsFlow,
+                subtreeCountsFlow,
+                sortFlow,
+            ) { albums, stats, subtreeList, sortMode ->
                 com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder.buildTree(
                     albums = albums,
                     directStats = stats,
                     sortMode = sortMode,
+                    subtreeCounts = subtreeList.associate { it.albumId to it.totalMediaCount },
                 )
             }
         }
@@ -2432,15 +2541,18 @@ class AlbumRepository(
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return@withContext null
         val now = System.currentTimeMillis()
-        val safeParentId = parentId?.takeIf { dao.getAlbumById(it) != null }
-        dao.insertAlbum(
-            com.renyxin.localalbum.data.db.entity.CustomAlbumEntity(
-                parentId = safeParentId,
-                name = trimmed,
-                createdAtMs = now,
-                updatedAtMs = now,
-            ),
-        )
+        val work: suspend () -> Long = {
+            val safeParentId = parentId?.takeIf { dao.getAlbumById(it) != null }
+            dao.insertAlbum(
+                com.renyxin.localalbum.data.db.entity.CustomAlbumEntity(
+                    parentId = safeParentId,
+                    name = trimmed,
+                    createdAtMs = now,
+                    updatedAtMs = now,
+                ),
+            )
+        }
+        if (database != null) database.withTransaction { work() } else work()
     }
 
     suspend fun renameCustomAlbum(albumId: Long, newName: String): Boolean = withContext(Dispatchers.IO) {
@@ -2451,26 +2563,34 @@ class AlbumRepository(
         true
     }
 
-    /** 调整自定义分类的父级（防环校验，绝不移动任何磁盘原文件）。 */
+    /** 调整自定义分类的父级（事务内原子防环校验，绝不移动任何磁盘原文件）。 */
     suspend fun moveCustomAlbum(albumId: Long, newParentId: Long?): Boolean = withContext(Dispatchers.IO) {
         val dao = customAlbumDao ?: return@withContext false
-        val allAlbums = dao.getAllAlbums()
-        if (allAlbums.none { it.albumId == albumId }) return@withContext false
-        if (newParentId != null && allAlbums.none { it.albumId == newParentId }) return@withContext false
-        if (com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder.wouldCreateCycle(allAlbums, albumId, newParentId)) {
-            return@withContext false
+        val work: suspend () -> Boolean = {
+            val allAlbums = dao.getAllAlbums()
+            when {
+                allAlbums.none { it.albumId == albumId } -> false
+                newParentId != null && allAlbums.none { it.albumId == newParentId } -> false
+                com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder.wouldCreateCycle(
+                    allAlbums,
+                    albumId,
+                    newParentId,
+                ) -> false
+                else -> {
+                    dao.updateParent(albumId, newParentId, System.currentTimeMillis())
+                    true
+                }
+            }
         }
-        dao.updateParent(albumId, newParentId, System.currentTimeMillis())
-        true
+        if (database != null) database.withTransaction { work() } else work()
     }
 
-    /** 删除自定义分类及其子分类节点（仅删虚拟分类索引，绝不删除磁盘原始照片或视频）。 */
+    /** 删除自定义分类及其子分类节点（事务内原子收集并删虚拟分类索引，绝不删除磁盘原始照片或视频）。 */
     suspend fun deleteCustomAlbum(albumId: Long) = withContext(Dispatchers.IO) {
         val dao = customAlbumDao ?: return@withContext
-        val allAlbums = dao.getAllAlbums()
-        val toDelete = com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder.collectSubtreeIds(albumId, allAlbums)
-        if (toDelete.isEmpty()) return@withContext
         val work: suspend () -> Unit = {
+            val allAlbums = dao.getAllAlbums()
+            val toDelete = com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder.collectSubtreeIds(albumId, allAlbums)
             toDelete.chunked(DATABASE_DELETE_BATCH_SIZE).forEach { chunk ->
                 dao.deleteMembersByAlbumIds(chunk)
                 dao.deleteAlbumsByIds(chunk)
@@ -2526,14 +2646,14 @@ class AlbumRepository(
         filePaths: List<String>,
         includeSubAlbums: Boolean = false,
     ) = withContext(Dispatchers.IO) {
-        if (fromAlbumId == toAlbumId) return@withContext
+        if (fromAlbumId == toAlbumId && !includeSubAlbums) return@withContext
         val dao = customAlbumDao ?: return@withContext
         val distinct = filePaths.distinct().filter { it.isNotBlank() }
         if (distinct.isEmpty()) return@withContext
-        val removeFromIds = resolveCustomAlbumScopeIds(fromAlbumId, includeSubAlbums)
-            .filter { it != toAlbumId }
         val now = System.currentTimeMillis()
         val work: suspend () -> Unit = {
+            val removeFromIds = resolveCustomAlbumScopeIds(fromAlbumId, includeSubAlbums)
+                .filter { it != toAlbumId }
             distinct.chunked(DATABASE_DELETE_BATCH_SIZE).forEach { chunk ->
                 dao.insertMembers(
                     chunk.map { path ->

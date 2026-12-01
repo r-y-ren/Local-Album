@@ -90,6 +90,7 @@ class DatabaseExporterTest {
             hasTags: Boolean,
             tagIds: List<Long>,
             requiredTagCount: Int,
+            tagKeyword: String?,
         ): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
         override suspend fun searchTopPathsByFts(ftsQuery: String, limit: Int): List<String> = emptyList()
@@ -134,6 +135,7 @@ class DatabaseExporterTest {
             hasTags: Boolean,
             tagIds: List<Long>,
             requiredTagCount: Int,
+            tagKeyword: String?,
         ): Int = 0
         override suspend fun getDistinctModels(): List<String> = emptyList()
         override suspend fun getDistinctAigcModels(): List<String> = emptyList()
@@ -157,6 +159,7 @@ class DatabaseExporterTest {
         override suspend fun getBySceneType(sceneType: String): List<MediaEntity> = emptyList()
         override fun favoritesPagingSource(): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
+        override suspend fun getFavoriteCount(): Int = store.values.count { it.isFavorite && !it.isTrashed }
         override suspend fun setFavorite(path: String, favorite: Boolean) {}
         override suspend fun getFavoriteByPath(path: String): Boolean? = store[path]?.isFavorite
         override suspend fun batchSetFavorite(paths: List<String>, favorite: Boolean) {}
@@ -282,8 +285,15 @@ class DatabaseExporterTest {
         override suspend fun getByFilePathLight(path: String): MediaEntity? = store[path]
         override suspend fun getByFilePathsLight(paths: List<String>): List<MediaEntity> =
             paths.mapNotNull { store[it] }
+        override fun observeNonTrashedByFilePaths(paths: List<String>): Flow<List<MediaEntity>> =
+            flowOf(store.values.filter { !it.isTrashed && it.filePath in paths })
         override suspend fun setFaceClusterId(path: String, clusterId: String) {}
         override suspend fun updateFaceClusterId(paths: List<String>, clusterId: String) {}
+        override suspend fun updateFaceClusterIdWhereMatches(
+            paths: List<String>,
+            oldClusterId: String,
+            newClusterId: String,
+        ) {}
         override suspend fun clearFaceClusterId(paths: List<String>) {}
         override suspend fun getFaceClusterIds(): List<String> = emptyList()
         override suspend fun getWithFaceCluster(): List<MediaEntity> = emptyList()
@@ -322,6 +332,8 @@ class DatabaseExporterTest {
             emptyList()
         override suspend fun getFilePathsForCluster(clusterId: String): List<String> =
             store.filter { it.clusterId == clusterId }.map { it.filePath }.distinct()
+        override suspend fun getPersonNameForCluster(clusterId: String): String? =
+            store.firstOrNull { it.clusterId == clusterId && !it.personName.isNullOrBlank() }?.personName
         override suspend fun getRemainingClusterIdForPhoto(filePath: String): String? =
             store.firstOrNull { it.filePath == filePath && it.clusterId != null }?.clusterId
         override fun getStatsFlow(): Flow<FaceStatsSummary> = flowOf(

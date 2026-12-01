@@ -158,10 +158,9 @@ class AlbumBuilder {
      * - 3=数量（媒体数量降序）
      */
     private fun albumComparator(sortMode: Int): Comparator<Album> = when (sortMode) {
-        1 -> compareByDescending { it.latestCapturedAtMs }
+        1 -> compareByDescending<Album> { it.latestCapturedAtMs }.thenBy { it.name.lowercase() }
         // 轻量摘要不持有文件大小总和；模式 2 使用媒体数作为稳定近似，避免全表读取。
-        2 -> compareByDescending { it.mediaCount }
-        3 -> compareByDescending { it.mediaCount }
-        else -> compareBy { it.directoryPath }
+        2, 3 -> compareByDescending<Album> { it.mediaCount }.thenBy { it.name.lowercase() }
+        else -> compareBy<Album> { it.name.lowercase() }.thenBy { it.directoryPath }
     }
 }

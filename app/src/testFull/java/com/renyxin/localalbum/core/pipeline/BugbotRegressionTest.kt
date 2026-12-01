@@ -491,6 +491,7 @@ class BugbotRegressionTest {
         Mockito.`when`(mediaDao.getDirectorySummaries()).thenReturn(emptyList())
         Mockito.`when`(mediaDao.getSceneTypeStats()).thenReturn(emptyList())
         Mockito.`when`(mediaDao.getCount()).thenReturn(0)
+        Mockito.`when`(mediaDao.getFavoriteCount()).thenReturn(0)
         Mockito.`when`(mediaDao.getTrashedCount()).thenReturn(0)
 
         val repo = AlbumRepository(

@@ -217,6 +217,9 @@ interface FaceDao {
     @Query("SELECT DISTINCT filePath FROM faces WHERE clusterId = :clusterId")
     suspend fun getFilePathsForCluster(clusterId: String): List<String>
 
+    @Query("SELECT personName FROM faces WHERE clusterId = :clusterId AND personName IS NOT NULL AND personName != '' LIMIT 1")
+    suspend fun getPersonNameForCluster(clusterId: String): String?
+
     @Query("""
         SELECT clusterId FROM faces
         WHERE filePath = :filePath AND clusterId IS NOT NULL AND clusterId NOT LIKE 'pending:%'

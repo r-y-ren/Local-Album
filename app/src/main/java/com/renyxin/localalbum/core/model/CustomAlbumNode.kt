@@ -102,6 +102,7 @@ object CustomAlbumTreeBuilder {
         albums: List<CustomAlbumEntity>,
         directStats: List<CustomAlbumDao.DirectAlbumStat>,
         sortMode: Int = 0,
+        subtreeCounts: Map<Long, Int> = emptyMap(),
     ): List<CustomAlbumNode> {
         if (albums.isEmpty()) return emptyList()
         val byId = albums.associateBy { it.albumId }
@@ -125,7 +126,12 @@ object CustomAlbumTreeBuilder {
                 .sortedWith(comparator)
             val stat = statById[entity.albumId]
             val directCount = stat?.directMediaCount ?: 0
-            val totalCount = directCount + childNodes.sumOf { it.totalMediaCount }
+            val summedCount = directCount + childNodes.sumOf { it.totalMediaCount }
+            val totalCount = if (subtreeCounts.isNotEmpty()) {
+                subtreeCounts[entity.albumId] ?: 0
+            } else {
+                summedCount
+            }
             val latestMs = maxOf(
                 stat?.latestCapturedAtMs ?: 0L,
                 childNodes.maxOfOrNull { it.latestCapturedAtMs } ?: 0L,
@@ -239,7 +245,7 @@ object CustomAlbumTreeBuilder {
     private fun nodeComparator(sortMode: Int): Comparator<CustomAlbumNode> = when (sortMode) {
         1 -> compareByDescending<CustomAlbumNode> { it.latestCapturedAtMs }
             .thenBy { it.name.lowercase() }
-        3 -> compareByDescending<CustomAlbumNode> { it.totalMediaCount }
+        2, 3 -> compareByDescending<CustomAlbumNode> { it.totalMediaCount }
             .thenBy { it.name.lowercase() }
         else -> compareBy<CustomAlbumNode> { it.sortOrder }
             .thenBy { it.name.lowercase() }

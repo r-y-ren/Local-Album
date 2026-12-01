@@ -255,6 +255,7 @@ class CompactQuantizedVectorIndex(
                 val matrix = ByteArray(dbRowCount * expectedDim)
                 var validCount = 0
                 var scanned = 0
+                var truncated = false
                 var afterPath: String? = null
 
                 while (true) {
@@ -277,19 +278,28 @@ class CompactQuantizedVectorIndex(
                             onInvalidEmbedding(row.filePath, null)
                             continue
                         }
-                        if (validCount >= dbRowCount) break
+                        if (validCount >= dbRowCount) {
+                            truncated = true
+                            break
+                        }
                         paths.add(row.filePath)
                         scales[validCount] = quantized.scale
                         System.arraycopy(quantized.data, 0, matrix, validCount * expectedDim, expectedDim)
                         validCount++
                     }
-                    if (page.size < pageSize || validCount >= dbRowCount) break
+                    if (truncated || page.size < pageSize) break
                     afterPath = page.last().filePath
+                }
+
+                // 若构建期间有并发写入导致表行数超出预算或版本号已递增，不缓存半截矩阵，安全回退精确分页扫描。
+                val currentVersion = spaceVersions[spaceId] ?: globalVersion.get()
+                if (truncated || currentVersion != expectedVersion) {
+                    return@withLock null
                 }
 
                 val built = CachedSpaceMatrix(
                     spaceId = spaceId,
-                    dbRowCount = scanned.coerceAtLeast(dbRowCount),
+                    dbRowCount = dbRowCount,
                     version = expectedVersion,
                     dimension = expectedDim,
                     count = validCount,

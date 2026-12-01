@@ -80,8 +80,14 @@ class AlbumViewModel(
     /** 回收站分页流。 */
     val pagedTrash: Flow<PagingData<MediaItem>> = repository.pagedTrash.cachedIn(viewModelScope)
 
+    private val faceClusterFlows =
+        android.util.LruCache<String, Flow<PagingData<MediaItem>>>(8)
+
     fun pagedMediaForFaceCluster(clusterId: String): Flow<PagingData<MediaItem>> =
-        repository.pagedMediaForFaceCluster(clusterId).cachedIn(viewModelScope)
+        faceClusterFlows.get(clusterId)
+            ?: repository.pagedMediaForFaceCluster(clusterId)
+                .cachedIn(viewModelScope)
+                .also { flow -> faceClusterFlows.put(clusterId, flow) }
 
     /** 搜索 Paging 流按查询缓存：查看器返回后缓存重放保持结果与滚动位置。 */
     private val searchFlows =
@@ -267,6 +273,7 @@ class AlbumViewModel(
 
     /** 用户恢复被暂停的流水线（核心扫描 + 后台分析）。 */
     fun resumePipeline() {
+        _corePauseRequested.value = false
         viewModelScope.launch { repository.resumePipelineByUser() }
     }
 
@@ -781,9 +788,13 @@ class AlbumViewModel(
                     _backupState.value = BackupState.Error(result.errorMessage ?: "导出失败")
                     return@launch
                 }
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    temp.inputStream().use { it.copyTo(out) }
-                } ?: run {
+                val copied = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        temp.inputStream().use { it.copyTo(out) }
+                        true
+                    } ?: false
+                }
+                if (!copied) {
                     _backupState.value = BackupState.Error("无法写入目标位置")
                     return@launch
                 }
@@ -808,10 +819,12 @@ class AlbumViewModel(
             // 固定 .zip 后缀不影响内容探测；导入器以 ZIP 文件头而非扩展名判别格式。
             val temp = java.io.File(context.cacheDir, "localalbum_import_tmp.zip")
             try {
-                val opened = context.contentResolver.openInputStream(uri)?.use { inp ->
-                    temp.outputStream().use { inp.copyTo(it) }
-                    true
-                } ?: false
+                val opened = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { inp ->
+                        temp.outputStream().use { inp.copyTo(it) }
+                        true
+                    } ?: false
+                }
                 if (!opened) {
                     _backupState.value = BackupState.Error("无法读取所选文件")
                     return@launch

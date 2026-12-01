@@ -20,8 +20,9 @@ internal object FtsQueryBuilder {
      * 将用户输入构造成安全的 FTS4 MATCH 表达式；若输入不含任何可检索词元（空白/纯符号），返回 null，
      * 供调用方安全跳过 `MATCH` 子句（例如执行“纯条件筛选浏览”）。
      *
-     * 多词语义：每个词在允许列间按 `OR` 匹配，词与词之间用空格（FTS4 隐式 `AND`）取交集，
-     * 避免搜索 "东京 夜景" 或 "Sony 2025" 退化为全库并集噪音。
+     * Android AOSP SQLite 采用标准 FTS4 语法（未启用 `SQLITE_ENABLE_FTS3_PARENTHESIS`），
+     * 括号 `()` 会被视为非法/普通字符导致匹配归零；标准语法原生优先级为 `NEAR > OR > 空格(AND)`，
+     * 因此无需括号即可精确表达「每词内部按允许列 `OR` / 相邻 `NEAR/0`，词与词之间空格 `AND` 交集」。
      */
     fun buildOrNull(input: String, profile: KeywordSearchProfile): String? {
         val tokens = SEARCH_TOKEN.findAll(input)
@@ -32,11 +33,8 @@ internal object FtsQueryBuilder {
         val termGroups = tokens.flatMap { token -> termClauses(token, profile) }
         if (termGroups.isEmpty()) return null
 
-        if (termGroups.size == 1) {
-            return termGroups.first().joinToString(" OR ")
-        }
         return termGroups.joinToString(" ") { group ->
-            if (group.size == 1) group.first() else "(${group.joinToString(" OR ")})"
+            group.joinToString(" OR ")
         }
     }
 
@@ -44,16 +42,20 @@ internal object FtsQueryBuilder {
         buildOrNull(input, profile) ?: ""
 
     /**
-     * CJK 片段（unicode61 分词不可拆）走 [FtsTextCodec] 的字/二元词组方案：
-     * 短语不带列过滤——FTS4 不支持 `col:"..."` 组合，且中文本就应跨列命中
-     * （搜"真人"同时找文件夹名与 OCR 文本）。拉丁片段保持列限定前缀匹配。
+     * CJK 片段（unicode61 分词不可拆）走 [FtsTextCodec] 的字/二元词组方案，并严格限定到 [KeywordSearchProfile.columns]：
+     * - 1~2 字精确词元：`col:词`（SQLite FTS4 不支持 FTS5 的 `col:"..."` 短语前缀语法）；
+     * - ≥3 字连续串：`col:bg1 NEAR/0 col:bg2 ...`，同时保证列隔离与 0 间隔相邻匹配（`NEAR/0` 优先级高于 `OR`）；
+     * Full 版覆盖 `fileName/parentPath/make/model/ocrText`，Lite 版绝不命中导入的 `ocrText`。
      */
     private fun termClauses(token: String, profile: KeywordSearchProfile): List<List<String>> =
         FtsTextCodec.queryTerms(token).map { term ->
             when (term) {
-                is FtsTextCodec.QueryTerm.CjkExact -> listOf("\"${term.token}\"")
+                is FtsTextCodec.QueryTerm.CjkExact ->
+                    profile.columns.map { column -> "$column:${term.token}" }
                 is FtsTextCodec.QueryTerm.CjkPhrase ->
-                    listOf("\"${term.bigrams.joinToString(" ")}\"")
+                    profile.columns.map { column ->
+                        term.bigrams.joinToString(" NEAR/0 ") { "$column:$it" }
+                    }
                 is FtsTextCodec.QueryTerm.Other ->
                     profile.columns.map { column -> "$column:${term.token}*" }
             }

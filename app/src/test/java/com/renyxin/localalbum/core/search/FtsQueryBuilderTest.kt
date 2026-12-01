@@ -15,7 +15,8 @@ class FtsQueryBuilderTest {
             assertTrue("Lite query must include $column", "$column:camera*" in query)
             assertTrue("Lite query must include $column for every token", "$column:trips*" in query)
         }
-        assertTrue("Multi-word queries must AND distinct token groups", ") (" in query)
+        assertFalse("AOSP Android FTS4 standard syntax must not emit parentheses", '(' in query || ')' in query)
+        assertTrue("Multi-word queries must separate token OR-groups by implicit AND space", "model:camera* fileName:trips*" in query)
         assertFalse("Lite query must not match imported OCR", "ocrText:" in query)
         assertFalse("Lite query must not match scene data", "sceneType:" in query)
         assertFalse("Lite query must not match semantic data", "embedding" in query)
@@ -36,7 +37,8 @@ class FtsQueryBuilderTest {
 
         assertFalse("Lite profile cannot be escaped into the OCR column", "ocrText:secret" in query)
         assertFalse("user query grammar must be removed", '"' in query)
-        val clauses = query.replace("(", "").replace(")", "")
+        assertFalse("parentheses must not appear in query", '(' in query || ')' in query)
+        val clauses = query
             .split(" ")
             .filter { it.isNotBlank() && it != "OR" }
         assertTrue(clauses.isNotEmpty())
@@ -54,6 +56,7 @@ class FtsQueryBuilderTest {
         assertTrue("fileName:2025*" in query)
         assertTrue("fileName:1200*" in query)
         assertFalse("underscore must not stay glued in prefix token", "img_2025" in query)
+        assertFalse('(' in query || ')' in query)
     }
 
     @Test
@@ -64,38 +67,51 @@ class FtsQueryBuilderTest {
     }
 
     @Test
-    fun `single cjk char queries exact token without prefix star`() {
+    fun `single cjk char queries exact column-qualified token without prefix star`() {
         val query = FtsQueryBuilder.build("天", KeywordSearchProfile.FULL)
-        // 单字走精确 token（带引号转义），绝不能带 * 前缀——否则二元词组会大量误命中
-        assertEquals("\"天\"", query)
+        // 单字走 FTS4 原生列限定精确 token（不带 * 前缀，避免二元词组大量误命中）
+        assertTrue("fileName:天" in query)
+        assertTrue("ocrText:天" in query)
         assertFalse("*" in query)
     }
 
     @Test
-    fun `two cjk char queries exact bigram token`() {
+    fun `two cjk char queries exact column-qualified bigram and excludes ocrText on lite`() {
         val query = FtsQueryBuilder.build("天气", KeywordSearchProfile.LITE)
-        assertEquals("\"天气\"", query)
+        assertTrue("fileName:天气" in query)
+        assertTrue("parentPath:天气" in query)
+        assertFalse("Lite CJK query must never match ocrText", "ocrText:" in query)
         assertFalse("*" in query)
     }
 
     @Test
-    fun `long cjk phrase becomes consecutive bigram phrase query`() {
-        val query = FtsQueryBuilder.build("天气很好", KeywordSearchProfile.FULL)
-        // ≥3 字 → 相邻二元词组短语（等价精确子串匹配）；FTS4 不支持列过滤短语，不带列名
-        assertEquals("\"天气 气很 很好\"", query)
+    fun `long cjk phrase becomes column-qualified adjacent bigram phrase query`() {
+        val fullQuery = FtsQueryBuilder.build("天气很好", KeywordSearchProfile.FULL)
+        assertTrue("fileName:天气 NEAR/0 fileName:气很 NEAR/0 fileName:很好" in fullQuery)
+        assertTrue("ocrText:天气 NEAR/0 ocrText:气很 NEAR/0 ocrText:很好" in fullQuery)
+        assertFalse('(' in fullQuery || ')' in fullQuery)
+
+        val liteQuery = FtsQueryBuilder.build("天气很好", KeywordSearchProfile.LITE)
+        assertTrue("fileName:天气 NEAR/0 fileName:气很 NEAR/0 fileName:很好" in liteQuery)
+        assertFalse("Lite CJK phrase must never match ocrText", "ocrText:" in liteQuery)
+        assertFalse('(' in liteQuery || ')' in liteQuery)
     }
 
     @Test
     fun `multi cjk words use implicit AND instead of OR`() {
         val query = FtsQueryBuilder.build("东京 夜景", KeywordSearchProfile.FULL)
-        assertEquals("\"东京\" \"夜景\"", query)
+        assertTrue("fileName:东京" in query)
+        assertTrue("fileName:夜景" in query)
+        assertTrue("Multi-word CJK queries must separate OR-groups by implicit AND space", "ocrText:东京 fileName:夜景" in query)
+        assertFalse('(' in query || ')' in query)
     }
 
     @Test
     fun `mixed latin and cjk tokens keep their respective strategies with AND`() {
         val query = FtsQueryBuilder.build("sunset 天气", KeywordSearchProfile.FULL)
         assertTrue("ocrText:sunset*" in query)
-        assertTrue("\"天气\"" in query)
-        assertTrue(query.endsWith(" \"天气\""))
+        assertTrue("ocrText:天气" in query)
+        assertTrue("ocrText:sunset* fileName:天气" in query)
+        assertFalse('(' in query || ')' in query)
     }
 }

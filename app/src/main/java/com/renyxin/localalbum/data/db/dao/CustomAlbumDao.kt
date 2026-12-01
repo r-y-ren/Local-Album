@@ -20,6 +20,11 @@ interface CustomAlbumDao {
         val latestCoverPath: String?,
     )
 
+    data class SubtreeAlbumCount(
+        val albumId: Long,
+        val totalMediaCount: Int,
+    )
+
     data class AlbumMembership(
         val albumId: Long,
         val filePath: String,
@@ -50,6 +55,27 @@ interface CustomAlbumDao {
         GROUP BY cam.albumId
     """)
     fun observeDirectStats(): Flow<List<DirectAlbumStat>>
+
+    /**
+     * 聚合每个自定义相册及其全部后代子分类的「去重」有效媒体总数（使用 UNION 递归 CTE 防环，
+     * 返回行数 ≤ 相册数，与 [mediaPagingSourceForAlbums] 的 EXISTS 去重语义 100% 一致）。
+     */
+    @Query("""
+        WITH RECURSIVE subtree(rootId, albumId) AS (
+            SELECT albumId, albumId FROM custom_albums
+            UNION
+            SELECT s.rootId, c.albumId
+            FROM subtree s
+            INNER JOIN custom_albums c ON c.parentId = s.albumId
+        )
+        SELECT s.rootId AS albumId,
+               COUNT(DISTINCT m.filePath) AS totalMediaCount
+        FROM subtree s
+        INNER JOIN custom_album_media cam ON cam.albumId = s.albumId
+        INNER JOIN media_items m ON m.filePath = cam.filePath AND m.isTrashed = 0
+        GROUP BY s.rootId
+    """)
+    fun observeSubtreeCounts(): Flow<List<SubtreeAlbumCount>>
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAlbum(album: CustomAlbumEntity): Long
