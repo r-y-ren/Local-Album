@@ -79,6 +79,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -398,56 +399,62 @@ internal fun AlbumsTab(
                     DisplayOptionsButton(
                         icon = if (isTreeView) Icons.Default.AccountTree else Icons.Default.GridView,
                         hasActiveIndicator = isTreeView || albumGridColumns != 2,
-                        sections = listOf(
-                            DisplayMenuSection(
-                                title = "浏览方式",
-                                options = listOf(
-                                    DisplayMenuOption(
-                                        label = "网格视图",
-                                        selected = !isTreeView,
-                                        icon = Icons.Default.GridView,
-                                        onClick = { isTreeView = false },
-                                    ),
-                                    DisplayMenuOption(
-                                        label = "树形目录",
-                                        selected = isTreeView,
-                                        icon = Icons.Default.AccountTree,
-                                        onClick = { isTreeView = true },
-                                    ),
-                                ),
-                            ),
-                            DisplayMenuSection(
-                                title = "网格列数",
-                                options = listOf(
-                                    DisplayMenuOption(
-                                        label = "2列",
-                                        selected = albumGridColumns == 2,
-                                        enabled = !isTreeView,
-                                        onClick = { albumGridColumns = 2 },
-                                    ),
-                                    DisplayMenuOption(
-                                        label = "3列",
-                                        selected = albumGridColumns == 3,
-                                        enabled = !isTreeView,
-                                        onClick = { albumGridColumns = 3 },
+                        sections = buildList {
+                            add(
+                                DisplayMenuSection(
+                                    title = "浏览方式",
+                                    options = listOf(
+                                        DisplayMenuOption(
+                                            label = "网格视图",
+                                            selected = !isTreeView,
+                                            icon = Icons.Default.GridView,
+                                            onClick = { isTreeView = false },
+                                        ),
+                                        DisplayMenuOption(
+                                            label = "树形目录",
+                                            selected = isTreeView,
+                                            icon = Icons.Default.AccountTree,
+                                            onClick = { isTreeView = true },
+                                        ),
                                     ),
                                 ),
-                            ),
-                            DisplayMenuSection(
-                                title = "排序方式",
-                                options = sortOptions.map { (label, mode) ->
-                                    DisplayMenuOption(
-                                        label = label,
-                                        selected = settingsState.albumSortMode == mode,
-                                        onClick = {
-                                            settingsViewModel.setAlbumSortMode(mode) {
-                                                viewModel.rebuildAlbumTree()
-                                            }
-                                        },
-                                    )
-                                },
-                            ),
-                        ),
+                            )
+                            if (!isTreeView) {
+                                add(
+                                    DisplayMenuSection(
+                                        title = "网格列数",
+                                        options = listOf(
+                                            DisplayMenuOption(
+                                                label = "2列",
+                                                selected = albumGridColumns == 2,
+                                                onClick = { albumGridColumns = 2 },
+                                            ),
+                                            DisplayMenuOption(
+                                                label = "3列",
+                                                selected = albumGridColumns == 3,
+                                                onClick = { albumGridColumns = 3 },
+                                            ),
+                                        ),
+                                    ),
+                                )
+                            }
+                            add(
+                                DisplayMenuSection(
+                                    title = "排序方式",
+                                    options = sortOptions.map { (label, mode) ->
+                                        DisplayMenuOption(
+                                            label = label,
+                                            selected = settingsState.albumSortMode == mode,
+                                            onClick = {
+                                                settingsViewModel.setAlbumSortMode(mode) {
+                                                    viewModel.rebuildAlbumTree()
+                                                }
+                                            },
+                                        )
+                                    },
+                                ),
+                            )
+                        },
                     )
                     if (sourceTab == AlbumSourceTab.CUSTOM) {
                         val activeCustomParent = customDrillStack.lastOrNull()
@@ -526,6 +533,7 @@ internal fun AlbumsTab(
                                 text = "支持无限嵌套子分类（如「旅行 › 2026日本 › 京都」），纯索引归类，绝不移动或复制磁盘原文件。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
                             )
                             Spacer(Modifier.height(16.dp))
                             FilledTonalButton(

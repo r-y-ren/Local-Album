@@ -90,6 +90,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -501,11 +502,13 @@ fun SearchScreen(
                             modifier = Modifier.weight(1f),
                             placeholder = {
                                 Text(
-                                    when {
+                                    text = when {
                                         optionalModeActive -> requireNotNull(optionalSearchMode.copy).activePlaceholder
                                         optionalSearchMode.enabled -> "搜索文件名、标签、人物、OCR、AIGC…"
                                         else -> "搜索文件名、标签、机型、路径…"
                                     },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             },
                             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
@@ -1078,6 +1081,7 @@ fun SearchScreen(
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.outline,
+                    textAlign = TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 24.dp),
                 )
 

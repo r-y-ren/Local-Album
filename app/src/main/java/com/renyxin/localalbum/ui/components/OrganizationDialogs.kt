@@ -362,16 +362,17 @@ fun TagCreateEditDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     PRESET_TAG_COLORS.forEach { hex ->
                         val selected = colorHex == hex
                         val color = parseTagColorOrNull(hex) ?: MaterialTheme.colorScheme.primary
                         Box(
                             modifier = Modifier
-                                .size(28.dp)
+                                .size(26.dp)
                                 .clip(CircleShape)
                                 .background(color)
                                 .then(
@@ -386,7 +387,7 @@ fun TagCreateEditDialog(
                                     Icons.Default.Check,
                                     contentDescription = null,
                                     tint = Color.White,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(15.dp),
                                 )
                             }
                         }
@@ -421,8 +422,11 @@ fun TagCreateEditDialog(
                 onClick = {
                     saving = true
                     scope.launch {
-                        val ok = onSubmit(name, colorHex, pinned)
-                        saving = false
+                        val ok = try {
+                            onSubmit(name, colorHex, pinned)
+                        } finally {
+                            saving = false
+                        }
                         if (ok) {
                             onDismiss()
                         } else {
