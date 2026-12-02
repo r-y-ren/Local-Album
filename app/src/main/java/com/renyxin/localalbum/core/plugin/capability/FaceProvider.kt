@@ -43,6 +43,14 @@ interface FaceProvider {
     suspend fun detectFaces(file: File): List<DetectedFace>
 
     /**
+     * 交互式高分辨率人脸检测与特征提取（供换脸等单图高精度场景使用）。
+     *
+     * 默认回退到 [detectFaces]；支持高分辨解码的 Provider 应绕过批处理缩略图缓存与 1024px 上限，
+     * 使用高精度原图完成关键点定位与 5 点对齐，避免半身/全身或高像素照片的源脸特征因过度下采样而退化。
+     */
+    suspend fun detectFacesHighRes(file: File): List<DetectedFace> = detectFaces(file)
+
+    /**
      * 检测人脸并可选返回当次已解码且完成方向校正的源位图，
      * 供 [com.renyxin.localalbum.core.pipeline.stages.FaceStage] 直接裁剪头像，消除二次解码发热。
      */

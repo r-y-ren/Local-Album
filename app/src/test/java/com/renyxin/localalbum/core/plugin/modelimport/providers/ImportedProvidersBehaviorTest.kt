@@ -421,11 +421,20 @@ class ImportedProvidersBehaviorTest {
         }
 
         val srcBitmap = Bitmap.createBitmap(640, 640, Bitmap.Config.ARGB_8888)
+        var batchDecodeCalls = 0
+        var highResDecodeCalls = 0
         val provider = ImportedScrfdArcFaceProvider(
             record = record,
             sessionFactory = fakeFactory,
-            bitmapDecoder = { srcBitmap },
+            bitmapDecoder = {
+                batchDecodeCalls++
+                srcBitmap
+            },
             faceCropper = { _, _, size -> Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888) },
+            highResBitmapDecoder = {
+                highResDecodeCalls++
+                srcBitmap
+            },
         )
 
         assertEquals(512, provider.embeddingDim)
@@ -440,6 +449,13 @@ class ImportedProvidersBehaviorTest {
         assertNotNull(result.faces[0].landmarks)
         assertEquals(0.6f, result.faces[0].embedding[0], 1e-4f)
         assertEquals(0.8f, result.faces[0].embedding[1], 1e-4f)
+        assertEquals(1, batchDecodeCalls)
+        assertEquals(0, highResDecodeCalls)
+
+        val highResFaces = provider.detectFacesHighRes(File(dir, "face.jpg"))
+        assertEquals(1, highResFaces.size)
+        assertEquals(1, batchDecodeCalls)
+        assertEquals(1, highResDecodeCalls)
 
         provider.release()
         assertEquals(2, closedCount)

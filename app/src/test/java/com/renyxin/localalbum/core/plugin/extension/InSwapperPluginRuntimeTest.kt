@@ -3,6 +3,7 @@ package com.renyxin.localalbum.core.plugin.extension
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.content.res.AssetManager
+import com.renyxin.localalbum.core.image.RobustImageDecode
 import com.renyxin.localalbum.core.plugin.PluginContext
 import com.renyxin.localalbum.core.plugin.PluginInput
 import com.renyxin.localalbum.core.plugin.ProgressReporter
@@ -14,14 +15,20 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.mockito.Mockito
+import org.opencv.core.Point
 import org.tensorflow.lite.Interpreter
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileNotFoundException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.hypot
 import kotlin.math.sqrt
 
 class InSwapperPluginRuntimeTest {
@@ -433,5 +440,131 @@ class InSwapperPluginRuntimeTest {
 
         plugin.releaseRuntimeResources()
         assertEquals(2, faceReleaseCount)
+    }
+
+    @Test
+    fun `FaceAligner computeAffineValues uses 5-point LSQ without dropping smiling mouth landmarks`() {
+        // Real smiling frontal portrait landmarks (1024x1024): OpenCV default RANSAC(3px) rejects both
+        // mouth corners as outliers (~9px mouth error on 128x128); 5-point LSQ keeps all 5 points balanced.
+        val smilingPts = arrayOf(
+            Point(420.6, 394.5),
+            Point(612.3, 395.4),
+            Point(515.1, 513.5),
+            Point(429.7, 574.0),
+            Point(606.0, 574.8),
+        )
+        val affine128 = FaceAligner.computeAffineValues(smilingPts, targetSize = 128)
+        assertNotNull(affine128)
+        val m = affine128!!
+        assertEquals(6, m.size)
+        // Proper similarity structure: m[0] == m[4] (a), m[1] == -m[3] (-b)
+        assertEquals(m[0], m[4], 1e-6)
+        assertEquals(-m[1], m[3], 1e-6)
+
+        val dst128 = FaceAligner.INSWAPPER_TEMPLATE_128_COORDS
+        for (i in 0 until 5) {
+            val px = smilingPts[i].x
+            val py = smilingPts[i].y
+            val mappedX = m[0] * px + m[1] * py + m[2]
+            val mappedY = m[3] * px + m[4] * py + m[5]
+            val err = hypot(mappedX - dst128[2 * i], mappedY - dst128[2 * i + 1])
+            assertTrue("Landmark $i reprojection error too large: $err px", err < 5.5)
+        }
+
+        // Target 112 and 128 differ strictly by +8px X translation
+        val affine112 = FaceAligner.computeAffineValues(smilingPts, targetSize = 112)!!
+        assertEquals(affine112[0], affine128[0], 1e-5)
+        assertEquals(affine112[1], affine128[1], 1e-5)
+        assertEquals(affine112[2] + 8.0, affine128[2], 1e-3)
+        assertEquals(affine112[5], affine128[5], 1e-3)
+
+        // Coincident degenerate landmarks return null cleanly
+        assertNull(FaceAligner.computeAffineValues(Array(5) { Point(100.0, 100.0) }, targetSize = 128))
+    }
+
+    @Test
+    fun `RobustImageDecode computeScaledTargetDimensions preserves portrait and landscape aspect ratios`() {
+        // Portrait 12MP (post-EXIF 3000x4000) scaled to maxDim=3072 keeps portrait ratio cleanly
+        assertEquals(2304 to 3072, RobustImageDecode.computeScaledTargetDimensions(3000, 4000, 3072))
+        // Landscape 16MP (4608x3456) scaled to maxDim=4096 keeps 4096x3072 instead of halving to 2304x1728
+        assertEquals(4096 to 3072, RobustImageDecode.computeScaledTargetDimensions(4608, 3456, 4096))
+        // Photos within maxDim remain 1:1 untouched
+        assertEquals(1080 to 1920, RobustImageDecode.computeScaledTargetDimensions(1080, 1920, 3072))
+        assertEquals(3000 to 4000, RobustImageDecode.computeScaledTargetDimensions(3000, 4000, 4096))
+    }
+
+    @Test
+    fun `InSwapperPlugin calls detectFacesHighRes rather than low-res detectFaces`() = runBlocking {
+        var defaultDetectCalls = 0
+        var highResDetectCalls = 0
+        val trackingFaceProvider = object : FaceProvider {
+            override val providerId = "model:insightface"
+            override val displayName = "InsightFace"
+            override val embeddingDim = 512
+            override val supportsFivePointLandmarks = true
+
+            override suspend fun detectFaces(file: File): List<FaceProvider.DetectedFace> {
+                defaultDetectCalls++
+                return emptyList()
+            }
+
+            override suspend fun detectFacesHighRes(file: File): List<FaceProvider.DetectedFace> {
+                highResDetectCalls++
+                return emptyList()
+            }
+
+            override suspend fun release() = Unit
+        }
+
+        val identityEmapBytes = ByteBuffer
+            .allocate(InSwapperPlugin.EMAP_DIM * InSwapperPlugin.EMAP_DIM * 4)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .apply {
+                for (i in 0 until InSwapperPlugin.EMAP_DIM) {
+                    for (j in 0 until InSwapperPlugin.EMAP_DIM) {
+                        putFloat(if (i == j) 1f else 0f)
+                    }
+                }
+            }
+            .array()
+        val assets = Mockito.mock(AssetManager::class.java)
+        Mockito.`when`(assets.open("models/emap_512.bin")).thenAnswer {
+            ByteArrayInputStream(identityEmapBytes)
+        }
+        val context = Mockito.mock(Context::class.java)
+        Mockito.`when`(context.applicationContext).thenReturn(context)
+        Mockito.`when`(context.assets).thenReturn(assets)
+
+        val tempSource = File.createTempFile("inswapper_hi_src_", ".jpg").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+            deleteOnExit()
+        }
+        val plugin = InSwapperPlugin(
+            modelManager = TrackingModelManager(),
+            faceProviderFactory = { trackingFaceProvider },
+            faceModelIdsFactory = { listOf("model:insightface_det", "model:insightface_rec") },
+            runtimeInitializer = {},
+        )
+        plugin.initialize(
+            context,
+            PluginContext(
+                coroutineScope = this,
+                progressReporter = NoOpProgressReporter,
+                pluginId = plugin.getId(),
+            ),
+        )
+
+        val output = plugin.execute(
+            PluginInput.MultiModalInput(
+                listOf(
+                    PluginInput.ImageInput(file = tempSource),
+                    PluginInput.ImageInput(file = tempSource),
+                ),
+            ),
+        )
+
+        assertNull(output.bitmap)
+        assertEquals(0, defaultDetectCalls)
+        assertEquals(1, highResDetectCalls)
     }
 }

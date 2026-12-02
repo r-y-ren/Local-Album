@@ -128,38 +128,47 @@ object RobustImageDecode {
     }
 
     /**
-     * 精确缩放 + EXIF 方向校正解码（OCR 专用）：
-     * ImageDecoder 主链自动处理 EXIF 方向且一步缩放；仅在回退 BitmapFactory 路径时应用 EXIF 旋转，避免重复旋转。
+     * 精确缩放 + EXIF 方向校正解码（OCR / 换脸等分辨率敏感链路）：
+     * ImageDecoder 主链自动处理 EXIF 方向且一步缩放，目标尺寸基于旋转后的 `info.size` 计算以防竖拍图拉伸变形；
+     * 仅在回退 BitmapFactory 路径时应用 EXIF 旋转，避免重复旋转。
      */
     fun decodeFileScaledWithExif(file: File, maxDim: Int): Bitmap? {
+        require(maxDim > 0) { "maxDim must be positive: $maxDim" }
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
-        if (maxSide <= maxDim) return decodeFileWithExif(file, maxDim)
-
-        val scale = maxDim.toFloat() / maxSide
-        val targetW = (bounds.outWidth * scale).toInt().coerceAtLeast(1)
-        val targetH = (bounds.outHeight * scale).toInt().coerceAtLeast(1)
+        if (bounds.outWidth > 0 && bounds.outHeight > 0 && maxOf(bounds.outWidth, bounds.outHeight) <= maxDim) {
+            return decodeFileWithExif(file, maxDim)
+        }
 
         val viaImageDecoder = runCatching {
-            ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, _, _ ->
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                decoder.setTargetSize(targetW, targetH)
+                val srcW = info.size.width
+                val srcH = info.size.height
+                if (srcW > 0 && srcH > 0 && maxOf(srcW, srcH) > maxDim) {
+                    val (targetW, targetH) = computeScaledTargetDimensions(srcW, srcH, maxDim)
+                    decoder.setTargetSize(targetW, targetH)
+                }
             }.asArgb8888()
         }.getOrNull()
         if (viaImageDecoder != null) return viaImageDecoder
 
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         val sampled = decodeFileWithExif(file, maxDim * 2) ?: return null
         val sampledMax = maxOf(sampled.width, sampled.height)
         if (sampledMax <= maxDim) return sampled
-        val s = maxDim.toFloat() / sampledMax
-        return Bitmap.createScaledBitmap(
-            sampled,
-            (sampled.width * s).toInt().coerceAtLeast(1),
-            (sampled.height * s).toInt().coerceAtLeast(1),
-            true,
-        )
+        val (targetW, targetH) = computeScaledTargetDimensions(sampled.width, sampled.height, maxDim)
+        return Bitmap.createScaledBitmap(sampled, targetW, targetH, true)
+    }
+
+    internal fun computeScaledTargetDimensions(srcW: Int, srcH: Int, maxDim: Int): Pair<Int, Int> {
+        require(srcW > 0 && srcH > 0 && maxDim > 0) {
+            "Dimensions must be positive: ${srcW}x${srcH}, maxDim=$maxDim"
+        }
+        val maxSide = maxOf(srcW, srcH)
+        if (maxSide <= maxDim) return srcW to srcH
+        val scale = maxDim.toFloat() / maxSide
+        return (srcW * scale).toInt().coerceAtLeast(1) to (srcH * scale).toInt().coerceAtLeast(1)
     }
 
     /**

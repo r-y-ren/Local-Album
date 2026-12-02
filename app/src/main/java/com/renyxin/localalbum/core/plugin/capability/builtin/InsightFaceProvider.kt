@@ -27,6 +27,7 @@ class InsightFaceProvider internal constructor(
     private val bitmapDecoder: suspend (File) -> Bitmap?,
     private val sessionRunner: OnnxSessionRunner,
     private val faceCropper: (Bitmap, FaceProvider.DetectedFace) -> Bitmap?,
+    private val highResBitmapDecoder: suspend (File) -> Bitmap? = bitmapDecoder,
 ) : FaceProvider {
 
     constructor(
@@ -38,6 +39,7 @@ class InsightFaceProvider internal constructor(
         bitmapDecoder = ::defaultDecodeBitmap,
         sessionRunner = DefaultOnnxSessionRunner(modelManager),
         faceCropper = ::prepareFaceBitmapForRecognition,
+        highResBitmapDecoder = ::defaultDecodeHighResBitmap,
     )
 
     internal interface OnnxRunResult : AutoCloseable {
@@ -216,6 +218,9 @@ class InsightFaceProvider internal constructor(
             }
         }
 
+        /** 交互式高精度检测（如换脸）解码上限：保留 ≤3072px 原图 1:1 清晰度，超大图做精确等比缩放而非 2 的幂砍半。 */
+        internal const val HIGH_RES_DECODE_MAX_DIM = 3072
+
         private suspend fun defaultDecodeBitmap(file: File): Bitmap? {
             // 优先复用 1280px 预览图（已做 EXIF 方向校正）；未命中时回退带 EXIF 校正的 1024px 采样解码，
             // 避免横屏自拍/90° 旋转原图直接送入 SCRFD 导致漏检，且兼容 16-bit ComfyUI PNG。
@@ -224,6 +229,13 @@ class InsightFaceProvider internal constructor(
                 maxDim = 1024,
                 minAcceptableCacheDim = 640,
                 allowVideoPoster = true,
+            )
+        }
+
+        private fun defaultDecodeHighResBitmap(file: File): Bitmap? {
+            return com.renyxin.localalbum.core.image.RobustImageDecode.decodeFileScaledWithExif(
+                file = file,
+                maxDim = HIGH_RES_DECODE_MAX_DIM,
             )
         }
     }
@@ -260,14 +272,23 @@ class InsightFaceProvider internal constructor(
     override suspend fun detectFaces(file: File): List<FaceProvider.DetectedFace> =
         detectFacesWithSource(file).faces
 
-    override suspend fun detectFacesWithSource(file: File): FaceProvider.DetectionWithSource = withContext(Dispatchers.IO) {
+    override suspend fun detectFacesHighRes(file: File): List<FaceProvider.DetectedFace> =
+        detectFacesInternal(file, highResBitmapDecoder).faces
+
+    override suspend fun detectFacesWithSource(file: File): FaceProvider.DetectionWithSource =
+        detectFacesInternal(file, bitmapDecoder)
+
+    private suspend fun detectFacesInternal(
+        file: File,
+        decoder: suspend (File) -> Bitmap?,
+    ): FaceProvider.DetectionWithSource = withContext(Dispatchers.IO) {
         // 5 关键点对齐已全部迁移至纯 Kotlin FaceAlignmentMath + Matrix/Canvas，无需拉起 OpenCV。
         // 保护完整的检测 + 特征提取事务：先只登记 det 消费者，确认检测到人脸后再按需加载 174MB 的 rec 模型。
         val consumerId = "$CONSUMER_ID_PREFIX:${consumerSeq.incrementAndGet()}"
         modelManager.registerConsumer(DET_MODEL_ID, consumerId)
         var recRegistered = false
         try {
-            val original = bitmapDecoder(file)
+            val original = decoder(file)
                 ?: return@withContext FaceProvider.DetectionWithSource(emptyList(), null)
             if (original.width <= 0 || original.height <= 0) {
                 return@withContext FaceProvider.DetectionWithSource(emptyList(), null)
@@ -331,16 +352,23 @@ class InsightFaceProvider internal constructor(
             DET_INPUT_SIZE.toFloat() / bitmap.width,
             DET_INPUT_SIZE.toFloat() / bitmap.height,
         )
+        val actualScaleX: Float
+        val actualScaleY: Float
         val padded = if (bitmap.width == DET_INPUT_SIZE && bitmap.height == DET_INPUT_SIZE) {
+            actualScaleX = 1f
+            actualScaleY = 1f
             bitmap
         } else {
             val scaledW = (bitmap.width * scale).toInt().coerceAtLeast(1)
             val scaledH = (bitmap.height * scale).toInt().coerceAtLeast(1)
+            actualScaleX = scaledW.toFloat() / bitmap.width
+            actualScaleY = scaledH.toFloat() / bitmap.height
             val scaled = Bitmap.createScaledBitmap(bitmap, scaledW, scaledH, true)
             val canvasBitmap = Bitmap.createBitmap(DET_INPUT_SIZE, DET_INPUT_SIZE, Bitmap.Config.ARGB_8888)
             val canvas = android.graphics.Canvas(canvasBitmap)
             canvas.drawColor(android.graphics.Color.BLACK)
-            canvas.drawBitmap(scaled, 0f, 0f, null)
+            // 使用 Matrix 重载而非 (left, top) 重载，免疫源 Bitmap 与画布 density 不一致时的隐式缩放
+            canvas.drawBitmap(scaled, android.graphics.Matrix(), null)
             canvasBitmap
         }
 
@@ -357,7 +385,7 @@ class InsightFaceProvider internal constructor(
                 // SCRFD det_10g 输出 9 个张量：score/bbox/kps × stride 8/16/32。
                 val outputs = result.outputs
                 Log.d(TAG, "SCRFD 输出张量数=${outputs.size}")
-                val faces = scrfdDecode(outputs, scale, bitmap.width, bitmap.height)
+                val faces = scrfdDecode(outputs, scale, bitmap.width, bitmap.height, actualScaleX, actualScaleY)
                 Log.d(TAG, "SCRFD 解码人脸数: ${faces.size}")
                 faces
             } finally {
@@ -473,15 +501,22 @@ class InsightFaceProvider internal constructor(
         scale: Float,
         imgW: Int,
         imgH: Int,
+        scaleX: Float = scale,
+        scaleY: Float = scale,
     ): List<FaceProvider.DetectedFace> {
-        require(scale.isFinite() && scale > 0f && imgW > 0 && imgH > 0) {
-            "Invalid SCRFD decode dimensions: scale=$scale, ${imgW}x${imgH}"
+        require(
+            scale.isFinite() && scale > 0f &&
+                scaleX.isFinite() && scaleX > 0f &&
+                scaleY.isFinite() && scaleY > 0f &&
+                imgW > 0 && imgH > 0,
+        ) {
+            "Invalid SCRFD decode dimensions: scale=$scale, scaleX=$scaleX, scaleY=$scaleY, ${imgW}x${imgH}"
         }
         val faces = mutableListOf<ScrfdDetection>()
         val size = DET_INPUT_SIZE.toFloat()
-        // letterbox 反归一化系数：将"相对 640 画布"归一化坐标换算为"相对原图"归一化坐标
-        val invScaleX = size / (scale * imgW)
-        val invScaleY = size / (scale * imgH)
+        // letterbox 反归一化系数：按实际整数缩放后的 scaleX/scaleY 换算，消除截断引起的亚像素偏移
+        val invScaleX = size / (scaleX * imgW)
+        val invScaleY = size / (scaleY * imgH)
 
         // 收集所有 score/bbox/kps 候选：按第二维 C 识别
         val scoreCandidates = mutableListOf<Pair<Int, Array<FloatArray>>>()  // (N, scores) C=1

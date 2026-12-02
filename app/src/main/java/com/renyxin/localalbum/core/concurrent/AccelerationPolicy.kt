@@ -53,9 +53,10 @@ object AccelerationPolicyRegistry {
     private const val ONNX_NNAPI_DISABLED_PREFIX = "onnx_nnapi_disabled:v1:"
     private const val DIMENSITY_9400_SOC_MODEL = "MT6991"
     private const val MOBILENET_MODEL_ID = "model:mobilenet_v2"
-    // 当前批处理固定使用 InsightFace：检测模型保留 CPU（已知 XNNPACK/原生稳定性约束），
-    // 仅对识别模型先试验 NNAPI，避免要求 UI 支持切换 Provider 才能完成真机验证。
-    private val onnxCandidateModels = setOf("model:insightface_rec")
+    // ArcFace (w600k_r50) 含有极小 BatchNorm 方差（~5.6e-45，低于 FP16 规格化下限），
+    // 在 NNAPI USE_FP16 下存在 512 维特征漂移风险；结合 OnnxThreadPolicy 多线程 CPU EP
+    // 已具备充足吞吐与确定性 FP32 精度，保持所有 ONNX 模型默认走 CPU FP32。
+    private val onnxCandidateModels: Set<String> = emptySet()
 
     /**
      * 仅对首要验收机的 MobileNetV3 开启 NNAPI 候选路径。

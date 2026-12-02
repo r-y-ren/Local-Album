@@ -10,6 +10,7 @@ import android.graphics.RectF
 import android.util.Log
 import com.renyxin.localalbum.core.concurrent.OnnxThreadPolicy
 import com.renyxin.localalbum.core.image.AnalysisBitmapResolver
+import com.renyxin.localalbum.core.image.RobustImageDecode
 import com.renyxin.localalbum.core.plugin.capability.FaceProvider
 import com.renyxin.localalbum.core.plugin.extension.FaceAlignmentMath
 import com.renyxin.localalbum.core.plugin.modelimport.ImportedModelRecord
@@ -37,6 +38,7 @@ class ImportedScrfdArcFaceProvider internal constructor(
     private val sessionFactory: ImportedOnnxSessionFactory,
     private val bitmapDecoder: suspend (File) -> Bitmap?,
     private val faceCropper: (Bitmap, FaceProvider.DetectedFace, Int) -> Bitmap?,
+    private val highResBitmapDecoder: suspend (File) -> Bitmap? = bitmapDecoder,
 ) : FaceProvider {
 
     constructor(
@@ -54,10 +56,17 @@ class ImportedScrfdArcFaceProvider internal constructor(
             )
         },
         faceCropper = ::defaultPrepareFaceBitmap,
+        highResBitmapDecoder = { file ->
+            RobustImageDecode.decodeFileScaledWithExif(
+                file = file,
+                maxDim = HIGH_RES_DECODE_MAX_DIM,
+            )
+        },
     )
 
     companion object {
         private const val TAG = "ImportedScrfdArcFace"
+        internal const val HIGH_RES_DECODE_MAX_DIM = 3072
         private const val DET_CONF_THRESHOLD = 0.5f
         private const val DET_NMS_THRESHOLD = 0.4f
         private const val MAX_FACES_PER_IMAGE = 8
@@ -160,9 +169,18 @@ class ImportedScrfdArcFaceProvider internal constructor(
     override suspend fun detectFaces(file: File): List<FaceProvider.DetectedFace> =
         detectFacesWithSource(file).faces
 
+    override suspend fun detectFacesHighRes(file: File): List<FaceProvider.DetectedFace> =
+        detectFacesInternal(file, highResBitmapDecoder).faces
+
     override suspend fun detectFacesWithSource(file: File): FaceProvider.DetectionWithSource =
+        detectFacesInternal(file, bitmapDecoder)
+
+    private suspend fun detectFacesInternal(
+        file: File,
+        decoder: suspend (File) -> Bitmap?,
+    ): FaceProvider.DetectionWithSource =
         withContext(Dispatchers.IO) {
-            val original = bitmapDecoder(file)
+            val original = decoder(file)
                 ?: return@withContext FaceProvider.DetectionWithSource(emptyList(), null)
             if (original.width <= 0 || original.height <= 0) {
                 return@withContext FaceProvider.DetectionWithSource(emptyList(), null)
@@ -248,16 +266,22 @@ class ImportedScrfdArcFaceProvider internal constructor(
             detSize.toFloat() / bitmap.width,
             detSize.toFloat() / bitmap.height,
         )
+        val actualScaleX: Float
+        val actualScaleY: Float
         val padded = if (bitmap.width == detSize && bitmap.height == detSize) {
+            actualScaleX = 1f
+            actualScaleY = 1f
             bitmap
         } else {
             val scaledW = (bitmap.width * scale).toInt().coerceAtLeast(1)
             val scaledH = (bitmap.height * scale).toInt().coerceAtLeast(1)
+            actualScaleX = scaledW.toFloat() / bitmap.width
+            actualScaleY = scaledH.toFloat() / bitmap.height
             val scaled = Bitmap.createScaledBitmap(bitmap, scaledW, scaledH, true)
             val canvasBitmap = Bitmap.createBitmap(detSize, detSize, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(canvasBitmap)
             canvas.drawColor(Color.BLACK)
-            canvas.drawBitmap(scaled, 0f, 0f, null)
+            canvas.drawBitmap(scaled, Matrix(), null)
             canvasBitmap
         }
         val buf = preprocessDetection(padded, detSize)
@@ -265,7 +289,7 @@ class ImportedScrfdArcFaceProvider internal constructor(
             ?: throw IllegalStateException("导入 SCRFD session 无输入名称")
         val shape = longArrayOf(1L, 3L, detSize.toLong(), detSize.toLong())
         return session.run(mapOf(inputName to ImportedOnnxTensorInput.FloatTensor(buf, shape))).use { result ->
-            scrfdDecode(result.outputs, scale, bitmap.width, bitmap.height)
+            scrfdDecode(result.outputs, scale, bitmap.width, bitmap.height, actualScaleX, actualScaleY)
         }
     }
 
@@ -341,14 +365,21 @@ class ImportedScrfdArcFaceProvider internal constructor(
         scale: Float,
         imgW: Int,
         imgH: Int,
+        scaleX: Float = scale,
+        scaleY: Float = scale,
     ): List<FaceProvider.DetectedFace> {
-        require(scale.isFinite() && scale > 0f && imgW > 0 && imgH > 0) {
-            "Invalid SCRFD decode dimensions: scale=$scale, ${imgW}x${imgH}"
+        require(
+            scale.isFinite() && scale > 0f &&
+                scaleX.isFinite() && scaleX > 0f &&
+                scaleY.isFinite() && scaleY > 0f &&
+                imgW > 0 && imgH > 0,
+        ) {
+            "Invalid SCRFD decode dimensions: scale=$scale, scaleX=$scaleX, scaleY=$scaleY, ${imgW}x${imgH}"
         }
         val detSize = contract.detInputSize
         val size = detSize.toFloat()
-        val invScaleX = size / (scale * imgW)
-        val invScaleY = size / (scale * imgH)
+        val invScaleX = size / (scaleX * imgW)
+        val invScaleY = size / (scaleY * imgH)
 
         val scoreCandidates = mutableListOf<Pair<Int, Array<FloatArray>>>()
         val bboxCandidates = mutableListOf<Pair<Int, Array<FloatArray>>>()

@@ -1,10 +1,9 @@
 package com.renyxin.localalbum.core.plugin.extension
 
 import android.graphics.Bitmap
-import android.util.Log
 import org.opencv.android.Utils
+import org.opencv.core.CvType
 import org.opencv.core.Mat
-import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
 import org.opencv.core.Size
 import org.opencv.geometry.Geometry
@@ -14,9 +13,12 @@ import org.opencv.imgproc.Imgproc
  * 人脸仿射对齐工具（换脸 Reactor 流水线核心组件）。
  *
  * 基于 SCRFD 检测的 5 关键点（左眼、右眼、鼻尖、嘴左、嘴右），
- * 使用 OpenCV 5.0 [Geometry.estimateAffinePartial2D] 计算**相似变换**矩阵
- * （4 自由度：平移+旋转+各向同性缩放，5 点最小二乘），与 InsightFace/ReActor
- * 原生对齐方式一致；将原图中的人脸对齐到标准模板尺寸：
+ * 使用 [FaceAlignmentMath.estimateSimilarity] 计算全 5 点最小二乘**相似变换**矩阵
+ * （4 自由度：平移+旋转+各向同性缩放），与 InsightFace 官方 `face_align.norm_crop2`
+ * 所用的 `skimage.transform.SimilarityTransform` 严格一致；避免 OpenCV `estimateAffinePartial2D`
+ * 默认 RANSAC（阈值 3px）在微笑/大表情人像上将嘴角误判为外点导致嘴部错位与人脸缩放漂移。
+ *
+ * 标准模板尺寸：
  * - **ArcFace**（w600k_r50）：112×112，使用 insightface 官方 5 点模板
  * - **Inswapper**（inswapper_128）：128×128，ratio=1.0 无缩放，
  *   仅 X 轴整体偏移 +8（InsightFace C++ 原生居中：仅 X 偏移，Y 不动）。
@@ -24,31 +26,18 @@ import org.opencv.imgproc.Imgproc
  * 同时支持逆变换（[invertAffine]），用于将换脸结果贴回原图坐标。
  *
  * ## OpenCV 5.0 API 说明
- * - `estimateAffinePartial2D` 在 `org.opencv.geometry.Geometry` 类（相似变换）
  * - `invertAffineTransform` 在 `org.opencv.geometry.Geometry` 类
  * - `warpAffine`/`GaussianBlur`/`ellipse`/`cvtColor` 在 `org.opencv.imgproc.Imgproc` 类
  */
 object FaceAligner {
 
-    private const val TAG = "FaceAligner"
-
     /**
-     * ArcFace 官方 112×112 标准 5 点模板（左眼、右眼、鼻、嘴左、嘴右）。
-     * 数值单一事实源在 [FaceAlignmentMath.ARCFACE_TEMPLATE_112]，此处派生成 OpenCV Point。
-     */
-    private val ARCFACE_TEMPLATE_112: Array<Point> by lazy {
-        FaceAlignmentMath.ARCFACE_TEMPLATE_112.toList().chunked(2).map { (x, y) ->
-            Point(x.toDouble(), y.toDouble())
-        }.toTypedArray()
-    }
-
-    /**
-     * Inswapper 128×128 模板：参照 ReActor inswap.py:INSwapper.get，
-     * `ratio = input_size[0]/128.0 = 1.0`，故 src_pts = ARCFACE_STD_POINTS * 1.0 + [8,0]。
+     * Inswapper 128×128 模板坐标（扁平 FloatArray）：参照 ReActor inswap.py:INSwapper.get，
+     * `ratio = input_size[0]/128.0 = 1.0`，故 dst_pts = ARCFACE_STD_POINTS * 1.0 + [8,0]。
      * 即 112 模板【不缩放】，仅 X 轴整体偏移 8（InsightFace C++ 原生居中：仅 X 偏移，Y 不动）。
      */
-    private val INSWAPPER_TEMPLATE_128: Array<Point> by lazy {
-        ARCFACE_TEMPLATE_112.map { Point(it.x + 8.0, it.y) }.toTypedArray()
+    internal val INSWAPPER_TEMPLATE_128_COORDS: FloatArray = FloatArray(FaceAlignmentMath.ARCFACE_TEMPLATE_112.size) { i ->
+        if (i % 2 == 0) FaceAlignmentMath.ARCFACE_TEMPLATE_112[i] + 8f else FaceAlignmentMath.ARCFACE_TEMPLATE_112[i]
     }
 
     /**
@@ -72,32 +61,48 @@ object FaceAligner {
     }
 
     /**
-     * 计算相似变换矩阵（2×3，4 自由度），将原图 5 关键点映射到标准模板。
-     * 使用 [Geometry.estimateAffinePartial2D]（5 点最小二乘，相似变换），
-     * 与 InsightFace/ReActor 原生 `cv2.estimateAffinePartial2D` 一致。
-     * 相比全仿射 `getAffineTransform`（6 自由度，仅 3 点），相似变换更稳定、
-     * 不会因过约束导致姿态失真。
-     *
-     * @return 2×3 仿射矩阵；若估计失败返回 empty Mat（调用方需判空）。
+     * 计算全 5 点最小二乘相似变换矩阵元素 `[a, -b, tx, b, a, ty]`（纯 Kotlin，便于 JVM 单测验证）。
      */
-    fun computeAffineMatrix(srcPoints: Array<Point>, targetSize: Int): Mat {
+    internal fun computeAffineValues(srcPoints: Array<Point>, targetSize: Int): DoubleArray? {
         require(srcPoints.size == 5) {
             "Expected 5 source landmark points, got ${srcPoints.size}"
         }
         require(srcPoints.all { it.x.isFinite() && it.y.isFinite() }) {
             "Source landmark points contain non-finite coordinates"
         }
-        val template = if (targetSize == 112) ARCFACE_TEMPLATE_112 else INSWAPPER_TEMPLATE_128
-        var srcMat: MatOfPoint2f? = null
-        var dstMat: MatOfPoint2f? = null
-        return try {
-            srcMat = MatOfPoint2f(*srcPoints)
-            dstMat = MatOfPoint2f(*template)
-            Geometry.estimateAffinePartial2D(srcMat, dstMat)
-        } finally {
-            runCatching { dstMat?.release() }
-            runCatching { srcMat?.release() }
+        val templateCoords = if (targetSize == 112) {
+            FaceAlignmentMath.ARCFACE_TEMPLATE_112
+        } else {
+            INSWAPPER_TEMPLATE_128_COORDS
         }
+        val srcCoords = FloatArray(10) { idx ->
+            val pt = srcPoints[idx / 2]
+            if (idx % 2 == 0) pt.x.toFloat() else pt.y.toFloat()
+        }
+        val similarity = FaceAlignmentMath.estimateSimilarity(srcCoords, templateCoords) ?: return null
+        val a = similarity[0].toDouble()
+        val b = similarity[1].toDouble()
+        val tx = similarity[2].toDouble()
+        val ty = similarity[3].toDouble()
+        return doubleArrayOf(
+            a, -b, tx,
+            b, a, ty,
+        )
+    }
+
+    /**
+     * 计算相似变换矩阵（2×3，4 自由度，全 5 点最小二乘），将原图 5 关键点映射到标准模板。
+     *
+     * 与 InsightFace 官方 `face_align.norm_crop2`（`skimage.transform.SimilarityTransform`）
+     * 数学完全等价，避免 OpenCV RANSAC 在微笑/非标准表情上误丢嘴角关键点。
+     *
+     * @return 2×3 `CV_64F` 仿射矩阵；若关键点退化返回 empty Mat（调用方需判空）。
+     */
+    fun computeAffineMatrix(srcPoints: Array<Point>, targetSize: Int): Mat {
+        val values = computeAffineValues(srcPoints, targetSize) ?: return Mat()
+        val mat = Mat(2, 3, CvType.CV_64F)
+        mat.put(0, 0, *values)
+        return mat
     }
 
     /**

@@ -552,4 +552,66 @@ class InsightFaceProviderTest {
             caught is IllegalStateException,
         )
     }
+
+    @Test
+    fun `detectFacesHighRes uses dedicated highResBitmapDecoder while batch detectFaces keeps default decoder`() = runBlocking {
+        var batchDecodeCalls = 0
+        var highResDecodeCalls = 0
+        val provider = InsightFaceProvider(
+            modelManager = FakeModelManager(),
+            context = Mockito.mock(Context::class.java),
+            bitmapDecoder = {
+                batchDecodeCalls++
+                null
+            },
+            sessionRunner = FakeSessionRunner { error("unused when decoder returns null") },
+            faceCropper = { _, _ -> null },
+            highResBitmapDecoder = {
+                highResDecodeCalls++
+                null
+            },
+        )
+
+        val file = File("/tmp/portrait.jpg")
+        assertTrue(provider.detectFaces(file).isEmpty())
+        assertEquals(1, batchDecodeCalls)
+        assertEquals(0, highResDecodeCalls)
+
+        assertTrue(provider.detectFacesHighRes(file).isEmpty())
+        assertEquals(1, batchDecodeCalls)
+        assertEquals(1, highResDecodeCalls)
+    }
+
+    @Test
+    fun `scrfdDecode uses exact scaleX and scaleY to eliminate letterbox truncation drift`() {
+        val provider = InsightFaceProvider(
+            modelManager = FakeModelManager(),
+            context = Mockito.mock(Context::class.java),
+            bitmapDecoder = { null },
+            sessionRunner = FakeSessionRunner { error("unused") },
+            faceCropper = { _, _ -> null },
+        )
+        // Simulate 755x1007 image letterboxed into 640x640 -> scaledW = 479, scaledH = 640
+        // anchorIndex = 10 -> pos = 5 -> cx = 5 * 32 = 160, cy = 0; kp x = cx + 0 = 160
+        val imgW = 755
+        val imgH = 1007
+        val scale = 640f / imgH
+        val scaledW = (imgW * scale).toInt() // 479 (vs 479.84 float)
+        val actualScaleX = scaledW.toFloat() / imgW
+        val actualScaleY = 640f / imgH
+
+        val outputs = makeScrfdStrideOutputs(
+            stride = 32,
+            anchorIndex = 10,
+            score = 0.95f,
+            bbox = floatArrayOf(1f, 0f, 1f, 1f),
+            kps = floatArrayOf(0f, 1f, 1f, 1f, 0.5f, 1.5f, 0.2f, 2f, 0.8f, 2f),
+        )
+        val faces = provider.scrfdDecode(outputs, scale, imgW, imgH, actualScaleX, actualScaleY)
+        assertEquals(1, faces.size)
+        val lmk = faces.single().landmarks!!
+        // Expected x0 = 160 / scaledW (exact letterbox pixel width), NOT 160 / (scale * imgW)
+        assertEquals(160f / scaledW, lmk[0], 1e-5f)
+        assertEquals(32f / 640f, lmk[1], 1e-5f)
+    }
 }

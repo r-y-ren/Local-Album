@@ -44,5 +44,9 @@ class AccelerationPolicyTest {
             AccelerationBackend.CPU_DEFAULT,
             AccelerationPolicyRegistry.forOnnx("model:face").effectiveBackend,
         )
+        assertEquals(
+            AccelerationBackend.CPU_DEFAULT,
+            AccelerationPolicyRegistry.forOnnx("model:insightface_rec").effectiveBackend,
+        )
     }
 }

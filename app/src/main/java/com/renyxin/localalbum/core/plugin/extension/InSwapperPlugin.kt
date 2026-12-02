@@ -48,7 +48,7 @@ import kotlin.math.sqrt
  * 1. 从源图检测人脸 → 取最大脸的 ArcFace 嵌入（512 维），L2 归一化得 normed_embedding
  * 2. **emap 变换**：`latent = normed_embedding @ emap`（emap 从模型 initializer 提取，构建期
  *    导出为 assets/models/emap_512.bin），再 L2 归一化 —— inswapper_128.onnx 的强制要求
- * 3. 从目标图检测人脸 → 取最大脸 5 关键点，用相似变换（estimateAffinePartial2D）+ X 偏移
+ * 3. 从目标图高精度检测人脸 → 取最大脸 5 关键点，用全 5 点最小二乘相似变换（FaceAlignmentMath）+ X 偏移
  *    对齐到 128×128（保存仿射矩阵 M）
  * 4. inswapper_128.onnx 输入：target=[1,3,128,128]（对齐底图）、source=[1,512]（emap latent）
  *    输出：output=[1,3,128,128]（换脸后裁剪）
@@ -394,7 +394,7 @@ class InSwapperPlugin internal constructor(
                 "Required InSwapper emap asset is missing: $EMAP_ASSET_PATH"
             }
             _runtimeState.value = OnDemandRuntimeState.READY
-            executeLoaded(input, faceProvider, NativeAiRuntime.getOrtEnvironment())
+            executeLoaded(input, faceProvider)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -420,7 +420,6 @@ class InSwapperPlugin internal constructor(
     private suspend fun executeLoaded(
         input: PluginInput,
         faceProvider: FaceProvider,
-        env: OrtEnvironment,
     ): PluginOutput.ImageOutput {
         Log.i(TAG, "换脸 execute 开始, input=${input::class.simpleName}")
         val images = when (input) {
@@ -437,10 +436,8 @@ class InSwapperPlugin internal constructor(
         val targetInput = images.getOrElse(1) { sourceInput }
         val targetPath = targetInput.filePath
         val targetBitmapWasSupplied = targetInput.bitmap != null
-        val targetBmp = targetInput.bitmap ?: decodeBitmapFullResolution(targetPath)
-            ?: return PluginOutput.ImageOutput(null, sourcePath = targetPath)
-        if (targetBmp.width <= 0 || targetBmp.height <= 0) {
-            if (!targetBitmapWasSupplied && !targetBmp.isRecycled) targetBmp.recycle()
+        var targetBmp: Bitmap? = targetInput.bitmap
+        if (targetBmp != null && (targetBmp.width <= 0 || targetBmp.height <= 0)) {
             return PluginOutput.ImageOutput(null, sourcePath = targetPath)
         }
 
@@ -449,6 +446,7 @@ class InSwapperPlugin internal constructor(
         var alignedTargetBmp: Bitmap? = null
         var swappedCrop: Bitmap? = null
         return try {
+            // 先高精度提取源人脸特征，使源图位图在解码全分辨率目标底图前即可回收，降低峰值内存
             val sourceFace = detectLargestFace(faceProvider, sourceInput.filePath)
             if (sourceFace?.landmarks == null) {
                 Log.w(TAG, "换脸失败: 源图未检测到带关键点的人脸 ${sourceInput.filePath}")
@@ -471,6 +469,12 @@ class InSwapperPlugin internal constructor(
             }
             val sourceLatent = applyEmap(normalizeTo(sourceFace.embedding, SOURCE_EMBED_DIM))
 
+            val resolvedTargetBmp = targetBmp ?: decodeBitmapFullResolution(targetPath)?.also { targetBmp = it }
+                ?: return PluginOutput.ImageOutput(null, sourcePath = targetPath)
+            if (resolvedTargetBmp.width <= 0 || resolvedTargetBmp.height <= 0) {
+                return PluginOutput.ImageOutput(null, sourcePath = targetPath)
+            }
+
             val targetFace = if (sourceInput.filePath == targetPath) {
                 sourceFace
             } else {
@@ -488,8 +492,8 @@ class InSwapperPlugin internal constructor(
 
             val targetLandmarksPx = FaceAligner.denormalizeLandmarks(
                 targetLandmarks,
-                targetBmp.width,
-                targetBmp.height,
+                resolvedTargetBmp.width,
+                resolvedTargetBmp.height,
             )
             val stableAffine = FaceAligner.computeAffineMatrix(targetLandmarksPx, INPUT_SIZE)
             affineM = stableAffine
@@ -498,18 +502,18 @@ class InSwapperPlugin internal constructor(
                 return PluginOutput.ImageOutput(null, sourcePath = targetPath)
             }
 
-            val stableAlignedMat = FaceAligner.warpAffineMat(targetBmp, stableAffine, INPUT_SIZE)
+            val stableAlignedMat = FaceAligner.warpAffineMat(resolvedTargetBmp, stableAffine, INPUT_SIZE)
             alignedTargetMat = stableAlignedMat
             val stableAlignedBitmap = FaceAligner.matBGRToBitmap(stableAlignedMat)
             alignedTargetBmp = stableAlignedBitmap
 
             val stableSwapped = modelManager.withOnnxSession(MODEL_ID) { session ->
-                runSwap(session, stableAlignedBitmap, sourceLatent, env)
+                runSwap(session, stableAlignedBitmap, sourceLatent)
             }
             swappedCrop = stableSwapped
 
             val result = pasteBackDiffMask(
-                targetBmp,
+                resolvedTargetBmp,
                 stableSwapped,
                 stableAlignedMat,
                 stableAffine,
@@ -528,7 +532,9 @@ class InSwapperPlugin internal constructor(
             alignedTargetBmp?.let { if (!it.isRecycled) it.recycle() }
             alignedTargetMat?.release()
             affineM?.release()
-            if (!targetBitmapWasSupplied && !targetBmp.isRecycled) targetBmp.recycle()
+            if (!targetBitmapWasSupplied) {
+                targetBmp?.let { if (!it.isRecycled) it.recycle() }
+            }
         }
     }
 
@@ -574,14 +580,14 @@ class InSwapperPlugin internal constructor(
 
     // ---- 人脸检测辅助 ----
 
-    /** 检测图中最大人脸（含 bbox、嵌入、5关键点），无脸或文件不可用时返回 null */
+    /** 检测图中最大人脸（含 bbox、嵌入、5关键点），走高分辨率解码避免源脸下采样失真；无脸或文件不可用时返回 null */
     private suspend fun detectLargestFace(
         provider: FaceProvider,
         path: String,
     ): FaceProvider.DetectedFace? {
         val file = File(path)
         if (!file.exists()) return null
-        val faces = provider.detectFaces(file)
+        val faces = provider.detectFacesHighRes(file)
         if (faces.isEmpty()) return null
         return faces.maxByOrNull { faceArea(it.box) }
     }
@@ -705,11 +711,11 @@ class InSwapperPlugin internal constructor(
             val invAffine = mats.track(FaceAligner.invertAffine(affineM))
             Log.i(TAG, "pb: step1 invertAffine done")
 
-            // 2. 换脸脸 warp 回原图尺寸
+            // 2. 换脸脸 warp 回原图尺寸（128×128 放大贴回高分辨率底图使用双三次插值，避免双线性模糊与锯齿）
             val bgrFake = mats.track(FaceAligner.bitmapToMatBGR(swapped))
             val bgrFakeWarped = mats.track(Mat())
             Imgproc.warpAffine(bgrFake, bgrFakeWarped, invAffine, targetSize,
-                Imgproc.INTER_LINEAR, 0 /* BORDER_CONSTANT */, Scalar.all(0.0))
+                Imgproc.INTER_CUBIC, 0 /* BORDER_CONSTANT */, Scalar.all(0.0))
             mats.release(bgrFake)
             Log.i(TAG, "pb: step2 warpFake done ${bgrFakeWarped.cols()}x${bgrFakeWarped.rows()}")
 
@@ -819,11 +825,11 @@ class InSwapperPlugin internal constructor(
 
     /**
      * 高分辨率方向感知解码：对标 InsightFace 的 EXIF 方向校正与 16-bit PNG / ARGB_8888 兜底，
-     * 12MP~16MP 保持 1:1 全分辨率，并对 50MP+ 超大图设 [MAX_TARGET_DIM] 上限防止原生 OOM。
+     * ≤4096px 保持 1:1 原始分辨率，对 16MP~50MP+ 超大图精确缩放到 [MAX_TARGET_DIM] 而非 2 的幂砍半。
      */
     private fun decodeBitmapFullResolution(path: String): Bitmap? {
         return try {
-            RobustImageDecode.decodeFileWithExif(File(path), maxDim = MAX_TARGET_DIM)
+            RobustImageDecode.decodeFileScaledWithExif(File(path), maxDim = MAX_TARGET_DIM)
         } catch (_: Exception) {
             null
         }
