@@ -7,12 +7,13 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="Apache-2.0" /></a>
   <a href="https://android-arsenal.com/api?level=29"><img src="https://img.shields.io/badge/API-29%2B-brightgreen.svg" alt="API 29+" /></a>
-  <a href="https://kotlinlang.org"><img src="https://img.shields.io/badge/Kotlin-1.9-purple.svg" alt="Kotlin 1.9" /></a>
+  <a href="https://kotlinlang.org"><img src="https://img.shields.io/badge/Kotlin-2.2-purple.svg" alt="Kotlin 2.2" /></a>
+  <a href="https://github.com/r-y-ren/Local-Album/releases/latest"><img src="https://img.shields.io/github/v/release/r-y-ren/Local-Album?label=Download" alt="Latest Release" /></a>
 </p>
 
 > Android 10+ 的本地智能相册。媒体索引、AI 分析、搜索和特征数据均在设备端完成。
 
-[English](#english) · [中文](#中文) · [开发贡献](CONTRIBUTING.md) · [架构文档](ARCHITECTURE.md) · [变更记录](CHANGELOG.md) · [安全策略](SECURITY.md)
+[下载正式版 (GitHub Releases)](https://github.com/r-y-ren/Local-Album/releases/latest) · [English](#english) · [中文](#中文) · [模型包规范](docs/MODEL_PACKAGE_SPEC.md) · [开发贡献](CONTRIBUTING.md) · [架构文档](ARCHITECTURE.md) · [变更记录](CHANGELOG.md) · [安全策略](SECURITY.md)
 
 ## 效果预览 / Screenshots
 
@@ -28,9 +29,9 @@
 
 ### 当前功能
 
-- **本地媒体库**：在设置中配置扫描根目录后，使用 MediaStore 与文件系统双通道索引图片和视频；支持全量/增量扫描、目录相册、分页时间线、收藏、回收站与媒体查看/播放。应用在前台时通过 ContentObserver 监听媒体库变更并防抖触发增量扫描。
-- **检索与整理**：支持文件名、相机信息、场景和 OCR 文本的全文检索（FTS4），以及端侧语义搜索与混合检索；可按人物浏览、查看字节级完全重复文件分组、浏览推荐内容。
-- **端侧 AI 分析**：对图片执行人脸检测/聚类、场景分类、质量评分、OCR 与语义嵌入，分析以持久化任务队列在后台分阶段运行，支持断点续跑。视频会参与媒体索引和播放，但当前不会进入图片 AI 分析流程。
+- **本地媒体库**：在设置中配置扫描根目录后，使用 MediaStore 与文件系统双通道并行索引图片和视频；支持全量/增量扫描、多级文件夹目录与自定义相册、统一标签分类、分页时间线、收藏、回收站与媒体查看/播放。应用在前台时通过 ContentObserver 监听媒体库变更并防抖触发增量扫描。
+- **检索与整理**：支持文件名、相机信息、场景、用户标签和 OCR 文本的全文检索（FTS4），以及端侧语义搜索与混合检索；支持为照片/视频打自定义标签并跨目录筛选，可按人物浏览、查看字节级完全重复文件分组、浏览推荐内容。
+- **端侧 AI 分析**：对图片执行人脸检测/聚类、场景分类、质量评分、OCR 与语义嵌入，分析以持久化任务队列在后台分阶段运行，支持断点续跑；支持在 Full 版「AI 插件管理」中离线导入和切换标准 `.zip` 模型包（规范见 [`docs/MODEL_PACKAGE_SPEC.md`](docs/MODEL_PACKAGE_SPEC.md)）。
 - **模型与后端**：内置 TFLite、ONNX Runtime、PyTorch Mobile 运行时，以及可切换的能力 Provider（人脸、场景、质量、OCR、语义等能力槽位）。已对部分模型提供 CPU 回退和可观测性；不同设备、模型和 NNAPI 驱动的实际加速效果不同。
 - **数据维护**：支持将媒体索引、FTS、人脸与语义嵌入等数据导出为 JSON 备份，并可覆盖式导入恢复。导入写入使用 staging 隔离 + 单个 Room 事务提交，失败时不会提交部分数据。
 - **后台与进度**：扫描、分析、缩略图、重复检测、删除重试等任务由 WorkManager 驱动的持久任务队列执行，前台扫描通过前台服务保活；全局进度指示器展示各阶段进度与 ETA。
@@ -70,7 +71,7 @@
 
 | 项目     | 要求                                                                                                                         |
 | -------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Android  | Android 10（API 29）及以上（compileSdk/targetSdk 35）                                                                        |
+| Android  | Android 10（API 29）及以上（compileSdk 37 / targetSdk 35）                                                                   |
 | ABI      | `arm64-v8a` 真机；`x86_64` 模拟器                                                                                            |
 | 媒体权限 | Android 13+ 需要“照片和视频”权限（READ_MEDIA_IMAGES/VIDEO）；Android 10–12 使用“所有文件访问权限”（MANAGE_EXTERNAL_STORAGE） |
 | 通知权限 | 可选；用于显示长时间扫描/分析的前台服务通知                                                                                  |
@@ -78,7 +79,7 @@
 
 ### 快速开始
 
-1. 安装 Debug APK 或自行构建应用。
+1. 前往 [GitHub Releases](https://github.com/r-y-ren/Local-Album/releases/latest) 直接下载安装签名正式版 APK（`fullRelease` 含完整端侧 AI 模型，`liteRelease` 为轻量索引版；Full 版还可从同页下载官方 `.zip` 模型包进行离线切换），或按下方步骤自行构建。
 2. 首次启动时授予媒体访问权限，完成引导（含主题选择）。
 3. 在设置中添加需要扫描的根目录，例如 `DCIM`、`Pictures` 或 `Download`；可按目录名配置忽略规则。
 4. 等待媒体索引完成。图片 AI 分析会在后台以持久任务队列继续运行，可通过全局进度查看阶段状态。
@@ -156,7 +157,7 @@ Room / DataStore       Provider + ModelManager
 | [`core/plugin/model/`](app/src/main/java/com/renyxin/localalbum/core/plugin/model/)           | 模型下载、加载、对象池与后端策略                                       |
 | [`core/search/`](app/src/main/java/com/renyxin/localalbum/core/search/)                       | 关键词、语义和混合检索                                                 |
 | [`core/analysis/`](app/src/main/java/com/renyxin/localalbum/core/analysis/)                   | 人脸聚类、完全重复检测（SHA-256）、AI 偏好                             |
-| [`data/db/`](app/src/main/java/com/renyxin/localalbum/data/db/)                               | Room 实体、DAO 与非破坏数据库迁移（当前 v32，迁移链 8→32）             |
+| [`data/db/`](app/src/main/java/com/renyxin/localalbum/data/db/)                               | Room 实体、DAO 与非破坏数据库迁移（当前 v36，迁移链 8→36）             |
 | [`data/worker/`](app/src/main/java/com/renyxin/localalbum/data/worker/)                       | 共享扫描、分析、缩略图、重复检测、删除重试等 WorkManager 任务          |
 | [`full/`](app/src/full/)                                                                      | Full-only Stage、人物/语义维护 Worker、人物/语义 UI 与模型资产         |
 | [`lite/`](app/src/lite/)                                                                      | Lite policy、禁用的可选搜索模式及空 UI/Stage/Worker contribution       |

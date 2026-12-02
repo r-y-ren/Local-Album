@@ -757,6 +757,7 @@ class UiUpgradeCrossFlavorE2eTest {
             .performTextInput("京都")
         ComposeE2eUtils.pumpAndSettle(composeRule)
         ComposeE2eUtils.waitUntilExists(composeRule, hasText("创建") and hasAnyAncestor(isDialog())).performClick()
+        ComposeE2eUtils.waitUntilDoesNotExist(composeRule, isDialog())
         ComposeE2eUtils.waitUntilText(composeRule, "京都").assertIsDisplayed()
 
         // Search for kyoto_day1 -> open MediaViewer -> back

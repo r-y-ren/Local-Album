@@ -245,6 +245,7 @@ class SmokeE2eTest {
             .performTextInput("风景")
         ComposeE2eUtils.pumpAndSettle(composeRule)
         ComposeE2eUtils.waitUntilExists(composeRule, hasText("创建") and hasAnyAncestor(isDialog())).performClick()
+        ComposeE2eUtils.waitUntilDoesNotExist(composeRule, isDialog())
 
         // Wait for tag card to appear in TagsHub, then return to Home ("照片") tab
         ComposeE2eUtils.waitUntilText(composeRule, "风景").assertIsDisplayed()

@@ -233,6 +233,7 @@ class MultiLevelAlbumsE2eTest {
             .performTextInput("夜景")
         ComposeE2eUtils.pumpAndSettle(composeRule)
         ComposeE2eUtils.waitUntilExists(composeRule, hasText("创建") and hasAnyAncestor(isDialog())).performClick()
+        ComposeE2eUtils.waitUntilDoesNotExist(composeRule, isDialog())
         ComposeE2eUtils.waitUntilText(composeRule, "夜景").assertIsDisplayed()
 
         // 2. Switch between Card Grid and Compact List via unified DisplayOptionsButton
