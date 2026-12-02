@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- **4-Slot Local `.zip` AI Model Import & Switching (Full edition)**: import, validate, switch, fall back to built-in default, and delete local ONNX/TFLite model packages offline for `semantic`, `scene`, `face`, and `ocr` slots via Settings → AI 插件管理, with full ZIP-Slip/symlink/zip-bomb/graph/contract/runtime-smoke hardening (`docs/MODEL_PACKAGE_SPEC.md`, `scripts/package_model_zip.py`, `scripts/export_eva02_b16_onnx.py`). Includes 5 official model packages (`eva02-clip-b16-224.zip`, `eva02-clip-l14-336.zip`, `insightface-buffalo-l.zip`, `mobilenet-v3-large.zip`, `ppocr-v6det-v5rec.zip`). Switching semantic models isolates vector spaces and invalidates CLIP zero-shot anchors; `lite` flavor stays isolated with `showPluginManager = false`.
+- **Multi-Level Hierarchical Albums & Unified Tag System (Room v36, Full & Lite)**: 3-segment Albums hub (Folders / Custom Albums / Tags) with folder hierarchy browsing, unified tag filtering in Search, dedicated `TagDetailScreen`, shared multi-select action bar, display options menu, and batch tag management.
+- **Comprehensive UI/UX Design System Upgrade**: unified design tokens (`Tokens.kt`), `MediaGridCell`, refreshed Photos/Search/Albums/Settings/Detail screens, global AI progress overlay, and a simplified 4-row AI Management list (showing only built-in defaults and user-imported models without confusing legacy labels).
+
+### Changed
+
+- **Zero-Model-Change, Device-Universal Scan & AI Speedups**:
+  - Parallelized MediaStore and FileSystem staging enumeration with shared `ScanRunCache` and adaptive `4..8` metadata parse concurrency (real-device 2,006-item core scan `17.09 s → 6.99 s`, **2.44×** faster).
+  - Added a bounded 2-slot decode/preprocess pipeline (`PipelinedSemanticEmbedProvider`) in `SemanticStage`, direct sub-rect `getPixels` center-crop, and batched metadata lookups (`EVA02-CLIP-L/14@336` steady-state `43.21 → 48.60 img/min`, hiding decode/preprocess overhead).
+  - Added `BatchSceneProvider` single-query batch classification for `ClipZeroShotSceneProvider`, eliminating per-image queries and warm-state per-image thermal sleep stalls (`24` photos in `126–142 ms`, `>10,000 img/min`).
+  - Introduced `OnnxThreadPolicy` adaptive CPU multi-threading (`allow_spinning = 0`, preserving the XNNPACK crash blocklist for InsightFace/PaddleOCR) and 256-entry L1-cached LUT + bulk `FloatBuffer.put` preprocessing across built-in and imported providers; enabled XNNPACK and fixed-shape arena reuse for imported CLIP and image classifier ONNX models.
+  - Calibrated Android RAM scheduling thresholds and eliminated 60-second thumbnail wake stalls.
+
+### Fixed
+
+- **Interactive Face-Swap Timeout & Cold-Load Latency**: added cooperative `AutomaticWorkPreemptedException` yielding across `EnhancementResourceGate`, `ParallelFileProcessor`, stages, and `AnalysisWorker` so background analysis yields the heavy lane within ~1–2 s when interactive AI (`InSwapper` / on-demand OCR) arrives without losing leases or marking work failed; switched `model:inswapper` to in-memory `BASIC_OPT` with multi-thread XNNPACK (live device swap completes in ~7.5 s).
+- **Mid-Scan Model Management & Resource Safety**: ensured `ModelSelectionCoordinator` always re-wakes active `ANALYZING` scans in `finally` after `quiesceAnalysis` (including inactive-model deletion or error paths), closed TFLite `mmap` `FileInputStream` handles, preserved `CancellationException` propagation in `ClipZeroShotSceneProvider`, and synchronized `AnalysisWorker` lease renewal tracking.
+- **Full/Lite Reliability Hardening**: hardened storage/SAF/backup, FTS4 Android CJK search, face clustering, and thermal batch commit atomicity across Full and Lite suites (`1,076` Full + `977` Lite unit/E2E tests passing).
+
 ## [0.2.3] - 2026-10-31
 
 ### Added
