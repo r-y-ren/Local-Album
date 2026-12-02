@@ -56,3 +56,19 @@ interface SceneProvider {
         val aiLabels: List<String> = emptyList(),
     )
 }
+
+/**
+ * 持跨模态锚点缓存（内存与磁盘）的 [SceneProvider] 扩展接口，用于运行时模型切换时清理锚点缓存。
+ */
+interface AnchorCacheableSceneProvider {
+    suspend fun invalidateAnchors(spaceId: String? = null)
+}
+
+/**
+ * 支持整批分类的 [SceneProvider] 扩展接口（如基于已有语义向量的零样本场景分类）。
+ *
+ * 允许在单次 SQL 批查中取回整批向量并在内存内完成纯点积计算，避免逐图查询与波次屏障开销。
+ */
+interface BatchSceneProvider : SceneProvider {
+    suspend fun classifyBatch(files: List<File>): Map<String, Result<SceneProvider.SceneResult>>
+}

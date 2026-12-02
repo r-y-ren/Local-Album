@@ -3,6 +3,7 @@ package com.renyxin.localalbum.core.pipeline
 import android.os.Debug
 import android.util.Log
 import com.renyxin.localalbum.core.concurrent.InferenceMetrics
+import com.renyxin.localalbum.core.concurrent.AutomaticWorkPreemptedException
 import com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -62,6 +63,7 @@ class PluginAnalysisPipeline(
     private val compatiblePipelineScopes: List<String> = emptyList(),
     val retiredAutomaticScopeSelectors: List<RetiredPolicyScopeSelector> = emptyList(),
     private val releaseStageResources: suspend (String) -> Unit = {},
+    private val stageScopePartsOverride: Map<String, List<String>> = emptyMap(),
 ) {
     /** Current task identity; policy, plan, Provider and stage versions are included for factory plans. */
     val pipelineScope: String by lazy {
@@ -87,8 +89,12 @@ class PluginAnalysisPipeline(
      */
     val stageTaskScopes: Map<String, String> by lazy {
         sortedStages.associateTo(linkedMapOf()) { stage ->
+            val stagePipelineScope = stageScopePartsOverride[stage.stageId]
+                ?.takeIf { it.isNotEmpty() }
+                ?.let(::buildPipelineScope)
+                ?: pipelineScope
             stage.stageId to buildStageTaskScope(
-                pipelineScope = pipelineScope,
+                pipelineScope = stagePipelineScope,
                 stageId = stage.stageId,
                 modelVersion = stage.modelVersion,
             )
@@ -104,10 +110,26 @@ class PluginAnalysisPipeline(
     }
 
     /** Current outbox rows expand per Stage; legacy compatible rows preserve aggregate semantics. */
-    fun taskScopesForOutbox(sourcePipelineScope: String): List<String> = when {
-        sourcePipelineScope == pipelineScope -> stageTaskScopes.values.toList()
-        sourcePipelineScope in compatiblePipelineScopes -> listOf(sourcePipelineScope)
-        else -> emptyList()
+    fun taskScopesForOutbox(sourcePipelineScope: String): List<String> {
+        val prefix = "pipeline:v$PIPELINE_SCOPE_VERSION|"
+        return when {
+            sourcePipelineScope == pipelineScope -> stageTaskScopes.values.toList()
+            sourcePipelineScope in compatiblePipelineScopes -> listOf(sourcePipelineScope)
+            stageScopePartsOverride.isNotEmpty() && sourcePipelineScope.startsWith(prefix) -> {
+                val sourceTokens = sourcePipelineScope.removePrefix(prefix)
+                    .split('|')
+                    .filterTo(hashSetOf()) { it.isNotEmpty() }
+                sortedStages.mapNotNull { stage ->
+                    val parts = stageScopePartsOverride[stage.stageId]
+                    if (!parts.isNullOrEmpty() && parts.all { it in sourceTokens }) {
+                        stageTaskScopes[stage.stageId]
+                    } else {
+                        null
+                    }
+                }
+            }
+            else -> emptyList()
+        }
     }
 
     /** Maps one durable task identity to exactly the Stage set that is allowed to satisfy it. */
@@ -145,6 +167,7 @@ class PluginAnalysisPipeline(
             analysisStateDao: com.renyxin.localalbum.data.db.dao.AnalysisStateDao? = null,
             retiredAutomaticScopeSelectors: List<RetiredPolicyScopeSelector> = emptyList(),
             releaseStageResources: suspend (String) -> Unit = {},
+            progressManager: ProgressManager = ProgressManager(),
         ): PluginAnalysisPipeline {
             val compatibilityScopes = if (plan.claimLegacyFullAnalysisTasks) {
                 listOf(
@@ -156,11 +179,13 @@ class PluginAnalysisPipeline(
             }
             return PluginAnalysisPipeline(
                 stages = plan.stages,
+                progressManager = progressManager,
                 analysisStateDao = analysisStateDao,
                 pipelineScopeOverride = buildPipelineScope(plan.scopeParts),
                 compatiblePipelineScopes = compatibilityScopes,
                 retiredAutomaticScopeSelectors = retiredAutomaticScopeSelectors.distinct(),
                 releaseStageResources = releaseStageResources,
+                stageScopePartsOverride = plan.stageScopeParts,
             )
         }
 
@@ -360,7 +385,11 @@ class PluginAnalysisPipeline(
             // 结构化并发：CancellationException 与主动温控暂停均不得当作阶段业务错误上报。
             // 仅已通过 onBatchCommitted 原子落库的批次才记录了 analysis_state；
             // 严禁在此补写未提交的在途推理路径，确保续跑时精准重试未落库文件。
-            if (e is CancellationException || e is ThermalThrottlePauseException) {
+            if (
+                e is CancellationException ||
+                e is ThermalThrottlePauseException ||
+                e is AutomaticWorkPreemptedException
+            ) {
                 shouldForceRelease = true
                 throw e
             }

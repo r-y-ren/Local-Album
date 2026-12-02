@@ -9,18 +9,32 @@ import android.graphics.Bitmap
  * OCR 错字与场景误判的同类根源；CLIP/MobileNet 官方预处理均为短边缩放+中心裁剪。
  */
 fun centerCropSquare(src: Bitmap, size: Int): Bitmap {
-    if (src.width == size && src.height == size) return src
-    val shortSide = minOf(src.width, src.height)
-    val scale = size.toFloat() / shortSide
-    val sw = (src.width * scale).toInt().coerceAtLeast(1)
-    val sh = (src.height * scale).toInt().coerceAtLeast(1)
-    val scaled = if (sw != src.width || sh != src.height) {
-        Bitmap.createScaledBitmap(src, sw, sh, true)
+    val w = src.width
+    val h = src.height
+    require(!src.isRecycled && w > 0 && h > 0 && size > 0) {
+        "无效图像或目标尺寸: ${w}x$h -> $size (recycled=${src.isRecycled})"
+    }
+    val shortSide = minOf(w, h)
+    val cropX = (w - shortSide) / 2
+    val cropY = (h - shortSide) / 2
+    val square = if (w != shortSide || h != shortSide) {
+        Bitmap.createBitmap(src, cropX, cropY, shortSide, shortSide)
     } else {
         src
     }
-    if (scaled.width == size && scaled.height == size) return scaled
-    val x = (scaled.width - size) / 2
-    val y = (scaled.height - size) / 2
-    return Bitmap.createBitmap(scaled, x, y, size, size)
+    if (shortSide == size) {
+        return square
+    }
+    val scaled = try {
+        Bitmap.createScaledBitmap(square, size, size, true)
+    } catch (t: Throwable) {
+        if (square !== src && !square.isRecycled) {
+            square.recycle()
+        }
+        throw t
+    }
+    if (square !== src && square !== scaled && !square.isRecycled) {
+        square.recycle()
+    }
+    return scaled
 }

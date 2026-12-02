@@ -80,6 +80,10 @@ class PaddleOCRProvider(
         // 检测使用 ImageNet 归一化
         private val DET_MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
         private val DET_STD = floatArrayOf(0.229f, 0.224f, 0.225f)
+        private val DET_LUT_R = FloatArray(256) { (it / 255f - DET_MEAN[0]) / DET_STD[0] }
+        private val DET_LUT_G = FloatArray(256) { (it / 255f - DET_MEAN[1]) / DET_STD[1] }
+        private val DET_LUT_B = FloatArray(256) { (it / 255f - DET_MEAN[2]) / DET_STD[2] }
+        private val REC_NORM_LUT = FloatArray(256) { it / 127.5f - 1f }
         // PP-OCRv5 多语言字典（18383 字符），配合 PP-OCRv5_mobile_rec 模型（输出 18385 类 = 18384 字符 + 1 blank）。
         // 原 ppocr_keys_v1.txt 仅 6623 字符（PP-OCRv4），与 PP-OCRv5 模型输出维度不匹配，
         // 导致 CTC 解码时大部分 argmax 索引超出字典范围，输出空文本。
@@ -361,21 +365,27 @@ class PaddleOCRProvider(
         return regions
     }
 
-    /** 检测预处理：NCHW，ImageNet 归一化（输入为等比缩放后的非方形位图） */
-    private fun preprocessDet(bitmap: Bitmap): java.nio.FloatBuffer {
+    /** 检测预处理：NCHW，ImageNet 归一化（单遍 256 项 LUT + 批量写入 DirectBuffer，避免数百万次 JNI put） */
+    internal fun preprocessDet(bitmap: Bitmap): java.nio.FloatBuffer {
         val w = bitmap.width
         val h = bitmap.height
-        val buf = ByteBuffer.allocateDirect(w * h * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        val px = IntArray(w * h)
+        val planeSize = w * h
+        val px = IntArray(planeSize)
         bitmap.getPixels(px, 0, w, 0, 0, w, h)
-        for (c in 0 until 3) {
-            val mean = DET_MEAN[c]
-            val std = DET_STD[c]
-            for (i in px.indices) {
-                val raw = (px[i] shr (16 - 8 * c) and 0xFF) / 255f
-                buf.put((raw - mean) / std)
-            }
+        val floats = FloatArray(planeSize * 3)
+        val lutR = DET_LUT_R
+        val lutG = DET_LUT_G
+        val lutB = DET_LUT_B
+        val gOffset = planeSize
+        val bOffset = planeSize * 2
+        for (i in 0 until planeSize) {
+            val p = px[i]
+            floats[i] = lutR[(p shr 16) and 0xFF]
+            floats[gOffset + i] = lutG[(p shr 8) and 0xFF]
+            floats[bOffset + i] = lutB[p and 0xFF]
         }
+        val buf = ByteBuffer.allocateDirect(planeSize * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        buf.put(floats)
         buf.rewind()
         return buf
     }
@@ -483,28 +493,32 @@ class PaddleOCRProvider(
         return mapped.toTypedArray()
     }
 
-    /** 批量识别预处理：NCHW，归一化到 [-1,1]，右侧不足 maxW 部分补 0.0f（PaddleOCR 官方零填充约定）。 */
-    private fun preprocessRecBatch(bitmaps: List<Bitmap>, maxW: Int): java.nio.FloatBuffer {
+    /** 批量识别预处理：NCHW，归一化到 [-1,1]，右侧不足 maxW 部分补 0.0f（单遍 LUT）。 */
+    internal fun preprocessRecBatch(bitmaps: List<Bitmap>, maxW: Int): java.nio.FloatBuffer {
         val b = bitmaps.size
         val h = REC_IMG_H
         val planeSize = h * maxW
         val sampleSize = 3 * planeSize
         val arr = FloatArray(b * sampleSize)
+        val lut = REC_NORM_LUT
         bitmaps.forEachIndexed { batchIdx, bitmap ->
             val w = bitmap.width.coerceAtMost(maxW)
             val px = IntArray(w * h)
             bitmap.getPixels(px, 0, w, 0, 0, w, h)
-            val baseOffset = batchIdx * sampleSize
-            for (c in 0 until 3) {
-                val shift = 16 - 8 * c
-                val channelOffset = baseOffset + c * planeSize
-                for (y in 0 until h) {
-                    val srcRow = y * w
-                    val dstRow = channelOffset + y * maxW
-                    for (x in 0 until w) {
-                        val raw = (px[srcRow + x] shr shift) and 0xFF
-                        arr[dstRow + x] = raw / 127.5f - 1f
-                    }
+            val rBase = batchIdx * sampleSize
+            val gBase = rBase + planeSize
+            val bBase = gBase + planeSize
+            for (y in 0 until h) {
+                val srcRow = y * w
+                val dstRow = y * maxW
+                val rRow = rBase + dstRow
+                val gRow = gBase + dstRow
+                val bRow = bBase + dstRow
+                for (x in 0 until w) {
+                    val p = px[srcRow + x]
+                    arr[rRow + x] = lut[(p shr 16) and 0xFF]
+                    arr[gRow + x] = lut[(p shr 8) and 0xFF]
+                    arr[bRow + x] = lut[p and 0xFF]
                 }
             }
         }
@@ -514,19 +528,25 @@ class PaddleOCRProvider(
         return buf
     }
 
-    /** 识别预处理：NCHW，归一化到 [-1,1] (x/127.5 - 1)，输入为 48×行宽 的位图 */
-    private fun preprocessRec(bitmap: Bitmap): java.nio.FloatBuffer {
+    /** 识别预处理：NCHW，归一化到 [-1,1] (x/127.5 - 1)，单遍 LUT + 批量写入 DirectBuffer */
+    internal fun preprocessRec(bitmap: Bitmap): java.nio.FloatBuffer {
         val w = bitmap.width
         val h = bitmap.height
-        val buf = ByteBuffer.allocateDirect(w * h * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        val px = IntArray(w * h)
+        val planeSize = w * h
+        val px = IntArray(planeSize)
         bitmap.getPixels(px, 0, w, 0, 0, w, h)
-        for (c in 0 until 3) {
-            for (i in px.indices) {
-                val raw = (px[i] shr (16 - 8 * c) and 0xFF)
-                buf.put(raw / 127.5f - 1f)
-            }
+        val floats = FloatArray(planeSize * 3)
+        val lut = REC_NORM_LUT
+        val gOffset = planeSize
+        val bOffset = planeSize * 2
+        for (i in 0 until planeSize) {
+            val p = px[i]
+            floats[i] = lut[(p shr 16) and 0xFF]
+            floats[gOffset + i] = lut[(p shr 8) and 0xFF]
+            floats[bOffset + i] = lut[p and 0xFF]
         }
+        val buf = ByteBuffer.allocateDirect(planeSize * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        buf.put(floats)
         buf.rewind()
         return buf
     }

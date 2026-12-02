@@ -168,12 +168,20 @@ class ModelManagerImpl(
         optimizedOutPath: String? = null,
     ): OrtSession.SessionOptions =
         OrtSession.SessionOptions().apply {
+            val threads = com.renyxin.localalbum.core.concurrent.OnnxThreadPolicy.resolveForModel(modelId)
             setOptimizationLevel(optLevel)
             if (!optimizedOutPath.isNullOrBlank()) {
                 setOptimizedModelFilePath(optimizedOutPath)
             }
-            setIntraOpNumThreads(1)
+            setIntraOpNumThreads(threads)
             setInterOpNumThreads(1)
+            if (threads > 1) {
+                // 多线程 CPU EP / XNNPACK 均关闭自旋等待，避免空闲核心空转引起发热与抢核。
+                runCatching {
+                    addConfigEntry("session.intra_op.allow_spinning", "0")
+                    addConfigEntry("session.inter_op.allow_spinning", "0")
+                }
+            }
             // 长批次中 arena 会按历史峰值保留原生工作区；多个模型再乘以对象池大小后
             // 会造成 GB 级常驻。关闭两项缓存，使单次推理结束后工作区可被系统回收。
             setMemoryPatternOptimization(false)
@@ -197,10 +205,15 @@ class ModelManagerImpl(
                     "model:paddleocr_rec",
                 )
                 if (modelId !in xnnpackBlocklist) {
-                    runCatching { addXnnpack(emptyMap()) }
-                        .onFailure { Log.w(TAG, "XNNPACK 启用失败，回退默认 EP: ${it.message}") }
+                    runCatching {
+                        if (threads > 1) {
+                            addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                        } else {
+                            addXnnpack(emptyMap())
+                        }
+                    }.onFailure { Log.w(TAG, "XNNPACK 启用失败，回退默认 EP: ${it.message}") }
                 } else {
-                    Log.d(TAG, "模型 $modelId 禁用 XNNPACK（XNNPACK EP 兼容性，回退默认 CPU EP）")
+                    Log.d(TAG, "模型 $modelId 禁用 XNNPACK（XNNPACK EP 兼容性，回退默认 CPU EP，threads=$threads）")
                 }
             }
         }
@@ -208,6 +221,17 @@ class ModelManagerImpl(
     private fun createOnnxSession(modelPath: String, modelId: String): OrtSession {
         val useNnapi = onnxPolicy(modelId).effectiveBackend == AccelerationBackend.ONNX_NNAPI
         if (!useNnapi) {
+            // InSwapper (529 MB) 为按需单次交互模型，不在 codeCacheDir 落盘第二份 529 MB 优化图，
+            // 直接在内存执行 BASIC_OPT 避免首次换脸因写盘和全图优化导致长时间卡顿或超时。
+            if (modelId == "model:inswapper") {
+                return createOnnxSessionOptions(
+                    modelId = modelId,
+                    optLevel = OrtSession.SessionOptions.OptLevel.BASIC_OPT,
+                    optimizedOutPath = null,
+                ).use { opts ->
+                    ortEnv.createSession(modelPath, opts)
+                }
+            }
             return com.renyxin.localalbum.core.concurrent.OnnxOptimizationCache.createCachedSession(
                 context = context,
                 env = ortEnv,

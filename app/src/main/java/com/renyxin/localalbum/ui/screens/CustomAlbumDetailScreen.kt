@@ -2,9 +2,6 @@ package com.renyxin.localalbum.ui.screens
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -13,8 +10,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,11 +21,8 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.Label
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
@@ -38,8 +30,6 @@ import androidx.compose.material.icons.filled.FolderOff
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlayCircle
-import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -53,7 +43,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -65,13 +54,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.paging.LoadState
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
 import coil.compose.AsyncImage
@@ -81,18 +70,23 @@ import com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaQueryContext
 import com.renyxin.localalbum.core.model.MediaType
+import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.LoadingStateView
+import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_COVER
-import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_GRID
 import com.renyxin.localalbum.ui.components.CustomAlbumNameDialog
 import com.renyxin.localalbum.ui.components.DisplayMenuOption
 import com.renyxin.localalbum.ui.components.DisplayMenuSection
 import com.renyxin.localalbum.ui.components.DisplayOptionsButton
+import com.renyxin.localalbum.ui.components.MediaGridCell
 import com.renyxin.localalbum.ui.components.MediaSelectionBottomBar
 import com.renyxin.localalbum.ui.components.MediaSelectionTopBar
 import com.renyxin.localalbum.ui.components.PickTargetCustomAlbumDialog
 import com.renyxin.localalbum.ui.components.SelectionAction
 import com.renyxin.localalbum.ui.components.TagPickerDialog
 import com.renyxin.localalbum.ui.shareMultipleMediaFiles
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import java.io.File
 
@@ -158,7 +152,7 @@ fun CustomAlbumDetailScreen(
     if (showCreateChildDialog) {
         CustomAlbumNameDialog(
             title = "新建子分类",
-            subtitle = "将在「$title」下创建子分类（仅索引，不移动原文件）。",
+            subtitle = "将在「$title」下创建子分类。",
             confirmText = "创建",
             onConfirm = { newName -> viewModel.createCustomAlbum(newName, parentId = albumId) },
             onDismiss = { showCreateChildDialog = false },
@@ -202,9 +196,9 @@ fun CustomAlbumDetailScreen(
             text = {
                 Text(
                     if (children.isNotEmpty()) {
-                        "将删除本分类及其 ${currentNode?.childAlbumCount ?: children.size} 个子分类的归类索引，手机磁盘上的原始照片和视频不会被删除。"
+                        "将删除本分类及其 ${currentNode?.childAlbumCount ?: children.size} 个子分类。"
                     } else {
-                        "仅删除虚拟分类与归类关系，手机磁盘上的原始照片和视频不会被删除。"
+                        "确认删除该分类？"
                     },
                 )
             },
@@ -308,33 +302,15 @@ fun CustomAlbumDetailScreen(
                     },
                 )
             } else {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text(
-                                text = title,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val crumbText = if (breadcrumbPath.size > 1) {
-                                breadcrumbPath.joinToString(" / ") { it.name }
-                            } else {
-                                "共 ${currentNode?.totalMediaCount ?: pagedItems.itemCount} 项"
-                            }
-                            Text(
-                                text = crumbText,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                        }
-                    },
+                val crumbText = if (breadcrumbPath.size > 1) {
+                    breadcrumbPath.joinToString(" / ") { it.name }
+                } else {
+                    "共 ${currentNode?.totalMediaCount ?: pagedItems.itemCount} 项"
+                }
+                LocalAlbumSubScreenTopBar(
+                    title = title,
+                    subtitle = crumbText,
+                    onBack = onBack,
                     actions = {
                         DisplayOptionsButton(
                             icon = Icons.Default.GridView,
@@ -593,32 +569,33 @@ fun CustomAlbumDetailScreen(
                 }
             }
 
-            // 3. 空态引导
+            // 3. 空态与加载引导
             if (pagedItems.itemCount == 0) {
                 item(span = { GridItemSpan(safeColumns) }) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 24.dp, vertical = 48.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Icon(
-                            Icons.Default.FolderOpen,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.size(48.dp),
+                    if (pagedItems.loadState.refresh is LoadState.Loading) {
+                        LoadingStateView(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = LocalAlbumSpacing.Large),
                         )
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = "该分类下暂无媒体",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "可在「照片」时间线、本地文件夹多选或大图查看器中点击「分类」把照片和视频加入此处。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.outline,
+                    } else {
+                        EmptyStateView(
+                            icon = Icons.Default.FolderOpen,
+                            title = "该分类下暂无媒体",
+                            description = if (mediaFilter == MediaFilter.ALL) {
+                                "可在「照片」时间线、本地文件夹多选或大图查看器中点击「分类」把照片和视频加入此处。"
+                            } else {
+                                "「${mediaFilter.label}」条件下暂无可展示的媒体，可切换为显示全部类型。"
+                            },
+                            actionLabel = if (mediaFilter != MediaFilter.ALL) "显示全部类型" else null,
+                            onAction = if (mediaFilter != MediaFilter.ALL) {
+                                { mediaFilter = MediaFilter.ALL }
+                            } else {
+                                null
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = LocalAlbumSpacing.Standard),
                         )
                     }
                 }
@@ -629,70 +606,27 @@ fun CustomAlbumDetailScreen(
                 ) { index ->
                     val item = pagedItems[index] ?: return@items
                     val isSelected = selectedPaths[item.filePath] == true
-                    val context = LocalContext.current
-                    val thumbModel = remember(item.thumbnailPath, item.filePath) {
-                        val file = File(item.thumbnailPath ?: item.filePath)
-                        ImageRequest.Builder(context)
-                            .data(file)
-                            .size(THUMB_REQUEST_SIZE_GRID)
-                            .crossfade(false)
-                            .build()
-                    }
-                    Box(
-                        modifier = Modifier
-                            .aspectRatio(1f)
-                            .clip(RoundedCornerShape(2.dp))
-                            .then(
-                                if (isSelected) Modifier.border(3.dp, MaterialTheme.colorScheme.primary)
-                                else Modifier,
-                            )
-                            .combinedClickable(
-                                onClick = {
-                                    if (isSelectionMode) {
-                                        if (isSelected) {
-                                            selectedPaths.remove(item.filePath)
-                                            if (selectedPaths.isEmpty()) isSelectionMode = false
-                                        } else {
-                                            selectedPaths[item.filePath] = true
-                                        }
-                                    } else {
-                                        onMediaClick(item, queryContext)
-                                    }
-                                },
-                                onLongClick = {
-                                    isSelectionMode = true
+                    MediaGridCell(
+                        item = item,
+                        isSelected = isSelected,
+                        inSelectionMode = isSelectionMode,
+                        onClick = {
+                            if (isSelectionMode) {
+                                if (isSelected) {
+                                    selectedPaths.remove(item.filePath)
+                                    if (selectedPaths.isEmpty()) isSelectionMode = false
+                                } else {
                                     selectedPaths[item.filePath] = true
-                                },
-                            ),
-                    ) {
-                        AsyncImage(
-                            model = thumbModel,
-                            contentDescription = item.fileName,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                        if (item.type == MediaType.VIDEO) {
-                            Icon(
-                                Icons.Default.PlayCircle,
-                                contentDescription = "视频",
-                                tint = Color.White.copy(alpha = 0.9f),
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .size(28.dp),
-                            )
-                        }
-                        if (isSelectionMode) {
-                            Icon(
-                                imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                                contentDescription = null,
-                                tint = if (isSelected) MaterialTheme.colorScheme.primary else Color.White,
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(6.dp)
-                                    .size(22.dp),
-                            )
-                        }
-                    }
+                                }
+                            } else {
+                                onMediaClick(item, queryContext)
+                            }
+                        },
+                        onLongClick = {
+                            isSelectionMode = true
+                            selectedPaths[item.filePath] = true
+                        },
+                    )
                 }
             }
         }
@@ -709,7 +643,7 @@ private fun CustomSubAlbumMiniCard(
     val coverPath = node.displayCoverPaths.firstOrNull()
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(LocalAlbumRadius.Button),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 1.dp,
         modifier = modifier,
@@ -717,13 +651,13 @@ private fun CustomSubAlbumMiniCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(8.dp),
+                .padding(LocalAlbumSpacing.Small),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
                     .size(44.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center,
             ) {
@@ -732,6 +666,7 @@ private fun CustomSubAlbumMiniCard(
                         model = ImageRequest.Builder(context)
                             .data(File(coverPath))
                             .size(THUMB_REQUEST_SIZE_COVER)
+                            .allowRgb565(true)
                             .crossfade(false)
                             .build(),
                         contentDescription = null,

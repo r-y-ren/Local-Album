@@ -46,12 +46,13 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.renyxin.localalbum.core.pipeline.FileProcessingStatus
 import com.renyxin.localalbum.core.pipeline.StageFileProgress
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 
 /**
  * 按文件可视化进度网格组件（Phase 6.1）。
@@ -87,15 +88,15 @@ fun AnalysisProgressGrid(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Small),
     ) {
         // ---- 统计头部 ----
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
+            shape = RoundedCornerShape(LocalAlbumRadius.Button),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
         ) {
-            Column(modifier = Modifier.padding(12.dp)) {
+            Column(modifier = Modifier.padding(LocalAlbumSpacing.Medium)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -192,7 +193,7 @@ private fun ProgressThumbnail(
     Box(
         modifier = modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(8.dp)),
+            .clip(RoundedCornerShape(LocalAlbumRadius.Compact)),
     ) {
         // 缩略图
         AsyncImage(
@@ -236,7 +237,7 @@ private fun StatusOverlay(
         }
 
         FileProcessingStatus.PROCESSING -> {
-            // 蓝色旋转圆环 + 半透明蒙层
+            // 主题主色旋转圆环 + 半透明蒙层
             Box(
                 modifier = modifier
                     .background(Color.Black.copy(alpha = 0.35f)),
@@ -244,27 +245,27 @@ private fun StatusOverlay(
             ) {
                 RotatingProgressIndicator(
                     modifier = Modifier.size(24.dp),
-                    color = Color(0xFF42A5F5),
+                    color = MaterialTheme.colorScheme.primary,
                 )
             }
         }
 
         FileProcessingStatus.COMPLETED -> {
-            // 右下角绿色勾号
+            // 右下角主题完成勾号
             Box(modifier = modifier) {
                 Surface(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(4.dp)
+                        .padding(LocalAlbumSpacing.XSmall)
                         .size(22.dp),
                     shape = CircleShape,
-                    color = Color(0xFF4CAF50),
+                    color = MaterialTheme.colorScheme.tertiary,
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Default.Check,
                             contentDescription = "已完成",
-                            tint = Color.White,
+                            tint = MaterialTheme.colorScheme.onTertiary,
                             modifier = Modifier.size(14.dp),
                         )
                     }
@@ -273,7 +274,7 @@ private fun StatusOverlay(
         }
 
         FileProcessingStatus.FAILED -> {
-            // 红色 X + 半透明蒙层
+            // 错误 X + 半透明蒙层
             Box(
                 modifier = modifier
                     .background(Color.Black.copy(alpha = 0.55f)),
@@ -282,7 +283,7 @@ private fun StatusOverlay(
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "失败",
-                    tint = Color(0xFFEF5350),
+                    tint = MaterialTheme.colorScheme.error,
                     modifier = Modifier.size(28.dp),
                 )
             }
@@ -335,7 +336,7 @@ private fun RemainingCountPlaceholder(
     Box(
         modifier = modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
             .background(MaterialTheme.colorScheme.surfaceContainerHighest),
         contentAlignment = Alignment.Center,
     ) {

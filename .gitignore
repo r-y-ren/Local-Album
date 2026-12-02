@@ -85,3 +85,7 @@ app/src/main/assets/models/PP-OCRv6_small_det_infer/inference.onnx
 .v2c/
 .video_agent/
 out/
+dist/
+.kotlin/
+__pycache__/
+*.pyc

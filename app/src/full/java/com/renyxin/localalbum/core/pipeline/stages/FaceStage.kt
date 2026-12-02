@@ -330,6 +330,8 @@ class FaceStage(
             )
         } catch (pause: com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException) {
             throw pause
+        } catch (preempted: com.renyxin.localalbum.core.concurrent.AutomaticWorkPreemptedException) {
+            throw preempted
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {

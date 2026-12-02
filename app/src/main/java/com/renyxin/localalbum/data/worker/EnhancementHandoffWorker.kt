@@ -32,7 +32,6 @@ class EnhancementHandoffWorker(
         val app = applicationContext as? LocalAlbumApplication ?: return Result.failure()
         val container = app.container
         val database = container.database
-        val pipeline = container.pluginAnalysisPipeline
         val outboxDao = database.enhancementOutboxDao()
         val pipelineState = database.libraryPipelineDao().get() ?: return Result.success()
         val pipelineStage = com.renyxin.localalbum.data.db.entity.LibraryPipelineStage
@@ -68,6 +67,7 @@ class EnhancementHandoffWorker(
                     if (entries.isEmpty()) return@tryWithAutomaticEnhancement false
 
                     try {
+                        val pipeline = container.pluginAnalysisPipeline
                         val seeded = seedClaimedEntries(
                             database = database,
                             pipeline = pipeline,

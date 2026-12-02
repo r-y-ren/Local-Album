@@ -33,7 +33,10 @@ class ScanRunCache {
     }
 
     /** 并发预热一批路径的头指纹，避免 MediaStore 枚举回调在单协程上串行逐文件读盘。 */
-    suspend fun prefetchFingerprints(paths: List<String>, parallelism: Int = 4) {
+    suspend fun prefetchFingerprints(
+        paths: List<String>,
+        parallelism: Int = Runtime.getRuntime().availableProcessors().coerceIn(4, 8),
+    ) {
         val missing = paths.distinct().filter { !fingerprintHeads.containsKey(it) }
         if (missing.isEmpty()) return
         val slots = Semaphore(parallelism.coerceIn(1, missing.size))

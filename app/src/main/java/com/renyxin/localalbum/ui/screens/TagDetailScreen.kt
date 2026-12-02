@@ -6,15 +6,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,21 +24,16 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.automirrored.filled.LabelOff
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -55,8 +47,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -72,44 +62,40 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.LoadState
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaQueryContext
 import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.model.SmartTagKey
 import com.renyxin.localalbum.data.db.dao.MediaDao
 import com.renyxin.localalbum.data.repo.MediaSearchQuery
+import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.LoadingStateView
+import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
 import com.renyxin.localalbum.ui.components.DisplayMenuOption
 import com.renyxin.localalbum.ui.components.DisplayMenuSection
 import com.renyxin.localalbum.ui.components.DisplayOptionsButton
+import com.renyxin.localalbum.ui.components.MediaGridCell
 import com.renyxin.localalbum.ui.components.MediaSelectionBottomBar
 import com.renyxin.localalbum.ui.components.MediaSelectionTopBar
 import com.renyxin.localalbum.ui.components.SelectionAction
-import com.renyxin.localalbum.ui.components.TagColorDot
 import com.renyxin.localalbum.ui.components.TagCreateEditDialog
 import com.renyxin.localalbum.ui.shareMultipleMediaFiles
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
-import java.io.File
 import java.time.ZoneId
 import kotlin.math.roundToInt
 
@@ -267,7 +253,7 @@ fun TagDetailScreen(
             onDismissRequest = { showDeleteTagDialog = false },
             title = { Text("删除标签「${currentTag.name}」？") },
             text = {
-                Text("仅移除该标签与 ${currentTag.mediaCount} 项媒体的关联，不会删除手机中的原始照片或视频。")
+                Text("将移除该标签与 ${currentTag.mediaCount} 项媒体的关联。")
             },
             confirmButton = {
                 TextButton(
@@ -353,43 +339,10 @@ fun TagDetailScreen(
                     },
                 )
             } else {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (isCustomTag) {
-                                    TagColorDot(colorHex = currentTag?.colorHex)
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Default.AutoAwesome,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = displayTitle,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Text(
-                                text = subtitleText,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = { exitOnce() }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                        }
-                    },
+                LocalAlbumSubScreenTopBar(
+                    title = displayTitle,
+                    subtitle = subtitleText,
+                    onBack = { exitOnce() },
                     actions = {
                         DisplayOptionsButton(
                             icon = Icons.Default.GridView,
@@ -451,9 +404,6 @@ fun TagDetailScreen(
                             }
                         }
                     },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                    ),
                 )
             }
         },
@@ -572,57 +522,27 @@ fun TagDetailScreen(
     ) { padding ->
         val refreshState = pagedItems.loadState.refresh
         if (pagedItems.itemCount == 0 && refreshState is LoadState.Loading) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-                contentAlignment = Alignment.Center,
-            ) {
-                CircularProgressIndicator()
-            }
+            LoadingStateView(modifier = Modifier.padding(padding))
             return@Scaffold
         }
 
         if (pagedItems.itemCount == 0) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .padding(horizontal = 24.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        imageVector = if (isCustomTag) Icons.AutoMirrored.Filled.Label else Icons.Default.AutoAwesome,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.outline,
-                        modifier = Modifier.size(48.dp),
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = if (mediaFilter == MediaFilter.ALL) "该标签下暂无媒体" else "「${mediaFilter.label}」条件下暂无媒体",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = if (isCustomTag) {
-                            "可在照片时间线、相册多选或大图查看器中为照片添加「$displayTitle」标签。"
-                        } else {
-                            "该智能标签由离线分析自动识别生成。"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.outline,
-                        textAlign = TextAlign.Center,
-                    )
-                    if (mediaFilter != MediaFilter.ALL) {
-                        Spacer(Modifier.height(12.dp))
-                        TextButton(onClick = { mediaFilter = MediaFilter.ALL }) {
-                            Text("显示全部类型")
-                        }
-                    }
-                }
-            }
+            EmptyStateView(
+                icon = if (isCustomTag) Icons.AutoMirrored.Filled.Label else Icons.Default.AutoAwesome,
+                title = if (mediaFilter == MediaFilter.ALL) "该标签下暂无媒体" else "「${mediaFilter.label}」条件下暂无媒体",
+                description = if (isCustomTag) {
+                    "可在照片时间线、相册多选或大图查看器中为照片添加「$displayTitle」标签。"
+                } else {
+                    "该智能标签由离线分析自动识别生成。"
+                },
+                actionLabel = if (mediaFilter != MediaFilter.ALL) "显示全部类型" else null,
+                onAction = if (mediaFilter != MediaFilter.ALL) {
+                    { mediaFilter = MediaFilter.ALL }
+                } else {
+                    null
+                },
+                modifier = Modifier.padding(padding),
+            )
             return@Scaffold
         }
 
@@ -695,9 +615,9 @@ fun TagDetailScreen(
                 ) { index ->
                     val item = pagedItems[index] ?: return@items
                     val isSelected = item.filePath in selectedPaths
-                    TagDetailMediaCell(
+                    MediaGridCell(
                         item = item,
-                        isSelectionMode = isSelectionMode,
+                        inSelectionMode = isSelectionMode,
                         isSelected = isSelected,
                         onClick = {
                             if (isSelectionMode) {
@@ -802,7 +722,7 @@ fun TagDetailScreen(
                     Surface(
                         color = MaterialTheme.colorScheme.inverseSurface,
                         contentColor = MaterialTheme.colorScheme.inverseOnSurface,
-                        shape = RoundedCornerShape(18.dp),
+                        shape = RoundedCornerShape(LocalAlbumRadius.FloatingBar),
                         shadowElevation = 4.dp,
                         modifier = Modifier.offset { IntOffset(x = 0, y = bubbleOffsetY) },
                     ) {
@@ -824,103 +744,4 @@ private fun formatTagYearMonth(yearMonth: String): String {
     if (parts.size != 2) return yearMonth
     val month = parts[1].toIntOrNull() ?: return yearMonth
     return "${parts[0]}年${month}月"
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun TagDetailMediaCell(
-    item: MediaItem,
-    isSelectionMode: Boolean,
-    isSelected: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val context = LocalContext.current
-    val thumbPath = item.thumbnailPath ?: item.filePath
-    val imageRequest = remember(thumbPath) {
-        ImageRequest.Builder(context)
-            .data(File(thumbPath))
-            .size(256, 256)
-            .allowRgb565(true)
-            .memoryCacheKey("grid:$thumbPath")
-            .build()
-    }
-
-    Box(
-        modifier = modifier
-            .aspectRatio(1f)
-            .clip(RoundedCornerShape(2.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-    ) {
-        AsyncImage(
-            model = imageRequest,
-            contentDescription = item.fileName,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-        )
-        if (isSelected) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
-            )
-        }
-        if (isSelectionMode) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(4.dp)
-                    .size(22.dp)
-                    .background(
-                        if (isSelected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.35f),
-                        CircleShape,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                    contentDescription = if (isSelected) "已选择" else "未选择",
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
-        if (item.isVideo) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(4.dp)
-                    .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = "视频",
-                        tint = Color.White,
-                        modifier = Modifier.size(12.dp),
-                    )
-                    Spacer(Modifier.width(2.dp))
-                    Text(
-                        text = formatTagVideoDuration(item.durationMs),
-                        color = Color.White,
-                        fontSize = 10.sp,
-                    )
-                }
-            }
-        }
-    }
-}
-
-private fun formatTagVideoDuration(ms: Long): String {
-    if (ms <= 0) return "0:00"
-    val totalSeconds = ms / 1000
-    val hours = totalSeconds / 3600
-    val minutes = (totalSeconds % 3600) / 60
-    val seconds = totalSeconds % 60
-    return if (hours > 0) "%d:%02d:%02d".format(hours, minutes, seconds)
-    else "%d:%02d".format(minutes, seconds)
 }

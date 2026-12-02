@@ -678,7 +678,7 @@ class BoundedDataAccessArchitectureTest {
             .substringBefore("dismissButton = {")
         assertTrue("设置页完整重建必须使用确认对话框", scanControls.contains("AlertDialog("))
         assertTrue("只有确认动作才能调用完整重建", confirmation.contains("albumViewModel.requestFullRebuild()"))
-        val controlCard = scanControls.substringAfter("ElevatedCard(")
+        val controlCard = scanControls.substringAfter("SectionCard(")
         val incrementalButton = controlCard.substringAfter("Button(")
             .substringBefore("OutlinedButton(")
         assertTrue("普通设置页按钮必须只检查增量更新", incrementalButton.contains("albumViewModel.rescan()"))

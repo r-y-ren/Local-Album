@@ -9,6 +9,7 @@ import com.renyxin.localalbum.data.db.AppDatabase
 import androidx.room.Room
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,7 +29,7 @@ class M22FullProviderFixesTest {
     }
 
     @Test
-    fun clipZeroShotSceneProvider_releaseReleasesSemanticAndFallbackProviders() = runTest {
+    fun clipZeroShotSceneProvider_releaseReleasesFallbackWithoutReleasingSemanticProvider() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
@@ -63,7 +64,7 @@ class M22FullProviderFixesTest {
                 fallbackProvider = fakeFallback,
             )
             provider.release()
-            assertTrue("ClipZeroShotSceneProvider.release() must release semantic text encoder", semanticReleased)
+            assertFalse("ClipZeroShotSceneProvider.release() must not release active semantic provider", semanticReleased)
             assertTrue("ClipZeroShotSceneProvider.release() must release fallback scene provider", fallbackReleased)
         } finally {
             db.close()

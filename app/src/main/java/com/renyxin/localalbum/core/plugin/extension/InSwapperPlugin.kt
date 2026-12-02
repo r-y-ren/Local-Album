@@ -374,7 +374,8 @@ class InSwapperPlugin internal constructor(
         if (compatibilityFailure != null) throw compatibilityFailure
         checkNotNull(faceProvider)
 
-        val modelIds = (faceModelIdsFactory() + MODEL_ID).distinct()
+        val faceModelIds = faceModelIdsFactory()
+        val modelIds = (faceModelIds + MODEL_ID).distinct()
         val consumerId = "$CONSUMER_ID_PREFIX:session:${consumerSeq.incrementAndGet()}"
         val registered = mutableListOf<String>()
         return try {
@@ -407,6 +408,9 @@ class InSwapperPlugin internal constructor(
                     modelManager.unregisterConsumer(modelId, consumerId)
                 }
                 modelIds.asReversed().forEach(modelManager::evictModelIfUnused)
+                if (faceModelIds.isEmpty()) {
+                    runCatching { faceProvider.release() }
+                }
             }
             // Native/model failures are retryable after the failed session has been fully cleaned.
             _runtimeState.value = FaceSwapExecutionPolicy.idleState(descriptorReady)
@@ -549,8 +553,12 @@ class InSwapperPlugin internal constructor(
     override suspend fun releaseRuntimeResources() {
         EnhancementResourceGate.withInteractiveAi {
             emap = null
-            (faceModelIdsFactory() + MODEL_ID).distinct().asReversed().forEach {
+            val faceModelIds = faceModelIdsFactory()
+            (faceModelIds + MODEL_ID).distinct().asReversed().forEach {
                 modelManager.evictModelIfUnused(it)
+            }
+            if (faceModelIds.isEmpty()) {
+                runCatching { faceProviderFactory()?.release() }
             }
             if (descriptorReady) {
                 _runtimeState.value = OnDemandRuntimeState.AVAILABLE_NEEDS_LOAD

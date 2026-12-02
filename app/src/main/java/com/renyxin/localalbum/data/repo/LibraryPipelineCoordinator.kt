@@ -1021,6 +1021,7 @@ class LibraryPipelineCoordinator(
             return
         }
 
+        convergeUnclaimableScanTasksLocked(scanId)
         updateAnalysisProgressLocked(scanId, state.candidateGeneration, stage)
         if (analysisDao.countActiveForScan(scanId) > 0) {
             recordWakePlanLocked(PipelineWakePlan(analysisWorker = true))
@@ -1069,6 +1070,10 @@ class LibraryPipelineCoordinator(
             recordWakePlanLocked(PipelineWakePlan(handoffWorker = true))
             return
         }
+        val superseded = convergeUnclaimableScanTasksLocked(scanId)
+        if (superseded > 0) {
+            updateAnalysisProgressLocked(scanId, state.candidateGeneration, stage)
+        }
         if (analysisDao.countActiveForScan(scanId) > 0) return
 
         val failures = analysisDao.countFailedForScan(scanId) + outboxDao.countFailedForScan(scanId)
@@ -1101,6 +1106,50 @@ class LibraryPipelineCoordinator(
                     )
                 }
             }
+        }
+    }
+
+    private suspend fun convergeUnclaimableScanTasksLocked(scanId: String): Int {
+        val claimableScopes = analysisPipeline().claimableTaskScopes
+        val superseded = database.analysisTaskDao().supersedeUnclaimableForScan(
+            scanId = scanId,
+            claimableScopes = claimableScopes,
+            reason = RETIRED_SCAN_SCOPE_REASON,
+            now = System.currentTimeMillis(),
+        )
+        if (superseded > 0) {
+            Log.i(
+                TAG,
+                "converged unclaimable scan tasks: scanIdHash=${scanId.hashCode()} count=$superseded",
+            )
+        }
+        return superseded
+    }
+
+    /**
+     * Reconciles any active automatic analysis run after a runtime provider switch or fallback.
+     * Idle pipeline stages remain an explicit no-op so switching models never starts a scan or
+     * auto-enqueues user rebuild work (R3).
+     */
+    suspend fun reconcileActiveAnalysisScopes() = withLockAndDispatch {
+        val state = dao.get() ?: return@withLockAndDispatch
+        val stage = LibraryPipelineStage.fromPersisted(state.stage)
+        val scanId = state.activeRunId ?: return@withLockAndDispatch
+        if (!stage.isAnalysis) return@withLockAndDispatch
+
+        val superseded = convergeUnclaimableScanTasksLocked(scanId)
+        if (superseded > 0) {
+            updateAnalysisProgressLocked(scanId, state.candidateGeneration, stage)
+        }
+        val hasActiveOutbox = database.enhancementOutboxDao().countActiveForScan(scanId) > 0
+        val hasActiveTasks = database.analysisTaskDao().countActiveForScan(scanId) > 0
+        if (hasActiveOutbox) {
+            recordWakePlanLocked(PipelineWakePlan(handoffWorker = true))
+        }
+        if (hasActiveTasks) {
+            recordWakePlanLocked(PipelineWakePlan(analysisWorker = true))
+        } else if (!hasActiveOutbox) {
+            finishAnalysisIfIdleLocked(scanId)
         }
     }
 
@@ -1299,6 +1348,7 @@ class LibraryPipelineCoordinator(
 
     companion object {
         private const val TAG = "LibraryPipeline"
+        private const val RETIRED_SCAN_SCOPE_REASON = "retired_scan_scope"
         // FAILED 与 NEEDS_REBUILD 同为可再启动的空闲终态：扫描重试耗尽后，用户手动扫描/
         // 显式重建/journal 事件仍能重新准入，避免流水线永久卡死（审计 F-P1-1）。
         private val IDLE_ADMISSION_STAGES = setOf(

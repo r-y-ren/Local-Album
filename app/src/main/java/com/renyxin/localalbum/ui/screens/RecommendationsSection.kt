@@ -19,25 +19,21 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -47,8 +43,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -58,17 +52,20 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.recommendation.Recommendation
 import com.renyxin.localalbum.data.repo.ScanState
 import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.LoadingStateView
+import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_CARD
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_GRID
-import com.renyxin.localalbum.ui.VIDEO_BADGE_PLAY_TEXT
+import com.renyxin.localalbum.ui.components.MediaGridCell
 import com.renyxin.localalbum.ui.formatInstant
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -90,22 +87,9 @@ internal fun RecommendationTab(
         modifier = modifier,
         topBar = {
             if (onBack != null) {
-                TopAppBar(
-                    title = {
-                        Text(
-                            text = "精选推荐",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "返回",
-                            )
-                        }
-                    },
+                LocalAlbumSubScreenTopBar(
+                    title = "精选推荐",
+                    onBack = onBack,
                     actions = {
                         IconButton(onClick = { viewModel.refreshRecommendations() }) {
                             Icon(
@@ -114,28 +98,16 @@ internal fun RecommendationTab(
                             )
                         }
                     },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                    ),
                 )
             }
         },
     ) { padding ->
         // 扫描中若已有候选则继续显示内容，仅在首批结果尚未写入时展示加载态。
         if (scanState is ScanState.Scanning && recommendations.isEmpty()) {
-            Box(
-                modifier = Modifier.fillMaxSize().padding(padding),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator()
-                    Spacer(Modifier.height(16.dp))
-                    Text(
-                        text = "${(scanState as ScanState.Scanning).message}\n已扫描内容将自动显示",
-                        style = MaterialTheme.typography.bodyLarge,
-                    )
-                }
-            }
+            LoadingStateView(
+                message = "${(scanState as ScanState.Scanning).message}\n已扫描内容将自动显示",
+                modifier = Modifier.padding(padding),
+            )
             return@Scaffold
         }
 
@@ -147,7 +119,7 @@ internal fun RecommendationTab(
                 else "当前选定的扫描目录下暂未匹配到符合推荐条件的相册。",
                 buttonText = "前往添加扫描目录",
                 onButtonClick = onNavigateToSettings,
-                modifier = Modifier.fillMaxSize().padding(padding),
+                modifier = Modifier.padding(padding),
             )
             return@Scaffold
         }
@@ -156,8 +128,8 @@ internal fun RecommendationTab(
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Medium),
+            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
         ) {
             items(recommendations, key = { "${it.albumId}-${it.windowStart}" }) { rec ->
                 RecommendationCard(
@@ -184,39 +156,20 @@ internal fun RecommendationDetailScreen(
 ) {
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = recommendation.albumName,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = recommendation.reason,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "返回",
-                        )
-                    }
-                },
+            LocalAlbumSubScreenTopBar(
+                title = recommendation.albumName,
+                subtitle = recommendation.reason,
+                onBack = onBack,
             )
         },
     ) { padding ->
         if (recommendation.mediaItems.isEmpty()) {
-            Box(
-                modifier = Modifier.fillMaxSize().padding(padding),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("该推荐没有媒体项", style = MaterialTheme.typography.bodyLarge)
-            }
+            EmptyStateView(
+                icon = Icons.Outlined.AutoAwesome,
+                title = "该推荐没有媒体项",
+                description = "当前推荐分组内暂无可展示的媒体文件。",
+                modifier = Modifier.padding(padding),
+            )
             return@Scaffold
         }
 
@@ -224,48 +177,16 @@ internal fun RecommendationDetailScreen(
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
             modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(4.dp),
+            contentPadding = PaddingValues(LocalAlbumSpacing.XSmall),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             items(items.size, key = { index -> items[index].filePath }) { index ->
                 val item = items[index]
-                val context = androidx.compose.ui.platform.LocalContext.current
-                Box(
-                    modifier = Modifier
-                        .aspectRatio(1f)
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable { onMediaClick(items, index) },
-                ) {
-                    AsyncImage(
-                        model = coil.request.ImageRequest.Builder(context)
-                            .data(java.io.File(item.thumbnailPath ?: item.filePath))
-                            .crossfade(true)
-                            .size(THUMB_REQUEST_SIZE_GRID)
-                            .build(),
-                        contentDescription = item.fileName,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop,
-                    )
-                    if (item.type == com.renyxin.localalbum.core.model.MediaType.VIDEO) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(4.dp)
-                                .background(
-                                    androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.6f),
-                                    RoundedCornerShape(4.dp),
-                                )
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                text = VIDEO_BADGE_PLAY_TEXT,
-                                color = androidx.compose.ui.graphics.Color.White,
-                                fontSize = 10.sp,
-                            )
-                        }
-                    }
-                }
+                MediaGridCell(
+                    item = item,
+                    onClick = { onMediaClick(items, index) },
+                )
             }
         }
     }
@@ -280,7 +201,7 @@ private fun RecommendationCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(LocalAlbumRadius.Section),
         colors = CardDefaults.elevatedCardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ),
@@ -295,8 +216,8 @@ private fun RecommendationCard(
             )
 
             Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(LocalAlbumSpacing.Standard),
+                verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -321,7 +242,7 @@ private fun RecommendationCard(
                                 )
                             }
                         }
-                        Spacer(Modifier.width(12.dp))
+                        Spacer(Modifier.width(LocalAlbumSpacing.Medium))
                         Column {
                             Text(
                                 text = rec.albumName,
@@ -334,7 +255,7 @@ private fun RecommendationCard(
                             ) {
                                 // Phase 5: 推荐类别标签
                                 Surface(
-                                    shape = RoundedCornerShape(6.dp),
+                                    shape = RoundedCornerShape(LocalAlbumRadius.Compact),
                                     color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),
                                 ) {
                                     Text(
@@ -347,7 +268,7 @@ private fun RecommendationCard(
                                 Text(
                                     text = rec.directoryPath,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.outline,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
@@ -357,10 +278,10 @@ private fun RecommendationCard(
                     }
                     Column(
                         horizontalAlignment = Alignment.End,
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(LocalAlbumRadius.Button),
                             color = MaterialTheme.colorScheme.secondaryContainer,
                         ) {
                             Text(
@@ -428,7 +349,7 @@ private fun RecommendationThumbnailGrid(
 
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+            .clip(RoundedCornerShape(topStart = LocalAlbumRadius.Section, topEnd = LocalAlbumRadius.Section))
             .background(MaterialTheme.colorScheme.surfaceContainerHighest),
     ) {
         if (thumbnailPaths.isEmpty()) {

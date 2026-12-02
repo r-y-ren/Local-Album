@@ -23,9 +23,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -48,11 +50,9 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -79,7 +79,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -93,6 +92,7 @@ import com.renyxin.localalbum.data.db.dao.UserTagDao
 import com.renyxin.localalbum.data.repo.ScanState
 import com.renyxin.localalbum.ui.AlbumSourceTab
 import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.LoadingStateView
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_COVER
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_GRID
 import com.renyxin.localalbum.ui.components.AlbumSyncStatusBanner
@@ -102,6 +102,9 @@ import com.renyxin.localalbum.ui.components.DisplayMenuSection
 import com.renyxin.localalbum.ui.components.DisplayOptionsButton
 import com.renyxin.localalbum.ui.components.PickTargetCustomAlbumDialog
 import com.renyxin.localalbum.ui.components.TagCreateEditDialog
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
+import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import com.renyxin.localalbum.ui.vm.SettingsViewModel
 
@@ -202,7 +205,7 @@ internal fun AlbumsTab(
             onDismissRequest = { deletingTag = null },
             title = { Text("删除标签「${target.name}」？") },
             text = {
-                Text("仅移除该标签与 ${target.mediaCount} 项媒体的关联，不会删除手机中的原始照片或视频。")
+                Text("将移除该标签与 ${target.mediaCount} 项媒体的关联。")
             },
             confirmButton = {
                 TextButton(
@@ -222,9 +225,9 @@ internal fun AlbumsTab(
         CustomAlbumNameDialog(
             title = if (createParentName != null) "新建子分类" else "新建自定义分类",
             subtitle = if (createParentName != null) {
-                "将在「$createParentName」下创建子分类（仅索引，不移动或复制原文件）。"
+                "将在「$createParentName」下创建子分类。"
             } else {
-                "纯索引逻辑分类，可随时自由嵌套多级子分类，不改动磁盘原文件。"
+                "支持多级子分类，便于按主题整理照片。"
             },
             confirmText = "创建",
             onConfirm = { name -> viewModel.createCustomAlbum(name, parentId = createParentId) },
@@ -278,9 +281,9 @@ internal fun AlbumsTab(
             text = {
                 Text(
                     if (node.children.isNotEmpty()) {
-                        "将删除本分类及其 ${node.childAlbumCount} 个子分类的归类索引，不会删除磁盘上的原始照片或视频。"
+                        "将删除本分类及其 ${node.childAlbumCount} 个子分类。"
                     } else {
-                        "仅删除虚拟分类索引，不会删除磁盘上的原始照片或视频。"
+                        "确认删除该分类？"
                     },
                 )
             },
@@ -302,16 +305,10 @@ internal fun AlbumsTab(
     }
 
     if (sourceTab == AlbumSourceTab.FOLDERS && tree.isEmpty() && scanState is ScanState.Scanning) {
-        Box(
-            modifier = modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                CircularProgressIndicator()
-                Spacer(Modifier.height(16.dp))
-                Text("正在首次建立相册…", style = MaterialTheme.typography.bodyLarge)
-            }
-        }
+        LoadingStateView(
+            message = "正在首次建立相册…",
+            modifier = modifier,
+        )
         return
     }
 
@@ -325,8 +322,8 @@ internal fun AlbumsTab(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .padding(horizontal = LocalAlbumSpacing.Medium, vertical = LocalAlbumSpacing.Small),
+                horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SingleChoiceSegmentedButtonRow(
@@ -509,46 +506,18 @@ internal fun AlbumsTab(
 
             AlbumSourceTab.CUSTOM -> {
                 if (customTree.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(
-                                Icons.Default.CollectionsBookmark,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(56.dp),
-                            )
-                            Spacer(Modifier.height(14.dp))
-                            Text(
-                                text = "还没有自定义多级分类",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = "支持无限嵌套子分类（如「旅行 › 2026日本 › 京都」），纯索引归类，绝不移动或复制磁盘原文件。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                            Spacer(Modifier.height(16.dp))
-                            FilledTonalButton(
-                                onClick = {
-                                    createParentId = null
-                                    createParentName = null
-                                    showCreateCustomDialog = true
-                                },
-                            ) {
-                                Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text("新建第一个分类")
-                            }
-                        }
-                    }
+                    EmptyStateView(
+                        icon = Icons.Default.CollectionsBookmark,
+                        title = "还没有自定义多级分类",
+                        description = "支持多级嵌套子分类（如「旅行 › 2026日本 › 京都」），方便按主题整理照片。",
+                        actionLabel = "新建第一个分类",
+                        onAction = {
+                            createParentId = null
+                            createParentName = null
+                            showCreateCustomDialog = true
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 } else if (isTreeView) {
                     CustomAlbumTreeView(
                         tree = customTree,
@@ -654,15 +623,20 @@ private fun HierarchicalFolderGridView(
         LazyVerticalGrid(
             columns = GridCells.Fixed(safeColumns),
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(
+                start = LocalAlbumSpacing.Medium,
+                top = LocalAlbumSpacing.Small,
+                end = LocalAlbumSpacing.Medium,
+                bottom = LocalAlbumSpacing.FloatingProgressClearance + LocalAlbumSpacing.Large,
+            ),
+            horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
+            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
         ) {
             if (currentParent != null && currentParent.mediaCount > 0) {
                 item(span = { GridItemSpan(safeColumns) }, key = "direct-media-banner") {
                     Surface(
                         onClick = { onOpenAlbumDetail(currentParent) },
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(LocalAlbumRadius.Card),
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -764,15 +738,20 @@ private fun HierarchicalCustomAlbumGridView(
         LazyVerticalGrid(
             columns = GridCells.Fixed(safeColumns),
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(
+                start = LocalAlbumSpacing.Medium,
+                top = LocalAlbumSpacing.Small,
+                end = LocalAlbumSpacing.Medium,
+                bottom = LocalAlbumSpacing.FloatingProgressClearance + LocalAlbumSpacing.Large,
+            ),
+            horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
+            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
         ) {
             if (currentParent != null) {
                 item(span = { GridItemSpan(safeColumns) }, key = "custom-current-banner") {
                     Surface(
                         onClick = { onOpenAlbum(currentParent) },
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(LocalAlbumRadius.Card),
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -844,18 +823,24 @@ private fun AlbumBreadcrumbBar(
         modifier = Modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp, vertical = 4.dp),
+            .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = rootLabel,
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.primary,
+        Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
+                .widthIn(min = LocalAlbumTouchTarget.MinSize)
+                .heightIn(min = LocalAlbumTouchTarget.MinSize)
+                .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
                 .clickable(onClick = onRootClick)
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-        )
+                .padding(horizontal = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = rootLabel,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
         crumbs.forEachIndexed { idx, name ->
             Icon(
                 Icons.AutoMirrored.Filled.KeyboardArrowRight,
@@ -864,16 +849,22 @@ private fun AlbumBreadcrumbBar(
                 modifier = Modifier.size(16.dp),
             )
             val isLast = idx == crumbs.lastIndex
-            Text(
-                text = name,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
-                color = if (isLast) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+            Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .widthIn(min = LocalAlbumTouchTarget.MinSize)
+                    .heightIn(min = LocalAlbumTouchTarget.MinSize)
+                    .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
                     .clickable(enabled = !isLast) { onCrumbClick(idx) }
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-            )
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = name,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (isLast) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+                )
+            }
         }
     }
 }
@@ -918,7 +909,12 @@ private fun AlbumTreeView(
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+        contentPadding = PaddingValues(
+            start = LocalAlbumSpacing.Small,
+            top = LocalAlbumSpacing.XSmall,
+            end = LocalAlbumSpacing.Small,
+            bottom = LocalAlbumSpacing.FloatingProgressClearance + LocalAlbumSpacing.Large,
+        ),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         items(visibleRows, key = { it.album.id }) { row ->
@@ -984,7 +980,12 @@ private fun CustomAlbumTreeView(
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+        contentPadding = PaddingValues(
+            start = LocalAlbumSpacing.Small,
+            top = LocalAlbumSpacing.XSmall,
+            end = LocalAlbumSpacing.Small,
+            bottom = LocalAlbumSpacing.FloatingProgressClearance + LocalAlbumSpacing.Large,
+        ),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         items(visibleRows, key = { it.first.albumId }) { (node, depth, isExpanded) ->
@@ -998,9 +999,9 @@ private fun CustomAlbumTreeView(
                 onClick = { onOpenAlbum(node) },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = (depth * 16).dp, end = 8.dp, top = 2.dp, bottom = 2.dp)
+                    .padding(start = (depth * 16).dp, end = LocalAlbumSpacing.Small, top = 2.dp, bottom = 2.dp)
                     .animateItem(),
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(LocalAlbumRadius.Card),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 tonalElevation = 1.dp,
             ) {
@@ -1084,8 +1085,8 @@ private fun AlbumTreeRow(
         onClick = onClick,
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = indent, end = 8.dp, top = 2.dp, bottom = 2.dp),
-        shape = RoundedCornerShape(12.dp),
+            .padding(start = indent, end = LocalAlbumSpacing.Small, top = 2.dp, bottom = 2.dp),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 1.dp,
     ) {
@@ -1172,14 +1173,14 @@ private fun AlbumGridCard(
     Surface(
         onClick = onClick,
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 1.dp,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(8.dp),
+                .padding(LocalAlbumSpacing.Small),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Box(modifier = Modifier.fillMaxWidth()) {
@@ -1192,7 +1193,7 @@ private fun AlbumGridCard(
                 )
                 if (hasChildren) {
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(LocalAlbumRadius.Compact),
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
                         modifier = Modifier
                             .align(Alignment.TopEnd)
@@ -1218,7 +1219,7 @@ private fun AlbumGridCard(
                     }
                 }
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(LocalAlbumSpacing.Small))
             Text(
                 text = album.name,
                 style = MaterialTheme.typography.titleSmall,
@@ -1259,14 +1260,14 @@ private fun CustomAlbumGridCard(
     Surface(
         onClick = onClick,
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 1.dp,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(8.dp),
+                .padding(LocalAlbumSpacing.Small),
         ) {
             Box(modifier = Modifier.fillMaxWidth()) {
                 AlbumPathsCover(
@@ -1278,7 +1279,7 @@ private fun CustomAlbumGridCard(
                 )
                 if (hasChildren) {
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(LocalAlbumRadius.Compact),
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
                         modifier = Modifier
                             .align(Alignment.TopStart)
@@ -1305,9 +1306,9 @@ private fun CustomAlbumGridCard(
                 }
                 Box(modifier = Modifier.align(Alignment.TopEnd)) {
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(LocalAlbumRadius.Compact),
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
-                        modifier = Modifier.padding(4.dp),
+                        modifier = Modifier.padding(LocalAlbumSpacing.XSmall),
                     ) {
                         IconButton(
                             onClick = { menuExpanded = true },
@@ -1331,7 +1332,7 @@ private fun CustomAlbumGridCard(
                     )
                 }
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(LocalAlbumSpacing.Small))
             Text(
                 text = node.name,
                 style = MaterialTheme.typography.titleSmall,
@@ -1440,7 +1441,7 @@ internal fun AlbumPathsCover(
 
     Box(
         modifier = baseModifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
             .background(MaterialTheme.colorScheme.surfaceContainerHighest),
     ) {
         val requestSize = if (size != null && size <= 64.dp) THUMB_REQUEST_SIZE_COVER else THUMB_REQUEST_SIZE_GRID

@@ -25,6 +25,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 
 /**
  * 统一「显示方式」下拉菜单中的单个可选项。
@@ -88,14 +89,14 @@ fun DisplayOptionsButton(
         ) {
             nonEmptySections.forEachIndexed { sectionIndex, section ->
                 if (sectionIndex > 0) {
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                    HorizontalDivider(modifier = Modifier.padding(vertical = LocalAlbumSpacing.XSmall))
                 }
                 Text(
                     text = section.title,
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = LocalAlbumSpacing.Standard, vertical = 6.dp),
                 )
                 section.options.forEach { option ->
                     DropdownMenuItem(
@@ -105,10 +106,10 @@ fun DisplayOptionsButton(
                                 Icon(
                                     imageVector = optIcon,
                                     contentDescription = null,
-                                    tint = if (option.selected) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    tint = when {
+                                        !option.enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                                        option.selected -> MaterialTheme.colorScheme.primary
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                                     },
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -118,10 +119,10 @@ fun DisplayOptionsButton(
                             Text(
                                 text = option.label,
                                 fontWeight = if (option.selected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (option.selected) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
+                                color = when {
+                                    !option.enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                                    option.selected -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurface
                                 },
                             )
                         },
@@ -130,7 +131,11 @@ fun DisplayOptionsButton(
                                 Icon(
                                     imageVector = Icons.Default.Check,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
+                                    tint = if (option.enabled) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                                    },
                                     modifier = Modifier.size(18.dp),
                                 )
                             }

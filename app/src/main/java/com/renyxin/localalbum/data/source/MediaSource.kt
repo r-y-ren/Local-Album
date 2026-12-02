@@ -373,17 +373,18 @@ class MediaSource(
         scanCache: ScanRunCache?,
     ): List<MediaItem> {
         val startedAt = SystemClock.elapsedRealtime()
-        val slots = Semaphore(SCAN_PARSE_CONCURRENCY.coerceIn(1,maxOf(1,batch.size)))
+        val parallel = adaptiveScanParseConcurrency().coerceIn(1, maxOf(1, batch.size))
+        val slots = Semaphore(parallel)
         val parsed = coroutineScope {
-            batch.map { (file,type) ->
-                async(Dispatchers.IO) { slots.withPermit { buildMediaItem(file,type,cache,scanCache) } }
+            batch.map { (file, type) ->
+                async(Dispatchers.IO) { slots.withPermit { buildMediaItem(file, type, cache, scanCache) } }
             }.awaitAll()
         }
         val images = parsed.count { it.type == MediaType.IMAGE }
         Log.i(
             TAG,
             "scan parse batch=${parsed.size} image=$images video=${parsed.size - images} " +
-                "parallel=$SCAN_PARSE_CONCURRENCY elapsed=${SystemClock.elapsedRealtime() - startedAt}ms",
+                "parallel=$parallel elapsed=${SystemClock.elapsedRealtime() - startedAt}ms",
         )
         return parsed
     }
@@ -1197,8 +1198,13 @@ class MediaSource(
         /** androidx ExifInterface 不支持的图片扩展名：构造实例只会白付一次嗅探 I/O。 */
         val NO_EXIF_EXTENSIONS = setOf("gif", "bmp")
 
-        /** 扫描批内元数据解析并行度，与 mediaMetaExecutor 池上限对齐。 */
+        /** 扫描批内元数据解析基础并行度，视频仍受 mediaMetaExecutor (<=4) 池上限约束。 */
         const val SCAN_PARSE_CONCURRENCY = 4
+        const val MAX_SCAN_PARSE_CONCURRENCY = 8
+
+        internal fun adaptiveScanParseConcurrency(
+            logicalCpuCores: Int = Runtime.getRuntime().availableProcessors(),
+        ): Int = logicalCpuCores.coerceIn(SCAN_PARSE_CONCURRENCY, MAX_SCAN_PARSE_CONCURRENCY)
 
         val DefaultIgnoreDirs = setOf(
             ".thumbnails", ".thumbnails2",

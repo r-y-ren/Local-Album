@@ -67,6 +67,8 @@ import com.renyxin.localalbum.core.pipeline.AnalysisProgress
 import com.renyxin.localalbum.core.pipeline.ProgressManager
 import com.renyxin.localalbum.data.db.entity.LibraryPipelineStage
 import com.renyxin.localalbum.data.db.entity.LibraryPipelineState
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 
 /**
  * 全局进度指示器（Phase 5.1-5.3）。
@@ -231,8 +233,8 @@ private fun ExpandableProgressCard(
     val summary = remember(progress, pipelineState) { buildProgressSummary(progress, pipelineState) }
 
     Card(
-        modifier = Modifier.fillMaxWidth().padding(12.dp),
-        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth().padding(LocalAlbumSpacing.Medium),
+        shape = RoundedCornerShape(LocalAlbumRadius.FloatingBar),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.97f),
         ),
@@ -324,8 +326,8 @@ private fun ScanProgressCard(
     onCancel: (() -> Unit)? = null,
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth().padding(12.dp),
-        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth().padding(LocalAlbumSpacing.Medium),
+        shape = RoundedCornerShape(LocalAlbumRadius.FloatingBar),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.97f),
         ),
@@ -399,8 +401,8 @@ private fun ThumbnailProgressCard(
     onCancel: (() -> Unit)? = null,
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth().padding(12.dp),
-        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth().padding(LocalAlbumSpacing.Medium),
+        shape = RoundedCornerShape(LocalAlbumRadius.FloatingBar),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.97f),
         ),
@@ -455,8 +457,8 @@ private fun ThumbnailProgressCard(
 @Composable
 private fun WaitingBatchCard(onCancel: (() -> Unit)? = null) {
     Card(
-        modifier = Modifier.fillMaxWidth().padding(12.dp),
-        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth().padding(LocalAlbumSpacing.Medium),
+        shape = RoundedCornerShape(LocalAlbumRadius.FloatingBar),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.97f),
         ),
@@ -500,7 +502,7 @@ private fun ExpandedDetail(
     onCancel: (() -> Unit)?,
 ) {
     Column(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 14.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = LocalAlbumSpacing.Standard).padding(bottom = 14.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (summary.isGlobalBacked) {
@@ -554,7 +556,7 @@ private fun ExpandedDetail(
                     containerColor = MaterialTheme.colorScheme.errorContainer,
                     contentColor = MaterialTheme.colorScheme.onErrorContainer,
                 ),
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(LocalAlbumRadius.Button),
             ) {
                 Icon(Icons.Default.Cancel, null, Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))

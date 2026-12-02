@@ -10,11 +10,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -23,8 +26,6 @@ import androidx.compose.material.icons.filled.Brightness5
 import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -44,6 +45,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
+import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 import com.renyxin.localalbum.ui.theme.ThemeMode
 
 /**
@@ -84,7 +88,8 @@ private fun WelcomePage(onNext: () -> Unit, onSkip: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 32.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = LocalAlbumSpacing.Large, vertical = LocalAlbumSpacing.Standard),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -113,7 +118,7 @@ private fun WelcomePage(onNext: () -> Unit, onSkip: () -> Unit) {
             color = MaterialTheme.colorScheme.onBackground,
         )
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(LocalAlbumSpacing.Standard))
 
         Text(
             text = "你的本地相册管家，无需联网、不上传隐私。\n智能按文件夹组织相册，支持搜索、收藏与回收站。",
@@ -122,22 +127,25 @@ private fun WelcomePage(onNext: () -> Unit, onSkip: () -> Unit) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        Spacer(Modifier.height(64.dp))
+        Spacer(Modifier.height(48.dp))
 
         Button(
             onClick = onNext,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(52.dp),
-            shape = RoundedCornerShape(14.dp),
+                .heightIn(min = 52.dp),
+            shape = RoundedCornerShape(LocalAlbumRadius.Button),
         ) {
             Text("下一步", fontSize = 16.sp)
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(LocalAlbumSpacing.Medium))
 
-        TextButton(onClick = onSkip) {
-            Text("跳过", color = MaterialTheme.colorScheme.outline)
+        TextButton(
+            onClick = onSkip,
+            modifier = Modifier.heightIn(min = LocalAlbumTouchTarget.MinSize),
+        ) {
+            Text("跳过", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -152,7 +160,8 @@ private fun ThemePage(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 32.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = LocalAlbumSpacing.Large, vertical = LocalAlbumSpacing.Standard),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -162,15 +171,15 @@ private fun ThemePage(
             fontWeight = FontWeight.Bold,
         )
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(LocalAlbumSpacing.Medium))
 
         Text(
             text = "随时可在设置中更改",
             style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.outline,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        Spacer(Modifier.height(32.dp))
+        Spacer(Modifier.height(LocalAlbumSpacing.Large))
 
         ThemeOption(
             label = "跟随系统",
@@ -180,7 +189,7 @@ private fun ThemePage(
             onClick = { onThemeSelected(ThemeMode.System) },
         )
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(LocalAlbumSpacing.Medium))
 
         ThemeOption(
             label = "浅色模式",
@@ -190,7 +199,7 @@ private fun ThemePage(
             onClick = { onThemeSelected(ThemeMode.Light) },
         )
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(LocalAlbumSpacing.Medium))
 
         ThemeOption(
             label = "深色模式",
@@ -200,16 +209,18 @@ private fun ThemePage(
             onClick = { onThemeSelected(ThemeMode.Dark) },
         )
 
-        Spacer(Modifier.height(48.dp))
+        Spacer(Modifier.height(36.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
         ) {
             Button(
                 onClick = onBack,
-                modifier = Modifier.weight(1f).height(52.dp),
-                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 52.dp),
+                shape = RoundedCornerShape(LocalAlbumRadius.Button),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.surfaceVariant,
                     contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -222,8 +233,10 @@ private fun ThemePage(
 
             Button(
                 onClick = onNext,
-                modifier = Modifier.weight(1f).height(52.dp),
-                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 52.dp),
+                shape = RoundedCornerShape(LocalAlbumRadius.Button),
             ) {
                 Text("下一步", fontSize = 16.sp)
                 Spacer(Modifier.width(6.dp))
@@ -249,9 +262,9 @@ private fun ThemeOption(
         modifier = Modifier
             .fillMaxWidth()
             .animateContentSize(),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
         color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
-        else MaterialTheme.colorScheme.surface,
+        else MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = if (selected) 2.dp else 0.dp,
         border = androidx.compose.foundation.BorderStroke(
             width = if (selected) 2.dp else 1.dp,
@@ -261,7 +274,7 @@ private fun ThemeOption(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 16.dp),
+                .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Standard),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -283,7 +296,7 @@ private fun ThemeOption(
                 )
             }
 
-            Spacer(Modifier.width(16.dp))
+            Spacer(Modifier.width(LocalAlbumSpacing.Standard))
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -296,7 +309,7 @@ private fun ThemeOption(
                 Text(
                     text = description,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.outline,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
@@ -308,7 +321,8 @@ private fun DonePage(onComplete: () -> Unit, onBack: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 32.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = LocalAlbumSpacing.Large, vertical = LocalAlbumSpacing.Standard),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -335,7 +349,7 @@ private fun DonePage(onComplete: () -> Unit, onBack: () -> Unit) {
             fontWeight = FontWeight.Bold,
         )
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(LocalAlbumSpacing.Medium))
 
         Text(
             text = "选择扫描目录后即可开始浏览你的相册。",
@@ -344,22 +358,25 @@ private fun DonePage(onComplete: () -> Unit, onBack: () -> Unit) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        Spacer(Modifier.height(64.dp))
+        Spacer(Modifier.height(48.dp))
 
         Button(
             onClick = onComplete,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(52.dp),
-            shape = RoundedCornerShape(14.dp),
+                .heightIn(min = 52.dp),
+            shape = RoundedCornerShape(LocalAlbumRadius.Button),
         ) {
             Text("开始使用", fontSize = 16.sp)
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(LocalAlbumSpacing.Medium))
 
-        TextButton(onClick = onBack) {
-            Text("上一步", color = MaterialTheme.colorScheme.outline)
+        TextButton(
+            onClick = onBack,
+            modifier = Modifier.heightIn(min = LocalAlbumTouchTarget.MinSize),
+        ) {
+            Text("上一步", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

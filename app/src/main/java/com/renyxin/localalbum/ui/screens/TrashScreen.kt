@@ -28,16 +28,13 @@ import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.itemKey
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.RestoreFromTrash
-import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -62,6 +59,15 @@ import coil.request.ImageRequest
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.saf.MediaStoreDeleteRequest
+import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.LoadingStateView
+import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
+import com.renyxin.localalbum.ui.SectionCard
+import com.renyxin.localalbum.ui.components.MediaSelectionBottomBar
+import com.renyxin.localalbum.ui.components.MediaSelectionTopBar
+import com.renyxin.localalbum.ui.components.SelectionAction
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -436,59 +442,17 @@ fun TrashScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             if (isSelectionMode) {
-                // 多选模式顶栏
-                TopAppBar(
-                    title = { Text("已选择 ${selectedPaths.size} 项") },
-                    navigationIcon = {
-                        IconButton(onClick = {
-                            selectedPaths.clear()
-                            isSelectionMode = false
-                        }) {
-                            Icon(Icons.Default.Close, "退出多选")
-                        }
+                MediaSelectionTopBar(
+                    selectedCount = selectedPaths.size,
+                    onClose = {
+                        selectedPaths.clear()
+                        isSelectionMode = false
                     },
-                    actions = {
-                        // 恢复按钮
-                        IconButton(enabled = !anyDeleteBusy, onClick = {
-                            if (selectedPaths.isNotEmpty()) {
-                                onRestore(selectedPaths.keys.toList())
-                                selectedPaths.clear()
-                                isSelectionMode = false
-                            }
-                        }) {
-                            Icon(
-                                Icons.Default.RestoreFromTrash,
-                                contentDescription = "恢复",
-                                tint = if (selectedPaths.isEmpty())
-                                    MaterialTheme.colorScheme.outline
-                                else MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                        // 永久删除按钮
-                        IconButton(enabled = !anyDeleteBusy, onClick = {
-                            if (selectedPaths.isNotEmpty()) showDeleteConfirm = true
-                        }) {
-                            Icon(
-                                Icons.Default.DeleteForever,
-                                contentDescription = "永久删除",
-                                tint = if (selectedPaths.isEmpty())
-                                    MaterialTheme.colorScheme.outline
-                                else MaterialTheme.colorScheme.error,
-                            )
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                    ),
                 )
             } else {
-                TopAppBar(
-                    title = { Text("回收站 ($totalCount)") },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
-                        }
-                    },
+                LocalAlbumSubScreenTopBar(
+                    title = "回收站 ($totalCount)",
+                    onBack = onBack,
                     actions = {
                         if (totalCount > 0) {
                             IconButton(enabled = !anyDeleteBusy, onClick = { showClearConfirm = true }) {
@@ -503,20 +467,35 @@ fun TrashScreen(
                 )
             }
         },
-        floatingActionButton = {
+        bottomBar = {
             if (isSelectionMode) {
-                // 快捷恢复按钮
-                ExtendedFloatingActionButton(
-                    onClick = {
-                        if (!anyDeleteBusy && selectedPaths.isNotEmpty()) {
-                            onRestore(selectedPaths.keys.toList())
-                            selectedPaths.clear()
-                            isSelectionMode = false
-                        }
-                    },
-                    icon = { Icon(Icons.Default.RestoreFromTrash, "恢复") },
-                    text = { Text("恢复 (${selectedPaths.size})") },
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                val hasSelection = selectedPaths.isNotEmpty()
+                MediaSelectionBottomBar(
+                    actions = listOf(
+                        SelectionAction(
+                            label = "恢复",
+                            icon = Icons.Default.RestoreFromTrash,
+                            contentDescription = "恢复",
+                            enabled = hasSelection && !anyDeleteBusy,
+                            onClick = {
+                                if (selectedPaths.isNotEmpty()) {
+                                    onRestore(selectedPaths.keys.toList())
+                                    selectedPaths.clear()
+                                    isSelectionMode = false
+                                }
+                            },
+                        ),
+                        SelectionAction(
+                            label = "永久删除",
+                            icon = Icons.Default.DeleteForever,
+                            contentDescription = "永久删除",
+                            isDestructive = true,
+                            enabled = hasSelection && !anyDeleteBusy,
+                            onClick = {
+                                if (selectedPaths.isNotEmpty()) showDeleteConfirm = true
+                            },
+                        ),
+                    ),
                 )
             }
         },
@@ -530,41 +509,18 @@ fun TrashScreen(
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
+        if (totalCount == 0 && trashedItems.loadState.refresh is androidx.paging.LoadState.Loading) {
+            LoadingStateView(modifier = Modifier.padding(padding))
+            return@Scaffold
+        }
+
         if (totalCount == 0 && trashedItems.loadState.refresh !is androidx.paging.LoadState.Loading) {
-            // 空回收站 —— 增强空状态
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        imageVector = Icons.Default.DeleteOutline,
-                        contentDescription = null,
-                        modifier = Modifier.size(80.dp),
-                        tint = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Text(
-                        text = "回收站为空",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "被移到回收站的媒体文件将在这里显示",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.outline,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "文件将在 $TRASH_RETENTION_DAYS 天后自动永久删除",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                }
-            }
+            EmptyStateView(
+                icon = Icons.Default.DeleteOutline,
+                title = "回收站为空",
+                description = "被移到回收站的媒体文件将在这里显示\n文件将在 $TRASH_RETENTION_DAYS 天后自动永久删除",
+                modifier = Modifier.padding(padding),
+            )
             return@Scaffold
         }
 
@@ -581,22 +537,17 @@ fun TrashScreen(
 
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Small),
+            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
         ) {
             // 提示横幅
             if (retentionBannerDays != null && !isSelectionMode) {
                 item(key = "banner") {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
+                    SectionCard(
+                        contentPadding = PaddingValues(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Medium),
                     ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
@@ -605,7 +556,7 @@ fun TrashScreen(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp),
                             )
-                            Spacer(Modifier.width(12.dp))
+                            Spacer(Modifier.width(LocalAlbumSpacing.Medium))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = if (retentionBannerDays > 0) {
@@ -619,7 +570,7 @@ fun TrashScreen(
                                 Text(
                                     text = "回收站中的文件保留 $TRASH_RETENTION_DAYS 天后将自动永久删除",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.outline,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                         }
@@ -689,19 +640,20 @@ private fun TrashItemRow(
                 onClick = onClick,
                 onLongClick = onLongClick,
             ),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
         colors = CardDefaults.cardColors(
             // 待删行用更深的容器色；选择态只在非待删时生效
             containerColor = when {
                 isPendingDelete -> MaterialTheme.colorScheme.surfaceContainerHighest
                 isSelected -> MaterialTheme.colorScheme.primaryContainer
-                else -> MaterialTheme.colorScheme.surface
+                else -> MaterialTheme.colorScheme.surfaceContainerLow
             },
         ),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(8.dp),
+                .padding(LocalAlbumSpacing.Small),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // 选择框
@@ -713,7 +665,7 @@ private fun TrashItemRow(
                     tint = if (isSelected)
                         MaterialTheme.colorScheme.primary
                     else MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.padding(end = 8.dp).size(24.dp),
+                    modifier = Modifier.padding(end = LocalAlbumSpacing.Small).size(24.dp),
                 )
             }
 
@@ -728,7 +680,7 @@ private fun TrashItemRow(
                     contentDescription = item.fileName,
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
                         .background(MaterialTheme.colorScheme.surfaceVariant),
                     contentScale = ContentScale.Crop,
                     alpha = if (isPendingDelete) 0.5f else 1f,

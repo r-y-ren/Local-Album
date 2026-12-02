@@ -31,6 +31,9 @@ interface EmbeddingDao {
     @Query("SELECT * FROM media_embeddings WHERE filePath = :filePath AND spaceId = :spaceId LIMIT 1")
     suspend fun getByFilePathInSpace(filePath: String, spaceId: String): MediaEmbedding?
 
+    @Query("SELECT * FROM media_embeddings WHERE filePath IN (:filePaths) AND spaceId = :spaceId")
+    suspend fun getByFilePathsInSpace(filePaths: List<String>, spaceId: String): List<MediaEmbedding>
+
     /** 仅供 DatabaseExporter 历史单 JSON 兼容导出，运行时路径禁止调用。 */
     @Deprecated("Legacy single-JSON export only; use keyset paging for bounded export")
     @Query("SELECT * FROM media_embeddings")

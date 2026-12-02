@@ -4,9 +4,6 @@ import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlin.reflect.KClass
 
 /**
@@ -53,13 +50,15 @@ import kotlin.reflect.KClass
 /**
  * Provider 类型标签 — 帮助用户理解每种 Provider 的特性。
  */
-enum class ProviderType {
+enum class ProviderType(val displayLabel: String) {
     /** 内置实现（传统 CV 或 ML Kit），无需下载模型，立即可用 */
-    BUILTIN,
+    BUILTIN("内置"),
     /** 基于 TFLite/ONNX 模型的深度学习实现，需下载模型文件 */
-    MODEL,
+    MODEL("内置模型"),
     /** 演示实现，仅供开发参考 */
-    DEMO,
+    DEMO("演示"),
+    /** 本地安全导入的外部模型包 */
+    IMPORTED("已导入"),
 }
 
 /**
@@ -97,7 +96,7 @@ class CapabilityRegistryV2 {
      * @property activeProviderId 当前激活的 Provider ID (StateFlow)
      */
     private data class SlotEntry<T : Any>(
-        val slot: CapabilitySlot<T>,
+        var slot: CapabilitySlot<T>,
         val providers: MutableMap<String, T> = mutableMapOf(),
         val activeProviderId: MutableStateFlow<String> = MutableStateFlow(""),
         val providerTypes: MutableMap<String, ProviderType> = mutableMapOf(),
@@ -115,7 +114,7 @@ class CapabilityRegistryV2 {
     val slotMetadataList: StateFlow<List<SlotMetadata>> = _slotMetadataList.asStateFlow()
 
     /** 并发保护 */
-    private val mutex = Mutex()
+    private val stateLock = Any()
 
     // ===================== 槽位注册 =====================
 
@@ -127,13 +126,15 @@ class CapabilityRegistryV2 {
      * @param slot 槽位元数据
      */
     fun <T : Any> registerSlot(slot: CapabilitySlot<T>) {
-        val entry = SlotEntry(
-            slot = slot,
-            activeProviderId = MutableStateFlow(slot.defaultProviderId),
-        )
-        slots[slot.slotId] = entry
-        // 注册槽位后立即刷新元数据，否则 slotMetadataList 在注册 Provider 前为空
-        emitSlotMetadata()
+        synchronized(stateLock) {
+            val entry = SlotEntry(
+                slot = slot,
+                activeProviderId = MutableStateFlow(slot.defaultProviderId),
+            )
+            slots[slot.slotId] = entry
+            // 注册槽位后立即刷新元数据，否则 slotMetadataList 在注册 Provider 前为空
+            emitSlotMetadataLocked()
+        }
         Log.d(TAG, "槽位已注册: ${slot.slotId} (${slot.displayName})")
     }
 
@@ -157,38 +158,88 @@ class CapabilityRegistryV2 {
         isDefault: Boolean = false,
         providerType: ProviderType = ProviderType.BUILTIN,
     ) {
-        @Suppress("UNCHECKED_CAST")
-        val entry = slots[slotId] as? SlotEntry<T>
-            ?: throw IllegalArgumentException("槽位 '$slotId' 未注册，请先调用 registerSlot()")
+        synchronized(stateLock) {
+            @Suppress("UNCHECKED_CAST")
+            val entry = slots[slotId] as? SlotEntry<T>
+                ?: throw IllegalArgumentException("槽位 '$slotId' 未注册，请先调用 registerSlot()")
 
-        // 类型安全：校验 Provider 实现了槽位声明的接口，避免跨槽位误注册导致后续 CCE
-        if (!entry.slot.interfaceClass.isInstance(provider)) {
-            throw IllegalArgumentException(
-                "Provider 类型不匹配: 槽位 '$slotId' 期望 ${entry.slot.interfaceClass.simpleName}，" +
-                    "实际 ${provider::class.simpleName}",
-            )
+            // 类型安全：校验 Provider 实现了槽位声明的接口，避免跨槽位误注册导致后续 CCE
+            if (!entry.slot.interfaceClass.isInstance(provider)) {
+                throw IllegalArgumentException(
+                    "Provider 类型不匹配: 槽位 '$slotId' 期望 ${entry.slot.interfaceClass.simpleName}，" +
+                        "实际 ${provider::class.simpleName}",
+                )
+            }
+
+            entry.providers[providerId] = provider
+            entry.providerTypes[providerId] = providerType
+
+            // 模型类型 Provider 初始状态为 NOT_DOWNLOADED；已导入模型包初始即 READY；内置/Demo 为 ALWAYS_READY
+            val initialReadiness = when (providerType) {
+                ProviderType.MODEL -> ModelReadiness.NOT_DOWNLOADED
+                ProviderType.IMPORTED -> ModelReadiness.READY
+                else -> ModelReadiness.ALWAYS_READY
+            }
+            entry.modelStatuses[providerId] = MutableStateFlow(initialReadiness)
+            entry.modelProgresses[providerId] = MutableStateFlow(0f)
+
+            if (isDefault) {
+                entry.slot = entry.slot.copy(defaultProviderId = providerId)
+            }
+
+            // 如果指定为默认或尚无激活项，则激活
+            if (isDefault || entry.activeProviderId.value.isEmpty() ||
+                entry.activeProviderId.value !in entry.providers
+            ) {
+                entry.activeProviderId.value = providerId
+            }
+
+            emitSlotMetadataLocked()
         }
-
-        entry.providers[providerId] = provider
-        entry.providerTypes[providerId] = providerType
-
-        // 模型类型 Provider 初始状态为 NOT_DOWNLOADED，内置/Demo 为 ALWAYS_READY
-        val initialReadiness = when (providerType) {
-            ProviderType.MODEL -> ModelReadiness.NOT_DOWNLOADED
-            else -> ModelReadiness.ALWAYS_READY
-        }
-        entry.modelStatuses[providerId] = MutableStateFlow(initialReadiness)
-        entry.modelProgresses[providerId] = MutableStateFlow(0f)
-
-        // 如果指定为默认或尚无激活项，则激活
-        if (isDefault || entry.activeProviderId.value.isEmpty() ||
-            entry.activeProviderId.value !in entry.providers
-        ) {
-            entry.activeProviderId.value = providerId
-        }
-
-        emitSlotMetadata()
         Log.d(TAG, "Provider 已注册: $providerId → 槽位 $slotId (type=$providerType, isDefault=$isDefault)")
+    }
+
+    /**
+     * 从指定槽位注销一个非默认 Provider（主要用于删除已导入模型包）。
+     *
+     * 规则：
+     * - 槽位不存在、Provider 未注册、目标为 `slot.defaultProviderId`、或槽位仅剩 <= 1 个 Provider 时拒绝并返回 false；
+     * - 若目标当前处于激活状态，先将 activeProviderId 回退至 `slot.defaultProviderId`（若已注册）或剩余首个 Provider 后再移除。
+     */
+    fun unregisterProvider(slotId: String, providerId: String): Boolean {
+        synchronized(stateLock) {
+            val entry = slots[slotId] ?: run {
+                Log.w(TAG, "注销失败：槽位 '$slotId' 未注册")
+                return false
+            }
+            if (providerId !in entry.providers) {
+                Log.w(TAG, "注销失败：Provider '$providerId' 在槽位 '$slotId' 中未注册")
+                return false
+            }
+            if (providerId == entry.slot.defaultProviderId || entry.providers.size <= 1) {
+                Log.w(TAG, "拒绝注销默认或唯一 Provider: $providerId (槽位 $slotId)")
+                return false
+            }
+            if (entry.activeProviderId.value == providerId) {
+                val fallbackId = entry.slot.defaultProviderId.takeIf {
+                    it != providerId && it in entry.providers
+                } ?: entry.providers.keys.firstOrNull { it != providerId }
+                if (fallbackId == null) {
+                    Log.w(TAG, "注销失败：槽位 '$slotId' 无可用回退 Provider")
+                    return false
+                }
+                entry.activeProviderId.value = fallbackId
+            }
+
+            entry.providers.remove(providerId)
+            entry.providerTypes.remove(providerId)
+            entry.modelStatuses.remove(providerId)
+            entry.modelProgresses.remove(providerId)
+            entry.providerModelIds.remove(providerId)
+            emitSlotMetadataLocked()
+        }
+        Log.i(TAG, "Provider 已注销: $providerId (槽位 $slotId)")
+        return true
     }
 
     // ===================== 激活/切换 =====================
@@ -201,19 +252,20 @@ class CapabilityRegistryV2 {
      * @return 是否成功激活
      */
     fun activateProvider(slotId: String, providerId: String): Boolean {
-        val entry = slots[slotId] ?: run {
-            Log.w(TAG, "槽位 '$slotId' 未注册")
-            return false
-        }
+        synchronized(stateLock) {
+            val entry = slots[slotId] ?: run {
+                Log.w(TAG, "槽位 '$slotId' 未注册")
+                return false
+            }
 
-        @Suppress("UNCHECKED_CAST")
-        if (providerId !in entry.providers) {
-            Log.w(TAG, "Provider '$providerId' 在槽位 '$slotId' 中未注册")
-            return false
-        }
+            if (providerId !in entry.providers) {
+                Log.w(TAG, "Provider '$providerId' 在槽位 '$slotId' 中未注册")
+                return false
+            }
 
-        entry.activeProviderId.value = providerId
-        emitSlotMetadata()
+            entry.activeProviderId.value = providerId
+            emitSlotMetadataLocked()
+        }
         Log.i(TAG, "激活 Provider: $providerId (槽位 $slotId)")
         return true
     }
@@ -234,10 +286,12 @@ class CapabilityRegistryV2 {
         readiness: ModelReadiness,
         progress: Float = 0f,
     ) {
-        val entry = slots[slotId] ?: return
-        entry.modelStatuses[providerId]?.value = readiness
-        entry.modelProgresses[providerId]?.value = progress
-        emitSlotMetadata()
+        synchronized(stateLock) {
+            val entry = slots[slotId] ?: return
+            entry.modelStatuses[providerId]?.value = readiness
+            entry.modelProgresses[providerId]?.value = progress
+            emitSlotMetadataLocked()
+        }
     }
 
     /**
@@ -247,16 +301,18 @@ class CapabilityRegistryV2 {
      * @param providerId Provider ID
      * @return 模型就绪状态，如果 Provider 不存在则返回 ALWAYS_READY
      */
-    fun getProviderModelStatus(slotId: String, providerId: String): ModelReadiness {
-        return slots[slotId]?.modelStatuses?.get(providerId)?.value ?: ModelReadiness.ALWAYS_READY
-    }
+    fun getProviderModelStatus(slotId: String, providerId: String): ModelReadiness =
+        synchronized(stateLock) {
+            slots[slotId]?.modelStatuses?.get(providerId)?.value ?: ModelReadiness.ALWAYS_READY
+        }
 
     /**
      * 获取指定 Provider 的类型标签。
      */
-    fun getProviderType(slotId: String, providerId: String): ProviderType {
-        return slots[slotId]?.providerTypes?.get(providerId) ?: ProviderType.BUILTIN
-    }
+    fun getProviderType(slotId: String, providerId: String): ProviderType =
+        synchronized(stateLock) {
+            slots[slotId]?.providerTypes?.get(providerId) ?: ProviderType.BUILTIN
+        }
 
     /**
      * 注册 Provider 关联的底层 modelId 列表。
@@ -273,8 +329,10 @@ class CapabilityRegistryV2 {
      * @param modelIds 关联的底层 modelId 列表
      */
     fun registerProviderModelIds(slotId: String, providerId: String, modelIds: List<String>) {
-        val entry = slots[slotId] ?: return
-        entry.providerModelIds[providerId] = modelIds
+        synchronized(stateLock) {
+            val entry = slots[slotId] ?: return
+            entry.providerModelIds[providerId] = modelIds
+        }
         Log.d(TAG, "注册 Provider 模型映射: $providerId → $modelIds (槽位 $slotId)")
     }
 
@@ -287,12 +345,14 @@ class CapabilityRegistryV2 {
      * @return 关联的 modelId 列表
      */
     fun getProviderModelIds(providerId: String): List<String> {
-        // 遍历所有槽位查找 providerId
-        for (entry in slots.values) {
-            entry.providerModelIds[providerId]?.let { return it }
+        synchronized(stateLock) {
+            // 遍历所有槽位查找 providerId
+            for (entry in slots.values) {
+                entry.providerModelIds[providerId]?.let { return it }
+            }
+            // 默认：providerId 即为 modelId
+            return listOf(providerId)
         }
-        // 默认：providerId 即为 modelId
-        return listOf(providerId)
     }
 
     /**
@@ -306,14 +366,16 @@ class CapabilityRegistryV2 {
      * @return 对应的 providerId，如果未找到则返回 null
      */
     fun findProviderIdByModelId(modelId: String): String? {
-        for (entry in slots.values) {
-            for ((providerId, modelIds) in entry.providerModelIds) {
-                if (modelId in modelIds) return providerId
+        synchronized(stateLock) {
+            for (entry in slots.values) {
+                for ((providerId, modelIds) in entry.providerModelIds) {
+                    if (modelId in modelIds) return providerId
+                }
+                // 兼容未注册映射的单模型 Provider：providerId == modelId
+                if (modelId in entry.providers.keys) return modelId
             }
-            // 兼容未注册映射的单模型 Provider：providerId == modelId
-            if (modelId in entry.providers.keys) return modelId
+            return null
         }
-        return null
     }
 
     /**
@@ -323,19 +385,48 @@ class CapabilityRegistryV2 {
      * @return 对应的 slotId，如果未找到则返回 null
      */
     fun findSlotIdByProviderId(providerId: String): String? {
-        for ((slotId, entry) in slots) {
-            if (providerId in entry.providers) return slotId
+        synchronized(stateLock) {
+            for ((slotId, entry) in slots) {
+                if (providerId in entry.providers) return slotId
+            }
+            return null
         }
-        return null
     }
 
     // ===================== 查询 =====================
 
     /** Returns the active Provider identity only when that Provider is registered. */
-    fun getActiveProviderId(slotId: String): String? {
-        val entry = slots[slotId] ?: return null
-        return entry.activeProviderId.value.takeIf { it in entry.providers }
-    }
+    fun getActiveProviderId(slotId: String): String? =
+        synchronized(stateLock) {
+            val entry = slots[slotId] ?: return null
+            entry.activeProviderId.value.takeIf { it in entry.providers }
+        }
+
+    /** Returns the default Provider identity configured for [slotId], or null if unknown. */
+    fun getDefaultProviderId(slotId: String): String? =
+        synchronized(stateLock) {
+            slots[slotId]?.slot?.defaultProviderId?.takeIf { it.isNotBlank() }
+        }
+
+    /** Returns whether [providerId] is currently registered under [slotId]. */
+    fun hasProvider(slotId: String, providerId: String): Boolean =
+        synchronized(stateLock) {
+            val entry = slots[slotId] ?: return false
+            providerId in entry.providers
+        }
+
+    inline fun <reified T : Any> getProviders(slotId: String): List<T> =
+        getProvidersTyped(slotId, T::class)
+
+    @PublishedApi
+    @Suppress("UNCHECKED_CAST")
+    internal fun <T : Any> getProvidersTyped(slotId: String, type: KClass<T>): List<T> =
+        synchronized(stateLock) {
+            val entry = slots[slotId] ?: return emptyList()
+            entry.providers.values.mapNotNull { provider ->
+                if (type.isInstance(provider)) provider as T else null
+            }
+        }
 
     /**
      * 获取指定槽位中当前激活的 Provider 实例。
@@ -357,19 +448,21 @@ class CapabilityRegistryV2 {
 
     @PublishedApi
     @Suppress("UNCHECKED_CAST")
-    internal fun <T : Any> getActiveProviderTyped(slotId: String, type: KClass<T>): T? {
-        val entry = slots[slotId] ?: return null
-        val provider = entry.providers[entry.activeProviderId.value] ?: return null
-        return if (type.isInstance(provider)) provider as T else null
-    }
+    internal fun <T : Any> getActiveProviderTyped(slotId: String, type: KClass<T>): T? =
+        synchronized(stateLock) {
+            val entry = slots[slotId] ?: return null
+            val provider = entry.providers[entry.activeProviderId.value] ?: return null
+            if (type.isInstance(provider)) provider as T else null
+        }
 
     @PublishedApi
     @Suppress("UNCHECKED_CAST")
-    internal fun <T : Any> getProviderTyped(slotId: String, providerId: String, type: KClass<T>): T? {
-        val entry = slots[slotId] ?: return null
-        val provider = entry.providers[providerId] ?: return null
-        return if (type.isInstance(provider)) provider as T else null
-    }
+    internal fun <T : Any> getProviderTyped(slotId: String, providerId: String, type: KClass<T>): T? =
+        synchronized(stateLock) {
+            val entry = slots[slotId] ?: return null
+            val provider = entry.providers[providerId] ?: return null
+            if (type.isInstance(provider)) provider as T else null
+        }
 
     /**
      * 获取指定槽位的类型化状态流。
@@ -379,51 +472,48 @@ class CapabilityRegistryV2 {
      */
     @Suppress("UNCHECKED_CAST")
     fun <T : Any> getSlotState(slotId: String): StateFlow<CapabilitySlotState<T>> {
-        val entry = slots[slotId] ?: return MutableStateFlow(CapabilitySlotState())
-        val typed = entry as SlotEntry<T>
+        synchronized(stateLock) {
+            val entry = slots[slotId] ?: return MutableStateFlow(CapabilitySlotState())
+            val typed = entry as SlotEntry<T>
 
-        // 派生一个 StateFlow: 当 activeProviderId 变化时更新 CapabilitySlotState
-        val derived = MutableStateFlow(
-            CapabilitySlotState(
-                slotId = typed.slot.slotId,
-                slotName = typed.slot.displayName,
-                activeProviderId = typed.activeProviderId.value,
-                providers = typed.providers.values.toList(),
+            return MutableStateFlow(
+                CapabilitySlotState(
+                    slotId = typed.slot.slotId,
+                    slotName = typed.slot.displayName,
+                    activeProviderId = typed.activeProviderId.value,
+                    providers = typed.providers.values.toList(),
+                )
             )
-        )
-
-        // 实际项目中这里应该用 combine/flatMapLatest，但为保持简单，
-        // 我们在 emitSlotMetadata 时同时更新各槽位的状态。
-        // 此处返回一个初始值，外部可通过 slotMetadataList 获取最新状态。
-        return derived
+        }
     }
 
     /**
      * 获取指定槽位的 Provider 数量。
      */
-    fun getProviderCount(slotId: String): Int {
-        return slots[slotId]?.providers?.size ?: 0
-    }
+    fun getProviderCount(slotId: String): Int =
+        synchronized(stateLock) {
+            slots[slotId]?.providers?.size ?: 0
+        }
 
     /**
      * 列出所有已注册的 Provider（跨所有槽位），按槽位分组。
      */
-    fun listAllProviders(): Map<String, List<ProviderMeta>> {
-        return slots.mapValues { (_, entry) ->
-            @Suppress("UNCHECKED_CAST")
-            entry.providers.map { (id, provider) ->
-                val displayName = when (provider) {
-                    is FaceProvider -> provider.displayName
-                    is SceneProvider -> provider.displayName
-                    is SemanticEmbedProvider -> provider.displayName
-                    is QualityProvider -> provider.displayName
-                    is OcrProvider -> provider.displayName
-                    else -> id
+    fun listAllProviders(): Map<String, List<ProviderMeta>> =
+        synchronized(stateLock) {
+            slots.mapValues { (_, entry) ->
+                entry.providers.map { (id, provider) ->
+                    val displayName = when (provider) {
+                        is FaceProvider -> provider.displayName
+                        is SceneProvider -> provider.displayName
+                        is SemanticEmbedProvider -> provider.displayName
+                        is QualityProvider -> provider.displayName
+                        is OcrProvider -> provider.displayName
+                        else -> id
+                    }
+                    ProviderMeta(id, displayName, id == entry.activeProviderId.value)
                 }
-                ProviderMeta(id, displayName, id == entry.activeProviderId.value)
             }
         }
-    }
 
     // ===================== 生命周期 =====================
 
@@ -432,27 +522,29 @@ class CapabilityRegistryV2 {
      */
     suspend fun shutdown() {
         Log.i(TAG, "关闭能力注册表 V2，释放所有 Provider 资源...")
-        for ((_, entry) in slots) {
-            for ((_, provider) in entry.providers) {
-                try {
-                    when (provider) {
-                        is FaceProvider -> provider.release()
-                        is SceneProvider -> provider.release()
-                        is SemanticEmbedProvider -> provider.release()
-                        is QualityProvider -> provider.release()
-                        is OcrProvider -> provider.release()
-                    }
-                } catch (_: Exception) {}
-            }
+        val toRelease = synchronized(stateLock) {
+            val list = slots.values.flatMap { it.providers.values }.toList()
+            slots.clear()
+            // 清空后刷新元数据，避免 slotMetadataList 残留已注销槽位
+            emitSlotMetadataLocked()
+            list
         }
-        slots.clear()
-        // 清空后刷新元数据，避免 slotMetadataList 残留已注销槽位
-        emitSlotMetadata()
+        for (provider in toRelease) {
+            try {
+                when (provider) {
+                    is FaceProvider -> provider.release()
+                    is SceneProvider -> provider.release()
+                    is SemanticEmbedProvider -> provider.release()
+                    is QualityProvider -> provider.release()
+                    is OcrProvider -> provider.release()
+                }
+            } catch (_: Exception) {}
+        }
     }
 
     // ===================== 内部 =====================
 
-    private fun emitSlotMetadata() {
+    private fun emitSlotMetadataLocked() {
         _slotMetadataList.value = slots.map { (slotId, entry) ->
             SlotMetadata(
                 slotId = slotId,

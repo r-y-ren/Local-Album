@@ -1,27 +1,21 @@
 package com.renyxin.localalbum.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +29,11 @@ import com.renyxin.localalbum.core.analysis.FaceGroupingStrictness
 import com.renyxin.localalbum.core.analysis.OcrAnalysisScope
 import com.renyxin.localalbum.core.analysis.RecommendationPreference
 import com.renyxin.localalbum.core.analysis.SemanticSearchStrictness
+import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
+import com.renyxin.localalbum.ui.SectionCard
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
+import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
@@ -48,20 +47,16 @@ fun AiAnalysisPreferencesScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("AI 识别与结果偏好") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
+            LocalAlbumSubScreenTopBar(
+                title = "AI 识别与结果偏好",
+                onBack = onBack,
             )
         },
     ) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            contentPadding = PaddingValues(LocalAlbumSpacing.Standard),
+            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Standard),
         ) {
             item {
                 PreferenceCard("人物识别", "修改后影响后续人物归类；已有结果需执行人物重新整理才能完全统一。") {
@@ -124,7 +119,10 @@ fun AiAnalysisPreferencesScreen(
             item {
                 OutlinedButton(
                     onClick = { draft = AiAnalysisPreferences() },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = LocalAlbumTouchTarget.MinSize),
+                    shape = RoundedCornerShape(LocalAlbumRadius.Button),
                 ) { Text("恢复默认值") }
                 Button(
                     onClick = {
@@ -133,12 +131,15 @@ fun AiAnalysisPreferencesScreen(
                         applied = value
                     },
                     enabled = draft.normalized() != applied,
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = LocalAlbumSpacing.Small)
+                        .heightIn(min = LocalAlbumTouchTarget.MinSize),
+                    shape = RoundedCornerShape(LocalAlbumRadius.Button),
                 ) { Text(if (draft.normalized() == applied) "当前设置已保存" else "保存并应用") }
                 Text(
                     "人物参数不会自动破坏已有分组；搜索和推荐偏好立即用于下一次查询或刷新，OCR 范围用于下一个分析窗口。",
-                    modifier = Modifier.padding(top = 8.dp),
+                    modifier = Modifier.padding(top = LocalAlbumSpacing.Small),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -149,12 +150,10 @@ fun AiAnalysisPreferencesScreen(
 
 @Composable
 private fun PreferenceCard(title: String, description: String, content: @Composable () -> Unit) {
-    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            content()
-        }
+    SectionCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        content()
     }
 }
 

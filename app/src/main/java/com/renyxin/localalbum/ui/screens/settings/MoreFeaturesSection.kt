@@ -12,18 +12,17 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Face
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +35,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.renyxin.localalbum.edition.EditionFeatures
 import com.renyxin.localalbum.edition.EditionUiContribution
+import com.renyxin.localalbum.ui.SectionCard
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
+import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 
 @Composable
 internal fun MoreFeaturesSection(
@@ -47,64 +50,56 @@ internal fun MoreFeaturesSection(
     onNavigateToAnalysisPerformance: () -> Unit,
     onNavigateToEditionDestination: (String) -> Unit,
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ),
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = "更多功能",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.height(8.dp))
-            if (editionFeatures.showPluginManager) {
-                MoreFeatureListItem(
-                    title = "AI 插件管理",
-                    description = "导入和管理 AI 模型插件",
-                    imageVector = Icons.Filled.PlayArrow,
-                    iconTint = MaterialTheme.colorScheme.primary,
-                    onClick = onNavigateToPluginManager,
-                )
-                HorizontalDivider(
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                )
-            } else if (editionFeatures.showFaceSwap) {
-                MoreFeatureListItem(
-                    title = "换脸",
-                    description = "选择源人脸与目标照片进行换脸",
-                    imageVector = Icons.Filled.Face,
-                    iconTint = MaterialTheme.colorScheme.primary,
-                    onClick = onNavigateToFaceSwap,
-                )
-                HorizontalDivider(
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                )
-            }
+    SectionCard {
+        Text(
+            text = "更多功能",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+        )
+        Spacer(Modifier.height(LocalAlbumSpacing.Small))
+        if (editionFeatures.showPluginManager) {
             MoreFeatureListItem(
-                title = "扫描与分析性能",
-                description = "按设备能力选择稳定、均衡或性能调度",
-                imageVector = Icons.Default.Settings,
+                title = "AI 插件管理",
+                description = "管理本地 AI 模型与扩展能力",
+                imageVector = Icons.Filled.AutoAwesome,
                 iconTint = MaterialTheme.colorScheme.primary,
-                onClick = onNavigateToAnalysisPerformance,
+                onClick = onNavigateToPluginManager,
             )
             HorizontalDivider(
                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
             )
-            EditionUiContribution.settingsFeatureEntries(
-                onNavigate = onNavigateToEditionDestination,
-            )
+        } else if (editionFeatures.showFaceSwap) {
             MoreFeatureListItem(
-                title = "回收站",
-                description = if (trashedCount == 0) "空" else "$trashedCount 项待清理",
-                imageVector = Icons.Default.DeleteOutline,
-                iconTint = MaterialTheme.colorScheme.error,
-                onClick = onNavigateToTrash,
+                title = "换脸",
+                description = "选择源人脸与目标照片进行换脸",
+                imageVector = Icons.Filled.Face,
+                iconTint = MaterialTheme.colorScheme.primary,
+                onClick = onNavigateToFaceSwap,
+            )
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
             )
         }
+        MoreFeatureListItem(
+            title = "扫描与分析性能",
+            description = "按设备能力选择稳定、均衡或性能调度",
+            imageVector = Icons.Default.Settings,
+            iconTint = MaterialTheme.colorScheme.primary,
+            onClick = onNavigateToAnalysisPerformance,
+        )
+        HorizontalDivider(
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+        )
+        EditionUiContribution.settingsFeatureEntries(
+            onNavigate = onNavigateToEditionDestination,
+        )
+        MoreFeatureListItem(
+            title = "回收站",
+            description = if (trashedCount == 0) "空" else "$trashedCount 项待清理",
+            imageVector = Icons.Default.DeleteOutline,
+            iconTint = MaterialTheme.colorScheme.error,
+            onClick = onNavigateToTrash,
+        )
     }
 }
 
@@ -124,9 +119,10 @@ internal fun MoreFeatureListItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .heightIn(min = LocalAlbumTouchTarget.MinSize)
+            .clip(RoundedCornerShape(LocalAlbumRadius.Button))
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Medium),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(

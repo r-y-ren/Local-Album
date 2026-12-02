@@ -203,7 +203,7 @@ class ViewerFavoritesTrashBackupE2eTest {
 
         // Long press -> BackHandler exits selection mode
         composeRule.onNodeWithText(dupDrop.fileName).performTouchInput { longClick() }
-        ComposeE2eUtils.waitUntilText(composeRule, "已选择 1 项").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "已选 1 项").assertIsDisplayed()
         ComposeE2eUtils.pressBack(composeRule)
         ComposeE2eUtils.waitUntilText(composeRule, "回收站 (1)").assertIsDisplayed()
 

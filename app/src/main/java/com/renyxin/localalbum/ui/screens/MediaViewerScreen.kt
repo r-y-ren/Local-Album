@@ -76,6 +76,7 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -121,6 +122,9 @@ import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.data.db.entity.UserTagEntity
 import com.renyxin.localalbum.data.repo.PhotoFaceInfo
 import com.renyxin.localalbum.ui.components.TagColorDot
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
+import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -238,8 +242,8 @@ fun MediaViewerScreen(
     if (showDeleteConfirm && currentItem != null) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("确认删除") },
-            text = { Text("确定要删除 \"${currentItem.fileName}\" 吗？此操作不可撤销。") },
+            title = { Text("移入回收站") },
+            text = { Text("确定要将 \"${currentItem.fileName}\" 移入回收站吗？30 天内可在回收站恢复。") },
             confirmButton = {
                 TextButton(onClick = {
                     hapticFeedback.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
@@ -264,15 +268,15 @@ fun MediaViewerScreen(
             title = { Text("提取文字 (Live Text)") },
             text = {
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
                     modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
                 ) {
                     when {
                         ocrLoading -> {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                modifier = Modifier.padding(vertical = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
+                                modifier = Modifier.padding(vertical = LocalAlbumSpacing.Medium),
                             ) {
                                 CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                                 Text("正在离线识别画面中的文字…", style = MaterialTheme.typography.bodyMedium)
@@ -281,15 +285,15 @@ fun MediaViewerScreen(
                         !ocrLiveText.isNullOrBlank() -> {
                             val text = ocrLiveText!!
                             Surface(
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                shape = RoundedCornerShape(LocalAlbumRadius.Card),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 SelectionContainer {
                                     Text(
                                         text = text,
                                         style = MaterialTheme.typography.bodyMedium,
-                                        modifier = Modifier.padding(10.dp),
+                                        modifier = Modifier.padding(LocalAlbumSpacing.Medium),
                                     )
                                 }
                             }
@@ -309,7 +313,7 @@ fun MediaViewerScreen(
                             Text(
                                 "未在当前图片中识别到文字。",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.outline,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
@@ -342,7 +346,7 @@ fun MediaViewerScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
                                 CircularProgressIndicator()
-                                Spacer(Modifier.height(10.dp))
+                                Spacer(Modifier.height(LocalAlbumSpacing.Medium))
                                 Text("正在检索语义相似图片…", style = MaterialTheme.typography.bodySmall)
                             }
                         }
@@ -350,7 +354,7 @@ fun MediaViewerScreen(
                             Text(
                                 "未找到相似照片（可能当前图片尚未建立语义向量索引）。",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.outline,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.align(Alignment.Center),
                             )
                         }
@@ -358,8 +362,8 @@ fun MediaViewerScreen(
                             val siblingPaths = remember(similarItems) { similarItems.map { it.filePath } }
                             LazyVerticalGrid(
                                 columns = GridCells.Fixed(3),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
+                                verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
                                 modifier = Modifier.fillMaxWidth().height(360.dp),
                             ) {
                                 gridItems(similarItems, key = { it.filePath }) { simItem ->
@@ -367,13 +371,15 @@ fun MediaViewerScreen(
                                         model = ImageRequest.Builder(context)
                                             .data(File(simItem.thumbnailPath ?: simItem.filePath))
                                             .size(256)
+                                            .allowRgb565(true)
                                             .crossfade(true)
                                             .build(),
                                         contentDescription = simItem.fileName,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier
                                             .aspectRatio(1f)
-                                            .clip(RoundedCornerShape(6.dp))
+                                            .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant)
                                             .clickable {
                                                 showSimilarDialog = false
                                                 onOpenMediaPath?.invoke(simItem.filePath, siblingPaths)
@@ -417,40 +423,64 @@ fun MediaViewerScreen(
             title = { Text("媒体信息") },
             text = {
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
                     modifier = Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
                 ) {
                     // ---- 基本文件信息 ----
-                    Text("基本信息", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                    Text("文件名: ${item.fileName}", style = MaterialTheme.typography.bodySmall)
-                    Text("类型: ${if (item.type == MediaType.IMAGE) "图片" else "视频"}", style = MaterialTheme.typography.bodySmall)
-                    Text("文件大小: ${item.formattedSize}", style = MaterialTheme.typography.bodySmall)
-                    if (item.width > 0 && item.height > 0) {
-                        Text("分辨率: ${item.width}x${item.height}", style = MaterialTheme.typography.bodySmall)
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(LocalAlbumRadius.Card),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
+                        ) {
+                            Text("基本信息", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            Text("文件名: ${item.fileName}", style = MaterialTheme.typography.bodySmall)
+                            Text("类型: ${if (item.type == MediaType.IMAGE) "图片" else "视频"}", style = MaterialTheme.typography.bodySmall)
+                            Text("文件大小: ${item.formattedSize}", style = MaterialTheme.typography.bodySmall)
+                            if (item.width > 0 && item.height > 0) {
+                                Text("分辨率: ${item.width}x${item.height}", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
                     }
 
                     // ---- 画面中的人物 ----
                     if (photoFaces.isNotEmpty()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text("画面中的人物 (${photoFaces.size})", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            rowItems(photoFaces, key = { it.faceId }) { face ->
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    AsyncImage(
-                                        model = ImageRequest.Builder(context)
-                                            .data(File(face.avatarPath ?: item.filePath))
-                                            .size(128)
-                                            .build(),
-                                        contentDescription = face.personName,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.size(44.dp).clip(CircleShape),
-                                    )
-                                    Text(
-                                        text = face.personName ?: face.clusterId?.let { "人物 ${it.take(4)}" } ?: "未分组",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = RoundedCornerShape(LocalAlbumRadius.Card),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                                verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                            ) {
+                                Text("画面中的人物 (${photoFaces.size})", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium)) {
+                                    rowItems(photoFaces, key = { it.faceId }) { face ->
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            AsyncImage(
+                                                model = ImageRequest.Builder(context)
+                                                    .data(File(face.avatarPath ?: item.filePath))
+                                                    .size(128)
+                                                    .build(),
+                                                contentDescription = face.personName,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .size(44.dp)
+                                                    .clip(CircleShape)
+                                                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                                            )
+                                            Text(
+                                                text = face.personName ?: face.clusterId?.let { "人物 ${it.take(4)}" } ?: "未分组",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -459,12 +489,25 @@ fun MediaViewerScreen(
                     // ---- EXIF 相机参数 ----
                     val parsedExif = exifInfo
                     if (parsedExif != null) {
-                        Spacer(Modifier.height(4.dp))
-                        Text("相机参数", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                        ExifExtractor.formatExifInfo(parsedExif).filterNot { (label, _) ->
+                        val cameraItems = ExifExtractor.formatExifInfo(parsedExif).filterNot { (label, _) ->
                             label in listOf("文件名", "文件大小", "分辨率")
-                        }.forEach { (label, value) ->
-                            Text("$label: $value", style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (cameraItems.isNotEmpty()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                shape = RoundedCornerShape(LocalAlbumRadius.Card),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                                    verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
+                                ) {
+                                    Text("相机参数", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                                    cameraItems.forEach { (label, value) ->
+                                        Text("$label: $value", style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -472,37 +515,47 @@ fun MediaViewerScreen(
                     val aigcModel = item.aigcModel ?: liveAigc?.compactModel
                     val aigcPrompt = item.aigcPrompt ?: liveAigc?.compactPrompt
                     if (!aigcModel.isNullOrBlank() || !aigcPrompt.isNullOrBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Row(
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = RoundedCornerShape(LocalAlbumRadius.Card),
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text("AIGC 生成参数", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                            if (!aigcPrompt.isNullOrBlank()) {
-                                TextButton(onClick = { copyTextToClipboard(context, "AIGC 提示词", aigcPrompt) }) {
-                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("复制提示词", style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
-                        }
-                        if (!aigcModel.isNullOrBlank()) {
-                            Text("模型: $aigcModel", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                        }
-                        if (!aigcPrompt.isNullOrBlank()) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.fillMaxWidth(),
+                            Column(
+                                modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                                verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
                             ) {
-                                SelectionContainer {
-                                    Text(
-                                        aigcPrompt,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(8.dp),
-                                    )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text("AIGC 生成参数", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                                    if (!aigcPrompt.isNullOrBlank()) {
+                                        TextButton(onClick = { copyTextToClipboard(context, "AIGC 提示词", aigcPrompt) }) {
+                                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(LocalAlbumSpacing.XSmall))
+                                            Text("复制提示词", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                                if (!aigcModel.isNullOrBlank()) {
+                                    Text("模型: $aigcModel", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                }
+                                if (!aigcPrompt.isNullOrBlank()) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        shape = RoundedCornerShape(LocalAlbumRadius.Compact),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        SelectionContainer {
+                                            Text(
+                                                aigcPrompt,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(LocalAlbumSpacing.Small),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -514,150 +567,185 @@ fun MediaViewerScreen(
                             observeTagsForFile?.invoke(item.filePath) ?: flowOf(emptyList())
                         }
                         val fileUserTags by fileTagsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-                        Spacer(Modifier.height(4.dp))
-                        Row(
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = RoundedCornerShape(LocalAlbumRadius.Card),
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                "标签与分类",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (onAddToCustomAlbum != null) {
-                                TextButton(onClick = { onAddToCustomAlbum(item.filePath) }) {
-                                    Text("加入分类")
+                            Column(
+                                modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                                verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        "标签与分类",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (onAddToCustomAlbum != null) {
+                                        TextButton(onClick = { onAddToCustomAlbum(item.filePath) }) {
+                                            Text("加入分类")
+                                        }
+                                    }
+                                    if (onEditTags != null) {
+                                        TextButton(onClick = { onEditTags(item.filePath) }) {
+                                            Text("+ 标签")
+                                        }
+                                    }
                                 }
-                            }
-                            if (onEditTags != null) {
-                                TextButton(onClick = { onEditTags(item.filePath) }) {
-                                    Text("+ 标签")
-                                }
-                            }
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            fileUserTags.forEach { tag ->
-                                InputChip(
-                                    selected = true,
-                                    onClick = {
-                                        if (onFilterByTag != null) {
-                                            showExifDialog = false
-                                            onFilterByTag(tag.tagId)
-                                        }
-                                    },
-                                    label = { Text(tag.name) },
-                                    leadingIcon = { TagColorDot(colorHex = tag.colorHex) },
-                                    trailingIcon = if (onRemoveTagFromFile != null) {
-                                        {
-                                            Icon(
-                                                Icons.Default.Close,
-                                                contentDescription = "移除标签",
-                                                modifier = Modifier
-                                                    .size(14.dp)
-                                                    .clickable { onRemoveTagFromFile(item.filePath, tag.tagId) },
-                                            )
-                                        }
-                                    } else null,
-                                )
-                            }
-                            item.aiLabels.forEach { rawLabel ->
-                                val labelText = formatSceneType(rawLabel)
-                                AssistChip(
-                                    onClick = {
-                                        if (onPromoteAiTagToUserTag != null) {
-                                            onPromoteAiTagToUserTag(item.filePath, labelText)
-                                            Toast.makeText(context, "已转为自定义标签「$labelText」", Toast.LENGTH_SHORT).show()
-                                        }
-                                    },
-                                    label = { Text(labelText) },
-                                    leadingIcon = {
-                                        Icon(
-                                            Icons.Default.AutoAwesome,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(14.dp),
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                                    verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
+                                ) {
+                                    fileUserTags.forEach { tag ->
+                                        InputChip(
+                                            selected = true,
+                                            onClick = {
+                                                if (onFilterByTag != null) {
+                                                    showExifDialog = false
+                                                    onFilterByTag(tag.tagId)
+                                                }
+                                            },
+                                            label = { Text(tag.name) },
+                                            leadingIcon = { TagColorDot(colorHex = tag.colorHex) },
+                                            trailingIcon = if (onRemoveTagFromFile != null) {
+                                                {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(28.dp)
+                                                            .clip(CircleShape)
+                                                            .clickable { onRemoveTagFromFile(item.filePath, tag.tagId) },
+                                                        contentAlignment = Alignment.Center,
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Default.Close,
+                                                            contentDescription = "移除标签",
+                                                            modifier = Modifier.size(16.dp),
+                                                        )
+                                                    }
+                                                }
+                                            } else null,
                                         )
-                                    },
-                                )
-                            }
-                            if (fileUserTags.isEmpty() && item.aiLabels.isEmpty()) {
-                                Text(
-                                    "暂无标签，点右上角「+ 标签」快速添加",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.outline,
-                                )
+                                    }
+                                    item.aiLabels.forEach { rawLabel ->
+                                        val labelText = formatSceneType(rawLabel)
+                                        AssistChip(
+                                            onClick = {
+                                                if (onPromoteAiTagToUserTag != null) {
+                                                    onPromoteAiTagToUserTag(item.filePath, labelText)
+                                                    Toast.makeText(context, "已转为自定义标签「$labelText」", Toast.LENGTH_SHORT).show()
+                                                }
+                                            },
+                                            label = { Text(labelText) },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Default.AutoAwesome,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                            },
+                                        )
+                                    }
+                                    if (fileUserTags.isEmpty() && item.aiLabels.isEmpty()) {
+                                        Text(
+                                            "暂无标签，点右上角「+ 标签」快速添加",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
 
                     // ---- 智能分析结果 ----
-                    Spacer(Modifier.height(4.dp))
-                    Text("智能分析", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                    if (!item.mediaDomain.isNullOrBlank()) {
-                        Text(
-                            "媒体类别: ${formatMediaDomain(item.mediaDomain)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.secondary,
-                        )
-                    }
-                    if (item.sceneType != null) {
-                        Text(
-                            "主场景: ${formatSceneType(item.sceneType)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    } else {
-                        Text("主场景: 未识别", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
-                    }
-                    if (item.qualityScore > 0f) {
-                        val scorePercent = (item.qualityScore * 100).toInt()
-                        Text(
-                            "质量评分: $scorePercent/100",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = when {
-                                item.qualityScore >= 0.7f -> Color(0xFF4CAF50)
-                                item.qualityScore >= 0.4f -> Color(0xFFFF9800)
-                                else -> Color(0xFFF44336)
-                            },
-                        )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(LocalAlbumRadius.Card),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
+                        ) {
+                            Text("智能分析", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            if (!item.mediaDomain.isNullOrBlank()) {
+                                Text(
+                                    "媒体类别: ${formatMediaDomain(item.mediaDomain)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                            }
+                            if (item.sceneType != null) {
+                                Text(
+                                    "主场景: ${formatSceneType(item.sceneType)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            } else {
+                                Text("主场景: 未识别", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            if (item.qualityScore > 0f) {
+                                val scorePercent = (item.qualityScore * 100).toInt()
+                                Text(
+                                    "质量评分: $scorePercent/100",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = when {
+                                        item.qualityScore >= 0.7f -> MaterialTheme.colorScheme.tertiary
+                                        item.qualityScore >= 0.4f -> MaterialTheme.colorScheme.secondary
+                                        else -> MaterialTheme.colorScheme.error
+                                    },
+                                )
+                            }
+                        }
                     }
 
                     // ---- OCR 文字识别（Lite 无按需识别且无缓存 OCR 时隐藏空占位） ----
                     val ocrText = item.ocrText
                     if (!ocrText.isNullOrBlank() || onRecognizeOcr != null) {
-                        Spacer(Modifier.height(4.dp))
-                        Text("识别文字 (OCR)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                        if (!ocrText.isNullOrBlank()) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.fillMaxWidth(),
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = RoundedCornerShape(LocalAlbumRadius.Card),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                                verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
                             ) {
-                                SelectionContainer {
+                                Text("识别文字 (OCR)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                                if (!ocrText.isNullOrBlank()) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        shape = RoundedCornerShape(LocalAlbumRadius.Compact),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        SelectionContainer {
+                                            Text(
+                                                ocrText,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(LocalAlbumSpacing.Small),
+                                            )
+                                        }
+                                    }
+                                } else {
                                     Text(
-                                        ocrText,
+                                        if (item.type == MediaType.IMAGE) "未识别到文字（可在顶栏点击提取文字图标按需识别）"
+                                        else "视频不支持 OCR 文字识别",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(8.dp),
                                     )
                                 }
                             }
-                        } else {
-                            Text(
-                                if (item.type == MediaType.IMAGE) "未识别到文字（可在顶栏点击提取文字图标按需识别）"
-                                else "视频不支持 OCR 文字识别",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.outline,
-                            )
                         }
                     }
 
                     // ---- 路径信息 ----
-                    Spacer(Modifier.height(4.dp))
-                    Text("路径: ${item.filePath}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                    Text("路径: ${item.filePath}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             },
             confirmButton = {
@@ -743,7 +831,7 @@ fun MediaViewerScreen(
                     .fillMaxWidth()
                     .statusBarsPadding()
                     .background(Color.Black.copy(alpha = 0.5f))
-                    .padding(horizontal = 8.dp),
+                    .padding(horizontal = LocalAlbumSpacing.Small),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(onClick = onBack) {
@@ -848,7 +936,10 @@ fun MediaViewerScreen(
                 Text(
                     text = "${safeCurrentPage + 1} / ${mediaItems.itemCount}",
                     color = Color.White,
-                    fontSize = 14.sp,
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(start = LocalAlbumSpacing.XSmall, end = LocalAlbumSpacing.Small),
                 )
             }
         }
@@ -866,7 +957,7 @@ fun MediaViewerScreen(
                         .fillMaxWidth()
                         .navigationBarsPadding()
                         .background(Color.Black.copy(alpha = 0.5f))
-                        .padding(16.dp),
+                        .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Medium),
                 ) {
                     Column {
                         Text(
@@ -896,7 +987,7 @@ fun MediaViewerScreen(
                             if (onEditTags != null) {
                                 IconButton(
                                     onClick = { onEditTags(currentItem.filePath) },
-                                    modifier = Modifier.size(32.dp),
+                                    modifier = Modifier.size(LocalAlbumTouchTarget.MinSize),
                                 ) {
                                     Icon(
                                         Icons.AutoMirrored.Filled.Label,
@@ -909,7 +1000,7 @@ fun MediaViewerScreen(
                             if (onAddToCustomAlbum != null) {
                                 IconButton(
                                     onClick = { onAddToCustomAlbum(currentItem.filePath) },
-                                    modifier = Modifier.size(32.dp),
+                                    modifier = Modifier.size(LocalAlbumTouchTarget.MinSize),
                                 ) {
                                     Icon(
                                         Icons.Default.CollectionsBookmark,
@@ -921,7 +1012,7 @@ fun MediaViewerScreen(
                             }
                             IconButton(
                                 onClick = { showExifDialog = true },
-                                modifier = Modifier.size(32.dp),
+                                modifier = Modifier.size(LocalAlbumTouchTarget.MinSize),
                             ) {
                                 Icon(
                                     Icons.Default.Info,
@@ -932,7 +1023,7 @@ fun MediaViewerScreen(
                             }
                             IconButton(
                                 onClick = { showDeleteConfirm = true },
-                                modifier = Modifier.size(32.dp),
+                                modifier = Modifier.size(LocalAlbumTouchTarget.MinSize),
                             ) {
                                 Icon(
                                     Icons.Default.Delete,
@@ -1369,7 +1460,10 @@ private fun VideoContent(
                                     playbackSpeed = speed
                                     player?.setPlaybackSpeed(speed)
                                 },
-                                modifier = Modifier.size(36.dp, 32.dp),
+                                modifier = Modifier.defaultMinSize(
+                                    minWidth = LocalAlbumTouchTarget.MinSize,
+                                    minHeight = LocalAlbumTouchTarget.MinSize,
+                                ),
                                 contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
                             ) {
                                 Text(

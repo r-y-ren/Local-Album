@@ -5,17 +5,13 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,11 +24,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.paging.PagingData
-import androidx.paging.compose.collectAsLazyPagingItems
-import androidx.paging.compose.itemKey
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Label
@@ -40,7 +34,6 @@ import androidx.compose.material.icons.automirrored.filled.LabelOff
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CameraAlt
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CollectionsBookmark
@@ -48,8 +41,6 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.PlayCircle
-import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Videocam
@@ -57,7 +48,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -74,8 +64,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberDatePickerState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -86,29 +74,33 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
-import androidx.compose.ui.platform.LocalContext
+import androidx.paging.PagingData
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.compose.itemKey
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.model.SmartTagAvailability
 import com.renyxin.localalbum.core.model.SmartTagKey
 import com.renyxin.localalbum.data.db.dao.UserTagDao
 import com.renyxin.localalbum.data.repo.MediaSearchQuery
+import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.LoadingStateView
+import com.renyxin.localalbum.ui.components.MediaGridCell
 import com.renyxin.localalbum.ui.components.MediaSelectionBottomBar
 import com.renyxin.localalbum.ui.components.MediaSelectionTopBar
 import com.renyxin.localalbum.ui.components.SelectionAction
 import com.renyxin.localalbum.ui.components.TagColorDot
 import com.renyxin.localalbum.ui.shareMultipleMediaFiles
-import kotlinx.coroutines.flow.Flow
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -482,7 +474,7 @@ fun SearchScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                            .padding(horizontal = LocalAlbumSpacing.Small, vertical = LocalAlbumSpacing.Small),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (inResultsState) {
@@ -494,7 +486,7 @@ fun SearchScreen(
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                             }
                         } else {
-                            Spacer(Modifier.width(4.dp))
+                            Spacer(Modifier.width(LocalAlbumSpacing.XSmall))
                         }
                         TextField(
                             value = query,
@@ -504,16 +496,17 @@ fun SearchScreen(
                                 Text(
                                     text = when {
                                         optionalModeActive -> requireNotNull(optionalSearchMode.copy).activePlaceholder
-                                        optionalSearchMode.enabled -> "搜索文件名、标签、人物、OCR、AIGC…"
-                                        else -> "搜索文件名、标签、机型、路径…"
+                                        optionalSearchMode.enabled -> "搜文件名、标签、人物或 OCR"
+                                        else -> "搜文件名、标签或路径"
                                     },
+                                    style = MaterialTheme.typography.bodyMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             },
                             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                            trailingIcon = {
-                                if (query.isNotEmpty()) {
+                            trailingIcon = if (query.isNotEmpty()) {
+                                {
                                     IconButton(onClick = {
                                         query = ""
                                         optionalSearchMode.onClear()
@@ -521,6 +514,8 @@ fun SearchScreen(
                                         Icon(Icons.Default.Clear, contentDescription = "清除")
                                     }
                                 }
+                            } else {
+                                null
                             },
                             singleLine = true,
                             shape = RoundedCornerShape(24.dp),
@@ -531,7 +526,7 @@ fun SearchScreen(
                                 unfocusedIndicatorColor = Color.Transparent,
                             ),
                         )
-                        Spacer(Modifier.width(4.dp))
+                        Spacer(Modifier.width(LocalAlbumSpacing.XSmall))
                         IconButton(onClick = { showFilters = !showFilters }) {
                             BadgedBox(
                                 badge = {
@@ -556,9 +551,9 @@ fun SearchScreen(
                         LazyRow(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(bottom = 6.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                .padding(bottom = LocalAlbumSpacing.XSmall),
+                            contentPadding = PaddingValues(horizontal = LocalAlbumSpacing.Medium),
+                            horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             validTagIds.forEach { tagId ->
@@ -688,7 +683,7 @@ fun SearchScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                    .padding(horizontal = LocalAlbumSpacing.Standard, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
@@ -698,7 +693,7 @@ fun SearchScreen(
                                         else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp),
                                 )
-                                Spacer(Modifier.width(8.dp))
+                                Spacer(Modifier.width(LocalAlbumSpacing.Small))
                                 Text(
                                     text = copy.modeLabel,
                                     style = MaterialTheme.typography.bodyMedium,
@@ -706,7 +701,7 @@ fun SearchScreen(
                                         else MaterialTheme.colorScheme.onSurfaceVariant,
                                     fontWeight = if (optionalModeActive) FontWeight.SemiBold else FontWeight.Normal,
                                 )
-                                Spacer(Modifier.width(4.dp))
+                                Spacer(Modifier.width(LocalAlbumSpacing.XSmall))
                                 Text(
                                     text = if (optionalModeActive) {
                                         copy.activeModeDescription
@@ -714,7 +709,7 @@ fun SearchScreen(
                                         copy.inactiveModeDescription
                                     },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.outline,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
@@ -745,8 +740,8 @@ fun SearchScreen(
                                     .fillMaxWidth()
                                     .heightIn(max = 340.dp)
                                     .verticalScroll(rememberScrollState())
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    .padding(LocalAlbumSpacing.Medium),
+                                verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
                             ) {
                                 // Type & favorite toggles
                                 Text("媒体类型与属性", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
@@ -837,7 +832,7 @@ fun SearchScreen(
                                         Text(
                                             text = "暂无自定义标签或智能标签，点击右侧「管理」即可新建标签",
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.outline,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
                                 }
@@ -863,7 +858,10 @@ fun SearchScreen(
 
                                 // Date range filter
                                 Text("拍摄日期范围", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                                    verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                                ) {
                                     FilterChip(
                                         selected = dateFrom != null,
                                         onClick = { showDateFromPicker = true },
@@ -880,7 +878,7 @@ fun SearchScreen(
                                             {
                                                 IconButton(
                                                     onClick = { dateFrom = null },
-                                                    modifier = Modifier.size(16.dp),
+                                                    modifier = Modifier.size(24.dp),
                                                 ) { Icon(Icons.Default.Clear, "清除", modifier = Modifier.size(14.dp)) }
                                             }
                                         } else null,
@@ -901,7 +899,7 @@ fun SearchScreen(
                                             {
                                                 IconButton(
                                                     onClick = { dateTo = null },
-                                                    modifier = Modifier.size(16.dp),
+                                                    modifier = Modifier.size(24.dp),
                                                 ) { Icon(Icons.Default.Clear, "清除", modifier = Modifier.size(14.dp)) }
                                             }
                                         } else null,
@@ -1059,10 +1057,10 @@ fun SearchScreen(
                 Icon(
                     imageVector = if (optionalModeActive) Icons.Default.AutoAwesome else Icons.Default.Search,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.size(64.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(56.dp),
                 )
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(LocalAlbumSpacing.Standard))
                 Text(
                     text = if (optionalModeActive) {
                         requireNotNull(optionalSearchMode.copy).emptyTitle
@@ -1070,9 +1068,11 @@ fun SearchScreen(
                         "输入关键词或点选下方标签查找媒体"
                     },
                     style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.outline,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = LocalAlbumSpacing.Large),
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(LocalAlbumSpacing.XSmall))
                 Text(
                     text = if (optionalModeActive) {
                         requireNotNull(optionalSearchMode.copy).emptyDescription
@@ -1080,17 +1080,17 @@ fun SearchScreen(
                         "支持多词精确交集，可直接搜自定义标签名、文件名、设备、日期或组合多标签筛选"
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.outline,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 24.dp),
+                    modifier = Modifier.padding(horizontal = LocalAlbumSpacing.Large),
                 )
 
                 // 统一快捷标签入口（用户自定义标签优先 + 有数据的智能标签 + 视频/收藏）
-                Spacer(Modifier.height(24.dp))
+                Spacer(Modifier.height(LocalAlbumSpacing.Large))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
+                        .padding(horizontal = LocalAlbumSpacing.Standard),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -1105,11 +1105,11 @@ fun SearchScreen(
                         }
                     }
                 }
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(LocalAlbumSpacing.Small))
                 FlowRow(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = LocalAlbumSpacing.Standard),
+                    horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                    verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
                 ) {
                     userTags.take(12).forEach { tag ->
                         AssistChip(
@@ -1146,18 +1146,18 @@ fun SearchScreen(
                 // 可选模式可由 edition 提供快捷搜索建议，Lite 不注册该入口。
                 if (optionalModeActive) {
                     val copy = requireNotNull(optionalSearchMode.copy)
-                    Spacer(Modifier.height(24.dp))
+                    Spacer(Modifier.height(LocalAlbumSpacing.Large))
                     Text(
                         text = copy.suggestionsTitle,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = LocalAlbumSpacing.Standard),
                     )
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(LocalAlbumSpacing.Small))
                     FlowRow(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = LocalAlbumSpacing.Standard),
+                        horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
                     ) {
                         copy.suggestions.forEach { word ->
                             AssistChip(
@@ -1175,6 +1175,7 @@ fun SearchScreen(
                         }
                     }
                 }
+                Spacer(Modifier.height(LocalAlbumSpacing.FloatingProgressClearance + LocalAlbumSpacing.Large))
             }
             return@Scaffold
         }
@@ -1183,12 +1184,22 @@ fun SearchScreen(
             keywordItems.itemCount == 0 &&
             keywordItems.loadState.refresh is androidx.paging.LoadState.Loading
         if (isKeywordLoading) {
-            Box(
-                modifier = Modifier.padding(padding).fillMaxSize(),
-                contentAlignment = Alignment.Center,
-            ) {
-                CircularProgressIndicator()
-            }
+            LoadingStateView(
+                message = "正在搜索…",
+                modifier = Modifier.padding(padding),
+            )
+            return@Scaffold
+        }
+
+        if (
+            useOptionalResults &&
+            optionalSearchMode.status == OptionalSearchStatus.SEARCHING &&
+            filteredOptionalResults.isEmpty()
+        ) {
+            LoadingStateView(
+                message = requireNotNull(optionalSearchMode.copy).loadingTitle,
+                modifier = Modifier.padding(padding),
+            )
             return@Scaffold
         }
 
@@ -1198,69 +1209,37 @@ fun SearchScreen(
             keywordItems.itemCount == 0 && keywordItems.loadState.refresh !is androidx.paging.LoadState.Loading
         }
         if (noResults) {
-            Box(
-                modifier = Modifier
-                    .padding(padding)
-                    .fillMaxSize(),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(horizontal = 24.dp),
-                ) {
-                    if (
-                        useOptionalResults &&
-                        optionalSearchMode.status == OptionalSearchStatus.SEARCHING
-                    ) {
-                        CircularProgressIndicator()
-                        Spacer(Modifier.height(16.dp))
-                        Text(
-                            requireNotNull(optionalSearchMode.copy).loadingTitle,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.outline,
-                        )
-                        return@Column
-                    }
-
-                    val (titleText, subText) = if (useOptionalResults) {
-                        val copy = requireNotNull(optionalSearchMode.copy)
-                        when (optionalSearchMode.status) {
-                            OptionalSearchStatus.UNAVAILABLE ->
-                                copy.unavailableTitle to copy.unavailableDescription
-                            OptionalSearchStatus.SPACE_MISMATCH ->
-                                copy.spaceMismatchTitle.ifBlank { copy.noIndexTitle } to
-                                    copy.spaceMismatchDescription.ifBlank { copy.noIndexDescription }
-                            OptionalSearchStatus.NO_INDEX ->
-                                copy.noIndexTitle to copy.noIndexDescription
-                            OptionalSearchStatus.NO_RESULTS ->
-                                copy.noResultsTitleTemplate.replace("{query}", query) to copy.noResultsDescription
-                            OptionalSearchStatus.SUCCESS ->
-                                "当前筛选条件下无匹配结果" to
-                                    if (activeFilterCount > 0) "已启用 $activeFilterCount 个过滤条件，请尝试调整或重置" else ""
-                            else ->
-                                copy.fallbackNoResultsTitleTemplate.replace("{query}", query) to
-                                    copy.fallbackNoResultsDescription
-                        }
-                    } else {
-                        val header = if (query.isNotBlank()) "未找到匹配 \"$query\" 的媒体" else "当前筛选条件下暂无媒体"
-                        header to if (activeFilterCount > 0) "当前有 $activeFilterCount 个活跃过滤条件，请尝试调整或重置" else ""
-                    }
-
-                    Text(
-                        text = titleText,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.outline,
-                    )
-                    if (subText.isNotBlank()) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = subText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.outline,
-                        )
-                    }
+            val (titleText, subText) = if (useOptionalResults) {
+                val copy = requireNotNull(optionalSearchMode.copy)
+                when (optionalSearchMode.status) {
+                    OptionalSearchStatus.UNAVAILABLE ->
+                        copy.unavailableTitle to copy.unavailableDescription
+                    OptionalSearchStatus.SPACE_MISMATCH ->
+                        copy.spaceMismatchTitle.ifBlank { copy.noIndexTitle } to
+                            copy.spaceMismatchDescription.ifBlank { copy.noIndexDescription }
+                    OptionalSearchStatus.NO_INDEX ->
+                        copy.noIndexTitle to copy.noIndexDescription
+                    OptionalSearchStatus.NO_RESULTS ->
+                        copy.noResultsTitleTemplate.replace("{query}", query) to copy.noResultsDescription
+                    OptionalSearchStatus.SUCCESS ->
+                        "当前筛选条件下无匹配结果" to
+                            if (activeFilterCount > 0) "已启用 $activeFilterCount 个过滤条件，请尝试调整或重置" else ""
+                    else ->
+                        copy.fallbackNoResultsTitleTemplate.replace("{query}", query) to
+                            copy.fallbackNoResultsDescription
                 }
+            } else {
+                val header = if (query.isNotBlank()) "未找到匹配 \"$query\" 的媒体" else "当前筛选条件下暂无媒体"
+                header to if (activeFilterCount > 0) "当前有 $activeFilterCount 个活跃过滤条件，请尝试调整或重置" else ""
             }
+            EmptyStateView(
+                icon = if (useOptionalResults) Icons.Default.AutoAwesome else Icons.Default.Search,
+                title = titleText,
+                description = subText,
+                actionLabel = if (activeFilterCount > 0) "重置过滤条件" else null,
+                onAction = if (activeFilterCount > 0) ({ clearAllFiltersOnly() }) else null,
+                modifier = Modifier.padding(padding),
+            )
             return@Scaffold
         }
 
@@ -1275,7 +1254,16 @@ fun SearchScreen(
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
             modifier = Modifier.padding(padding).fillMaxSize(),
-            contentPadding = PaddingValues(4.dp),
+            contentPadding = PaddingValues(
+                start = LocalAlbumSpacing.XSmall,
+                end = LocalAlbumSpacing.XSmall,
+                top = LocalAlbumSpacing.XSmall,
+                bottom = if (isSelectionMode) {
+                    LocalAlbumSpacing.XSmall
+                } else {
+                    LocalAlbumSpacing.FloatingProgressClearance + LocalAlbumSpacing.Large
+                },
+            ),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
@@ -1284,19 +1272,21 @@ fun SearchScreen(
                     text = resultSummaryText,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = LocalAlbumSpacing.Small, vertical = 6.dp),
                 )
             }
             if (useOptionalResults) {
                 items(filteredOptionalResults, key = { it.mediaItem.id }) { result ->
                     val item = result.mediaItem
                     val isSelected = item.filePath in selectedPaths
-                    SearchMediaThumbnail(
+                    val scorePercent = (result.relevance * 100).toInt()
+                    val badgeColor = resolveRelevanceBadgeColor(result.relevance)
+                    MediaGridCell(
                         item = item,
-                        relevance = result.relevance,
-                        showScore = true,
-                        isSelectionMode = isSelectionMode,
                         isSelected = isSelected,
+                        inSelectionMode = isSelectionMode,
+                        badgeText = if (scorePercent > 0) "$scorePercent%" else null,
+                        badgeColor = badgeColor,
                         onClick = {
                             if (isSelectionMode) {
                                 selectedPaths = if (isSelected) selectedPaths - item.filePath else selectedPaths + item.filePath
@@ -1320,10 +1310,10 @@ fun SearchScreen(
                 ) { index ->
                     keywordItems[index]?.let { item ->
                         val isSelected = item.filePath in selectedPaths
-                        SearchMediaThumbnail(
+                        MediaGridCell(
                             item = item,
-                            isSelectionMode = isSelectionMode,
                             isSelected = isSelected,
+                            inSelectionMode = isSelectionMode,
                             onClick = {
                                 if (isSelectionMode) {
                                     selectedPaths = if (isSelected) selectedPaths - item.filePath else selectedPaths + item.filePath
@@ -1342,107 +1332,19 @@ fun SearchScreen(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SearchMediaThumbnail(
-    item: MediaItem,
-    relevance: Float = 0f,
-    showScore: Boolean = false,
-    isSelectionMode: Boolean = false,
-    isSelected: Boolean = false,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit = {},
-) {
-    Box(
-        modifier = Modifier
-            .aspectRatio(1f)
-            .clip(RoundedCornerShape(4.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-        contentAlignment = Alignment.BottomEnd,
-    ) {
-        val context = LocalContext.current
-        val thumbPath = item.thumbnailPath ?: item.filePath
-        val thumbRequest = remember(thumbPath) {
-            ImageRequest.Builder(context)
-                .data(java.io.File(thumbPath))
-                .size(256, 256)
-                .allowRgb565(true)
-                .memoryCacheKey("grid:$thumbPath")
-                .build()
-        }
-        AsyncImage(
-            model = thumbRequest,
-            contentDescription = item.fileName,
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentScale = ContentScale.Crop,
-        )
-        if (isSelected) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
-            )
-        }
-        if (isSelectionMode) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(4.dp)
-                    .size(22.dp)
-                    .background(
-                        if (isSelected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.35f),
-                        CircleShape,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                    contentDescription = if (isSelected) "已选择" else "未选择",
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
-        if (item.type == MediaType.VIDEO) {
-            Box(
-                modifier = Modifier
-                    .padding(4.dp)
-                    .size(24.dp)
-                    .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(4.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Default.PlayCircle,
-                    contentDescription = "视频",
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
-        // 可选搜索模式的相关度分数徽标。
-        if (showScore && relevance > 0f) {
-            val scorePercent = (relevance * 100).toInt()
-            val scoreColor = when {
-                relevance >= 0.7f -> Color(0xFF4CAF50) // 绿色 - 高匹配
-                relevance >= 0.4f -> Color(0xFFFF9800) // 橙色 - 中匹配
-                else -> Color(0xFF9E9E9E) // 灰色 - 低匹配
-            }
-            Box(
-                modifier = Modifier
-                    .padding(4.dp)
-                    .background(scoreColor.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = "$scorePercent%",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
+private fun resolveRelevanceBadgeColor(relevance: Float): Color {
+    val scheme = MaterialTheme.colorScheme
+    val isDark = scheme.background.luminance() < 0.5f
+    val candidate = when {
+        relevance >= 0.7f -> if (isDark) scheme.tertiaryContainer else scheme.tertiary
+        relevance >= 0.4f -> if (isDark) scheme.primaryContainer else scheme.onPrimaryContainer
+        else -> if (isDark) scheme.secondaryContainer else scheme.secondary
+    }.copy(alpha = 1f)
+    return if (candidate.luminance() <= 0.16f) {
+        candidate
+    } else {
+        Color.Black.copy(alpha = 0.82f)
     }
 }
 

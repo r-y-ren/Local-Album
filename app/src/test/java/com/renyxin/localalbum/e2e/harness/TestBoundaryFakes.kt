@@ -37,6 +37,7 @@ import com.renyxin.localalbum.core.plugin.PluginInput
 import com.renyxin.localalbum.core.plugin.PluginLoader
 import com.renyxin.localalbum.core.plugin.PluginManifest
 import com.renyxin.localalbum.core.plugin.PluginOutput
+import com.renyxin.localalbum.core.plugin.capability.AnchorCacheableSceneProvider
 import com.renyxin.localalbum.core.plugin.capability.FaceProvider
 import com.renyxin.localalbum.core.plugin.capability.OcrProvider
 import com.renyxin.localalbum.core.plugin.capability.QualityProvider
@@ -44,14 +45,23 @@ import com.renyxin.localalbum.core.plugin.capability.SceneProvider
 import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
 import com.renyxin.localalbum.core.plugin.extension.OnDemandGenerativePlugin
 import com.renyxin.localalbum.core.plugin.extension.OnDemandRuntimeState
+import com.renyxin.localalbum.core.plugin.model.ModelManager
+import com.renyxin.localalbum.core.plugin.modelimport.ModelImportException
+import com.renyxin.localalbum.core.plugin.modelimport.ModelRuntimeVerifier
+import com.renyxin.localalbum.core.plugin.modelimport.OnnxGraphInspector
+import com.renyxin.localalbum.core.plugin.modelimport.TfliteModelInspector
 import com.renyxin.localalbum.core.search.SemanticVectorSpace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeout
+import org.tensorflow.lite.Interpreter
+import ai.onnxruntime.OrtSession
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -657,11 +667,14 @@ class FakeOcrProvider(
 class FakeSceneProvider(
     override val providerId: String = "fake:scene",
     override val displayName: String = "测试场景分类",
-) : SceneProvider {
+) : SceneProvider, AnchorCacheableSceneProvider {
 
     override val labels: List<String> = listOf("landscape", "portrait", "food", "document", "illustration")
+    override var requiresSemanticEmbedding: Boolean = false
     val resultsByPath: MutableMap<String, SceneProvider.SceneResult> = mutableMapOf()
     val releaseCount: AtomicInteger = AtomicInteger(0)
+    val anchorInvalidationCount: AtomicInteger = AtomicInteger(0)
+    @Volatile var lastInvalidatedSpaceId: String? = null
 
     override suspend fun classify(file: File): SceneProvider.SceneResult =
         resultsByPath[file.absolutePath] ?: SceneProvider.SceneResult(
@@ -671,6 +684,11 @@ class FakeSceneProvider(
             mediaDomain = "photo",
             aiLabels = listOf("landscape"),
         )
+
+    override suspend fun invalidateAnchors(spaceId: String?) {
+        lastInvalidatedSpaceId = spaceId
+        anchorInvalidationCount.incrementAndGet()
+    }
 
     override suspend fun release() {
         releaseCount.incrementAndGet()
@@ -806,4 +824,273 @@ class FakeInSwapperPlugin : OnDemandGenerativePlugin {
  */
 class NoOpPluginLoader : PluginLoader(null) {
     override suspend fun loadAll(): List<LoadResult> = emptyList()
+}
+
+// ============================================================================
+// 4. Model Runtime Verifier & ModelManager Boundary Doubles (Phase B)
+// ============================================================================
+
+/**
+ * Deterministic [ModelRuntimeVerifier] boundary double for host JVM / Robolectric E2E tests
+ * (where Android bionic `.so`s for ONNX Runtime & TFLite cannot load).
+ *
+ * Uses real [OnnxGraphInspector.inspect] and [TfliteModelInspector.inspect], executes both
+ * `planInputs`/`planInput` and `validateOutputs` contract callbacks inside `withTimeout(timeoutMs)`,
+ * and exposes configurable failure & delay hooks for `T2-F6-05` and `T3-10`.
+ */
+class ConfigurableTestModelRuntimeVerifier(
+    @Volatile var delayMs: Long = 0L,
+    @Volatile var failWithMessage: String? = null,
+    @Volatile var tfliteDelayMs: Long = 0L,
+    @Volatile var tfliteFailWithMessage: String? = null,
+    @Volatile var tfliteNumClassesHint: Int = 4,
+    @Volatile var tfliteSizeHint: Int = 224,
+    var overrideOnnxOutputs: ((File, List<ModelRuntimeVerifier.ProbedOutput>) -> List<ModelRuntimeVerifier.ProbedOutput>)? = null,
+    var onVerifyOnnxInvoked: ((File) -> Unit)? = null,
+    var onVerifyTfliteInvoked: ((File) -> Unit)? = null,
+) : ModelRuntimeVerifier {
+
+    val onnxVerifyCount: AtomicInteger = AtomicInteger(0)
+    val tfliteVerifyCount: AtomicInteger = AtomicInteger(0)
+
+    override suspend fun verifyOnnx(
+        modelFile: File,
+        timeoutMs: Long,
+        planInputs: (
+            inputs: List<ModelRuntimeVerifier.ProbedTensor>,
+            outputs: List<ModelRuntimeVerifier.ProbedTensor>,
+        ) -> Map<String, ModelRuntimeVerifier.DummyInputSpec>,
+        validateOutputs: (List<ModelRuntimeVerifier.ProbedOutput>) -> Unit,
+    ) {
+        onnxVerifyCount.incrementAndGet()
+        onVerifyOnnxInvoked?.invoke(modelFile)
+        withTimeout(timeoutMs) {
+            if (delayMs > 0L) delay(delayMs)
+            failWithMessage?.let { throw ModelImportException(it) }
+
+            val inspected = OnnxGraphInspector.inspect(modelFile)
+            val inputs = inspected.inputs.map { t ->
+                ModelRuntimeVerifier.ProbedTensor(
+                    name = t.name,
+                    dataType = t.elemType.manifestType ?: PluginManifest.TensorDataType.FLOAT32,
+                    shape = t.dims.map { it.value ?: -1L }.toLongArray(),
+                )
+            }
+            val outputs = inspected.outputs.map { t ->
+                ModelRuntimeVerifier.ProbedTensor(
+                    name = t.name,
+                    dataType = t.elemType.manifestType ?: PluginManifest.TensorDataType.FLOAT32,
+                    shape = t.dims.map { it.value ?: -1L }.toLongArray(),
+                )
+            }
+
+            val feed = planInputs(inputs, outputs)
+            val firstSpecShape = when (val first = feed.values.firstOrNull()) {
+                is ModelRuntimeVerifier.DummyInputSpec.Float4d -> first.shape
+                is ModelRuntimeVerifier.DummyInputSpec.Uint84d -> first.shape
+                is ModelRuntimeVerifier.DummyInputSpec.TokenIds2d -> first.shape
+                null -> longArrayOf(1L, 3L, 224L, 224L)
+            }
+
+            val runOutputs = outputs.map { out ->
+                val resolvedShape = LongArray(out.shape.size) { idx ->
+                    val d = out.shape[idx]
+                    when {
+                        d > 0L -> d
+                        idx == 0 -> 1L
+                        out.shape.size == 4 && idx >= 2 && firstSpecShape.size == 4 -> firstSpecShape[idx]
+                        out.shape.size == 3 && idx == 1 -> 16L
+                        else -> 1L
+                    }
+                }
+                val count = resolvedShape.fold(1L) { acc, v -> acc * v }.toInt().coerceAtMost(200_000)
+                ModelRuntimeVerifier.ProbedOutput(
+                    name = out.name,
+                    dataType = out.dataType,
+                    shape = resolvedShape,
+                    floatValues = FloatArray(count) { 0.1f },
+                )
+            }
+            val finalOutputs = overrideOnnxOutputs?.invoke(modelFile, runOutputs) ?: runOutputs
+            validateOutputs(finalOutputs)
+        }
+    }
+
+    override suspend fun verifyTflite(
+        modelFile: File,
+        timeoutMs: Long,
+        planInput: (
+            inputs: List<ModelRuntimeVerifier.ProbedTensor>,
+            outputs: List<ModelRuntimeVerifier.ProbedTensor>,
+        ) -> ModelRuntimeVerifier.DummyInputSpec,
+        validateOutputs: (List<ModelRuntimeVerifier.ProbedOutput>) -> Unit,
+    ) {
+        tfliteVerifyCount.incrementAndGet()
+        onVerifyTfliteInvoked?.invoke(modelFile)
+        withTimeout(timeoutMs) {
+            val effectiveDelay = if (tfliteDelayMs > 0L) tfliteDelayMs else delayMs
+            if (effectiveDelay > 0L) delay(effectiveDelay)
+            (tfliteFailWithMessage ?: failWithMessage)?.let { throw ModelImportException(it) }
+
+            val inspected = TfliteModelInspector.inspect(modelFile)
+            val inputs = if (inspected.hasParsedGraph) {
+                inspected.inputTensors.map {
+                    ModelRuntimeVerifier.ProbedTensor(
+                        name = it.name,
+                        dataType = it.dataType,
+                        shape = it.shape.map { d -> d.toLong() }.toLongArray(),
+                    )
+                }
+            } else {
+                listOf(
+                    ModelRuntimeVerifier.ProbedTensor(
+                        name = "input_0",
+                        dataType = PluginManifest.TensorDataType.FLOAT32,
+                        shape = longArrayOf(1L, tfliteSizeHint.toLong(), tfliteSizeHint.toLong(), 3L),
+                    ),
+                )
+            }
+            val outputs = if (inspected.hasParsedGraph) {
+                inspected.outputTensors.map {
+                    ModelRuntimeVerifier.ProbedTensor(
+                        name = it.name,
+                        dataType = it.dataType,
+                        shape = it.shape.map { d -> d.toLong() }.toLongArray(),
+                    )
+                }
+            } else {
+                listOf(
+                    ModelRuntimeVerifier.ProbedTensor(
+                        name = "output_0",
+                        dataType = PluginManifest.TensorDataType.FLOAT32,
+                        shape = longArrayOf(1L, tfliteNumClassesHint.toLong()),
+                    ),
+                )
+            }
+
+            planInput(inputs, outputs)
+            val outShape = outputs[0].shape
+            val count = outShape.fold(1L) { acc, d -> acc * d.coerceAtLeast(1L) }.toInt()
+            validateOutputs(
+                listOf(
+                    ModelRuntimeVerifier.ProbedOutput(
+                        name = outputs[0].name,
+                        dataType = PluginManifest.TensorDataType.FLOAT32,
+                        shape = outShape,
+                        floatValues = FloatArray(count) { 0.25f },
+                    ),
+                ),
+            )
+        }
+    }
+}
+
+/**
+ * Pure-Kotlin recording [ModelManager] boundary double for [ModelSelectionCoordinator] &
+ * [PluginViewModel] E2E verification.
+ */
+class RecordingTestModelManager : ModelManager {
+    private val descriptors = ConcurrentHashMap<String, ModelManager.ModelDescriptor>()
+    private val states = ConcurrentHashMap<String, MutableStateFlow<ModelManager.ModelState>>()
+    private val allStatesFlow = MutableStateFlow<List<ModelManager.ModelState>>(emptyList())
+    private val consumersByModel = ConcurrentHashMap<String, MutableSet<String>>()
+
+    val evictedModelIds: CopyOnWriteArrayList<String> = CopyOnWriteArrayList()
+    val evictUnusedCount: AtomicInteger = AtomicInteger(0)
+
+    override fun registerModel(descriptor: ModelManager.ModelDescriptor) {
+        descriptors[descriptor.modelId] = descriptor
+        states.putIfAbsent(
+            descriptor.modelId,
+            MutableStateFlow(
+                ModelManager.ModelState(
+                    modelId = descriptor.modelId,
+                    status = ModelManager.ModelStatus.NOT_DOWNLOADED,
+                ),
+            ),
+        )
+        publishAllStates()
+    }
+
+    override suspend fun ensureModelReady(modelId: String): Result<File> =
+        Result.failure(UnsupportedOperationException("RecordingTestModelManager does not load native models: $modelId"))
+
+    @Deprecated("Interpreter is not thread-safe")
+    override fun getInterpreter(modelId: String): Interpreter? = null
+
+    override suspend fun <T> withInterpreter(modelId: String, block: (Interpreter) -> T): T {
+        throw IllegalStateException("Model not ready in test double: $modelId")
+    }
+
+    @Deprecated("Single OrtSession is serialized")
+    override fun getOnnxSession(modelId: String): OrtSession? = null
+
+    override suspend fun <T> withOnnxSession(modelId: String, block: (OrtSession) -> T): T {
+        throw IllegalStateException("Model not ready in test double: $modelId")
+    }
+
+    override suspend fun runInference(
+        modelId: String,
+        inputs: Map<String, Any>,
+        outputNames: List<String>,
+    ): Map<String, Any> = emptyMap()
+
+    override fun getModelState(modelId: String): StateFlow<ModelManager.ModelState> =
+        states.computeIfAbsent(modelId) {
+            MutableStateFlow(
+                ModelManager.ModelState(
+                    modelId = modelId,
+                    status = ModelManager.ModelStatus.NOT_DOWNLOADED,
+                ),
+            )
+        }.asStateFlow()
+
+    override fun getAllModelStates(): StateFlow<List<ModelManager.ModelState>> = allStatesFlow.asStateFlow()
+
+    override fun evictModel(modelId: String) {
+        evictedModelIds.add(modelId)
+        states[modelId]?.let { flow ->
+            flow.value = flow.value.copy(loadedInMemory = false)
+        }
+        publishAllStates()
+    }
+
+    override fun evictModelIfUnused(modelId: String): Boolean {
+        val active = consumersByModel[modelId]?.isNotEmpty() == true
+        if (active) return false
+        evictModel(modelId)
+        return true
+    }
+
+    override fun evictUnusedModels() {
+        evictUnusedCount.incrementAndGet()
+        states.keys.forEach { id ->
+            if (consumersByModel[id]?.isNotEmpty() != true) {
+                states[id]?.let { it.value = it.value.copy(loadedInMemory = false) }
+            }
+        }
+        publishAllStates()
+    }
+
+    override fun getTotalMemoryFootprint(): Long = 0L
+
+    override fun registerConsumer(modelId: String, consumerId: String) {
+        consumersByModel.computeIfAbsent(modelId) { ConcurrentHashMap.newKeySet() }.add(consumerId)
+        publishAllStates()
+    }
+
+    override fun unregisterConsumer(modelId: String, consumerId: String) {
+        consumersByModel[modelId]?.remove(consumerId)
+        publishAllStates()
+    }
+
+    override fun getRegisteredModelIds(): List<String> = descriptors.keys.toList()
+
+    override suspend fun copyBundledModels(): Int = 0
+
+    override suspend fun prepareBundledModels(modelIds: Collection<String>): Int = 0
+
+    private fun publishAllStates() {
+        allStatesFlow.value = states.values.map { it.value }
+    }
 }

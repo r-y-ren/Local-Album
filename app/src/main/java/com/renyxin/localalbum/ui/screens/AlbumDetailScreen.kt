@@ -2,7 +2,6 @@ package com.renyxin.localalbum.ui.screens
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -11,7 +10,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -22,7 +20,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
@@ -30,20 +27,18 @@ import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -57,28 +52,35 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
-import androidx.compose.ui.platform.LocalContext
+import androidx.paging.LoadState
 import androidx.paging.PagingData
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.renyxin.localalbum.core.model.Album
 import com.renyxin.localalbum.core.model.DirectoryMediaQuery
 import com.renyxin.localalbum.core.model.DirectoryMediaSort
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaType
+import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.LoadingStateView
+import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
 import com.renyxin.localalbum.ui.components.DisplayMenuOption
 import com.renyxin.localalbum.ui.components.DisplayMenuSection
 import com.renyxin.localalbum.ui.components.DisplayOptionsButton
+import com.renyxin.localalbum.ui.components.MediaGridCell
 import com.renyxin.localalbum.ui.components.MediaSelectionBottomBar
 import com.renyxin.localalbum.ui.components.MediaSelectionTopBar
 import com.renyxin.localalbum.ui.components.SelectionAction
 import com.renyxin.localalbum.ui.shareMultipleMediaFiles
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -165,13 +167,13 @@ fun AlbumDetailScreen(
     val pagedItems = pagingFlow.collectAsLazyPagingItems()
     val loadedItems = pagedItems.itemSnapshotList.items
 
-    // 确认删除对话框
+    // 移入回收站确认对话框
     if (showDeleteConfirm) {
         val count = selectedPaths.size
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("确认删除") },
-            text = { Text("确定要删除选中的 $count 个媒体文件吗？此操作不可撤销。") },
+            title = { Text("移入回收站") },
+            text = { Text("确定要将选中的 $count 项移入回收站吗？30 天内可在回收站恢复。") },
             confirmButton = {
                 TextButton(onClick = {
                     val paths = selectedPaths.keys.toList()
@@ -180,7 +182,7 @@ fun AlbumDetailScreen(
                     isSelectionMode = false
                     showDeleteConfirm = false
                 }) {
-                    Text("删除", color = MaterialTheme.colorScheme.error)
+                    Text("移入回收站", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
@@ -216,28 +218,10 @@ fun AlbumDetailScreen(
                 )
             } else {
                 // 普通模式顶栏：统一由单个「显示方式」菜单承载视图模式、列数、筛选与排序
-                CenterAlignedTopAppBar(
-                    title = {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = album.name,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "${album.mediaCount} 项",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.outline,
-                            )
-                        }
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
-                        }
-                    },
+                LocalAlbumSubScreenTopBar(
+                    title = album.name,
+                    subtitle = "${album.mediaCount} 项",
+                    onBack = onBack,
                     actions = {
                         DisplayOptionsButton(
                             icon = if (viewMode == ViewMode.GRID) Icons.Default.GridView else Icons.Default.CalendarMonth,
@@ -297,9 +281,6 @@ fun AlbumDetailScreen(
                             ),
                         )
                     },
-                    colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                    ),
                 )
             }
         },
@@ -410,6 +391,8 @@ fun AlbumDetailScreen(
             ViewMode.GRID -> MediaGrid(
                 items = pagedItems,
                 columns = gridColumns,
+                filter = filter,
+                onResetFilter = { onFilterChange(MediaFilter.ALL) },
                 childAlbums = album.children,
                 onChildAlbumClick = onChildAlbumClick,
                 isSelectionMode = isSelectionMode,
@@ -420,6 +403,8 @@ fun AlbumDetailScreen(
             )
             ViewMode.DATE_GROUP -> DateGroupedView(
                 items = pagedItems,
+                filter = filter,
+                onResetFilter = { onFilterChange(MediaFilter.ALL) },
                 childAlbums = album.children,
                 onChildAlbumClick = onChildAlbumClick,
                 isSelectionMode = isSelectionMode,
@@ -437,6 +422,8 @@ fun AlbumDetailScreen(
 private fun MediaGrid(
     items: LazyPagingItems<MediaItem>,
     columns: Int = 3,
+    filter: MediaFilter = MediaFilter.ALL,
+    onResetFilter: (() -> Unit)? = null,
     childAlbums: List<Album> = emptyList(),
     onChildAlbumClick: ((Album) -> Unit)? = null,
     isSelectionMode: Boolean,
@@ -446,7 +433,15 @@ private fun MediaGrid(
     modifier: Modifier = Modifier,
 ) {
     if (items.itemCount == 0 && childAlbums.isEmpty()) {
-        EmptyAlbumContent(modifier)
+        if (items.loadState.refresh is LoadState.Loading) {
+            LoadingStateView(modifier = modifier)
+        } else {
+            EmptyAlbumContent(
+                filter = filter,
+                onResetFilter = onResetFilter,
+                modifier = modifier,
+            )
+        }
         return
     }
 
@@ -454,7 +449,7 @@ private fun MediaGrid(
     LazyVerticalGrid(
         columns = GridCells.Fixed(safeColumns),
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(4.dp),
+        contentPadding = PaddingValues(LocalAlbumSpacing.XSmall),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -471,10 +466,10 @@ private fun MediaGrid(
             key = items.itemKey { it.filePath },
         ) { index ->
             val item = items[index] ?: return@items
-            SelectableMediaThumbnail(
+            MediaGridCell(
                 item = item,
                 isSelected = selectedPaths.containsKey(item.filePath),
-                isSelectionMode = isSelectionMode,
+                inSelectionMode = isSelectionMode,
                 onClick = { onMediaClick(item) },
                 onLongClick = { onLongClick(item) },
             )
@@ -490,36 +485,36 @@ private fun ChildSubAlbumsHeader(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = LocalAlbumSpacing.Small, vertical = LocalAlbumSpacing.XSmall),
     ) {
         Text(
             text = "子相册 (${childAlbums.size})",
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 6.dp),
+            modifier = Modifier.padding(bottom = LocalAlbumSpacing.XSmall),
         )
         childAlbums.chunked(2).forEach { pair ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(bottom = LocalAlbumSpacing.Small),
+                horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
             ) {
                 pair.forEach { child ->
                     androidx.compose.material3.Surface(
                         onClick = { onChildAlbumClick(child) },
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(LocalAlbumRadius.Button),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         tonalElevation = 1.dp,
                         modifier = Modifier.weight(1f),
                     ) {
                         Row(
-                            modifier = Modifier.padding(8.dp),
+                            modifier = Modifier.padding(LocalAlbumSpacing.Small),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             AlbumCover(album = child, size = 40.dp)
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(LocalAlbumSpacing.Small))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = child.name,
@@ -531,7 +526,7 @@ private fun ChildSubAlbumsHeader(
                                 Text(
                                     text = "${child.totalMediaCount} 项",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.outline,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                         }
@@ -547,6 +542,8 @@ private fun ChildSubAlbumsHeader(
 @Composable
 private fun DateGroupedView(
     items: LazyPagingItems<MediaItem>,
+    filter: MediaFilter = MediaFilter.ALL,
+    onResetFilter: (() -> Unit)? = null,
     childAlbums: List<Album> = emptyList(),
     onChildAlbumClick: ((Album) -> Unit)? = null,
     isSelectionMode: Boolean,
@@ -556,15 +553,23 @@ private fun DateGroupedView(
     modifier: Modifier = Modifier,
 ) {
     if (items.itemCount == 0 && childAlbums.isEmpty()) {
-        EmptyAlbumContent(modifier)
+        if (items.loadState.refresh is LoadState.Loading) {
+            LoadingStateView(modifier = modifier)
+        } else {
+            EmptyAlbumContent(
+                filter = filter,
+                onResetFilter = onResetFilter,
+                modifier = modifier,
+            )
+        }
         return
     }
 
     val zoneId = remember { ZoneId.systemDefault() }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        contentPadding = PaddingValues(LocalAlbumSpacing.Small),
+        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
     ) {
         if (childAlbums.isNotEmpty() && onChildAlbumClick != null) {
             item(key = "child-folders-section") {
@@ -661,7 +666,8 @@ private fun SelectableDateGroupMediaRow(
                 contentDescription = item.fileName,
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(RoundedCornerShape(8.dp)),
+                    .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentScale = ContentScale.Crop,
             )
             if (item.type == MediaType.VIDEO) {
@@ -692,118 +698,24 @@ private fun SelectableDateGroupMediaRow(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun MediaThumbnail(
-    item: MediaItem,
-    onClick: () -> Unit,
+private fun EmptyAlbumContent(
+    filter: MediaFilter = MediaFilter.ALL,
+    onResetFilter: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
-    isSelected: Boolean = false,
-    isSelectionMode: Boolean = false,
-    onLongClick: () -> Unit = {},
 ) {
-    Box(
-        modifier = modifier
-            .aspectRatio(1f)
-            .clip(RoundedCornerShape(4.dp))
-            .then(
-                if (isSelectionMode) Modifier.clickable(onClick = onClick)
-                else Modifier.combinedClickable(
-                    onClick = onClick,
-                    onLongClick = onLongClick,
-                )
-            ),
-    ) {
-        val context = LocalContext.current
-        val thumbPath = item.thumbnailPath ?: item.filePath
-        val gridThumbRequest = remember(thumbPath) {
-            ImageRequest.Builder(context)
-                .data(java.io.File(thumbPath))
-                .size(256, 256)
-                .allowRgb565(true)
-                .memoryCacheKey("grid:$thumbPath")
-                .build()
-        }
-        AsyncImage(
-            model = gridThumbRequest,
-            contentDescription = item.fileName,
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentScale = ContentScale.Crop,
-        )
-        // 多选模式下的选择指示器（右上角，与右下角视频角标互不重叠）
-        if (isSelectionMode) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(4.dp)
-                    .size(24.dp)
-                    .background(
-                        if (isSelected) MaterialTheme.colorScheme.primary
-                        else Color.Black.copy(alpha = 0.3f),
-                        RoundedCornerShape(12.dp),
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                    contentDescription = if (isSelected) "已选择" else "未选择",
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
-        if (item.type == MediaType.VIDEO) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(4.dp)
-                    .size(24.dp)
-                    .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(4.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Default.PlayCircle,
-                    contentDescription = "视频",
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun SelectableMediaThumbnail(
-    item: MediaItem,
-    isSelected: Boolean,
-    isSelectionMode: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit = {},
-) {
-    MediaThumbnail(
-        item = item,
-        onClick = onClick,
-        isSelected = isSelected,
-        isSelectionMode = isSelectionMode,
-        onLongClick = onLongClick,
+    EmptyStateView(
+        icon = Icons.Default.PhotoLibrary,
+        title = if (filter == MediaFilter.ALL) "此相册暂无媒体" else "「${filter.label}」条件下暂无媒体",
+        description = if (filter == MediaFilter.ALL) {
+            "该目录中目前没有已索引的照片或视频。"
+        } else {
+            "当前筛选条件下没有可展示的媒体，可切换为显示全部类型。"
+        },
+        actionLabel = if (filter != MediaFilter.ALL) "显示全部类型" else null,
+        onAction = if (filter != MediaFilter.ALL) onResetFilter else null,
+        modifier = modifier,
     )
-}
-
-@Composable
-private fun EmptyAlbumContent(modifier: Modifier = Modifier) {
-    Box(
-        modifier = modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = "此相册中没有符合筛选条件的媒体",
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.outline,
-        )
-    }
 }
 
 private fun formatDateHeader(date: LocalDate): String {

@@ -21,6 +21,7 @@ import com.renyxin.localalbum.core.analysis.OcrAnalysisScope
 import com.renyxin.localalbum.core.analysis.RecommendationPreference
 import com.renyxin.localalbum.core.analysis.SemanticSearchStrictness
 import com.renyxin.localalbum.core.concurrent.AnalysisDeviceCapabilityDetector
+import com.renyxin.localalbum.core.concurrent.AutomaticWorkPreemptedException
 import com.renyxin.localalbum.core.concurrent.EnhancementResourceGate
 import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingMode
 import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingResolver
@@ -47,20 +48,33 @@ import kotlinx.coroutines.withContext
 class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val app = applicationContext as? LocalAlbumApplication ?: return Result.failure()
-        ThermalGuard.bindContext(applicationContext)
         val container = app.container
-        val database = container.database
+        return executeForDependencies(
+            database = container.database,
+            pipelineProvider = { container.pluginAnalysisPipeline },
+            isCoreScanActive = { container.albumRepository.isCoreScanActive() },
+            libraryPipelineCoordinator = container.libraryPipelineCoordinator,
+        )
+    }
+
+    internal suspend fun executeForDependencies(
+        database: com.renyxin.localalbum.data.db.AppDatabase,
+        pipelineProvider: () -> com.renyxin.localalbum.core.pipeline.PluginAnalysisPipeline,
+        isCoreScanActive: () -> Boolean,
+        libraryPipelineCoordinator: com.renyxin.localalbum.data.repo.LibraryPipelineCoordinator,
+        settingsStore: SettingsStore = SettingsStore(applicationContext),
+    ): Result {
+        ThermalGuard.bindContext(applicationContext)
         val dao = database.analysisTaskDao()
         val scanRunDao = database.scanRunDao()
-        val pipeline = container.pluginAnalysisPipeline
-        val claimableScopes = pipeline.claimableTaskScopes
+        val initialPipeline = pipelineProvider()
+        val initialClaimableScopes = initialPipeline.claimableTaskScopes
         val libraryState = database.libraryPipelineDao().get()
         val libraryStage = com.renyxin.localalbum.data.db.entity.LibraryPipelineStage
             .fromPersisted(libraryState?.stage.orEmpty())
         val admittedScanId = libraryState?.activeRunId?.takeIf { libraryStage.isAnalysis }
-        val settings = SettingsStore(applicationContext)
         val requestedMode = AnalysisSchedulingMode.fromPersistedValue(
-            settings.analysisSchedulingMode.first(),
+            settingsStore.analysisSchedulingMode.first(),
         )
         val schedulingProfile = AnalysisSchedulingResolver.resolve(
             requestedMode,
@@ -69,28 +83,28 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
         AnalysisSchedulingRuntime.update(schedulingProfile)
         AnalysisResumePrefs.setAnalyzeOnlyWhenCharging(
             applicationContext,
-            settings.analyzeOnlyWhenCharging.first(),
+            settingsStore.analyzeOnlyWhenCharging.first(),
         )
         AiAnalysisPreferencesRuntime.update(
             AiAnalysisPreferences(
                 faceGroupingStrictness = FaceGroupingStrictness.fromPersistedValue(
-                    settings.faceGroupingStrictness.first(),
+                    settingsStore.faceGroupingStrictness.first(),
                 ),
-                faceMinimumGroupSize = settings.faceMinimumGroupSize.first(),
-                ocrAnalysisScope = OcrAnalysisScope.fromPersistedValue(settings.ocrAnalysisScope.first()),
+                faceMinimumGroupSize = settingsStore.faceMinimumGroupSize.first(),
+                ocrAnalysisScope = OcrAnalysisScope.fromPersistedValue(settingsStore.ocrAnalysisScope.first()),
                 semanticSearchStrictness = SemanticSearchStrictness.fromPersistedValue(
-                    settings.semanticSearchStrictness.first(),
+                    settingsStore.semanticSearchStrictness.first(),
                 ),
-                semanticSearchResultCount = settings.semanticSearchResultCount.first(),
+                semanticSearchResultCount = settingsStore.semanticSearchResultCount.first(),
                 recommendationPreference = RecommendationPreference.fromPersistedValue(
-                    settings.recommendationPreference.first(),
+                    settingsStore.recommendationPreference.first(),
                 ),
-                skipNonPhotoFaceDetection = settings.skipNonPhotoFaceDetection.first(),
+                skipNonPhotoFaceDetection = settingsStore.skipNonPhotoFaceDetection.first(),
             ),
         )
 
         val leasedGroups = mutableListOf<LeasedTaskGroup>()
-        val pendingLeaseTokens = linkedSetOf<String>()
+        val pendingLeaseTokens: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
         var lastExecutedScope: String? = null
         val touchedScanIds = linkedSetOf<String>()
         admittedScanId?.let(touchedScanIds::add)
@@ -120,7 +134,7 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
             return Result.success()
         }
         try {
-            if (container.albumRepository.isCoreScanActive() || EnhancementResourceGate.isCoreRequested) {
+            if (isCoreScanActive() || EnhancementResourceGate.isCoreRequested) {
                 // 核心扫描优先时让路，但绝不能走 Result.retry()：WM 指数退避会翻倍累积
                 // （上限 5h），与重试延迟窗叠加后表现为"几小时不动、重启才跑一批"。
                 // 自调度固定延迟的新请求（全新 WorkSpec，退避从零起算），核心完成时的
@@ -131,20 +145,20 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
             val diagnosticNow = System.currentTimeMillis()
             val activeAtStart = activeTaskCount(
                 dao,
-                claimableScopes,
+                initialClaimableScopes,
                 includeUserTasks,
                 admittedScanId,
             )
             val claimableAtStart = claimableTaskCount(
                 dao,
-                claimableScopes,
+                initialClaimableScopes,
                 diagnosticNow,
                 includeUserTasks,
                 admittedScanId,
             )
             Log.i(
                 TAG,
-                "analysis diagnostic: attempt=$runAttemptCount claimableScopes=${claimableScopes.size} " +
+                "analysis diagnostic: attempt=$runAttemptCount claimableScopes=${initialClaimableScopes.size} " +
                     "includeUser=$includeUserTasks activeAtStart=$activeAtStart " +
                     "claimableAtStart=$claimableAtStart",
             )
@@ -159,6 +173,8 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
             }
 
             val laneResult = EnhancementResourceGate.tryWithAutomaticEnhancement {
+                val pipeline = pipelineProvider()
+                val claimableScopes = pipeline.claimableTaskScopes
                 try {
                     // Recovery, leasing, inference and lease cleanup all occur while this lane is
                     // held. Backup maintenance cannot replace tables between those operations.
@@ -178,6 +194,20 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                             now = recoveryNow,
                         )
                     }
+                    if (admittedScanId != null) {
+                        val superseded = dao.supersedeUnclaimableForScan(
+                            scanId = admittedScanId,
+                            claimableScopes = claimableScopes,
+                            reason = RETIRED_SCAN_SCOPE_REASON,
+                            now = recoveryNow,
+                        )
+                        if (superseded > 0) {
+                            Log.i(
+                                TAG,
+                                "retired unclaimable scan tasks: scanIdHash=${admittedScanId.hashCode()} count=$superseded",
+                            )
+                        }
+                    }
                     // Pick exactly one immediately claimable durable identity per Worker run.
                     // A prior scope whose failures are waiting for nextRetryAt must not starve a later
                     // Stage that can run now. Aggregate compatibility scopes still retain precedence.
@@ -194,7 +224,7 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         repeat(schedulingProfile.workerLeaseGroups.coerceIn(1, MAX_BATCHES_PER_RUN)) {
                             if (
                                 isStopped ||
-                                container.albumRepository.isCoreScanActive() ||
+                                isCoreScanActive() ||
                                 EnhancementResourceGate.isAutomaticWorkBlocked
                             ) {
                                 return@repeat
@@ -253,6 +283,7 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                             }
                             try {
                                 leasedGroups.forEach { group ->
+                                    EnhancementResourceGate.checkAutomaticPreemption()
                                     val taskScope = group.tasks.first().pipelineScope
                                     check(group.tasks.all { it.pipelineScope == taskScope }) {
                                         "Analysis lease mixed task scopes"
@@ -286,7 +317,7 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                                     }
                                     pendingLeaseTokens.remove(group.token)
                                     if (admittedScanId != null) {
-                                        container.libraryPipelineCoordinator.onAnalysisProgressChanged(admittedScanId)
+                                        libraryPipelineCoordinator.onAnalysisProgressChanged(admittedScanId)
                                     }
                                 }
                             } finally {
@@ -296,7 +327,7 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         }
                     }
 
-                    finalizeEnhancementStates(scanRunDao, dao, touchedScanIds)
+                    finalizeEnhancementStates(scanRunDao, dao, database, touchedScanIds)
                     val now = System.currentTimeMillis()
                     val active = activeTaskCount(
                         dao,
@@ -371,6 +402,19 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                     }
                     scheduleDeferred(applicationContext, pause.cooldownSeconds)
                     Result.success()
+                } catch (preempted: AutomaticWorkPreemptedException) {
+                    Log.i(TAG, "后台分析主动让出通道给交互式 AI/高优先级任务: ${preempted.message}")
+                    withContext(NonCancellable) {
+                        if (pendingLeaseTokens.isNotEmpty()) {
+                            dao.releaseLeases(
+                                pendingLeaseTokens.toList(),
+                                System.currentTimeMillis(),
+                            )
+                        }
+                        lastExecutedScope?.let { pipeline.releaseStagesForScope(it) }
+                    }
+                    scheduleDeferred(applicationContext, CORE_PREEMPTION_RESCHEDULE_SECONDS)
+                    Result.success()
                 } catch (cancelled: CancellationException) {
                     // The caller persists PREEMPTED (core/maintenance) or PAUSED (user) before
                     // cancellation. Release leases before this automatic lane becomes available.
@@ -396,7 +440,7 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         }
                     }
                     try {
-                        finalizeEnhancementStates(scanRunDao, dao, touchedScanIds)
+                        finalizeEnhancementStates(scanRunDao, dao, database, touchedScanIds)
                     } catch (stateError: Throwable) {
                         Log.e(TAG, "保存增强终态失败", stateError)
                     }
@@ -419,7 +463,7 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 Result.success()
             }
             if (admittedScanId != null) {
-                container.libraryPipelineCoordinator.finishAnalysisIfIdle(admittedScanId)
+                libraryPipelineCoordinator.finishAnalysisIfIdle(admittedScanId)
             }
             return result
         } catch (cancelled: CancellationException) {
@@ -438,20 +482,17 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
     private suspend fun finalizeEnhancementStates(
         scanRunDao: com.renyxin.localalbum.data.db.dao.ScanRunDao,
         taskDao: com.renyxin.localalbum.data.db.dao.AnalysisTaskDao,
+        database: com.renyxin.localalbum.data.db.AppDatabase,
         scanIds: Set<String>,
     ) {
         scanIds.forEach { scanId ->
             val terminalState = terminalEnhancementState(
                 activeTasks = taskDao.countActiveForScan(scanId) +
-                    (applicationContext as LocalAlbumApplication).container.database
-                        .thumbnailTaskDao().countActiveForScan(scanId) +
-                    (applicationContext as LocalAlbumApplication).container.database
-                        .enhancementOutboxDao().countActiveForScan(scanId),
+                    database.thumbnailTaskDao().countActiveForScan(scanId) +
+                    database.enhancementOutboxDao().countActiveForScan(scanId),
                 failedTasks = taskDao.countFailedForScan(scanId) +
-                    (applicationContext as LocalAlbumApplication).container.database
-                        .thumbnailTaskDao().countFailedForScan(scanId) +
-                    (applicationContext as LocalAlbumApplication).container.database
-                        .enhancementOutboxDao().countFailedForScan(scanId),
+                    database.thumbnailTaskDao().countFailedForScan(scanId) +
+                    database.enhancementOutboxDao().countFailedForScan(scanId),
             )
             if (terminalState == null) {
                 scanRunDao.markEnhancementQueued(scanId)
@@ -554,6 +595,7 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
         private const val PIPELINE_BUSY_RESCHEDULE_SECONDS = 60L
         private const val MAX_ATTEMPTS = 3
         private const val RETIRED_POLICY_REASON = "retired_automatic_policy"
+        private const val RETIRED_SCAN_SCOPE_REASON = "retired_scan_scope"
         private const val LEASE_MS = 30 * 60 * 1000L
         private const val LEASE_RENEW_INTERVAL_MS = 5 * 60 * 1000L
 

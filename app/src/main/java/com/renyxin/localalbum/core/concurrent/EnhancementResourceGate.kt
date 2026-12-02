@@ -2,10 +2,24 @@ package com.renyxin.localalbum.core.concurrent
 
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/**
+ * 后台自动增强阶段主动让出重推理通道的协作式抢占异常。
+ *
+ * 当用户发起交互式 AI（如换脸、单图按需 OCR）或核心扫描/备份维护请求到达时，
+ * 正在长批次中持有 `automaticLane` 的后台增强波次通过此异常提前交出锁与模型内存，
+ * 已提交批次保留断点、未完成租约无损释放并延迟续跑，不记为文件失败。
+ */
+class AutomaticWorkPreemptedException(
+    message: String = "后台自动增强让出通道给交互式 AI 或高优先级任务",
+) : RuntimeException(message)
 
 /**
  * Process-local resource barrier between the core indexer, automatic enhancement, and interactive
@@ -87,9 +101,24 @@ object EnhancementResourceGate {
         return try {
             // An exclusive request may arrive between the first check and tryLock(). Do not start
             // a new automatic section after that request has become visible.
-            if (isAutomaticWorkBlocked) null else block()
+            if (isAutomaticWorkBlocked) {
+                null
+            } else {
+                withContext(AutomaticEnhancementLaneContext) { block() }
+            }
         } finally {
             automaticLane.unlock()
+        }
+    }
+
+    /**
+     * 供后台自动增强波次间隙调用：仅当当前协程正位于 [tryWithAutomaticEnhancement] 通道内，
+     * 且有交互式 AI / 核心扫描 / 备份维护在等待通道时，抛出 [AutomaticWorkPreemptedException]
+     * 促使后台任务在单波次结束后（约 1~2 秒）立即交出锁与模型内存，避免换脸等交互操作超时。
+     */
+    suspend fun checkAutomaticPreemption() {
+        if (currentCoroutineContext()[AutomaticEnhancementLaneContext.Key] != null && isAutomaticWorkBlocked) {
+            throw AutomaticWorkPreemptedException()
         }
     }
 
@@ -197,6 +226,11 @@ object EnhancementResourceGate {
             if (thumbnailAdmissionLocked) interactiveThumbnailAdmission.unlock()
             maintenanceWaiters.decrementAndGet()
         }
+    }
+
+    private object AutomaticEnhancementLaneContext :
+        AbstractCoroutineContextElement(Key) {
+        object Key : CoroutineContext.Key<AutomaticEnhancementLaneContext>
     }
 
     private class InteractiveAiResult<T>(val value: T)

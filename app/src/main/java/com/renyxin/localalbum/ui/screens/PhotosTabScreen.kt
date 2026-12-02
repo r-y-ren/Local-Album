@@ -10,7 +10,10 @@ package com.renyxin.localalbum.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,9 +23,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -62,6 +67,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -79,6 +85,7 @@ import com.renyxin.localalbum.data.repo.ScanState
 import com.renyxin.localalbum.edition.EditionSearchContribution
 import com.renyxin.localalbum.edition.EditionUiContribution
 import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.LoadingStateView
 import com.renyxin.localalbum.ui.components.AddToCustomAlbumDialog
 import com.renyxin.localalbum.ui.components.DisplayMenuOption
 import com.renyxin.localalbum.ui.components.DisplayMenuSection
@@ -87,6 +94,9 @@ import com.renyxin.localalbum.ui.components.TagColorDot
 import com.renyxin.localalbum.ui.components.TagCreateEditDialog
 import com.renyxin.localalbum.ui.components.TagPickerDialog
 import com.renyxin.localalbum.ui.shareMultipleMediaFiles
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
+import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -173,7 +183,7 @@ internal fun PhotosTab(
         AlertDialog(
             onDismissRequest = { deletingTag = null },
             title = { Text("删除标签「${target.name}」？") },
-            text = { Text("仅移除该标签与 ${target.mediaCount} 项媒体的关联，不会删除手机中的原始照片或视频。") },
+            text = { Text("将移除该标签与 ${target.mediaCount} 项媒体的关联。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -249,24 +259,20 @@ internal fun PhotosTab(
             return
         }
         HomeContentMode.LOADING -> {
-            Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator()
-                    Spacer(Modifier.height(16.dp))
-                    Text("正在加载时间线…", style = MaterialTheme.typography.bodyLarge)
-                }
-            }
+            LoadingStateView(
+                message = "正在加载时间线…",
+                modifier = modifier,
+            )
             return
         }
         HomeContentMode.ERROR -> {
             val error = (pagedItems.loadState.refresh as? LoadState.Error)?.error
-            Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    text = "加载失败: ${error?.message ?: "未知错误"}",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
+            EmptyStateView(
+                icon = Icons.Outlined.PhotoLibrary,
+                title = "加载失败",
+                description = error?.message ?: "未知错误",
+                modifier = modifier,
+            )
             return
         }
         HomeContentMode.EMPTY -> {
@@ -338,25 +344,20 @@ internal fun PhotosTab(
         }.joinToString(" + ")
         Column(modifier = modifier.fillMaxSize()) {
             headerBlock()
-            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "「$activeLabel」条件下暂无媒体",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.outline,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    TextButton(
-                        onClick = {
-                            selectedUserTagIds = emptyList()
-                            selectedSmartTagName = null
-                            hideClutter = false
-                        },
-                    ) {
-                        Text("查看全部照片")
-                    }
-                }
-            }
+            EmptyStateView(
+                icon = Icons.Outlined.PhotoLibrary,
+                title = "「$activeLabel」条件下暂无媒体",
+                description = "当前筛选条件下没有匹配的媒体，可调整顶部标签或查看全部照片。",
+                actionLabel = "查看全部照片",
+                onAction = {
+                    selectedUserTagIds = emptyList()
+                    selectedSmartTagName = null
+                    hideClutter = false
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
         }
         return
     }
@@ -420,13 +421,13 @@ private fun UnifiedHomeTagAndDensityBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(bottom = 6.dp),
+            .padding(bottom = LocalAlbumSpacing.XSmall),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         LazyRow(
             modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(start = 12.dp, end = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(start = LocalAlbumSpacing.Medium, end = LocalAlbumSpacing.XSmall),
+            horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             item(key = "tag-all") {
@@ -440,43 +441,55 @@ private fun UnifiedHomeTagAndDensityBar(
             items(userTags, key = { "utag-${it.tagId}" }) { tag ->
                 val selected = tag.tagId in selectedUserTagIds
                 var menuExpanded by remember { mutableStateOf(false) }
+                val interactionSource = remember { MutableInteractionSource() }
+                val pillShape = RoundedCornerShape(LocalAlbumRadius.Compact)
                 Box {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (selected) {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surface
-                        },
-                        border = if (selected) {
-                            null
-                        } else {
-                            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                        },
+                    Box(
                         modifier = Modifier
-                            .height(32.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .widthIn(min = LocalAlbumTouchTarget.MinSize)
+                            .heightIn(min = LocalAlbumTouchTarget.MinSize)
                             .combinedClickable(
+                                interactionSource = interactionSource,
+                                indication = null,
                                 onClick = { onToggleUserTag(tag.tagId) },
                                 onLongClick = { menuExpanded = true },
                             ),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        Surface(
+                            shape = pillShape,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                            border = if (selected) {
+                                null
+                            } else {
+                                BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            },
+                            modifier = Modifier
+                                .height(32.dp)
+                                .clip(pillShape)
+                                .indication(interactionSource, LocalIndication.current),
                         ) {
-                            TagColorDot(colorHex = tag.colorHex)
-                            Text(
-                                text = if (tag.mediaCount > 0) "${tag.name} ${tag.mediaCount}" else tag.name,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = if (selected) {
-                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                maxLines = 1,
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TagColorDot(colorHex = tag.colorHex)
+                                Text(
+                                    text = if (tag.mediaCount > 0) "${tag.name} ${tag.mediaCount}" else tag.name,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                )
+                            }
                         }
                     }
                     DropdownMenu(
@@ -583,7 +596,7 @@ private fun UnifiedHomeTagAndDensityBar(
                     ),
                 ),
             ),
-            modifier = Modifier.padding(end = 4.dp),
+            modifier = Modifier.padding(end = LocalAlbumSpacing.XSmall),
         )
     }
 }
@@ -634,15 +647,24 @@ private fun HomeBuildingState(
         else -> "正在发布主页" to "媒体快照即将可见，请稍候。"
     }
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(LocalAlbumSpacing.Large),
+        ) {
             CircularProgressIndicator()
-            Spacer(Modifier.height(16.dp))
-            Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(LocalAlbumSpacing.Standard))
+            Text(
+                title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(LocalAlbumSpacing.Small))
             Text(
                 description,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
             )
         }
     }
@@ -665,9 +687,9 @@ private fun QuickAccessRow(
         state = scrollState,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp),
-        contentPadding = PaddingValues(horizontal = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(vertical = LocalAlbumSpacing.Small),
+        contentPadding = PaddingValues(horizontal = LocalAlbumSpacing.Medium),
+        horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
     ) {
         item(key = "favorites") {
             QuickAccessCard(
@@ -722,14 +744,14 @@ internal fun QuickAccessCard(
     Surface(
         onClick = onClick,
         modifier = Modifier.size(width = 108.dp, height = 108.dp),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 1.dp,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(12.dp),
+                .padding(LocalAlbumSpacing.Medium),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
             Surface(
@@ -775,8 +797,8 @@ internal fun GestureGuideOverlay(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp, vertical = 16.dp),
-        shape = RoundedCornerShape(20.dp),
+            .padding(horizontal = LocalAlbumSpacing.Large, vertical = LocalAlbumSpacing.Standard),
+        shape = RoundedCornerShape(LocalAlbumRadius.Section),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         tonalElevation = 6.dp,
         shadowElevation = 12.dp,
@@ -784,7 +806,7 @@ internal fun GestureGuideOverlay(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(LocalAlbumSpacing.Standard),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // 左滑图标
@@ -802,7 +824,7 @@ internal fun GestureGuideOverlay(
                     )
                 }
             }
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(LocalAlbumSpacing.Small))
             // 中间说明文字
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -820,7 +842,7 @@ internal fun GestureGuideOverlay(
             // 关闭按钮
             IconButton(
                 onClick = onDismiss,
-                modifier = Modifier.size(32.dp),
+                modifier = Modifier.size(LocalAlbumTouchTarget.MinSize),
             ) {
                 Icon(
                     imageVector = Icons.Default.Close,

@@ -89,7 +89,11 @@ class HybridIndexer(
     private val deletionTombstoneDao: DeletionTombstoneDao? = null,
     private val mediaDeletionCoordinator: com.renyxin.localalbum.data.repo.MediaDeletionCoordinator? = null,
     private val scanTelemetry: ScanTelemetry = LogScanTelemetry(),
+    private val pluginPipelineSupplier: (() -> PluginAnalysisPipeline?)? = null,
+    private val onStageRerunPrepared: (suspend (String) -> Unit)? = null,
 ) {
+    private val currentPluginPipeline: PluginAnalysisPipeline?
+        get() = pluginPipelineSupplier?.invoke() ?: pluginPipeline
     /**
      * 最近一次扫描运行记录。
      *
@@ -247,7 +251,7 @@ class HybridIndexer(
 
 
     /** 获取插件化分析管道，供兼容调用使用。 */
-    internal fun getPluginPipeline() = pluginPipeline
+    internal fun getPluginPipeline() = currentPluginPipeline
 
     /**
      * Atomically creates explicit user tasks for every current image without materializing paths or
@@ -255,7 +259,7 @@ class HybridIndexer(
      * per scope; legacy aggregate scopes are retired before the user run starts.
      */
     suspend fun requestFullReanalysis() {
-        val pipeline = pluginPipeline ?: return
+        val pipeline = currentPluginPipeline ?: return
         val dao = analysisTaskDao ?: return
         val stageScopes = pipeline.stageTaskScopes.entries.toList()
         if (stageScopes.isEmpty()) {
@@ -299,6 +303,9 @@ class HybridIndexer(
         val runnable = stageScopes.sumOf { (_, scope) -> dao.countRunnable(scope) }
         Log.i(TAG, "full-reanalysis diagnostic: scopes=${stageScopes.size} runnable=$runnable")
         AnalysisWorker.publishQueueReplacement(context, hasRunnableTasks = runnable > 0)
+        stageScopes.forEach { (stageId, _) ->
+            onStageRerunPrepared?.invoke(stageId)
+        }
     }
 
     /**
@@ -309,7 +316,7 @@ class HybridIndexer(
      * @return 排入后立即可领取的任务数（0 表示该阶段在当前版本下无待执行任务）。
      */
     suspend fun requestStageRerun(stageId: String): Int {
-        val pipeline = pluginPipeline ?: return 0
+        val pipeline = currentPluginPipeline ?: return 0
         val dao = analysisTaskDao ?: return 0
         val scope = pipeline.stageTaskScopes[stageId]
         if (scope == null) {
@@ -343,6 +350,7 @@ class HybridIndexer(
         }
         Log.i(TAG, "stage-rerun prepared: stage=$stageId runnable=$runnable anyRunnable=$anyRunnable")
         AnalysisWorker.publishQueueReplacement(context, hasRunnableTasks = anyRunnable)
+        onStageRerunPrepared?.invoke(stageId)
         return runnable
     }
 
@@ -418,7 +426,7 @@ class HybridIndexer(
 
     /** 按阶段重建页的清单：当前版本流水线的全部阶段（DAG 顺序）。 */
     suspend fun stageRerunTargets(): List<StageRerunTarget> {
-        val pipeline = pluginPipeline ?: return emptyList()
+        val pipeline = currentPluginPipeline ?: return emptyList()
         return pipeline.admittedStages.map { stage ->
             StageRerunTarget(
                 stageId = stage.stageId,
@@ -1342,76 +1350,88 @@ class HybridIndexer(
                 progress?.invoke(visible, visible)
             }
         }
-        val mediaStoreStartedAt = SystemClock.elapsedRealtime()
+        val scanStartedAt = SystemClock.elapsedRealtime()
         val movedPaths = java.util.concurrent.ConcurrentHashMap<String, String>()
         try {
-            enumerateMediaStoreBatches(
-                roots = roots,
-                allowNomedia = allowNomedia,
-                ignorePatterns = ignorePatterns,
-            ) { indexedItems ->
-                val now = System.currentTimeMillis()
-                runCache.prefetchFingerprints(indexedItems.map { it.item.filePath })
-                if (mediaChangeDao != null && indexedItems.isNotEmpty()) {
-                    val existingRefs = mediaChangeDao.getReferences(
-                        indexedItems.map { it.identity.stableKey(profileId) },
-                    ).associateBy { it.stableKey }
-                    indexedItems.forEach { indexed ->
-                        val key = indexed.identity.stableKey(profileId)
-                        val oldPath = existingRefs[key]?.filePath
-                        val newPath = com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
-                            .canonicalizePath(indexed.item.filePath)
-                        if (oldPath != null && oldPath != newPath) {
-                            movedPaths[oldPath] = newPath
+            // MediaStore 查询与文件系统 EXIF 枚举彼此独立，均投递至同一有界 staging 通道，
+            // 由单个 consumer 通过 ScanMediaCodec.merge 幂等合并；并发执行将总枚举耗时从
+            // T_ms + T_fs 压缩至 max(T_ms, T_fs)，并共享 ScanRunCache 复用头指纹读取。
+            coroutineScope {
+                val mediaStoreJob = launch(Dispatchers.IO) {
+                    val mediaStoreStartedAt = SystemClock.elapsedRealtime()
+                    enumerateMediaStoreBatches(
+                        roots = roots,
+                        allowNomedia = allowNomedia,
+                        ignorePatterns = ignorePatterns,
+                    ) { indexedItems ->
+                        val now = System.currentTimeMillis()
+                        runCache.prefetchFingerprints(indexedItems.map { it.item.filePath })
+                        if (mediaChangeDao != null && indexedItems.isNotEmpty()) {
+                            val existingRefs = mediaChangeDao.getReferences(
+                                indexedItems.map { it.identity.stableKey(profileId) },
+                            ).associateBy { it.stableKey }
+                            indexedItems.forEach { indexed ->
+                                val key = indexed.identity.stableKey(profileId)
+                                val oldPath = existingRefs[key]?.filePath
+                                val newPath = com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
+                                    .canonicalizePath(indexed.item.filePath)
+                                if (oldPath != null && oldPath != newPath) {
+                                    movedPaths[oldPath] = newPath
+                                }
+                            }
                         }
+                        channel.send(indexedItems.map { indexed ->
+                            val item = indexed.item
+                            ScanStagingEntity(scanId, item.filePath, SOURCE_MEDIA_STORE, mediaStoreJson = ScanMediaCodec.encode(item))
+                        })
+                        mediaChangeDao?.upsertReferences(indexedItems.map { indexed ->
+                            val item = indexed.item
+                            MediaStoreReferenceEntity(
+                                stableKey = indexed.identity.stableKey(profileId),
+                                profileId = profileId,
+                                volumeName = indexed.identity.volumeName,
+                                mediaType = indexed.identity.mediaType.name,
+                                mediaStoreId = indexed.identity.mediaStoreId,
+                                contentUri = indexed.identity.canonicalContentUri(),
+                                filePath = com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
+                                    .canonicalizePath(item.filePath),
+                                sourceVersion = com.renyxin.localalbum.core.thumbnail.SourceVersionCodec.encode(
+                                    item.modifiedAt.toEpochMilli().coerceAtLeast(0L),
+                                    item.fileSize.coerceAtLeast(0L),
+                                    runCache.fingerprintHead(item.filePath),
+                                ),
+                                observedAtMs = now,
+                                scanGeneration = generation,
+                            )
+                        })
                     }
+                    requireScanRunDao().markMediaStoreCompleted(scanId)
+                    Log.i(TAG, "scan phase=mediastore-enumerate elapsedMs=${SystemClock.elapsedRealtime() - mediaStoreStartedAt}")
                 }
-                channel.send(indexedItems.map { indexed ->
-                    val item = indexed.item
-                    ScanStagingEntity(scanId, item.filePath, SOURCE_MEDIA_STORE, mediaStoreJson = ScanMediaCodec.encode(item))
-                })
-                mediaChangeDao?.upsertReferences(indexedItems.map { indexed ->
-                    val item = indexed.item
-                    MediaStoreReferenceEntity(
-                        stableKey = indexed.identity.stableKey(profileId),
-                        profileId = profileId,
-                        volumeName = indexed.identity.volumeName,
-                        mediaType = indexed.identity.mediaType.name,
-                        mediaStoreId = indexed.identity.mediaStoreId,
-                        contentUri = indexed.identity.canonicalContentUri(),
-                        filePath = com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
-                            .canonicalizePath(item.filePath),
-                        sourceVersion = com.renyxin.localalbum.core.thumbnail.SourceVersionCodec.encode(
-                            item.modifiedAt.toEpochMilli().coerceAtLeast(0L),
-                            item.fileSize.coerceAtLeast(0L),
-                            runCache.fingerprintHead(item.filePath),
-                        ),
-                        observedAtMs = now,
-                        scanGeneration = generation,
-                    )
-                })
+                val fileSystemJob = launch(Dispatchers.IO) {
+                    val fileSystemStartedAt = SystemClock.elapsedRealtime()
+                    mediaSource.enumerateMediaBatches(
+                        roots,
+                        allowNomedia = allowNomedia,
+                        ignorePatterns = ignorePatterns,
+                        batchSize = ENUMERATION_BATCH_SIZE,
+                        scanCache = runCache,
+                    ) { items ->
+                        channel.send(items.map { item ->
+                            ScanStagingEntity(scanId, item.filePath, SOURCE_FILE_SYSTEM, fileSystemJson = ScanMediaCodec.encode(item))
+                        })
+                    }
+                    requireScanRunDao().markFileSystemCompleted(scanId)
+                    Log.i(TAG, "scan phase=filesystem-enumerate elapsedMs=${SystemClock.elapsedRealtime() - fileSystemStartedAt}")
+                }
+                mediaStoreJob.join()
+                fileSystemJob.join()
             }
-            requireScanRunDao().markMediaStoreCompleted(scanId)
-            Log.i(TAG, "scan phase=mediastore-enumerate elapsedMs=${SystemClock.elapsedRealtime() - mediaStoreStartedAt}")
-            val fileSystemStartedAt = SystemClock.elapsedRealtime()
-            mediaSource.enumerateMediaBatches(
-                roots,
-                allowNomedia = allowNomedia,
-                ignorePatterns = ignorePatterns,
-                batchSize = ENUMERATION_BATCH_SIZE,
-                scanCache = runCache,
-            ) { items ->
-                channel.send(items.map { item ->
-                    ScanStagingEntity(scanId, item.filePath, SOURCE_FILE_SYSTEM, fileSystemJson = ScanMediaCodec.encode(item))
-                })
-            }
-            requireScanRunDao().markFileSystemCompleted(scanId)
-            Log.i(TAG, "scan phase=filesystem-enumerate elapsedMs=${SystemClock.elapsedRealtime() - fileSystemStartedAt}")
         } finally {
             channel.close()
         }
         consumer.join()
-        Log.i(TAG, "scan phase=staging-commit-total elapsedMs=${SystemClock.elapsedRealtime() - mediaStoreStartedAt}")
+        Log.i(TAG, "scan phase=staging-commit-total elapsedMs=${SystemClock.elapsedRealtime() - scanStartedAt}")
 
         check(requireScanRunDao().canDeleteOrphans(scanId) == true) {
             "扫描来源未完整完成，拒绝提交 staging"
@@ -1702,7 +1722,7 @@ class HybridIndexer(
     }
 
     private fun currentPipelineScope(): String =
-        pluginPipeline?.pipelineScope ?: AnalysisTaskEntity.DEFAULT_PIPELINE_SCOPE
+        currentPluginPipeline?.pipelineScope ?: AnalysisTaskEntity.DEFAULT_PIPELINE_SCOPE
 
     /** Core transactions write only this compact handoff; no Stage/thumbnail task is created here. */
     private suspend fun enqueueEnhancementOutbox(
@@ -1713,7 +1733,7 @@ class HybridIndexer(
         val dao = enhancementOutboxDao ?: return
         if (entities.isEmpty()) return
         val scope = currentPipelineScope()
-        val analysisEnabled = pluginPipeline?.requiredStageIds?.isNotEmpty() == true
+        val analysisEnabled = currentPluginPipeline?.requiredStageIds?.isNotEmpty() == true
         dao.enqueueAll(
             entities.map { entity ->
                 EnhancementOutboxEntity(

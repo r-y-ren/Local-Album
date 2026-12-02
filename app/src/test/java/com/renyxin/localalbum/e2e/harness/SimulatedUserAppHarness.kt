@@ -36,8 +36,10 @@ import com.renyxin.localalbum.core.concurrent.ThermalGuard
 import com.renyxin.localalbum.core.image.AnalysisBitmapResolver
 import com.renyxin.localalbum.core.index.HybridIndexer
 import com.renyxin.localalbum.core.pipeline.AnalysisPlanType
+import com.renyxin.localalbum.core.pipeline.AnalysisStage
 import com.renyxin.localalbum.core.pipeline.AnalysisStageFactory
 import com.renyxin.localalbum.core.pipeline.PluginAnalysisPipeline
+import com.renyxin.localalbum.core.pipeline.ProgressManager
 import com.renyxin.localalbum.core.pipeline.StageInclusionPolicy
 import com.renyxin.localalbum.core.plugin.capability.CapabilityRegistryV2
 import com.renyxin.localalbum.core.plugin.capability.CapabilitySlot
@@ -49,6 +51,14 @@ import com.renyxin.localalbum.core.plugin.capability.QualityProvider
 import com.renyxin.localalbum.core.plugin.capability.SceneProvider
 import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
 import com.renyxin.localalbum.core.plugin.extension.ExtensionPluginRegistry
+import com.renyxin.localalbum.core.plugin.modelimport.ImportedModelStorage
+import com.renyxin.localalbum.core.plugin.modelimport.ModelContractAndSmokeValidator
+import com.renyxin.localalbum.core.plugin.modelimport.ModelImportSpec
+import com.renyxin.localalbum.core.plugin.modelimport.ModelPackageImporter
+import com.renyxin.localalbum.core.plugin.modelimport.ModelRuntimeVerifier
+import com.renyxin.localalbum.core.plugin.modelimport.ModelSelectionCoordinator
+import com.renyxin.localalbum.core.plugin.modelimport.ZipModelSecurityValidator
+import com.renyxin.localalbum.core.plugin.modelimport.providers.ImportedProviderRegistryHelper
 import com.renyxin.localalbum.core.recommendation.RecommendationEngine
 import com.renyxin.localalbum.core.recommendation.RecommendationSnapshotStore
 import com.renyxin.localalbum.core.recommendation.SemanticClusterRecommender
@@ -82,6 +92,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.robolectric.shadows.ShadowLooper
 import java.io.File
 import java.util.UUID
@@ -126,6 +137,11 @@ open class SimulatedUserAppHarness(
         val includeTempRootAsScanRoot: Boolean = false,
         val sharedTempRoot: File? = null,
         val ownsSharedTempRoot: Boolean = false,
+        val persistedSettingsFile: File? = null,
+        val reapplyInitialSettingsOnExistingStore: Boolean = true,
+        val modelRuntimeVerifier: ModelRuntimeVerifier? = null,
+        val smokeTimeoutMs: Long = ModelContractAndSmokeValidator.DEFAULT_SMOKE_TIMEOUT_MS,
+        val restorePersistedModelSelections: Boolean = true,
     )
 
     val context: Application = ApplicationProvider.getApplicationContext()
@@ -157,7 +173,23 @@ open class SimulatedUserAppHarness(
     val capabilityRegistry: CapabilityRegistryV2
     val extensionPluginRegistry: ExtensionPluginRegistry
     val analysisStageFactory: AnalysisStageFactory
+    val analysisProgressManager: ProgressManager = ProgressManager()
+    @Volatile private var _pluginAnalysisPipeline: PluginAnalysisPipeline
     val pluginAnalysisPipeline: PluginAnalysisPipeline
+        get() = _pluginAnalysisPipeline
+
+    val testModelRuntimeVerifier: ConfigurableTestModelRuntimeVerifier =
+        (config.modelRuntimeVerifier as? ConfigurableTestModelRuntimeVerifier)
+            ?: ConfigurableTestModelRuntimeVerifier()
+    private val effectiveModelRuntimeVerifier: ModelRuntimeVerifier =
+        config.modelRuntimeVerifier ?: testModelRuntimeVerifier
+    val importedModelStorage: ImportedModelStorage
+    val modelPackageImporter: ModelPackageImporter
+    val testModelManager: RecordingTestModelManager = RecordingTestModelManager()
+    val vectorIndexInvalidationCount: AtomicInteger = AtomicInteger(0)
+    val quiesceCount: AtomicInteger = AtomicInteger(0)
+    val recommendationInvalidationCount: AtomicInteger = AtomicInteger(0)
+    val modelSelectionCoordinator: ModelSelectionCoordinator
 
     val thumbnailKickCount: AtomicInteger = AtomicInteger(0)
     val thumbnailScheduler: ThumbnailScheduler
@@ -200,13 +232,28 @@ open class SimulatedUserAppHarness(
                 thumbnailCacheDao = database.thumbnailCacheDao(),
             )
 
-            settingsPrefsFile = File(mediaFactory.tempRoot, "settings_${UUID.randomUUID()}.preferences_pb")
+            settingsPrefsFile = config.persistedSettingsFile
+                ?: File(mediaFactory.tempRoot, "settings_${UUID.randomUUID()}.preferences_pb")
+            val existedBeforeInit = settingsPrefsFile.exists()
             settingsDataStore = PreferenceDataStoreFactory.create(
                 scope = dataStoreScope,
                 produceFile = { settingsPrefsFile },
             )
             settingsStore = SettingsStore(settingsDataStore)
-            applyInitialSettings(settingsStore, config, mediaFactory.tempRoot)
+            if (!existedBeforeInit || config.reapplyInitialSettingsOnExistingStore) {
+                applyInitialSettings(settingsStore, config, mediaFactory.tempRoot)
+            }
+
+            importedModelStorage = ImportedModelStorage(context.filesDir, context.codeCacheDir)
+            modelPackageImporter = ModelPackageImporter(
+                context = context,
+                storage = importedModelStorage,
+                zipValidator = ZipModelSecurityValidator(),
+                contractValidator = ModelContractAndSmokeValidator(
+                    runtimeVerifier = effectiveModelRuntimeVerifier,
+                    smokeTimeoutMs = config.smokeTimeoutMs,
+                ),
+            )
 
         capabilityRegistry = CapabilityRegistryV2().apply {
             if (editionFeatures.allowsCapabilitySlot("face")) {
@@ -338,6 +385,18 @@ open class SimulatedUserAppHarness(
                     readiness = ModelReadiness.READY,
                 )
             }
+
+            if (editionFeatures.showPluginManager) {
+                ImportedProviderRegistryHelper.registerImportedProviders(
+                    context = context,
+                    registry = this,
+                    storage = importedModelStorage,
+                    editionFeatures = editionFeatures,
+                )
+                if (config.restorePersistedModelSelections) {
+                    restorePersistedProviderSelections(this, settingsStore, editionFeatures)
+                }
+            }
         }
 
         extensionPluginRegistry = ExtensionPluginRegistry(
@@ -362,13 +421,7 @@ open class SimulatedUserAppHarness(
             database = database,
             faceThumbDir = faceThumbDir,
         )
-        pluginAnalysisPipeline = PluginAnalysisPipeline.create(
-            plan = analysisStageFactory.createPlan(
-                inclusionPolicy = StageInclusionPolicy(editionFeatures.scanFeaturePolicy),
-                planType = AnalysisPlanType.ENHANCEMENT,
-            ),
-            analysisStateDao = database.analysisStateDao(),
-        )
+        _pluginAnalysisPipeline = createPipelineInstance()
 
         val thumbTaskDao = database.thumbnailTaskDao()
         val thumbCacheDao = database.thumbnailCacheDao()
@@ -402,7 +455,6 @@ open class SimulatedUserAppHarness(
             faceDao = database.faceDao(),
             embeddingDao = database.embeddingDao(),
             mediaSource = mediaSource,
-            pluginPipeline = pluginAnalysisPipeline,
             analysisStateDao = database.analysisStateDao(),
             analysisTaskDao = database.analysisTaskDao(),
             featureStoreDao = database.featureStoreDao(),
@@ -412,13 +464,15 @@ open class SimulatedUserAppHarness(
             mediaChangeDao = database.mediaChangeDao(),
             deletionTombstoneDao = database.deletionTombstoneDao(),
             mediaDeletionCoordinator = mediaDeletionCoordinator,
+            pluginPipelineSupplier = { _pluginAnalysisPipeline },
+            onStageRerunPrepared = { stageId -> settingsStore.clearPendingRebuildStage(stageId) },
         )
 
         libraryPipelineCoordinator = LibraryPipelineCoordinator(
             context = context,
             database = database,
             indexer = hybridIndexer,
-            analysisPipeline = { pluginAnalysisPipeline },
+            analysisPipeline = { _pluginAnalysisPipeline },
         )
 
         settingsRepository = SettingsRepository(
@@ -496,6 +550,29 @@ open class SimulatedUserAppHarness(
             database = database,
         )
 
+        modelSelectionCoordinator = ModelSelectionCoordinator(
+            context = context,
+            editionFeatures = editionFeatures,
+            capabilityRegistry = capabilityRegistry,
+            modelManager = testModelManager,
+            settingsStore = settingsStore,
+            modelPackageImporter = modelPackageImporter,
+            rebuildPipeline = { rebuildPluginAnalysisPipeline() },
+            invalidateRecommendations = {
+                recommendationInvalidationCount.incrementAndGet()
+                albumRepository.invalidateRecommendations()
+            },
+            invalidateVectorIndex = {
+                vectorIndexInvalidationCount.incrementAndGet()
+                CompactQuantizedVectorIndex.invalidate()
+            },
+            quiesceAnalysis = {
+                quiesceCount.incrementAndGet()
+                com.renyxin.localalbum.data.worker.AnalysisWorker.cancelForCorePreemption(context.applicationContext)
+            },
+            onPipelineRebuilt = { libraryPipelineCoordinator.reconcileActiveAnalysisScopes() },
+        )
+
         val vmProvider = ViewModelProvider(
             viewModelStore,
             object : ViewModelProvider.Factory {
@@ -504,7 +581,7 @@ open class SimulatedUserAppHarness(
                     AlbumViewModel::class.java -> AlbumViewModel(
                         repository = albumRepository,
                         application = context,
-                        progressManager = pluginAnalysisPipeline.progressManager,
+                        progressManager = analysisProgressManager,
                     ) as T
                     SettingsViewModel::class.java -> SettingsViewModel(settingsRepository) as T
                     FaceSwapViewModel::class.java -> FaceSwapViewModel(
@@ -516,6 +593,10 @@ open class SimulatedUserAppHarness(
                         database = database,
                         capabilityRegistry = capabilityRegistry,
                         extensionRegistry = extensionPluginRegistry,
+                        modelManager = testModelManager,
+                        modelSelectionCoordinator = modelSelectionCoordinator,
+                        modelPackageImporter = modelPackageImporter,
+                        editionFeatures = editionFeatures,
                     ) as T
                     else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
                 }
@@ -543,6 +624,38 @@ open class SimulatedUserAppHarness(
         }
     }
 
+    private val pipelineLock = Any()
+
+    private fun createPipelineInstance(): PluginAnalysisPipeline = PluginAnalysisPipeline.create(
+        plan = analysisStageFactory.createPlan(
+            inclusionPolicy = StageInclusionPolicy(editionFeatures.scanFeaturePolicy),
+            planType = AnalysisPlanType.ENHANCEMENT,
+        ),
+        analysisStateDao = database.analysisStateDao(),
+        releaseStageResources = { stageId ->
+            when (stageId) {
+                AnalysisStage.STAGE_SEMANTIC ->
+                    capabilityRegistry.getActiveProvider<SemanticEmbedProvider>("semantic")?.release()
+                AnalysisStage.STAGE_FACE ->
+                    capabilityRegistry.getActiveProvider<FaceProvider>("face")?.release()
+                AnalysisStage.STAGE_SCENE ->
+                    capabilityRegistry.getActiveProvider<SceneProvider>("scene")?.release()
+                AnalysisStage.STAGE_OCR ->
+                    capabilityRegistry.getActiveProvider<OcrProvider>("ocr")?.release()
+            }
+            testModelManager.evictUnusedModels()
+        },
+        progressManager = analysisProgressManager,
+    )
+
+    fun currentPluginAnalysisPipeline(): PluginAnalysisPipeline = _pluginAnalysisPipeline
+
+    fun rebuildPluginAnalysisPipeline(): PluginAnalysisPipeline = synchronized(pipelineLock) {
+        val next = createPipelineInstance()
+        _pluginAnalysisPipeline = next
+        next
+    }
+
     /** Reads the current persisted [SettingsState] directly from DataStore. */
     fun readSettingsState(): SettingsState = runBlocking { settingsRepository.state.first() }
 
@@ -557,15 +670,33 @@ open class SimulatedUserAppHarness(
      */
     open fun closeAndCreateFreshCompanionHarness(
         configOverride: HarnessConfig = config.copy(sharedTempRoot = mediaFactory.tempRoot),
+    ): SimulatedUserAppHarness = closeAndCreateFreshCompanionHarness(
+        preserveModelState = false,
+        configOverride = configOverride,
+    )
+
+    open fun closeAndCreateFreshCompanionHarness(
+        preserveModelState: Boolean,
+        configOverride: HarnessConfig = config,
     ): SimulatedUserAppHarness {
         val sharedRoot = mediaFactory.tempRoot
+        val existingPrefs = settingsPrefsFile
         close(deleteTempRoot = false)
-        return SimulatedUserAppHarness(
+        val nextConfig = if (preserveModelState) {
             configOverride.copy(
                 sharedTempRoot = sharedRoot,
                 ownsSharedTempRoot = true,
-            ),
-        )
+                persistedSettingsFile = existingPrefs,
+                reapplyInitialSettingsOnExistingStore = false,
+                restorePersistedModelSelections = true,
+            )
+        } else {
+            configOverride.copy(
+                sharedTempRoot = sharedRoot,
+                ownsSharedTempRoot = true,
+            )
+        }
+        return SimulatedUserAppHarness(nextConfig)
     }
 
     /**
@@ -738,6 +869,9 @@ open class SimulatedUserAppHarness(
             runCatching { coilImageLoader.close() }
             runCatching { resetProcessSingletons(context) }
             if (deleteTempRoot) {
+                runCatching { File(context.filesDir, ImportedModelStorage.ROOT_DIR_NAME).deleteRecursively() }
+                runCatching { File(context.codeCacheDir, "ort_opt").deleteRecursively() }
+                runCatching { File(context.filesDir, "models").deleteRecursively() }
                 runCatching { mediaFactory.close() }
             } else {
                 mediaFactory.releaseTempRootOwnership()
@@ -749,6 +883,48 @@ open class SimulatedUserAppHarness(
 
     companion object {
         private const val ROBOLECTRIC_USE_REQUESTED_SIZE_PROP = "robolectric.windowManager.useRequestedSize"
+
+        private fun restorePersistedProviderSelections(
+            registry: CapabilityRegistryV2,
+            store: SettingsStore,
+            features: EditionFeatures,
+        ) {
+            val persisted = runCatching {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(2_000L) {
+                        store.getActiveProviderIdsSnapshot()
+                    }.orEmpty()
+                }
+            }.getOrElse { emptyMap() }
+            if (persisted.isEmpty()) return
+
+            val staleSlots = mutableListOf<String>()
+            persisted.forEach { (slotId, savedProviderId) ->
+                if (!features.allowsCapabilitySlot(slotId) ||
+                    slotId !in ModelImportSpec.ALLOWED_SLOTS
+                ) {
+                    return@forEach
+                }
+                if (!registry.activateProvider(slotId, savedProviderId)) {
+                    val defaultId = registry.getDefaultProviderId(slotId)
+                    if (defaultId != null) {
+                        registry.activateProvider(slotId, defaultId)
+                    }
+                    staleSlots += slotId
+                }
+            }
+            if (staleSlots.isNotEmpty()) {
+                runCatching {
+                    runBlocking(Dispatchers.IO) {
+                        withTimeoutOrNull(2_000L) {
+                            staleSlots.forEach { slotId ->
+                                store.setActiveProviderId(slotId, null)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         private val windowSizePropLock = Any()
         private var activeHarnessCount = 0
         private var previousUseRequestedSizeProp: String? = null

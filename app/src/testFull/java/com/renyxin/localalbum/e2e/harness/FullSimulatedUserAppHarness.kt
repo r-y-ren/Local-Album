@@ -1,6 +1,10 @@
 package com.renyxin.localalbum.e2e.harness
 
 import android.graphics.Color
+import com.renyxin.localalbum.core.plugin.capability.ModelReadiness
+import com.renyxin.localalbum.core.plugin.capability.ProviderType
+import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
+import com.renyxin.localalbum.core.plugin.capability.builtin.ClipZeroShotSceneProvider
 import com.renyxin.localalbum.data.db.entity.FaceClusterMetaEntity
 import com.renyxin.localalbum.data.db.entity.MediaEntity
 import com.renyxin.localalbum.data.db.entity.SemanticIndexMetaEntity
@@ -38,20 +42,64 @@ class FullSimulatedUserAppHarness(
 
     override fun closeAndCreateFreshCompanionHarness(
         configOverride: HarnessConfig,
+    ): FullSimulatedUserAppHarness = closeAndCreateFreshCompanionHarness(
+        preserveModelState = false,
+        configOverride = configOverride,
+    )
+
+    override fun closeAndCreateFreshCompanionHarness(
+        preserveModelState: Boolean,
+        configOverride: HarnessConfig,
     ): FullSimulatedUserAppHarness {
         val sharedRoot = mediaFactory.tempRoot
+        val existingPrefs = settingsPrefsFile
         close(deleteTempRoot = false)
-        return FullSimulatedUserAppHarness(
+        val nextConfig = if (preserveModelState) {
             configOverride.copy(
                 sharedTempRoot = sharedRoot,
                 ownsSharedTempRoot = true,
-            ),
-        )
+                persistedSettingsFile = existingPrefs,
+                reapplyInitialSettingsOnExistingStore = false,
+                restorePersistedModelSelections = true,
+            )
+        } else {
+            configOverride.copy(
+                sharedTempRoot = sharedRoot,
+                ownsSharedTempRoot = true,
+            )
+        }
+        return FullSimulatedUserAppHarness(nextConfig)
     }
 
     override fun createFreshCompanionHarness(
         configOverride: HarnessConfig,
     ): FullSimulatedUserAppHarness = closeAndCreateFreshCompanionHarness(configOverride)
+
+    /**
+     * Registers the real Full-edition [ClipZeroShotSceneProvider] backed by [database.embeddingDao]
+     * and the active [SemanticEmbedProvider] in [capabilityRegistry], enabling tests to verify
+     * real in-memory + disk (`filesDir/models/clip_anchors_*.bin`) anchor invalidation on switch.
+     */
+    fun registerClipZeroShotSceneProvider(asDefault: Boolean = true): ClipZeroShotSceneProvider {
+        val provider = ClipZeroShotSceneProvider(
+            context = context,
+            embeddingDao = database.embeddingDao(),
+            semanticProviderFactory = { capabilityRegistry.getActiveProvider<SemanticEmbedProvider>("semantic") },
+            fallbackProvider = fakeSceneProvider,
+        )
+        capabilityRegistry.registerProvider(
+            slotId = "scene",
+            providerId = provider.providerId,
+            provider = provider,
+            isDefault = asDefault,
+            providerType = ProviderType.BUILTIN,
+        )
+        capabilityRegistry.updateProviderModelStatus("scene", provider.providerId, ModelReadiness.READY)
+        if (asDefault) {
+            rebuildPluginAnalysisPipeline()
+        }
+        return provider
+    }
 
     /**
      * Seeds a single named person cluster with [relativePaths.size] photos, matching `faces` rows,

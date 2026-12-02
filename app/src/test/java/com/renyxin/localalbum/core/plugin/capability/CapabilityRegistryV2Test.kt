@@ -314,4 +314,187 @@ class CapabilityRegistryV2Test {
         registry.registerProvider("face", "b", FakeFaceProvider("b"))
         assertEquals(2, registry.getProviderCount("face"))
     }
+
+    // ---- IMPORTED ProviderType & unregisterProvider 测试 ----
+
+    @Test
+    fun `registerProvider with IMPORTED initializes readiness to READY`() {
+        val registry = CapabilityRegistryV2()
+        registry.registerSlot(
+            CapabilitySlot("semantic", "语义", "", SceneProvider::class, "builtin:default", "🔍", false)
+        )
+        registry.registerProvider("semantic", "builtin:default", FakeSceneProvider("builtin:default"), isDefault = true)
+        registry.registerProvider(
+            slotId = "semantic",
+            providerId = "imported:semantic:test_v1",
+            provider = FakeSceneProvider("imported:semantic:test_v1"),
+            isDefault = false,
+            providerType = ProviderType.IMPORTED,
+        )
+
+        assertEquals(ProviderType.IMPORTED, registry.getProviderType("semantic", "imported:semantic:test_v1"))
+        assertEquals(ModelReadiness.READY, registry.getProviderModelStatus("semantic", "imported:semantic:test_v1"))
+        val meta = registry.slotMetadataList.value.first { it.slotId == "semantic" }
+            .availableProviders.first { it.providerId == "imported:semantic:test_v1" }
+        assertEquals(ProviderType.IMPORTED, meta.providerType)
+        assertEquals(ModelReadiness.READY, meta.modelStatus)
+    }
+
+    @Test
+    fun `unregisterProvider removes inactive non-default imported provider`() {
+        val registry = CapabilityRegistryV2()
+        registry.registerSlot(
+            CapabilitySlot("face", "人脸", "", FaceProvider::class, "builtin:default", "🧑", true)
+        )
+        registry.registerProvider("face", "builtin:default", FakeFaceProvider("builtin:default"), isDefault = true)
+        registry.registerProvider(
+            "face",
+            "imported:face:alt",
+            FakeFaceProvider("imported:face:alt"),
+            isDefault = false,
+            providerType = ProviderType.IMPORTED,
+        )
+
+        assertTrue(registry.unregisterProvider("face", "imported:face:alt"))
+        assertEquals(1, registry.getProviderCount("face"))
+        assertNull(registry.getProvider<FaceProvider>("face", "imported:face:alt"))
+        assertEquals("builtin:default", registry.getActiveProviderId("face"))
+    }
+
+    @Test
+    fun `unregisterProvider switches active back to default when removing active non-default provider`() {
+        val registry = CapabilityRegistryV2()
+        registry.registerSlot(
+            CapabilitySlot("face", "人脸", "", FaceProvider::class, "builtin:default", "🧑", true)
+        )
+        registry.registerProvider("face", "builtin:default", FakeFaceProvider("builtin:default"), isDefault = true)
+        registry.registerProvider(
+            "face",
+            "imported:face:alt",
+            FakeFaceProvider("imported:face:alt"),
+            isDefault = false,
+            providerType = ProviderType.IMPORTED,
+        )
+        assertTrue(registry.activateProvider("face", "imported:face:alt"))
+        assertEquals("imported:face:alt", registry.getActiveProviderId("face"))
+
+        assertTrue(registry.unregisterProvider("face", "imported:face:alt"))
+        assertEquals("builtin:default", registry.getActiveProviderId("face"))
+        assertEquals(1, registry.getProviderCount("face"))
+    }
+
+    @Test
+    fun `unregisterProvider refuses defaultProviderId and last remaining provider`() {
+        val registry = CapabilityRegistryV2()
+        registry.registerSlot(
+            CapabilitySlot("face", "人脸", "", FaceProvider::class, "builtin:default", "🧑", true)
+        )
+        registry.registerProvider("face", "builtin:default", FakeFaceProvider("builtin:default"), isDefault = true)
+        // Refuses last remaining provider (and default)
+        assertFalse(registry.unregisterProvider("face", "builtin:default"))
+        assertEquals(1, registry.getProviderCount("face"))
+
+        registry.registerProvider(
+            "face",
+            "imported:face:alt",
+            FakeFaceProvider("imported:face:alt"),
+            isDefault = false,
+            providerType = ProviderType.IMPORTED,
+        )
+        // Still refuses defaultProviderId even when another provider exists
+        assertFalse(registry.unregisterProvider("face", "builtin:default"))
+        assertEquals(2, registry.getProviderCount("face"))
+        assertFalse(registry.unregisterProvider("missing_slot", "imported:face:alt"))
+        assertFalse(registry.unregisterProvider("face", "missing_provider"))
+    }
+
+    @Test
+    fun `concurrent register activate unregister and metadata reads remain thread-safe`() {
+        val registry = CapabilityRegistryV2()
+        registry.registerSlot(
+            CapabilitySlot("scene", "场景", "", SceneProvider::class, "builtin:default", "🏷️", false)
+        )
+        registry.registerProvider("scene", "builtin:default", FakeSceneProvider("builtin:default"), isDefault = true)
+
+        val errors = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
+        val threads = (0 until 8).map { tid ->
+            Thread {
+                try {
+                    repeat(50) { step ->
+                        val pid = "imported:scene:t${tid}_$step"
+                        registry.registerProvider(
+                            "scene",
+                            pid,
+                            FakeSceneProvider(pid),
+                            isDefault = false,
+                            providerType = ProviderType.IMPORTED,
+                        )
+                        registry.activateProvider("scene", pid)
+                        registry.slotMetadataList.value
+                        registry.getActiveProvider<SceneProvider>("scene")
+                        registry.unregisterProvider("scene", pid)
+                    }
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+
+        assertTrue("Unexpected concurrency errors: $errors", errors.isEmpty())
+        assertEquals(1, registry.getProviderCount("scene"))
+        assertEquals("builtin:default", registry.getActiveProviderId("scene"))
+    }
+
+    @Test
+    fun `registerProvider with isDefault true updates slot defaultProviderId and unregister fallback`() {
+        val registry = CapabilityRegistryV2()
+        registry.registerSlot(
+            CapabilitySlot("scene", "场景", "", SceneProvider::class, "model:mobilenet_v2", "🏷️", false),
+        )
+        registry.registerProvider("scene", "model:mobilenet_v2", FakeSceneProvider("model:mobilenet_v2"), isDefault = true)
+        assertEquals("model:mobilenet_v2", registry.getDefaultProviderId("scene"))
+
+        registry.registerProvider("scene", "builtin:clip_zero_shot", FakeSceneProvider("builtin:clip_zero_shot"), isDefault = true)
+        assertEquals("builtin:clip_zero_shot", registry.getDefaultProviderId("scene"))
+        assertEquals("builtin:clip_zero_shot", registry.getActiveProviderId("scene"))
+
+        registry.registerProvider(
+            slotId = "scene",
+            providerId = "imported:scene:custom",
+            provider = FakeSceneProvider("imported:scene:custom"),
+            isDefault = false,
+            providerType = ProviderType.IMPORTED,
+        )
+        assertTrue(registry.activateProvider("scene", "imported:scene:custom"))
+        assertTrue(registry.unregisterProvider("scene", "imported:scene:custom"))
+        assertEquals("builtin:clip_zero_shot", registry.getActiveProviderId("scene"))
+        assertFalse(registry.unregisterProvider("scene", "builtin:clip_zero_shot"))
+        assertTrue(registry.hasProvider("scene", "builtin:clip_zero_shot"))
+        assertFalse(registry.hasProvider("scene", "imported:scene:custom"))
+        assertEquals(2, registry.getProviders<SceneProvider>("scene").size)
+    }
+
+    @Test
+    fun `registerProviderModelIds with emptyList overrides default single-model fallback`() {
+        val registry = CapabilityRegistryV2()
+        registry.registerSlot(
+            CapabilitySlot("face", "人脸", "", FaceProvider::class, "builtin:default", "🧑", true),
+        )
+        registry.registerProvider("face", "builtin:default", FakeFaceProvider("builtin:default"), isDefault = true)
+        registry.registerProvider(
+            slotId = "face",
+            providerId = "imported:face:buffalo_l",
+            provider = FakeFaceProvider("imported:face:buffalo_l"),
+            isDefault = false,
+            providerType = ProviderType.IMPORTED,
+        )
+
+        // Without explicit registration, getProviderModelIds falls back to [providerId]
+        assertEquals(listOf("imported:face:buffalo_l"), registry.getProviderModelIds("imported:face:buffalo_l"))
+
+        registry.registerProviderModelIds("face", "imported:face:buffalo_l", emptyList())
+        assertEquals(emptyList<String>(), registry.getProviderModelIds("imported:face:buffalo_l"))
+    }
 }

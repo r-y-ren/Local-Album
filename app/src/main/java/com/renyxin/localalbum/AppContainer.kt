@@ -7,8 +7,14 @@ import com.renyxin.localalbum.core.index.HybridIndexer
 import com.renyxin.localalbum.core.pipeline.AnalysisPlanType
 import com.renyxin.localalbum.core.pipeline.AnalysisStageFactory
 import com.renyxin.localalbum.core.pipeline.PluginAnalysisPipeline
+import com.renyxin.localalbum.core.pipeline.ProgressManager
 import com.renyxin.localalbum.core.pipeline.ScanFeaturePolicy
 import com.renyxin.localalbum.core.pipeline.StageInclusionPolicy
+import com.renyxin.localalbum.core.plugin.modelimport.ImportedModelStorage
+import com.renyxin.localalbum.core.plugin.modelimport.ModelImportSpec
+import com.renyxin.localalbum.core.plugin.modelimport.ModelPackageImporter
+import com.renyxin.localalbum.core.plugin.modelimport.ModelSelectionCoordinator
+import com.renyxin.localalbum.core.plugin.modelimport.providers.ImportedProviderRegistryHelper
 import com.renyxin.localalbum.edition.EditionConfiguration
 import com.renyxin.localalbum.edition.EditionFeatures
 import com.renyxin.localalbum.core.plugin.PluginConfigException
@@ -54,13 +60,19 @@ import com.renyxin.localalbum.data.source.MediaSource
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Phase 2: 回前台补偿扫描节流窗口（毫秒）。 */
 private const val FOREGROUND_RESCAN_THROTTLE_MS = 30_000L
@@ -166,6 +178,17 @@ class AppContainer(context: Context) {
         remoteSources = listOf(HuggingFaceModelSource()),
     )
 
+    internal val importedModelStorage: ImportedModelStorage by lazy {
+        ImportedModelStorage(appContext)
+    }
+
+    internal val modelPackageImporter: ModelPackageImporter by lazy {
+        ModelPackageImporter(
+            context = appContext,
+            storage = importedModelStorage,
+        )
+    }
+
     // ---- Phase 2 重构: 泛型化能力槽位系统 ----
 
     /**
@@ -253,6 +276,59 @@ class AppContainer(context: Context) {
             appContext = appContext,
             embeddingDao = database.embeddingDao(),
         )
+
+        if (editionFeatures.showPluginManager) {
+            ImportedProviderRegistryHelper.registerImportedProviders(
+                context = appContext,
+                registry = this,
+                storage = importedModelStorage,
+                editionFeatures = editionFeatures,
+            )
+            restorePersistedProviderSelections(this)
+        }
+    }
+
+    private fun restorePersistedProviderSelections(registry: CapabilityRegistryV2) {
+        val persisted = runCatching {
+            runBlocking(Dispatchers.IO) {
+                withTimeoutOrNull(2_000L) {
+                    settingsStore.getActiveProviderIdsSnapshot()
+                }.orEmpty()
+            }
+        }.getOrElse { error ->
+            android.util.Log.w("AppContainer", "读取持久化模型选择失败，回退默认配置", error)
+            emptyMap()
+        }
+        if (persisted.isEmpty()) return
+
+        val staleSlots = mutableListOf<String>()
+        persisted.forEach { (slotId, savedProviderId) ->
+            if (!editionFeatures.allowsCapabilitySlot(slotId) ||
+                slotId !in ModelImportSpec.ALLOWED_SLOTS
+            ) {
+                return@forEach
+            }
+            if (!registry.activateProvider(slotId, savedProviderId)) {
+                val defaultId = registry.getDefaultProviderId(slotId)
+                if (defaultId != null) {
+                    registry.activateProvider(slotId, defaultId)
+                }
+                staleSlots += slotId
+            }
+        }
+        if (staleSlots.isNotEmpty()) {
+            runCatching {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(2_000L) {
+                        staleSlots.forEach { slotId ->
+                            settingsStore.setActiveProviderId(slotId, null)
+                        }
+                    }
+                }
+            }.onFailure { error ->
+                android.util.Log.w("AppContainer", "清理失效模型持久化键失败", error)
+            }
+        }
     }
 
     // ---- Phase 3: 扩展插件系统 ----
@@ -307,12 +383,24 @@ class AppContainer(context: Context) {
      * 执行，init 块中的 startScanProgressNotification/startAnalysisResumeFlagTracking
      * 通过 appScope.launch 异步访问此属性，若委托在 init 之后声明则可能为 null。
      */
-    val pluginAnalysisPipeline: PluginAnalysisPipeline by lazy {
+    val analysisProgressManager = ProgressManager()
+
+    private val pipelineLock = Any()
+
+    @Volatile
+    private var currentPluginAnalysisPipeline: PluginAnalysisPipeline? = null
+
+    private val _pluginAnalysisPipelineFlow = MutableStateFlow<PluginAnalysisPipeline?>(null)
+
+    val pluginAnalysisPipeline: PluginAnalysisPipeline
+        get() = currentPluginAnalysisPipeline ?: rebuildPluginAnalysisPipeline()
+
+    fun rebuildPluginAnalysisPipeline(): PluginAnalysisPipeline = synchronized(pipelineLock) {
         val plan = analysisStageFactory.createPlan(
             inclusionPolicy = StageInclusionPolicy(scanFeaturePolicy),
             planType = AnalysisPlanType.ENHANCEMENT,
         )
-        PluginAnalysisPipeline.create(
+        val next = PluginAnalysisPipeline.create(
             plan = plan,
             analysisStateDao = database.analysisStateDao(),
             retiredAutomaticScopeSelectors = if (scanFeaturePolicy.policyId == "lite") {
@@ -341,7 +429,11 @@ class AppContainer(context: Context) {
                 }
                 modelManager.evictUnusedModels()
             },
+            progressManager = analysisProgressManager,
         )
+        currentPluginAnalysisPipeline = next
+        _pluginAnalysisPipelineFlow.value = next
+        next
     }
 
     // ---- Demo 插件初始化 ----
@@ -397,20 +489,24 @@ class AppContainer(context: Context) {
      * pause back on. Explicit queue publication sets the marker; terminal status may only converge an
      * already-enabled marker after Room reports no remaining user-owned task.
      */
+    @OptIn(ExperimentalCoroutinesApi::class)
     private fun startAnalysisResumeFlagTracking() {
         appScope.launch {
-            pluginAnalysisPipeline.pipelineStatusFlow.collect { status ->
-                if (
-                    status in setOf(
-                        PluginAnalysisPipeline.Status.COMPLETED,
-                        PluginAnalysisPipeline.Status.ERROR,
-                    ) &&
-                    AnalysisResumePrefs.isPending(appContext) &&
-                    database.analysisTaskDao().countActiveUserTasks() == 0
-                ) {
-                    AnalysisResumePrefs.setPending(appContext, false)
+            _pluginAnalysisPipelineFlow
+                .filterNotNull()
+                .flatMapLatest { it.pipelineStatusFlow }
+                .collect { status ->
+                    if (
+                        status in setOf(
+                            PluginAnalysisPipeline.Status.COMPLETED,
+                            PluginAnalysisPipeline.Status.ERROR,
+                        ) &&
+                        AnalysisResumePrefs.isPending(appContext) &&
+                        database.analysisTaskDao().countActiveUserTasks() == 0
+                    ) {
+                        AnalysisResumePrefs.setPending(appContext, false)
+                    }
                 }
-            }
         }
     }
 
@@ -631,7 +727,6 @@ class AppContainer(context: Context) {
         faceDao = database.faceDao(),
         embeddingDao = database.embeddingDao(),
         mediaSource = mediaSource,
-        pluginPipeline = pluginAnalysisPipeline,
         analysisStateDao = database.analysisStateDao(),
         analysisTaskDao = database.analysisTaskDao(),
         featureStoreDao = database.featureStoreDao(),
@@ -641,6 +736,8 @@ class AppContainer(context: Context) {
         mediaChangeDao = database.mediaChangeDao(),
         deletionTombstoneDao = database.deletionTombstoneDao(),
         mediaDeletionCoordinator = mediaDeletionCoordinator,
+        pluginPipelineSupplier = { pluginAnalysisPipeline },
+        onStageRerunPrepared = { stageId -> settingsStore.clearPendingRebuildStage(stageId) },
     )
 
     val libraryPipelineCoordinator = com.renyxin.localalbum.data.repo.LibraryPipelineCoordinator(
@@ -698,6 +795,20 @@ class AppContainer(context: Context) {
         context = appContext,
     )
 
+    val modelSelectionCoordinator: ModelSelectionCoordinator by lazy {
+        ModelSelectionCoordinator(
+            context = appContext,
+            editionFeatures = editionFeatures,
+            capabilityRegistry = capabilityRegistry,
+            modelManager = modelManager,
+            settingsStore = settingsStore,
+            modelPackageImporter = modelPackageImporter,
+            rebuildPipeline = { rebuildPluginAnalysisPipeline() },
+            invalidateRecommendations = { albumRepository.invalidateRecommendations() },
+            onPipelineRebuilt = { libraryPipelineCoordinator.reconcileActiveAnalysisScopes() },
+        )
+    }
+
     /**
      * Phase 1: 订阅分析管道阶段进度，更新独立的增强通知。
      *
@@ -708,7 +819,7 @@ class AppContainer(context: Context) {
             // 不直接订阅 stageProgressFlow：同一 DAG 层可并行执行多个阶段，其局部计数
             // （例如 A: 800/1000 与 B: 20/1000）会交替写入同一通知，表现为数字倒退。
             // 统一使用 ProgressManager 汇聚后的全局计数。
-            pluginAnalysisPipeline.progressManager.progress.collect { progress ->
+            analysisProgressManager.progress.collect { progress ->
                 if (!progress.isCompleted && progress.processedFiles > 0) {
                     val text = appContext.getString(
                         com.renyxin.localalbum.R.string.scan_notif_stage,

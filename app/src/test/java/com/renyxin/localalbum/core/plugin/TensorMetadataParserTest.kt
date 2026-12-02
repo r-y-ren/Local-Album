@@ -1,11 +1,18 @@
 package com.renyxin.localalbum.core.plugin
 
+import android.content.Context
+import com.renyxin.localalbum.core.plugin.modelimport.ModelImportUnitTestFixtures
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.mockito.Mockito
+import java.io.ByteArrayInputStream
 import java.io.File
 
 /**
@@ -16,6 +23,9 @@ import java.io.File
  * （依赖 TensorFlow Lite / ONNX Runtime / PyTorch Mobile 原生库）。
  */
 class TensorMetadataParserTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     // ---- detectFormat (文件扩展名) ----
 
@@ -178,5 +188,80 @@ class TensorMetadataParserTest {
         } catch (e: Exception) {
             fail("detectFormat should not throw for valid extension")
         }
+    }
+
+    // ---- Real ONNX Protobuf parsing & no fake fallback ----
+
+    @Test
+    fun `parse ONNX extracts real INT64 and FLOAT32 tensor specs from valid protobuf`() {
+        val ctx = Mockito.mock(Context::class.java)
+        val onnxBytes = ModelImportUnitTestFixtures.buildSemanticTextOnnxBytes(
+            contextLength = 77,
+            embeddingDim = 512,
+            inputElemType = ModelImportUnitTestFixtures.OnnxElemType.INT64,
+        )
+        val file = tempFolder.newFile("text_encoder.onnx").apply { writeBytes(onnxBytes) }
+
+        val parsed = TensorMetadataParser.parse(ctx, file, PluginManifest.ModelFormat.ONNX)
+
+        assertEquals(PluginManifest.ModelFormat.ONNX, parsed.modelFormatHint)
+        assertEquals(1, parsed.inputTensors.size)
+        assertEquals("text", parsed.inputTensors[0].name)
+        assertEquals(PluginManifest.TensorDataType.INT64, parsed.inputTensors[0].dataType)
+        assertEquals(listOf(-1, 77), parsed.inputTensors[0].shape)
+
+        assertEquals(1, parsed.outputTensors.size)
+        assertEquals("text_embeddings", parsed.outputTensors[0].name)
+        assertEquals(PluginManifest.TensorDataType.FLOAT32, parsed.outputTensors[0].dataType)
+        assertEquals(listOf(-1, 512), parsed.outputTensors[0].shape)
+        // Must NEVER return legacy fake 224x224 / 1000 placeholder
+        assertNotEquals(listOf(1, 3, 224, 224), parsed.inputTensors[0].shape)
+        assertNotEquals(listOf(1, 1000), parsed.outputTensors[0].shape)
+    }
+
+    @Test
+    fun `parse ONNX rejects bogus ONNX magic header and throws TensorParseException`() {
+        val ctx = Mockito.mock(Context::class.java)
+        val bogusFile = tempFolder.newFile("bogus.onnx").apply {
+            writeBytes(ModelImportUnitTestFixtures.buildBogusOnnxMagicBytes())
+        }
+        try {
+            TensorMetadataParser.parse(ctx, bogusFile, PluginManifest.ModelFormat.ONNX)
+            fail("Expected TensorParseException for bogus ONNX header")
+        } catch (e: TensorParseException) {
+            assertNotNull(e.message)
+        }
+    }
+
+    @Test
+    fun `parse ONNX rejects custom op domain and throws TensorParseException`() {
+        val ctx = Mockito.mock(Context::class.java)
+        val customOpBytes = ModelImportUnitTestFixtures.buildSceneOnnxBytes(
+            opsetDomains = listOf("" to 17L, "com.custom.ops" to 1L),
+            nodeDomain = "com.custom.ops",
+        )
+        val file = tempFolder.newFile("custom.onnx").apply { writeBytes(customOpBytes) }
+        try {
+            TensorMetadataParser.parse(ctx, file, PluginManifest.ModelFormat.ONNX)
+            fail("Expected TensorParseException for custom op ONNX")
+        } catch (e: TensorParseException) {
+            assertTrue(e.message?.contains("com.custom.ops") == true)
+        }
+    }
+
+    @Test
+    fun `parse InputStream supports real ONNX bytes and cleans temp file`() {
+        val ctx = Mockito.mock(Context::class.java)
+        val onnxBytes = ModelImportUnitTestFixtures.buildOcrRecognizerOnnxBytes(
+            recInputHeight = 48,
+            vocabOutputDim = 6625,
+        )
+        val parsed = TensorMetadataParser.parse(
+            ctx,
+            ByteArrayInputStream(onnxBytes),
+            "../../evil/rec.onnx",
+        )
+        assertEquals(listOf(-1, 3, 48, -1), parsed.inputTensors[0].shape)
+        assertEquals(listOf(-1, -1, 6625), parsed.outputTensors[0].shape)
     }
 }

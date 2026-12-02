@@ -1,5 +1,7 @@
 package com.renyxin.localalbum.core.pipeline
 
+import com.renyxin.localalbum.core.concurrent.AutomaticWorkPreemptedException
+import com.renyxin.localalbum.core.concurrent.EnhancementResourceGate
 import com.renyxin.localalbum.core.concurrent.InferenceDispatchers
 import com.renyxin.localalbum.core.concurrent.InferenceMetrics
 import com.renyxin.localalbum.core.concurrent.ThermalGuard
@@ -81,6 +83,7 @@ object ParallelFileProcessor {
             val results = ArrayList<FileResult<T>>(total)
             var index = 0
             while (index < total) {
+                EnhancementResourceGate.checkAutomaticPreemption()
                 val decision = ThermalGuard.checkAndApplyBeforeWave()
                 val effectiveWaveSize = ThermalGuard
                     .adjustConcurrency(concurrency.coerceAtLeast(1), decision.thermalStatus)
@@ -108,7 +111,13 @@ object ParallelFileProcessor {
                                     enhancedCallback(done, total, path, FileProcessingStatus.COMPLETED)
                                     FileResult(path, success = true, value = value)
                                 } catch (e: Throwable) {
-                                    if (e is CancellationException || e is ThermalThrottlePauseException) throw e
+                                    if (
+                                        e is CancellationException ||
+                                        e is ThermalThrottlePauseException ||
+                                        e is AutomaticWorkPreemptedException
+                                    ) {
+                                        throw e
+                                    }
                                     val done = processed.incrementAndGet()
                                     enhancedCallback(done, total, path, FileProcessingStatus.FAILED)
                                     FileResult(path, success = false, error = e)

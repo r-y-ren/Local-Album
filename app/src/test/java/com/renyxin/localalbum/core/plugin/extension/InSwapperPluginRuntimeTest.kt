@@ -366,4 +366,72 @@ class InSwapperPluginRuntimeTest {
         assertTrue(modelManager.events.contains("evict:model:inswapper"))
         assertTrue(modelManager.events.contains("evict:model:insightface_det"))
     }
+
+    @Test
+    fun `active imported face provider with empty faceModelIds skips ModelManager registration and releases provider`() = runBlocking {
+        var faceReleaseCount = 0
+        val importedFaceProvider = object : FaceProvider {
+            override val providerId = "imported:face:buffalo_l"
+            override val displayName = "Imported SCRFD + ArcFace"
+            override val embeddingDim = 512
+            override val supportsFivePointLandmarks = true
+            override suspend fun detectFaces(file: File): List<FaceProvider.DetectedFace> = emptyList()
+            override suspend fun release() {
+                faceReleaseCount++
+            }
+        }
+        val modelManager = TrackingModelManager(
+            ensureHandler = { modelId ->
+                if (modelId == InSwapperPlugin.MODEL_ID) {
+                    Result.success(File("/tmp/inswapper_128.onnx"))
+                } else {
+                    Result.failure(IllegalStateException("模型未注册: $modelId"))
+                }
+            },
+        )
+        val assets = Mockito.mock(AssetManager::class.java)
+        Mockito.`when`(assets.open("models/emap_512.bin")).thenThrow(FileNotFoundException("emap missing in unit test"))
+        val context = Mockito.mock(Context::class.java)
+        Mockito.`when`(context.applicationContext).thenReturn(context)
+        Mockito.`when`(context.assets).thenReturn(assets)
+
+        val plugin = InSwapperPlugin(
+            modelManager = modelManager,
+            faceProviderFactory = { importedFaceProvider },
+            faceModelIdsFactory = { emptyList() },
+            runtimeInitializer = {},
+        )
+        plugin.initialize(
+            context,
+            PluginContext(
+                coroutineScope = this,
+                progressReporter = NoOpProgressReporter,
+                pluginId = plugin.getId(),
+            ),
+        )
+        modelManager.events.clear()
+
+        try {
+            plugin.execute(PluginInput.ImageInput(file = File("/tmp/source.jpg")))
+            fail("Expected missing emap failure in JVM unit test")
+        } catch (e: OnDemandExecutionException) {
+            assertEquals(OnDemandExecutionFailureKind.MODEL_ASSET_MISSING, e.kind)
+        }
+
+        // Only MODEL_ID should be prepared/registered/ensured/evicted; imported face provider is self-managed
+        assertEquals(
+            listOf(
+                "prepare:model:inswapper",
+                "reg:model:inswapper",
+                "ensure:model:inswapper",
+                "unreg:model:inswapper",
+                "evict:model:inswapper",
+            ),
+            modelManager.events.toList(),
+        )
+        assertEquals(1, faceReleaseCount)
+
+        plugin.releaseRuntimeResources()
+        assertEquals(2, faceReleaseCount)
+    }
 }

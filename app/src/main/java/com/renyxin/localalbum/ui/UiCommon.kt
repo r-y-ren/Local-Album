@@ -7,27 +7,48 @@ package com.renyxin.localalbum.ui
  * 以及时间格式化、MediaEntity → MediaItem 转换等纯函数；
  * 另含各 Tab 共用的空状态组件 [EmptyStateView]。
  */
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarColors
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.renyxin.localalbum.core.model.MediaItem
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
+import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -76,14 +97,145 @@ internal const val THUMB_REQUEST_SIZE_CARD = 128
 /** Coil 缩略图请求像素尺寸：相册封面小格。 */
 internal const val THUMB_REQUEST_SIZE_COVER = 64
 
+/** 子页面统一顶栏：标准左对齐 M3 TopAppBar，支持可选副标题与操作区。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LocalAlbumSubScreenTopBar(
+    title: String,
+    onBack: () -> Unit,
+    subtitle: String? = null,
+    modifier: Modifier = Modifier,
+    navigationContentDescription: String = "返回",
+    windowInsets: WindowInsets = TopAppBarDefaults.windowInsets,
+    colors: TopAppBarColors = TopAppBarDefaults.topAppBarColors(
+        containerColor = MaterialTheme.colorScheme.surface,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        navigationIconContentColor = MaterialTheme.colorScheme.onSurface,
+        actionIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    ),
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    TopAppBar(
+        modifier = modifier,
+        windowInsets = windowInsets,
+        colors = colors,
+        navigationIcon = {
+            IconButton(onClick = onBack) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = navigationContentDescription,
+                )
+            }
+        },
+        title = {
+            Column {
+                Text(
+                    text = title,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        },
+        actions = actions,
+    )
+}
+
+/** 统一区块卡片容器：使用 Section 圆角与 Standard 内边距。 */
+@Composable
+fun SectionCard(
+    modifier: Modifier = Modifier,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
+    shape: Shape = RoundedCornerShape(LocalAlbumRadius.Section),
+    contentPadding: PaddingValues = PaddingValues(LocalAlbumSpacing.Standard),
+    verticalArrangement: Arrangement.Vertical = Arrangement.Top,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = shape,
+        colors = CardDefaults.cardColors(containerColor = containerColor),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(contentPadding),
+            verticalArrangement = verticalArrangement,
+            content = content,
+        )
+    }
+}
+
 /** 空状态组件（扫描目录未配置/无媒体等场景的占位视图）。 */
 @Composable
-internal fun EmptyStateView(
+fun EmptyStateView(
     icon: ImageVector,
     title: String,
     description: String,
-    buttonText: String,
-    onButtonClick: () -> Unit,
+    buttonText: String? = null,
+    onButtonClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+    actionLabel: String? = buttonText,
+    onAction: (() -> Unit)? = onButtonClick,
+) {
+    val resolvedLabel = actionLabel ?: buttonText
+    val resolvedAction = onAction ?: onButtonClick
+
+    Box(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(LocalAlbumSpacing.Large),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(56.dp),
+            )
+            Spacer(Modifier.height(LocalAlbumSpacing.Standard))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(LocalAlbumSpacing.Small))
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            if (!resolvedLabel.isNullOrBlank() && resolvedAction != null) {
+                Spacer(Modifier.height(LocalAlbumSpacing.Large))
+                Button(
+                    onClick = resolvedAction,
+                    shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                    modifier = Modifier.heightIn(min = LocalAlbumTouchTarget.MinSize),
+                ) {
+                    Text(resolvedLabel)
+                }
+            }
+        }
+    }
+}
+
+/** 居中加载状态视图：旋转进度指示器与可选提示文案。 */
+@Composable
+fun LoadingStateView(
+    message: String? = null,
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -92,41 +244,17 @@ internal fun EmptyStateView(
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
-            modifier = Modifier.padding(32.dp),
+            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Standard),
+            modifier = Modifier.padding(LocalAlbumSpacing.Large),
         ) {
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier.size(80.dp),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(40.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.height(16.dp))
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = description,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.outline,
-            )
-            Spacer(Modifier.height(20.dp))
-            Button(
-                onClick = onButtonClick,
-                shape = RoundedCornerShape(20.dp),
-            ) {
-                Text(buttonText)
+            CircularProgressIndicator()
+            if (!message.isNullOrBlank()) {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
             }
         }
     }

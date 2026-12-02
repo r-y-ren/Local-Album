@@ -5,13 +5,14 @@ import android.util.Log
 import com.renyxin.localalbum.core.plugin.PluginManifest.ModelFormat
 import com.renyxin.localalbum.core.plugin.PluginManifest.TensorDataType
 import com.renyxin.localalbum.core.plugin.PluginManifest.TensorSpec
+import com.renyxin.localalbum.core.plugin.modelimport.OnnxGraphInspector
+import com.renyxin.localalbum.core.plugin.modelimport.TfliteModelInspector
 import com.renyxin.localalbum.core.runtime.NativeAiRuntime
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.DataType as TfDataType
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
-import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 
 /**
@@ -21,23 +22,15 @@ import java.nio.channels.FileChannel
  * 用于可视化向导模式自动回填张量规格表单。
  *
  * ## 支持的格式
- * - [ModelFormat.TFLITE] — 通过 TFLite Interpreter API 读取
- * - [ModelFormat.ONNX] — 基础文件头解析（ONNX 是 protobuf 格式）
+ * - [ModelFormat.TFLITE] — FlatBuffer 校验 + TFLite Interpreter API 读取
+ * - [ModelFormat.ONNX] — 纯 Kotlin Protobuf `ModelProto` 解析（提取真实张量名称、shape、dtype）
  * - [ModelFormat.PYTORCH] — 基础文件头解析（PyTorch 是 ZIP + pickle）
- *
- * ONNX 和 PyTorch 格式的深度解析依赖各自的 native 库，
- * 在未加载对应 Runtime 时提供降级的文件名提示。
- *
- * ## 使用示例
- * ```
- * val result = TensorMetadataParser.parse(context, modelFile, ModelFormat.TFLITE)
- * // result.inputTensors -> [TensorSpec(name="input", shape=[1,224,224,3], dtype=FLOAT32)]
- * // result.outputTensors -> [TensorSpec(name="output", shape=[1,1000], dtype=FLOAT32)]
- * ```
  */
 object TensorMetadataParser {
 
     private const val TAG = "TensorMetadataParser"
+    private const val MAX_STREAM_PARSE_BYTES: Long = 1024L * 1024L * 1024L // 1 GiB
+    private const val STREAM_COPY_BUF_SIZE = 32 * 1024
 
     /**
      * 解析结果。
@@ -85,12 +78,27 @@ object TensorMetadataParser {
         fileName: String,
     ): ParseResult {
         val format = detectFormat(fileName)
+        val safeSuffix = when (format) {
+            ModelFormat.TFLITE -> ".tflite"
+            ModelFormat.ONNX -> ".onnx"
+            ModelFormat.PYTORCH -> ".pt"
+        }
 
-        // 将 InputStream 写入临时文件以支持 TFLite Interpreter 的 MappedByteBuffer 加载
-        val tempFile = File.createTempFile("model_parse_", ".$fileName")
+        // 将 InputStream 有界写入临时文件以支持 TFLite Interpreter 的 MappedByteBuffer 加载
+        val tempFile = File.createTempFile("model_parse_", safeSuffix)
         try {
-            tempFile.outputStream().use { output ->
-                inputStream.copyTo(output)
+            val buf = ByteArray(STREAM_COPY_BUF_SIZE)
+            var total = 0L
+            tempFile.outputStream().buffered().use { output ->
+                while (true) {
+                    val read = inputStream.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_STREAM_PARSE_BYTES) {
+                        throw TensorParseException("模型流体积超出限制 ($total > $MAX_STREAM_PARSE_BYTES)")
+                    }
+                    output.write(buf, 0, read)
+                }
             }
             return parse(context, tempFile, format)
         } finally {
@@ -101,11 +109,17 @@ object TensorMetadataParser {
     // ---- TFLite 解析 ----
 
     private fun parseTflite(modelFile: File): ParseResult {
+        val staticInspect = try {
+            TfliteModelInspector.inspect(modelFile)
+        } catch (e: Exception) {
+            throw TensorParseException("TFLite FlatBuffer 校验失败: ${e.message}", e)
+        }
+
         var interpreter: Interpreter? = null
         try {
-            val tfliteBuffer = FileInputStream(modelFile).channel.map(
-                FileChannel.MapMode.READ_ONLY, 0, modelFile.length()
-            )
+            val tfliteBuffer = FileInputStream(modelFile).use { fis ->
+                fis.channel.map(FileChannel.MapMode.READ_ONLY, 0, modelFile.length())
+            }
             NativeAiRuntime.ensureNativePrerequisite()
             interpreter = Interpreter(tfliteBuffer)
 
@@ -132,7 +146,16 @@ object TensorMetadataParser {
             }
 
             return ParseResult(inputTensors = inputTensors, outputTensors = outputTensors)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            if (staticInspect.hasParsedGraph &&
+                (staticInspect.inputTensors.isNotEmpty() || staticInspect.outputTensors.isNotEmpty())
+            ) {
+                return ParseResult(
+                    inputTensors = staticInspect.inputTensors,
+                    outputTensors = staticInspect.outputTensors,
+                )
+            }
+            if (e is TensorParseException) throw e
             throw TensorParseException("TFLite 元数据解析失败: ${e.message}", e)
         } finally {
             interpreter?.close()
@@ -142,127 +165,97 @@ object TensorMetadataParser {
     // ---- ONNX 解析 ----
 
     /**
-     * ONNX 模型解析。
-     *
-     * 尝试通过 ONNX Runtime 的 [ai.onnxruntime.OrtEnvironment] 创建临时 Session
-     * 以读取模型图中的输入/输出张量信息（名称、shape、dtype）。
-     *
-     * 若 ONNX Runtime 库不可用或初始化失败，则降级为文件头校验 + 占位提示。
+     * ONNX 模型解析：
+     * 1. 通过纯 Kotlin Protobuf 检查器 [OnnxGraphInspector] 验证二进制 `ModelProto`
+     *    与算子域安全性，提取真实输入（过滤 initializer）与输出张量规格；
+     * 2. 禁止任何伪造 `"ONNX"` 魔数检查或硬编码占位张量回退，失败直接抛出 [TensorParseException]。
      */
     private fun parseOnnx(modelFile: File): ParseResult {
-        // 校验 ONNX 文件头
-        val header = ByteArray(8)
-        try {
-            FileInputStream(modelFile).use { fis ->
-                if (fis.read(header) < 8) {
-                    throw TensorParseException("文件太小，不是有效的 ONNX 模型")
-                }
+        return try {
+            val inspected = OnnxGraphInspector.inspect(modelFile)
+            val inputTensors = inspected.inputs.map { it.toTensorSpec() }
+            val outputTensors = inspected.outputs.map { it.toTensorSpec() }
+            if (inputTensors.isEmpty() || outputTensors.isEmpty()) {
+                throw TensorParseException("ONNX 模型缺少输入或输出张量定义")
             }
-            val magic = String(header, 0, 4)
-            if (magic != "ONNX") {
-                throw TensorParseException("ONNX magic 不匹配，文件可能已损坏或非 ONNX 格式")
-            }
+            ParseResult(
+                inputTensors = inputTensors,
+                outputTensors = outputTensors,
+            )
         } catch (e: TensorParseException) {
             throw e
         } catch (e: Exception) {
-            throw TensorParseException("ONNX 文件头读取失败: ${e.message}", e)
-        }
-
-        // 尝试通过 ONNX Runtime 获取真实张量元数据
-        return try {
-            parseOnnxWithRuntime(modelFile)
-        } catch (e: Exception) {
-            Log.w(TAG, "ONNX Runtime 元数据解析失败，使用降级占位: ${e.message}")
-            onnxFallbackResult()
+            throw TensorParseException("ONNX 元数据解析失败: ${e.message}", e)
         }
     }
 
     /**
-     * 通过 ONNX Runtime API 解析张量元数据。
-     *
-     * 从 OrtSession 读取 inputInfo/outputInfo 获取张量名称（真实名称），
-     * shape 和 dtype 在不同 ONNX Runtime 版本中的 Java API 存在差异，
-     * 当前通过反射安全地尝试提取，失败时使用默认值。
+     * 可选通过 ONNX Runtime API 解析真实张量元数据（读取真实 `TensorInfo.type` 与 `shape`，
+     * 不再硬编码 FLOAT32 或返回伪造占位结果）。
      */
-    private fun parseOnnxWithRuntime(modelFile: File): ParseResult {
+    @Suppress("unused")
+    internal fun parseOnnxWithRuntime(modelFile: File): ParseResult {
+        OnnxGraphInspector.inspect(modelFile)
         val env = NativeAiRuntime.getOrtEnvironment()
-        val session = env.createSession(modelFile.absolutePath)
+        val session = ai.onnxruntime.OrtSession.SessionOptions().use { opts ->
+            opts.setExecutionMode(ai.onnxruntime.OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            opts.setIntraOpNumThreads(1)
+            opts.setInterOpNumThreads(1)
+            opts.setMemoryPatternOptimization(false)
+            opts.setCPUArenaAllocator(false)
+            env.createSession(modelFile.absolutePath, opts)
+        }
 
         try {
-            val inputTensors = mutableListOf<TensorSpec>()
-            val outputTensors = mutableListOf<TensorSpec>()
-
-            // 读取输入张量：至少获取真实张量名称
-            for (name in session.inputInfo.keys) {
-                val shape = tryExtractShape(session.inputInfo[name])
-                inputTensors.add(
-                    TensorSpec(name = name, dataType = TensorDataType.FLOAT32, shape = shape)
+            val inputTensors = session.inputInfo.entries.map { (name, nodeInfo) ->
+                val tensorInfo = nodeInfo.info as? ai.onnxruntime.TensorInfo
+                    ?: throw TensorParseException("ONNX 输入张量 '$name' 不是 TensorInfo")
+                TensorSpec(
+                    name = name,
+                    dataType = onnxJavaTypeToTensorDataType(tensorInfo.type),
+                    shape = tensorInfo.shape.map { it.toInt() },
                 )
             }
-
-            // 读取输出张量：至少获取真实张量名称
-            for (name in session.outputInfo.keys) {
-                val shape = tryExtractShape(session.outputInfo[name])
-                outputTensors.add(
-                    TensorSpec(name = name, dataType = TensorDataType.FLOAT32, shape = shape)
+            val outputTensors = session.outputInfo.entries.map { (name, nodeInfo) ->
+                val tensorInfo = nodeInfo.info as? ai.onnxruntime.TensorInfo
+                    ?: throw TensorParseException("ONNX 输出张量 '$name' 不是 TensorInfo")
+                TensorSpec(
+                    name = name,
+                    dataType = onnxJavaTypeToTensorDataType(tensorInfo.type),
+                    shape = tensorInfo.shape.map { it.toInt() },
                 )
             }
-
-            Log.i(TAG, "ONNX 模型解析成功: ${inputTensors.size} 个输入, ${outputTensors.size} 个输出 (名称来自 Runtime)")
-
-            return ParseResult(
-                inputTensors = inputTensors.ifEmpty { listOf(onnxPlaceholderInput()) },
-                outputTensors = outputTensors.ifEmpty { listOf(onnxPlaceholderOutput()) },
-            )
+            if (inputTensors.isEmpty() || outputTensors.isEmpty()) {
+                throw TensorParseException("ONNX Runtime 未解析出有效输入/输出张量")
+            }
+            return ParseResult(inputTensors = inputTensors, outputTensors = outputTensors)
+        } catch (e: TensorParseException) {
+            throw e
+        } catch (e: Exception) {
+            throw TensorParseException("ONNX Runtime 元数据解析失败: ${e.message}", e)
         } finally {
             session.close()
         }
     }
 
-    /**
-     * 安全地尝试从 ONNX NodeInfo 中提取 shape 信息。
-     *
-     * ONNX Runtime Java API 的 [NodeInfo.getInfo()] 返回 [ValueInfo]，
-     * 子类 [TensorInfo] 在不同版本中存在包名/方法签名差异。
-     * 此处通过反射尝试调用 `getShape()` 方法，失败则返回默认 shape。
-     */
-    private fun tryExtractShape(nodeInfo: Any?): List<Int> {
-        if (nodeInfo == null) return listOf(1)
-        return try {
-            val infoMethod = nodeInfo.javaClass.getMethod("getInfo")
-            val valueInfo = infoMethod.invoke(nodeInfo)
-            if (valueInfo != null) {
-                val shapeMethod = valueInfo.javaClass.getMethod("getShape")
-                val shapeResult = shapeMethod.invoke(valueInfo)
-                if (shapeResult is LongArray) {
-                    shapeResult.map { it.toInt() }
-                } else {
-                    listOf(1)
-                }
-            } else {
-                listOf(1)
-            }
-        } catch (_: Exception) {
-            listOf(1)
+    private fun onnxJavaTypeToTensorDataType(javaType: ai.onnxruntime.OnnxJavaType): TensorDataType =
+        when (javaType) {
+            ai.onnxruntime.OnnxJavaType.FLOAT,
+            ai.onnxruntime.OnnxJavaType.DOUBLE,
+            -> TensorDataType.FLOAT32
+            ai.onnxruntime.OnnxJavaType.FLOAT16,
+            ai.onnxruntime.OnnxJavaType.BFLOAT16,
+            -> TensorDataType.FLOAT16
+            ai.onnxruntime.OnnxJavaType.INT32,
+            ai.onnxruntime.OnnxJavaType.INT16,
+            -> TensorDataType.INT32
+            ai.onnxruntime.OnnxJavaType.INT64 -> TensorDataType.INT64
+            ai.onnxruntime.OnnxJavaType.INT8 -> TensorDataType.INT8
+            ai.onnxruntime.OnnxJavaType.UINT8 -> TensorDataType.UINT8
+            ai.onnxruntime.OnnxJavaType.BOOL -> TensorDataType.BOOL
+            ai.onnxruntime.OnnxJavaType.STRING -> TensorDataType.STRING
+            else -> throw TensorParseException("不支持的 ONNX 张量数据类型: $javaType")
         }
-    }
-
-    private fun onnxPlaceholderInput() = TensorSpec(
-        name = "input",
-        dataType = TensorDataType.FLOAT32,
-        shape = listOf(1, 3, 224, 224),
-    )
-
-    private fun onnxPlaceholderOutput() = TensorSpec(
-        name = "output",
-        dataType = TensorDataType.FLOAT32,
-        shape = listOf(1, 1000),
-    )
-
-    private fun onnxFallbackResult() = ParseResult(
-        inputTensors = listOf(onnxPlaceholderInput()),
-        outputTensors = listOf(onnxPlaceholderOutput()),
-    )
 
     // ---- PyTorch 解析 ----
 
@@ -381,7 +374,7 @@ object TensorMetadataParser {
             TfDataType.STRING -> TensorDataType.STRING
             TfDataType.BOOL -> TensorDataType.BOOL
             TfDataType.INT8 -> TensorDataType.INT8
-            else -> TensorDataType.FLOAT32 // 未知类型降级为 FLOAT32
+            else -> throw TensorParseException("不支持的 TFLite 张量数据类型: $tfliteDataType")
         }
     }
 }

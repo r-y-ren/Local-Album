@@ -11,6 +11,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.pipeline.AnalysisStage
 import com.renyxin.localalbum.data.db.AppDatabase
+import com.renyxin.localalbum.data.db.entity.AnalysisTaskEntity
 import com.renyxin.localalbum.data.db.entity.LibraryPipelineEntity
 import com.renyxin.localalbum.data.db.entity.LibraryPipelineStage
 import com.renyxin.localalbum.data.db.entity.MediaEntity
@@ -320,5 +321,125 @@ class M24WorkersAndCoordinatorFixesTest {
         advanceTimeBy(60_000L)
         runCurrent()
         assertEquals("Expired ENQUEUED dispatch must recover automatically after lease expiry", 2, dispatches.size)
+    }
+
+    @Test
+    fun analysisTaskDao_supersedeUnclaimableForScan_onlySupersedesUnclaimablePendingTasksForScan() = runTest {
+        val now = 3_000_000L
+        val claimableOcr = "pipeline:v1|core:ocr@4|ocr=model:paddleocr|plan=enhancement|policy=full@1|stage-task:v1=core:ocr@4"
+        val staleSem = "pipeline:v1|core:semantic@3|plan=enhancement|policy=full@1|semantic=old|stage-task:v1=core:semantic@3"
+        val staleOcr = "pipeline:v1|core:ocr@4|ocr=model:paddleocr|plan=enhancement|policy=full@1|semantic=old|stage-task:v1=core:ocr@4"
+
+        db.analysisTaskDao().enqueueAll(
+            listOf(
+                AnalysisTaskEntity(
+                    filePath = "/DCIM/claimable_pending.jpg",
+                    sourceVersion = "sv1",
+                    pipelineScope = claimableOcr,
+                    scanId = "scan-1",
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+                AnalysisTaskEntity(
+                    filePath = "/DCIM/stale_pending.jpg",
+                    sourceVersion = "sv1",
+                    pipelineScope = staleOcr,
+                    scanId = "scan-1",
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+                AnalysisTaskEntity(
+                    filePath = "/DCIM/stale_backoff.jpg",
+                    sourceVersion = "sv1",
+                    pipelineScope = staleSem,
+                    nextRetryAt = now + 60_000L,
+                    scanId = "scan-1",
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+                AnalysisTaskEntity(
+                    filePath = "/DCIM/stale_running.jpg",
+                    sourceVersion = "sv1",
+                    pipelineScope = staleSem,
+                    status = AnalysisTaskEntity.STATUS_RUNNING,
+                    leaseToken = "live-lease",
+                    leaseUntil = now + 60_000L,
+                    scanId = "scan-1",
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+                AnalysisTaskEntity(
+                    filePath = "/DCIM/stale_failed.jpg",
+                    sourceVersion = "sv1",
+                    pipelineScope = staleSem,
+                    status = AnalysisTaskEntity.STATUS_FAILED,
+                    lastError = "boom",
+                    scanId = "scan-1",
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+                AnalysisTaskEntity(
+                    filePath = "/DCIM/other_scan.jpg",
+                    sourceVersion = "sv1",
+                    pipelineScope = staleSem,
+                    scanId = "scan-2",
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+                AnalysisTaskEntity(
+                    filePath = "/DCIM/user_task.jpg",
+                    sourceVersion = "sv1",
+                    pipelineScope = staleSem,
+                    priority = AnalysisTaskEntity.PRIORITY_USER,
+                    scanId = null,
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+            ),
+        )
+
+        val superseded = db.analysisTaskDao().supersedeUnclaimableForScan(
+            scanId = "scan-1",
+            claimableScopes = listOf(claimableOcr),
+            reason = "retired_scan_scope",
+            now = now + 10L,
+        )
+        assertEquals(2, superseded)
+
+        // Claimable PENDING + RUNNING in scan-1 remain active (=2); unclaimable PENDING became SUPERSEDED
+        assertEquals(2, db.analysisTaskDao().countActiveForScan("scan-1"))
+        assertEquals(1, db.analysisTaskDao().countActive(claimableOcr))
+        assertEquals(1, db.analysisTaskDao().countFailedForScan("scan-1"))
+        assertEquals(1, db.analysisTaskDao().countActiveForScan("scan-2"))
+        assertEquals(1, db.analysisTaskDao().countActiveUserTasks())
+
+        val statuses = db.openHelper.writableDatabase.query(
+            "SELECT filePath, status, lastError FROM analysis_tasks ORDER BY filePath",
+        ).use { cursor ->
+            buildMap {
+                while (cursor.moveToNext()) {
+                    put(cursor.getString(0), cursor.getString(1) to cursor.getString(2))
+                }
+            }
+        }
+        assertEquals(AnalysisTaskEntity.STATUS_PENDING to null, statuses["/DCIM/claimable_pending.jpg"])
+        assertEquals(AnalysisTaskEntity.STATUS_SUPERSEDED to "retired_scan_scope", statuses["/DCIM/stale_pending.jpg"])
+        assertEquals(AnalysisTaskEntity.STATUS_SUPERSEDED to "retired_scan_scope", statuses["/DCIM/stale_backoff.jpg"])
+        assertEquals(AnalysisTaskEntity.STATUS_RUNNING to null, statuses["/DCIM/stale_running.jpg"])
+        assertEquals(AnalysisTaskEntity.STATUS_FAILED to "boom", statuses["/DCIM/stale_failed.jpg"])
+        assertEquals(AnalysisTaskEntity.STATUS_PENDING to null, statuses["/DCIM/other_scan.jpg"])
+        assertEquals(AnalysisTaskEntity.STATUS_PENDING to null, statuses["/DCIM/user_task.jpg"])
+
+        // Empty claimableScopes supersedes remaining claimable PENDING tasks for scan-1, still preserving RUNNING/scan-2/user
+        val supersededAll = db.analysisTaskDao().supersedeUnclaimableForScan(
+            scanId = "scan-1",
+            claimableScopes = emptyList(),
+            reason = "retired_scan_scope",
+            now = now + 20L,
+        )
+        assertEquals(1, supersededAll)
+        assertEquals(1, db.analysisTaskDao().countActiveForScan("scan-1")) // only RUNNING remains
+        assertEquals(1, db.analysisTaskDao().countActiveForScan("scan-2"))
+        assertEquals(1, db.analysisTaskDao().countActiveUserTasks())
     }
 }

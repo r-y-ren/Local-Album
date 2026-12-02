@@ -5,15 +5,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,22 +22,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.automirrored.filled.Label
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -59,26 +51,25 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.paging.LoadState
 import androidx.paging.compose.itemKey
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.data.db.dao.MediaDao
+import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.LoadingStateView
+import com.renyxin.localalbum.ui.components.MediaGridCell
 import com.renyxin.localalbum.ui.components.MediaSelectionBottomBar
 import com.renyxin.localalbum.ui.components.MediaSelectionTopBar
 import com.renyxin.localalbum.ui.components.SelectionAction
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.time.ZoneId
@@ -282,7 +273,11 @@ fun PagedTimelineScreen(
                     start = 2.dp,
                     end = 2.dp,
                     top = 2.dp,
-                    bottom = 2.dp,
+                    bottom = if (isSelectionMode) {
+                        2.dp
+                    } else {
+                        LocalAlbumSpacing.FloatingProgressClearance + LocalAlbumSpacing.Large
+                    },
                 ),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -304,42 +299,35 @@ fun PagedTimelineScreen(
                     val mediaItem = pagedItems[index]
                     mediaItem?.let { item ->
                         val isSelected = item.filePath in selectedPaths
-                        Box(
-                            modifier = Modifier
-                                .aspectRatio(1f)
-                                .clip(RoundedCornerShape(2.dp))
-                                .combinedClickable(
-                                    onClick = {
-                                        if (isSelectionMode) {
-                                            selectedPaths = if (isSelected) {
-                                                selectedPaths - item.filePath
-                                            } else {
-                                                selectedPaths + item.filePath
-                                            }
-                                        } else {
-                                            onItemClick(item)
-                                        }
-                                    },
-                                    onLongClick = if (enableMultiSelect) {
-                                        {
-                                            selectedPaths = if (isSelected) {
-                                                selectedPaths - item.filePath
-                                            } else {
-                                                selectedPaths + item.filePath
-                                            }
-                                        }
+                        MediaGridCell(
+                            item = item,
+                            modifier = Modifier.animateItem(),
+                            isSelected = isSelected,
+                            inSelectionMode = isSelectionMode,
+                            cornerRadius = LocalAlbumRadius.Thumbnail,
+                            onClick = {
+                                if (isSelectionMode) {
+                                    selectedPaths = if (isSelected) {
+                                        selectedPaths - item.filePath
                                     } else {
-                                        null
-                                    },
-                                )
-                                .animateItem(),
-                        ) {
-                            PagedThumbnailCell(
-                                item = item,
-                                isSelectionMode = isSelectionMode,
-                                isSelected = isSelected,
-                            )
-                        }
+                                        selectedPaths + item.filePath
+                                    }
+                                } else {
+                                    onItemClick(item)
+                                }
+                            },
+                            onLongClick = if (enableMultiSelect) {
+                                {
+                                    selectedPaths = if (isSelected) {
+                                        selectedPaths - item.filePath
+                                    } else {
+                                        selectedPaths + item.filePath
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                        )
                     }
                 }
 
@@ -349,7 +337,7 @@ fun PagedTimelineScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(16.dp),
+                                .padding(LocalAlbumSpacing.Standard),
                             contentAlignment = Alignment.Center,
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(24.dp))
@@ -436,7 +424,7 @@ fun PagedTimelineScreen(
                     Surface(
                         color = MaterialTheme.colorScheme.inverseSurface,
                         contentColor = MaterialTheme.colorScheme.inverseOnSurface,
-                        shape = RoundedCornerShape(18.dp),
+                        shape = RoundedCornerShape(LocalAlbumRadius.FloatingBar),
                         shadowElevation = 4.dp,
                         modifier = Modifier.offset { IntOffset(x = 0, y = bubbleOffsetY) },
                     ) {
@@ -444,40 +432,25 @@ fun PagedTimelineScreen(
                             text = label.orEmpty(),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = LocalAlbumSpacing.Medium, vertical = 6.dp),
                         )
                     }
                 }
             }
         } else if (refreshLoadState is LoadState.Loading) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator()
-                    Spacer(Modifier.height(16.dp))
-                    Text("正在加载时间线…", style = MaterialTheme.typography.bodyLarge)
-                }
-            }
+            LoadingStateView(message = "正在加载时间线…")
         } else if (refreshLoadState is LoadState.Error) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "加载失败: ${refreshLoadState.error.message}",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
+            EmptyStateView(
+                icon = Icons.Outlined.PhotoLibrary,
+                title = "加载失败",
+                description = refreshLoadState.error.message ?: "未知错误",
+            )
         } else {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("暂无媒体文件", style = MaterialTheme.typography.bodyLarge)
-            }
+            EmptyStateView(
+                icon = Icons.Outlined.PhotoLibrary,
+                title = "暂无媒体文件",
+                description = "当前条件下暂无可显示的媒体。",
+            )
         }
         }
         if (isSelectionMode && pagedItems.itemCount > 0) {
@@ -552,116 +525,9 @@ fun PagedTimelineScreen(
     }
 }
 
-/**
- * 分页缩略图单元格（基于 [MediaItem]）：remember 缓存 RGB_565 ImageRequest，移除滚动期 crossfade 抖动。
- */
-@Composable
-private fun PagedThumbnailCell(
-    item: MediaItem,
-    isSelectionMode: Boolean = false,
-    isSelected: Boolean = false,
-    modifier: Modifier = Modifier,
-) {
-    val context = LocalContext.current
-    val thumbPath = item.thumbnailPath ?: item.filePath
-    val imageRequest = remember(thumbPath) {
-        ImageRequest.Builder(context)
-            .data(java.io.File(thumbPath))
-            .size(256, 256)
-            .allowRgb565(true)
-            .memoryCacheKey("grid:$thumbPath")
-            .build()
-    }
-
-    Box(modifier = modifier.fillMaxSize()) {
-        AsyncImage(
-            model = imageRequest,
-            contentDescription = item.fileName,
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentScale = ContentScale.Crop,
-        )
-
-        if (isSelected) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
-            )
-        }
-
-        if (isSelectionMode) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(4.dp)
-                    .size(22.dp)
-                    .background(
-                        if (isSelected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.35f),
-                        CircleShape,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                    contentDescription = if (isSelected) "已选择" else "未选择",
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
-
-        // 视频标记
-        if (item.isVideo) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(4.dp)
-                    .background(
-                        Color.Black.copy(alpha = 0.6f),
-                        RoundedCornerShape(4.dp),
-                    )
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = "视频",
-                        tint = Color.White,
-                        modifier = Modifier.size(12.dp),
-                    )
-                    Spacer(modifier = Modifier.width(2.dp))
-                    Text(
-                        text = formatDuration(item.durationMs),
-                        color = Color.White,
-                        fontSize = 10.sp,
-                    )
-                }
-            }
-        }
-    }
-}
-
 private fun formatYearMonthLabel(yearMonth: String): String {
     val parts = yearMonth.split("-")
     if (parts.size != 2) return yearMonth
     val month = parts[1].toIntOrNull() ?: return yearMonth
     return "${parts[0]}年${month}月"
-}
-
-/**
- * 格式化时长 (ms → mm:ss 或 h:mm:ss)。
- */
-private fun formatDuration(ms: Long): String {
-    if (ms <= 0) return "0:00"
-    val totalSeconds = ms / 1000
-    val hours = totalSeconds / 3600
-    val minutes = (totalSeconds % 3600) / 60
-    val seconds = totalSeconds % 60
-    return if (hours > 0) {
-        "%d:%02d:%02d".format(hours, minutes, seconds)
-    } else {
-        "%d:%02d".format(minutes, seconds)
-    }
 }

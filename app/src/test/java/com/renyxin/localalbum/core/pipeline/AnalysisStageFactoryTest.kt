@@ -16,6 +16,7 @@ import com.renyxin.localalbum.edition.EditionConfiguration
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.Mockito.mock
@@ -85,6 +86,129 @@ class AnalysisStageFactoryTest {
             assertTrue(
                 "Lite 编译图必须拒绝越权构造 Full-only Stage",
                 failure is IllegalStateException,
+            )
+        }
+    }
+
+    @Test
+    fun `switching provider mutates only affected stage task scopes`() {
+        val registry = registryWithAllProviders()
+        registry.registerProvider(
+            "semantic",
+            "test:semantic_v2",
+            object : SemanticEmbedProvider {
+                override val providerId = "test:semantic_v2"
+                override val displayName = "Semantic v2"
+                override val embeddingDim = 512
+                override suspend fun embedImage(file: File, context: SemanticEmbedProvider.ImageContext?) =
+                    FloatArray(512)
+                override suspend fun embedText(query: String) = FloatArray(512)
+                override suspend fun release() = Unit
+            },
+        )
+        registry.registerProvider(
+            "scene",
+            "test:scene_clip_dependent",
+            object : SceneProvider {
+                override val providerId = "test:scene_clip_dependent"
+                override val displayName = "Scene Clip"
+                override val labels = listOf("test")
+                override val requiresSemanticEmbedding: Boolean = true
+                override suspend fun classify(file: File) = SceneProvider.SceneResult("test", 1f)
+                override suspend fun release() = Unit
+            },
+        )
+        registry.registerProvider(
+            "scene",
+            "test:scene_v2",
+            object : SceneProvider {
+                override val providerId = "test:scene_v2"
+                override val displayName = "Scene v2"
+                override val labels = listOf("test")
+                override val requiresSemanticEmbedding: Boolean = false
+                override suspend fun classify(file: File) = SceneProvider.SceneResult("test", 1f)
+                override suspend fun release() = Unit
+            },
+        )
+
+        if (EditionConfiguration.features.editionId == "full") {
+            val policy = StageInclusionPolicy(FullScanFeaturePolicy)
+            // 1. When SceneProvider does NOT require semantic embedding, switching semantic changes ONLY STAGE_SEMANTIC
+            val beforeIndependent = PluginAnalysisPipeline.create(
+                factory(registry).createPlan(policy, AnalysisPlanType.ENHANCEMENT),
+            )
+            assertTrue(registry.activateProvider("semantic", "test:semantic_v2"))
+            val afterIndependent = PluginAnalysisPipeline.create(
+                factory(registry).createPlan(policy, AnalysisPlanType.ENHANCEMENT),
+            )
+            assertNotEquals(beforeIndependent.pipelineScope, afterIndependent.pipelineScope)
+            assertNotEquals(
+                beforeIndependent.stageTaskScopes.getValue(AnalysisStage.STAGE_SEMANTIC),
+                afterIndependent.stageTaskScopes.getValue(AnalysisStage.STAGE_SEMANTIC),
+            )
+            assertEquals(
+                beforeIndependent.stageTaskScopes.getValue(AnalysisStage.STAGE_SCENE),
+                afterIndependent.stageTaskScopes.getValue(AnalysisStage.STAGE_SCENE),
+            )
+            assertEquals(
+                beforeIndependent.stageTaskScopes.getValue(AnalysisStage.STAGE_OCR),
+                afterIndependent.stageTaskScopes.getValue(AnalysisStage.STAGE_OCR),
+            )
+            assertEquals(
+                beforeIndependent.stageTaskScopes.getValue(AnalysisStage.STAGE_FACE),
+                afterIndependent.stageTaskScopes.getValue(AnalysisStage.STAGE_FACE),
+            )
+            assertEquals(
+                beforeIndependent.stageTaskScopes.getValue(AnalysisStage.STAGE_QUALITY),
+                afterIndependent.stageTaskScopes.getValue(AnalysisStage.STAGE_QUALITY),
+            )
+
+            // 2. When SceneProvider requires semantic embedding, switching semantic mutates STAGE_SEMANTIC + STAGE_SCENE,
+            //    while OCR, Face, and Quality remain completely stable
+            assertTrue(registry.activateProvider("scene", "test:scene_clip_dependent"))
+            val beforeDependent = PluginAnalysisPipeline.create(
+                factory(registry).createPlan(policy, AnalysisPlanType.ENHANCEMENT),
+            )
+            assertTrue(registry.activateProvider("semantic", "test:semantic"))
+            val afterDependent = PluginAnalysisPipeline.create(
+                factory(registry).createPlan(policy, AnalysisPlanType.ENHANCEMENT),
+            )
+            assertNotEquals(
+                beforeDependent.stageTaskScopes.getValue(AnalysisStage.STAGE_SEMANTIC),
+                afterDependent.stageTaskScopes.getValue(AnalysisStage.STAGE_SEMANTIC),
+            )
+            assertNotEquals(
+                beforeDependent.stageTaskScopes.getValue(AnalysisStage.STAGE_SCENE),
+                afterDependent.stageTaskScopes.getValue(AnalysisStage.STAGE_SCENE),
+            )
+            assertEquals(
+                beforeDependent.stageTaskScopes.getValue(AnalysisStage.STAGE_OCR),
+                afterDependent.stageTaskScopes.getValue(AnalysisStage.STAGE_OCR),
+            )
+            assertEquals(
+                beforeDependent.stageTaskScopes.getValue(AnalysisStage.STAGE_FACE),
+                afterDependent.stageTaskScopes.getValue(AnalysisStage.STAGE_FACE),
+            )
+            assertEquals(
+                beforeDependent.stageTaskScopes.getValue(AnalysisStage.STAGE_QUALITY),
+                afterDependent.stageTaskScopes.getValue(AnalysisStage.STAGE_QUALITY),
+            )
+        } else {
+            val policy = StageInclusionPolicy(LiteScanFeaturePolicy)
+            val before = PluginAnalysisPipeline.create(
+                factory(registry).createPlan(policy, AnalysisPlanType.MANUAL),
+            )
+            assertTrue(registry.activateProvider("scene", "test:scene_v2"))
+            val after = PluginAnalysisPipeline.create(
+                factory(registry).createPlan(policy, AnalysisPlanType.MANUAL),
+            )
+            assertNotEquals(
+                before.stageTaskScopes.getValue(AnalysisStage.STAGE_SCENE),
+                after.stageTaskScopes.getValue(AnalysisStage.STAGE_SCENE),
+            )
+            assertEquals(
+                before.stageTaskScopes.getValue(AnalysisStage.STAGE_QUALITY),
+                after.stageTaskScopes.getValue(AnalysisStage.STAGE_QUALITY),
             )
         }
     }

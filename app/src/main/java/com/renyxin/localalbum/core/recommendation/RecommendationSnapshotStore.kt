@@ -97,6 +97,12 @@ class RecommendationSnapshotStore(private val file: File) {
         }
     }
 
+    /** 清除磁盘上的推荐快照及其临时文件。 */
+    fun clear() {
+        runCatching { file.delete() }
+        runCatching { File(file.parentFile, file.name + ".tmp").delete() }
+    }
+
     private fun parseEntry(o: JSONObject): Entry {
         val pathsJson = o.optJSONArray(KEY_PATHS) ?: JSONArray()
         return Entry(

@@ -394,6 +394,76 @@ class PluginAnalysisPipelineTest {
         assertEquals(listOf("core:semantic"), released)
     }
 
+    @Test
+    fun `taskScopesForOutbox matches unaffected stages by token subset and rejects policy mismatches`() {
+        val semStage = LambdaStage(AnalysisStage.STAGE_SEMANTIC, "Semantic") { _, _ -> StageResult(1, 0) }
+        val sceneStage = LambdaStage(
+            AnalysisStage.STAGE_SCENE,
+            "Scene",
+            dependencies = listOf(AnalysisStage.STAGE_SEMANTIC),
+        ) { _, _ -> StageResult(1, 0) }
+        val ocrStage = LambdaStage(AnalysisStage.STAGE_OCR, "OCR") { _, _ -> StageResult(1, 0) }
+        val qualityStage = LambdaStage(AnalysisStage.STAGE_QUALITY, "Quality") { _, _ -> StageResult(1, 0) }
+        val stages = listOf(semStage, sceneStage, ocrStage, qualityStage)
+
+        val preSwitchScope = PluginAnalysisPipeline.buildPipelineScope(
+            listOf(
+                "policy=full@1",
+                "plan=enhancement",
+                "semantic=builtin:eva02_clip",
+                "scene=builtin:clip_zero_shot",
+                "ocr=model:paddleocr",
+                "quality=builtin:heuristic",
+                "core:semantic@1",
+                "core:scene@1",
+                "core:ocr@1",
+                "core:quality@1",
+            ),
+        )
+        val postPlan = AnalysisStagePlan(
+            planType = AnalysisPlanType.ENHANCEMENT,
+            stages = stages,
+            scopeParts = listOf(
+                "policy=full@1",
+                "plan=enhancement",
+                "semantic=imported:semantic:eva02_b16",
+                "scene=builtin:clip_zero_shot",
+                "ocr=model:paddleocr",
+                "quality=builtin:heuristic",
+                "core:semantic@1",
+                "core:scene@1",
+                "core:ocr@1",
+                "core:quality@1",
+            ),
+            legacyScopeParts = emptyList(),
+            claimLegacyFullAnalysisTasks = false,
+            stageScopeParts = mapOf(
+                AnalysisStage.STAGE_SEMANTIC to listOf("policy=full@1", "plan=enhancement", "semantic=imported:semantic:eva02_b16", "core:semantic@1"),
+                AnalysisStage.STAGE_SCENE to listOf("policy=full@1", "plan=enhancement", "scene=builtin:clip_zero_shot", "semantic=imported:semantic:eva02_b16", "core:scene@1"),
+                AnalysisStage.STAGE_OCR to listOf("policy=full@1", "plan=enhancement", "ocr=model:paddleocr", "core:ocr@1"),
+                AnalysisStage.STAGE_QUALITY to listOf("policy=full@1", "plan=enhancement", "quality=builtin:heuristic", "core:quality@1"),
+            ),
+        )
+        val postPipeline = PluginAnalysisPipeline.create(postPlan)
+
+        val expanded = postPipeline.taskScopesForOutbox(preSwitchScope)
+        assertEquals(
+            listOf(
+                postPipeline.stageTaskScopes.getValue(AnalysisStage.STAGE_QUALITY),
+                postPipeline.stageTaskScopes.getValue(AnalysisStage.STAGE_OCR),
+            ).toSet(),
+            expanded.toSet(),
+        )
+
+        val mismatchedPolicyScope = preSwitchScope.replace("policy=full@1", "policy=lite@1")
+        assertTrue(postPipeline.taskScopesForOutbox(mismatchedPolicyScope).isEmpty())
+
+        val mismatchedPlanScope = preSwitchScope.replace("plan=enhancement", "plan=manual")
+        assertTrue(postPipeline.taskScopesForOutbox(mismatchedPlanScope).isEmpty())
+
+        assertTrue(postPipeline.taskScopesForOutbox("pipeline:v2|policy=full@1|plan=enhancement").isEmpty())
+    }
+
     // ---- 辅助工具 ----
 
     private fun mockStage(

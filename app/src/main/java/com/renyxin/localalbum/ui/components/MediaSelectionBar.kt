@@ -45,6 +45,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
+import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 
 /**
  * 多选模式下的单个批量操作描述。
@@ -141,7 +144,7 @@ fun MediaSelectionBottomBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                    .padding(horizontal = LocalAlbumSpacing.XSmall, vertical = LocalAlbumSpacing.XSmall),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
@@ -217,8 +220,8 @@ private fun SelectionBarButton(
     }
     Column(
         modifier = modifier
-            .heightIn(min = 52.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .heightIn(min = maxOf(LocalAlbumTouchTarget.MinSize, 52.dp))
+            .clip(RoundedCornerShape(LocalAlbumRadius.Button))
             .semantics(mergeDescendants = true) {
                 contentDescription = action.contentDescription
             }
@@ -227,7 +230,7 @@ private fun SelectionBarButton(
                 role = Role.Button,
                 onClick = action.onClick,
             )
-            .padding(horizontal = 4.dp, vertical = 6.dp),
+            .padding(horizontal = LocalAlbumSpacing.XSmall, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {

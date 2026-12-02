@@ -150,6 +150,9 @@ class SettingsRepository(
     }
 
     val gestureGuideShown: Flow<Boolean> = store.gestureGuideShown
+    val activeProviderIds: Flow<Map<String, String>> = store.activeProviderIds
+    fun activeProviderId(slotId: String): Flow<String?> = store.activeProviderId(slotId)
+    val pendingRebuildStages: Flow<Set<String>> = store.pendingRebuildStages
 
     suspend fun setThemeMode(mode: Int) = store.setThemeMode(mode)
     suspend fun setAnalysisSchedulingMode(mode: AnalysisSchedulingMode) =
@@ -232,4 +235,12 @@ class SettingsRepository(
     suspend fun setShowAnalysisProgressUi(show: Boolean) = store.setShowAnalysisProgressUi(show)
     suspend fun setAlbumSortMode(mode: Int) = store.setAlbumSortMode(mode)
     suspend fun setGestureGuideShown(shown: Boolean) = store.setGestureGuideShown(shown)
+    suspend fun getActiveProviderIdsSnapshot(): Map<String, String> = store.getActiveProviderIdsSnapshot()
+    suspend fun setActiveProviderId(slotId: String, providerId: String?) =
+        store.setActiveProviderId(slotId, providerId)
+    suspend fun addPendingRebuildStages(stageIds: Collection<String>) =
+        store.addPendingRebuildStages(stageIds)
+    suspend fun clearPendingRebuildStage(stageId: String) =
+        store.clearPendingRebuildStage(stageId)
+    suspend fun clearAllPendingRebuildStages() = store.clearAllPendingRebuildStages()
 }

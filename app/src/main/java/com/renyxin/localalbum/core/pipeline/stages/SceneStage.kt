@@ -1,6 +1,10 @@
 package com.renyxin.localalbum.core.pipeline.stages
 
 import android.util.Log
+import com.renyxin.localalbum.core.concurrent.EnhancementResourceGate
+import com.renyxin.localalbum.core.concurrent.InferenceMetrics
+import com.renyxin.localalbum.core.concurrent.ThermalGuard
+import com.renyxin.localalbum.core.plugin.capability.BatchSceneProvider
 import com.renyxin.localalbum.core.plugin.capability.SceneProvider
 import com.renyxin.localalbum.core.pipeline.AnalysisStage
 import com.renyxin.localalbum.core.pipeline.EnhancedProgressCallback
@@ -76,16 +80,65 @@ class SceneStage(
         // 温控暂停或取消时已完成批次持久化生效并记录断点，未提交批次绝不误标 STATUS_DONE，续跑精准重试。
         for (pathsInBatch in filePaths.chunked(SCENE_WRITE_BATCH_SIZE)) {
             val batchOffset = completedBeforeBatch
-            val results = ParallelFileProcessor.mapParallel(
-                pathsInBatch,
-                { processed, _, path, status ->
-                    enhancedCallback(batchOffset + processed, total, path, status)
-                },
-                concurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
-                    .effectiveStageConcurrency(stageId, fileConcurrency),
-                metricOperation = "pipeline:file:$stageId",
-            ) { path ->
-                provider.classify(File(path))
+            val results = if (provider is BatchSceneProvider) {
+                EnhancementResourceGate.checkAutomaticPreemption()
+                ThermalGuard.checkAndApplyBeforeWave()
+                val existingFiles = ArrayList<File>(pathsInBatch.size)
+                val existingAbsolutePathSet = HashSet<String>(pathsInBatch.size)
+                for (path in pathsInBatch) {
+                    val file = File(path)
+                    if (file.exists()) {
+                        existingFiles += file
+                        existingAbsolutePathSet += file.absolutePath
+                    }
+                }
+                val batchResults = if (existingFiles.isNotEmpty()) {
+                    InferenceMetrics.measure(
+                        operation = "pipeline:file:$stageId",
+                        backend = InferenceMetrics.Backend.CPU_DEFAULT,
+                    ) {
+                        provider.classifyBatch(existingFiles)
+                    }
+                } else {
+                    emptyMap()
+                }
+                var processed = 0
+                pathsInBatch.map { path ->
+                    val lookupKey = File(path).absolutePath
+                    if (lookupKey !in existingAbsolutePathSet) {
+                        processed++
+                        enhancedCallback(batchOffset + processed, total, path, FileProcessingStatus.FAILED)
+                        ParallelFileProcessor.FileResult<SceneProvider.SceneResult>(path, success = false)
+                    } else {
+                        val itemResult = batchResults[lookupKey] ?: batchResults[path]
+                        val value = itemResult?.getOrNull()
+                        if (itemResult != null && itemResult.isSuccess && value != null) {
+                            processed++
+                            enhancedCallback(batchOffset + processed, total, path, FileProcessingStatus.COMPLETED)
+                            ParallelFileProcessor.FileResult(path, success = true, value = value)
+                        } else {
+                            processed++
+                            enhancedCallback(batchOffset + processed, total, path, FileProcessingStatus.FAILED)
+                            ParallelFileProcessor.FileResult(
+                                path = path,
+                                success = false,
+                                error = itemResult?.exceptionOrNull(),
+                            )
+                        }
+                    }
+                }
+            } else {
+                ParallelFileProcessor.mapParallel(
+                    pathsInBatch,
+                    { processed, _, path, status ->
+                        enhancedCallback(batchOffset + processed, total, path, status)
+                    },
+                    concurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
+                        .effectiveStageConcurrency(stageId, fileConcurrency),
+                    metricOperation = "pipeline:file:$stageId",
+                ) { path ->
+                    provider.classify(File(path))
+                }
             }
             val updates = results.mapNotNull { result ->
                 result.value?.takeIf { result.success }?.let { classified ->

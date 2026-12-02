@@ -53,6 +53,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -62,6 +64,9 @@ import com.renyxin.localalbum.core.model.CustomAlbumNode
 import com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder
 import com.renyxin.localalbum.data.db.dao.UserTagDao
 import com.renyxin.localalbum.data.db.entity.UserTagEntity
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
+import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 import kotlinx.coroutines.launch
 
 /** 预设标签色板（兼顾浅色与深色主题辨识度）。 */
@@ -205,7 +210,7 @@ fun TagPickerDialog(
                                 }
                             }
                         },
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(LocalAlbumRadius.Button),
                         color = MaterialTheme.colorScheme.primaryContainer,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -251,7 +256,7 @@ fun TagPickerDialog(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
                                     .clickable(enabled = loaded) {
                                         currentStates[tag.tagId] = when (state) {
                                             BatchSelectionState.ON -> BatchSelectionState.OFF
@@ -348,7 +353,7 @@ fun TagCreateEditDialog(
         onDismissRequest = { if (!saving) onDismiss() },
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium)) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = {
@@ -362,33 +367,50 @@ fun TagCreateEditDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
                 ) {
-                    PRESET_TAG_COLORS.forEach { hex ->
-                        val selected = colorHex == hex
-                        val color = parseTagColorOrNull(hex) ?: MaterialTheme.colorScheme.primary
-                        Box(
-                            modifier = Modifier
-                                .size(26.dp)
-                                .clip(CircleShape)
-                                .background(color)
-                                .then(
-                                    if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
-                                    else Modifier,
-                                )
-                                .clickable(enabled = !saving) { colorHex = hex },
-                            contentAlignment = Alignment.Center,
+                    PRESET_TAG_COLORS.chunked(4).forEach { rowColors ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (selected) {
-                                Icon(
-                                    Icons.Default.Check,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(15.dp),
-                                )
+                            rowColors.forEach { hex ->
+                                val selected = colorHex == hex
+                                val color = parseTagColorOrNull(hex) ?: MaterialTheme.colorScheme.primary
+                                Box(
+                                    modifier = Modifier
+                                        .size(LocalAlbumTouchTarget.MinSize)
+                                        .clip(CircleShape)
+                                        .clickable(enabled = !saving) { colorHex = hex }
+                                        .semantics {
+                                            contentDescription = "标签颜色 $hex"
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(CircleShape)
+                                            .background(color)
+                                            .then(
+                                                if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
+                                                else Modifier,
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (selected) {
+                                            Icon(
+                                                Icons.Default.Check,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -479,7 +501,7 @@ fun TagManagerDialog(
         AlertDialog(
             onDismissRequest = { deletingTag = null },
             title = { Text("删除标签「${target.name}」？") },
-            text = { Text("仅移除该标签与 ${target.mediaCount} 项媒体的关联，不会删除手机中的原始照片或视频。") },
+            text = { Text("将移除该标签与 ${target.mediaCount} 项媒体的关联。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -628,7 +650,7 @@ fun CustomAlbumNameDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small)) {
                 if (!subtitle.isNullOrBlank()) {
                     Text(
                         text = subtitle,
@@ -690,7 +712,7 @@ fun AddToCustomAlbumDialog(
     if (showCreateRoot) {
         CustomAlbumNameDialog(
             title = "新建自定义分类",
-            subtitle = "仅创建虚拟分类索引，不移动或复制原文件。",
+            subtitle = "可勾选多个分类同时归类。",
             confirmText = "创建并勾选",
             onConfirm = { newName ->
                 onCreateAlbum(newName, null) { createdId ->
@@ -715,7 +737,7 @@ fun AddToCustomAlbumDialog(
             Column(modifier = Modifier.fillMaxWidth()) {
                 Surface(
                     onClick = { showCreateRoot = true },
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(LocalAlbumRadius.Button),
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -757,7 +779,7 @@ fun AddToCustomAlbumDialog(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
                                     .clickable(enabled = loaded) {
                                         currentStates[node.albumId] = when (state) {
                                             BatchSelectionState.ON -> BatchSelectionState.OFF
@@ -858,12 +880,13 @@ fun PickTargetCustomAlbumDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
+                                .heightIn(min = LocalAlbumTouchTarget.MinSize)
+                                .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
                                 .clickable {
                                     onSelect(null)
                                     onDismiss()
                                 }
-                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                                .padding(horizontal = LocalAlbumSpacing.Small, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(Icons.Default.FolderOpen, null, tint = MaterialTheme.colorScheme.primary)
@@ -878,7 +901,7 @@ fun PickTargetCustomAlbumDialog(
                             text = "没有可选的目标分类。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.padding(vertical = 12.dp),
+                            modifier = Modifier.padding(vertical = LocalAlbumSpacing.Medium),
                         )
                     }
                 } else {
@@ -886,7 +909,8 @@ fun PickTargetCustomAlbumDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
+                                .heightIn(min = LocalAlbumTouchTarget.MinSize)
+                                .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
                                 .clickable {
                                     onSelect(node.albumId)
                                     onDismiss()

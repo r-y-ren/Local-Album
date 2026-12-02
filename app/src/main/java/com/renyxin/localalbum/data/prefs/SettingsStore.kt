@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -121,6 +122,66 @@ class SettingsStore internal constructor(
     /** 手势引导是否已展示过（仅首次安装后展示一次） */
     val gestureGuideShown: Flow<Boolean> = store.data.map { prefs ->
         prefs[KEY_GESTURE_GUIDE_SHOWN] ?: false
+    }
+
+    /** 各能力槽位（semantic/scene/face/ocr）持久化的激活 Provider ID 映射。 */
+    val activeProviderIds: Flow<Map<String, String>> = store.data.map { prefs ->
+        buildMap {
+            prefs[KEY_ACTIVE_PROVIDER_SEMANTIC]?.takeIf { it.isNotBlank() }?.let { put("semantic", it) }
+            prefs[KEY_ACTIVE_PROVIDER_SCENE]?.takeIf { it.isNotBlank() }?.let { put("scene", it) }
+            prefs[KEY_ACTIVE_PROVIDER_FACE]?.takeIf { it.isNotBlank() }?.let { put("face", it) }
+            prefs[KEY_ACTIVE_PROVIDER_OCR]?.takeIf { it.isNotBlank() }?.let { put("ocr", it) }
+        }
+    }
+
+    fun activeProviderId(slotId: String): Flow<String?> = activeProviderIds.map { it[slotId] }
+
+    /** 切换或回退模型后待用户手动触发重建的分析阶段 ID 集合（不会自动入队）。 */
+    val pendingRebuildStages: Flow<Set<String>> = store.data.map { prefs ->
+        prefs[KEY_PENDING_REBUILD_STAGES]?.filterTo(linkedSetOf()) { it.isNotBlank() } ?: emptySet()
+    }
+
+    suspend fun getActiveProviderIdsSnapshot(): Map<String, String> = activeProviderIds.first()
+
+    suspend fun setActiveProviderId(slotId: String, providerId: String?) {
+        val key = activeProviderKey(slotId) ?: return
+        store.edit { prefs ->
+            if (providerId.isNullOrBlank()) {
+                prefs.remove(key)
+            } else {
+                prefs[key] = providerId
+            }
+        }
+    }
+
+    suspend fun addPendingRebuildStages(stageIds: Collection<String>) {
+        val clean = stageIds.filter { it.isNotBlank() }
+        if (clean.isEmpty()) return
+        store.edit { prefs ->
+            val current = prefs[KEY_PENDING_REBUILD_STAGES] ?: emptySet()
+            prefs[KEY_PENDING_REBUILD_STAGES] = current + clean
+        }
+    }
+
+    suspend fun clearPendingRebuildStage(stageId: String) {
+        if (stageId.isBlank()) return
+        store.edit { prefs ->
+            val current = prefs[KEY_PENDING_REBUILD_STAGES] ?: return@edit
+            if (stageId in current) {
+                val remaining = current - stageId
+                if (remaining.isEmpty()) {
+                    prefs.remove(KEY_PENDING_REBUILD_STAGES)
+                } else {
+                    prefs[KEY_PENDING_REBUILD_STAGES] = remaining
+                }
+            }
+        }
+    }
+
+    suspend fun clearAllPendingRebuildStages() {
+        store.edit { prefs ->
+            prefs.remove(KEY_PENDING_REBUILD_STAGES)
+        }
     }
 
     suspend fun setShowNomediaDirectories(show: Boolean): Boolean {
@@ -280,5 +341,18 @@ class SettingsStore internal constructor(
         val KEY_SHOW_ANALYSIS_PROGRESS_UI = booleanPreferencesKey("show_analysis_progress_ui")
         val KEY_ALBUM_SORT = intPreferencesKey("album_sort")
         val KEY_GESTURE_GUIDE_SHOWN = booleanPreferencesKey("gesture_guide_shown")
+        val KEY_ACTIVE_PROVIDER_SEMANTIC = stringPreferencesKey("active_provider_semantic")
+        val KEY_ACTIVE_PROVIDER_SCENE = stringPreferencesKey("active_provider_scene")
+        val KEY_ACTIVE_PROVIDER_FACE = stringPreferencesKey("active_provider_face")
+        val KEY_ACTIVE_PROVIDER_OCR = stringPreferencesKey("active_provider_ocr")
+        val KEY_PENDING_REBUILD_STAGES = stringSetPreferencesKey("pending_rebuild_stages")
+
+        fun activeProviderKey(slotId: String): Preferences.Key<String>? = when (slotId) {
+            "semantic" -> KEY_ACTIVE_PROVIDER_SEMANTIC
+            "scene" -> KEY_ACTIVE_PROVIDER_SCENE
+            "face" -> KEY_ACTIVE_PROVIDER_FACE
+            "ocr" -> KEY_ACTIVE_PROVIDER_OCR
+            else -> null
+        }
     }
 }

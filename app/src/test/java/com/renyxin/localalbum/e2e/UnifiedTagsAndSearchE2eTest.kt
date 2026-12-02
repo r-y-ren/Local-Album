@@ -234,9 +234,9 @@ class UnifiedTagsAndSearchE2eTest {
 
             // 1. H16: Edition-specific search placeholder
             if (h.isFullEdition) {
-                ComposeE2eUtils.waitUntilText(composeRule, "搜索文件名、标签、人物、OCR、AIGC…").assertIsDisplayed()
+                ComposeE2eUtils.waitUntilText(composeRule, "搜文件名、标签、人物或 OCR").assertIsDisplayed()
             } else {
-                ComposeE2eUtils.waitUntilText(composeRule, "搜索文件名、标签、机型、路径…").assertIsDisplayed()
+                ComposeE2eUtils.waitUntilText(composeRule, "搜文件名、标签或路径").assertIsDisplayed()
             }
 
             // 2. M3 real SQLite FTS4 CJK search: Lite isolates ocrText, Full hits both!

@@ -42,7 +42,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -65,7 +64,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -73,6 +71,7 @@ import coil.request.ImageRequest
 import com.renyxin.localalbum.core.model.SmartTagAvailability
 import com.renyxin.localalbum.core.model.SmartTagKey
 import com.renyxin.localalbum.data.db.dao.UserTagDao
+import com.renyxin.localalbum.ui.EmptyStateView
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_COVER
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_GRID
 import com.renyxin.localalbum.ui.components.MediaSelectionBottomBar
@@ -80,6 +79,8 @@ import com.renyxin.localalbum.ui.components.MediaSelectionTopBar
 import com.renyxin.localalbum.ui.components.SelectionAction
 import com.renyxin.localalbum.ui.components.TagColorDot
 import com.renyxin.localalbum.ui.components.parseTagColorOrNull
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import java.io.File
 
 internal enum class TagHubSortMode(val label: String) {
@@ -168,7 +169,7 @@ internal fun TagsHubSection(
             onDismissRequest = { showBatchDeleteConfirm = false },
             title = { Text("删除 $count 个标签？") },
             text = {
-                Text("将删除选中的 $count 个标签及其媒体关联，不会删除磁盘上的原始照片或视频。")
+                Text("将删除选中的 $count 个标签及其媒体关联。")
             },
             confirmButton = {
                 TextButton(
@@ -227,54 +228,37 @@ internal fun TagsHubSection(
                     null
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(LocalAlbumRadius.Button),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                    .padding(horizontal = LocalAlbumSpacing.Medium, vertical = LocalAlbumSpacing.XSmall),
             )
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (userTags.isEmpty() && availableSmartTags.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Label,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(56.dp),
-                        )
-                        Spacer(Modifier.height(14.dp))
-                        Text(
-                            text = "还没有自定义标签",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "创建标签后可随时跨文件夹组织照片，删除标签绝不影响磁盘原文件。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                        )
-                        Spacer(Modifier.height(16.dp))
-                        FilledTonalButton(onClick = onCreateTag) {
-                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("新建第一个标签")
-                        }
-                    }
-                }
+                EmptyStateView(
+                    icon = Icons.AutoMirrored.Filled.Label,
+                    title = "还没有自定义标签",
+                    description = "创建标签后可跨文件夹整理照片，并支持按标签快速筛选。",
+                    actionLabel = "新建第一个标签",
+                    onAction = onCreateTag,
+                    modifier = Modifier.fillMaxSize(),
+                )
             } else if (isListView) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    contentPadding = PaddingValues(
+                        start = LocalAlbumSpacing.Medium,
+                        top = LocalAlbumSpacing.Small,
+                        end = LocalAlbumSpacing.Medium,
+                        bottom = if (isSelectionMode) {
+                            LocalAlbumSpacing.Standard
+                        } else {
+                            LocalAlbumSpacing.FloatingProgressClearance + LocalAlbumSpacing.Large
+                        },
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
                 ) {
                     if (userTags.isEmpty()) {
                         item(key = "empty-custom-banner") {
@@ -285,8 +269,11 @@ internal fun TagsHubSection(
                             Text(
                                 text = "未找到包含「$filterQuery」的标签",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.outline,
-                                modifier = Modifier.padding(vertical = 24.dp, horizontal = 8.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(
+                                    vertical = LocalAlbumSpacing.Large,
+                                    horizontal = LocalAlbumSpacing.Small,
+                                ),
                             )
                         }
                     } else {
@@ -327,9 +314,18 @@ internal fun TagsHubSection(
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(2),
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(
+                        start = LocalAlbumSpacing.Medium,
+                        top = LocalAlbumSpacing.Small,
+                        end = LocalAlbumSpacing.Medium,
+                        bottom = if (isSelectionMode) {
+                            LocalAlbumSpacing.Standard
+                        } else {
+                            LocalAlbumSpacing.FloatingProgressClearance + LocalAlbumSpacing.Large
+                        },
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
+                    verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
                 ) {
                     if (userTags.isEmpty()) {
                         item(span = { GridItemSpan(2) }, key = "empty-custom-banner") {
@@ -340,8 +336,11 @@ internal fun TagsHubSection(
                             Text(
                                 text = "未找到包含「$filterQuery」的标签",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.outline,
-                                modifier = Modifier.padding(vertical = 24.dp, horizontal = 8.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(
+                                    vertical = LocalAlbumSpacing.Large,
+                                    horizontal = LocalAlbumSpacing.Small,
+                                ),
                             )
                         }
                     } else {
@@ -400,7 +399,7 @@ internal fun TagsHubSection(
 @Composable
 private fun EmptyCustomTagsInlineBanner(onCreateTag: () -> Unit) {
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 1.dp,
         modifier = Modifier.fillMaxWidth(),
@@ -425,7 +424,7 @@ private fun EmptyCustomTagsInlineBanner(onCreateTag: () -> Unit) {
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "创建标签跨文件夹归类照片，删标签不删原图",
+                    text = "创建标签整理照片，方便随时筛选查找",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -457,13 +456,13 @@ private fun TagHubGridCard(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(LocalAlbumRadius.Card))
             .then(
-                if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp))
+                if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(LocalAlbumRadius.Card))
                 else Modifier,
             )
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 1.dp,
     ) {
@@ -511,7 +510,7 @@ private fun TagHubGridCard(
 
                 if (tag.pinned && !isSelectionMode) {
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(LocalAlbumRadius.Compact),
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.86f),
                         modifier = Modifier
                             .align(Alignment.TopStart)
@@ -553,9 +552,9 @@ private fun TagHubGridCard(
                 } else {
                     Box(modifier = Modifier.align(Alignment.TopEnd)) {
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(LocalAlbumRadius.Compact),
                             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.84f),
-                            modifier = Modifier.padding(4.dp),
+                            modifier = Modifier.padding(LocalAlbumSpacing.XSmall),
                         ) {
                             IconButton(
                                 onClick = { menuExpanded = true },
@@ -630,26 +629,26 @@ private fun TagCompactListRow(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(LocalAlbumRadius.Card))
             .then(
-                if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(14.dp))
+                if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(LocalAlbumRadius.Card))
                 else Modifier,
             )
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 1.dp,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = LocalAlbumSpacing.Small),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
                     .size(46.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
                     .background(tagColor.copy(alpha = 0.16f)),
                 contentAlignment = Alignment.Center,
             ) {
@@ -804,24 +803,24 @@ private fun SmartTagsHubBlock(
             Text(
                 text = "自动生成 · 只读",
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.outline,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(LocalAlbumSpacing.XSmall))
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
         ) {
             smartTags.forEach { key ->
                 val count = availability.countOf(key)
                 Surface(
                     onClick = { onOpenSmartTag(key) },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(LocalAlbumRadius.Button),
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = LocalAlbumSpacing.Medium, vertical = LocalAlbumSpacing.Small),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(

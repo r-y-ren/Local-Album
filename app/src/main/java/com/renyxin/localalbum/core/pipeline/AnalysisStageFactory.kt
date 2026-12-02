@@ -20,6 +20,7 @@ data class AnalysisStagePlan(
     val scopeParts: List<String>,
     val legacyScopeParts: List<String>,
     val claimLegacyFullAnalysisTasks: Boolean,
+    val stageScopeParts: Map<String, List<String>> = emptyMap(),
 )
 
 /** A single Provider-backed binding contributed by either shared code or the compiled edition. */
@@ -45,14 +46,34 @@ class AnalysisStageFactory(
         planType: AnalysisPlanType,
     ): AnalysisStagePlan {
         val bindings = inclusionPolicy.includedStageIds(planType).mapNotNull(::createBinding)
+        val policyParts = inclusionPolicy.scopeParts(planType)
         val providerParts = bindings.map { "${it.slotId}=${it.providerId}" }
         val stageParts = bindings.map { "${it.stage.stageId}@${it.stage.modelVersion}" }
+        val providerPartByStageId = bindings.associate {
+            it.stage.stageId to "${it.slotId}=${it.providerId}"
+        }
+        val stageScopeParts = bindings.associateTo(linkedMapOf()) { binding ->
+            val stageId = binding.stage.stageId
+            val parts = buildList {
+                addAll(policyParts)
+                add("${binding.slotId}=${binding.providerId}")
+                if (
+                    stageId == AnalysisStage.STAGE_SCENE &&
+                    AnalysisStage.STAGE_SEMANTIC in binding.stage.dependencies
+                ) {
+                    providerPartByStageId[AnalysisStage.STAGE_SEMANTIC]?.let(::add)
+                }
+                add("$stageId@${binding.stage.modelVersion}")
+            }
+            stageId to parts
+        }
         return AnalysisStagePlan(
             planType = planType,
             stages = bindings.map { it.stage },
-            scopeParts = inclusionPolicy.scopeParts(planType) + providerParts + stageParts,
+            scopeParts = policyParts + providerParts + stageParts,
             legacyScopeParts = providerParts + stageParts,
             claimLegacyFullAnalysisTasks = inclusionPolicy.featurePolicy.claimLegacyFullAnalysisTasks,
+            stageScopeParts = stageScopeParts,
         )
     }
 

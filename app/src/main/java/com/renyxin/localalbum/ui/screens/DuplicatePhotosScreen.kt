@@ -14,26 +14,21 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -46,7 +41,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -66,8 +60,14 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.renyxin.localalbum.core.analysis.SimilarPhotoGrouper
-import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.data.repo.DuplicateGroup
+import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.LoadingStateView
+import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
+import com.renyxin.localalbum.ui.SectionCard
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
+import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 import kotlinx.coroutines.launch
 
 /**
@@ -110,31 +110,16 @@ fun DuplicatePhotosScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
-            CenterAlignedTopAppBar(
-                title = {
-                    Text(
-                        if (showSimilarTab) "重复与相似照片" else "重复照片",
-                        fontWeight = FontWeight.Bold,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "返回",
-                        )
-                    }
-                },
+            LocalAlbumSubScreenTopBar(
+                title = if (showSimilarTab) "重复与相似照片" else "重复照片",
+                onBack = onBack,
                 actions = {
                     IconButton(onClick = {
                         if (showSimilarTab && activeTab == 1) onLoadSimilar() else onRefresh()
                     }) {
-                        Icon(Icons.Default.CleaningServices, contentDescription = "刷新")
+                        Icon(Icons.Default.Refresh, contentDescription = "刷新")
                     }
                 },
-                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                ),
             )
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -144,8 +129,8 @@ fun DuplicatePhotosScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Small),
+                    horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
                 ) {
                     FilterChip(
                         selected = activeTab == 0,
@@ -164,13 +149,10 @@ fun DuplicatePhotosScreen(
                 if (showSimilarTab && activeTab == 1) {
                     when {
                         isSimilarLoading && similarGroups.isEmpty() -> {
-                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    CircularProgressIndicator()
-                                    Spacer(Modifier.height(16.dp))
-                                    Text("正在基于语义向量聚合连拍与相似照片…", style = MaterialTheme.typography.bodyLarge)
-                                }
-                            }
+                            LoadingStateView(
+                                message = "正在基于语义向量聚合连拍与相似照片…",
+                                modifier = Modifier.fillMaxSize(),
+                            )
                         }
                         similarGroups.isEmpty() -> {
                             EmptySimilarState(modifier = Modifier.fillMaxSize(), onRefresh = onLoadSimilar)
@@ -178,8 +160,8 @@ fun DuplicatePhotosScreen(
                         else -> {
                             LazyColumn(
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                                contentPadding = PaddingValues(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Medium),
+                                verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Standard),
                             ) {
                                 items(similarGroups, key = { it.groupId }) { group ->
                                     SimilarGroupCard(
@@ -191,24 +173,17 @@ fun DuplicatePhotosScreen(
                         }
                     }
                 } else if (isLoading && duplicateGroups.isEmpty()) {
-                    Box(
+                    LoadingStateView(
+                        message = "正在后台检测重复项…\n已扫描 $scannedCount 项，可离开此页面",
                         modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator()
-                            Spacer(Modifier.height(16.dp))
-                            Text("正在后台检测重复项…", style = MaterialTheme.typography.bodyLarge)
-                            Text("已扫描 $scannedCount 项，可离开此页面", style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
+                    )
                 } else if (duplicateGroups.isEmpty()) {
                     Column(modifier = Modifier.fillMaxSize()) {
                         if (lastError != null) {
                             Text(
                                 text = "上次检测未完成，可重新开始",
                                 color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.padding(16.dp),
+                                modifier = Modifier.padding(LocalAlbumSpacing.Standard),
                             )
                         }
                         EmptyDuplicateState(modifier = Modifier.weight(1f), onRefresh = onRefresh)
@@ -216,8 +191,8 @@ fun DuplicatePhotosScreen(
                 } else {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        contentPadding = PaddingValues(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Medium),
+                        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Standard),
                     ) {
                         items(duplicateGroups, key = { it.groupId }) { group ->
                             DuplicateGroupCard(
@@ -302,76 +277,69 @@ private fun DuplicateGroupCard(
 ) {
     val context = LocalContext.current
 
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ),
+    SectionCard(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        // 组标题行
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            // 组标题行
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Default.ContentCopy,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = "完全重复 · ${group.filePaths.size} 项",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        val wasted = group.filePaths.drop(1).sumOf { group.fileSizes[it] ?: 0L }
-                        Text(
-                            text = "可释放 ${formatFileSize(wasted)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.outline,
-                        )
-                    }
-                }
-                OutlinedButton(
-                    onClick = onKeepOne,
-                    enabled = group.filePaths.size > 1,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                Surface(
+                    shape = RoundedCornerShape(LocalAlbumRadius.Compact),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.size(36.dp),
                 ) {
-                    Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("清理重复")
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Default.ContentCopy,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
-            }
-
-            // 横向滚动展示组内文件
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(group.filePaths, key = { it }) { path ->
-                    val isKeep = path == group.recommendedKeepPath
-                    DuplicatePhotoThumb(
-                        path = path,
-                        isRecommendedKeep = isKeep,
-                        fileSize = group.fileSizes[path] ?: 0L,
-                        context = context,
+                Spacer(Modifier.width(LocalAlbumSpacing.Medium))
+                Column {
+                    Text(
+                        text = "完全重复 · ${group.filePaths.size} 项",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    val wasted = group.filePaths.drop(1).sumOf { group.fileSizes[it] ?: 0L }
+                    Text(
+                        text = "可释放 ${formatFileSize(wasted)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            }
+            OutlinedButton(
+                onClick = onKeepOne,
+                enabled = group.filePaths.size > 1,
+                shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                modifier = Modifier.heightIn(min = LocalAlbumTouchTarget.MinSize),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) {
+                Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(LocalAlbumSpacing.XSmall))
+                Text("清理重复")
+            }
+        }
+
+        // 横向滚动展示组内文件
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small)) {
+            items(group.filePaths, key = { it }) { path ->
+                val isKeep = path == group.recommendedKeepPath
+                DuplicatePhotoThumb(
+                    path = path,
+                    isRecommendedKeep = isKeep,
+                    fileSize = group.fileSizes[path] ?: 0L,
+                    context = context,
+                )
             }
         }
     }
@@ -388,17 +356,18 @@ private fun DuplicatePhotoThumb(
     Box(
         modifier = modifier
             .size(96.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(LocalAlbumRadius.Button))
             .background(MaterialTheme.colorScheme.surfaceContainerHighest),
     ) {
         AsyncImage(
             model = ImageRequest.Builder(context)
                 .data(java.io.File(path))
+                .allowRgb565(true)
                 .crossfade(true)
                 .size(256)
                 .build(),
             contentDescription = null,
-            modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)),
+            modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(LocalAlbumRadius.Button)),
             contentScale = ContentScale.Crop,
         )
 
@@ -410,24 +379,34 @@ private fun DuplicatePhotoThumb(
             modifier = Modifier.align(Alignment.TopStart),
         ) {
             Surface(
-                shape = RoundedCornerShape(bottomEnd = 8.dp),
-                color = Color(0xFF4CAF50),
+                shape = RoundedCornerShape(bottomEnd = LocalAlbumRadius.Compact),
+                color = MaterialTheme.colorScheme.tertiary,
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Default.CheckCircle, contentDescription = "推荐保留", tint = Color.White, modifier = Modifier.size(12.dp))
+                    Icon(
+                        Icons.Default.CheckCircle,
+                        contentDescription = "推荐保留",
+                        tint = MaterialTheme.colorScheme.onTertiary,
+                        modifier = Modifier.size(12.dp),
+                    )
                     Spacer(Modifier.width(2.dp))
-                    Text("保留", style = MaterialTheme.typography.labelSmall, color = Color.White, fontWeight = FontWeight.Bold)
+                    Text(
+                        "保留",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onTertiary,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
             }
         }
 
         // 文件大小角标
         Surface(
-            modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp),
-            shape = RoundedCornerShape(6.dp),
+            modifier = Modifier.align(Alignment.BottomEnd).padding(LocalAlbumSpacing.XSmall),
+            shape = RoundedCornerShape(LocalAlbumRadius.Compact),
             color = Color.Black.copy(alpha = 0.55f),
         ) {
             Text(
@@ -443,31 +422,14 @@ private fun DuplicatePhotoThumb(
 
 @Composable
 private fun EmptyDuplicateState(modifier: Modifier = Modifier, onRefresh: () -> Unit = {}) {
-    Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(32.dp),
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier.size(80.dp),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.Default.CleaningServices, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp))
-                }
-            }
-            Spacer(Modifier.height(16.dp))
-            Text("暂无重复照片", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(8.dp))
-            Text("扫描完成后，系统会自动检测完全重复的照片和视频。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.outline)
-            Spacer(Modifier.height(16.dp))
-            OutlinedButton(onClick = onRefresh) {
-                Text("立即扫描")
-            }
-        }
-    }
+    EmptyStateView(
+        icon = Icons.Default.CleaningServices,
+        title = "暂无重复照片",
+        description = "扫描完成后，系统会自动检测完全重复的照片和视频。",
+        actionLabel = "立即扫描",
+        onAction = onRefresh,
+        modifier = modifier,
+    )
 }
 
 @Composable
@@ -480,60 +442,53 @@ private fun SimilarGroupCard(
     val simPercent = (group.averageSimilarity * 100).toInt().coerceIn(0, 100)
     val wasted = group.recommendedDeletePaths.sumOf { group.fileSizes[it] ?: 0L }
 
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ),
+    SectionCard(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (group.isBurst) {
-                            "连拍精选 · ${group.filePaths.size} 张"
-                        } else {
-                            "高度相似 · ${group.filePaths.size} 张"
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "相似度约 $simPercent% · 清理可释放 ${formatFileSize(wasted)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.outline,
-                    )
-                }
-                OutlinedButton(
-                    onClick = onKeepBest,
-                    enabled = group.filePaths.size > 1,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                ) {
-                    Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("保留最佳")
-                }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (group.isBurst) {
+                        "连拍精选 · ${group.filePaths.size} 张"
+                    } else {
+                        "高度相似 · ${group.filePaths.size} 张"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "相似度约 $simPercent% · 清理可释放 ${formatFileSize(wasted)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
+            OutlinedButton(
+                onClick = onKeepBest,
+                enabled = group.filePaths.size > 1,
+                shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                modifier = Modifier.heightIn(min = LocalAlbumTouchTarget.MinSize),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) {
+                Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(LocalAlbumSpacing.XSmall))
+                Text("保留最佳")
+            }
+        }
 
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(group.filePaths, key = { it }) { path ->
-                    val isKeep = path == group.recommendedKeepPath
-                    DuplicatePhotoThumb(
-                        path = path,
-                        isRecommendedKeep = isKeep,
-                        fileSize = group.fileSizes[path] ?: 0L,
-                        context = context,
-                    )
-                }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small)) {
+            items(group.filePaths, key = { it }) { path ->
+                val isKeep = path == group.recommendedKeepPath
+                DuplicatePhotoThumb(
+                    path = path,
+                    isRecommendedKeep = isKeep,
+                    fileSize = group.fileSizes[path] ?: 0L,
+                    context = context,
+                )
             }
         }
     }
@@ -541,31 +496,14 @@ private fun SimilarGroupCard(
 
 @Composable
 private fun EmptySimilarState(modifier: Modifier = Modifier, onRefresh: () -> Unit = {}) {
-    Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(32.dp),
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier.size(80.dp),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.Default.CleaningServices, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp))
-                }
-            }
-            Spacer(Modifier.height(16.dp))
-            Text("暂未发现相似或连拍组", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(8.dp))
-            Text("完成语义分析后，可自动识别连拍与高度相似照片，并按清晰度推荐最佳保留项。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.outline)
-            Spacer(Modifier.height(16.dp))
-            OutlinedButton(onClick = onRefresh) {
-                Text("重新检测")
-            }
-        }
-    }
+    EmptyStateView(
+        icon = Icons.Default.CleaningServices,
+        title = "暂未发现相似或连拍组",
+        description = "完成语义分析后，可自动识别连拍与高度相似照片，并按清晰度推荐最佳保留项。",
+        actionLabel = "重新检测",
+        onAction = onRefresh,
+        modifier = modifier,
+    )
 }
 
 /**

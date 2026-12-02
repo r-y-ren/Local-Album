@@ -172,7 +172,7 @@ class ThemeAndSettingsE2eTest {
 
         // Enter multi-select via long press, press Back to exit multi-select (H21)
         composeRule.onNodeWithText(broken.fileName).performTouchInput { longClick() }
-        ComposeE2eUtils.waitUntilText(composeRule, "已选择 1 项").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "已选 1 项").assertIsDisplayed()
         ComposeE2eUtils.pressBack(composeRule)
         ComposeE2eUtils.waitUntilText(composeRule, "失败任务 (1)").assertIsDisplayed()
 

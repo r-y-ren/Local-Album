@@ -19,10 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.DeleteForever
@@ -30,7 +27,6 @@ import androidx.compose.material.icons.outlined.Report
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,8 +39,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -63,6 +57,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.renyxin.localalbum.core.model.FailedTaskItem
 import com.renyxin.localalbum.core.model.MediaType
+import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
+import com.renyxin.localalbum.ui.components.MediaSelectionBottomBar
+import com.renyxin.localalbum.ui.components.MediaSelectionTopBar
+import com.renyxin.localalbum.ui.components.SelectionAction
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import java.time.Instant
 import java.time.ZoneId
@@ -173,56 +174,30 @@ fun FailedTasksScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             if (isSelectionMode) {
-                TopAppBar(
-                    title = { Text("已选择 ${selectedPaths.size} 项") },
-                    navigationIcon = {
-                        IconButton(onClick = {
-                            selectedPaths.clear()
-                            isSelectionMode = false
-                        }) {
-                            Icon(Icons.Default.Close, "退出多选")
-                        }
+                val isAllSelected = items.isNotEmpty() && selectedPaths.size == items.size
+                MediaSelectionTopBar(
+                    selectedCount = selectedPaths.size,
+                    onClose = {
+                        selectedPaths.clear()
+                        isSelectionMode = false
                     },
-                    actions = {
-                        IconButton(enabled = !operationInFlight, onClick = {
-                            if (selectedPaths.isNotEmpty()) {
-                                singleActionDialog = false
-                                showIgnoreConfirm = true
+                    isAllSelected = isAllSelected,
+                    onToggleSelectAll = if (items.isNotEmpty()) {
+                        {
+                            if (isAllSelected) {
+                                selectedPaths.clear()
+                            } else {
+                                items.forEach { selectedPaths[it.filePath] = true }
                             }
-                        }) {
-                            Icon(
-                                Icons.Outlined.Report,
-                                contentDescription = "忽略",
-                                tint = if (selectedPaths.isEmpty()) MaterialTheme.colorScheme.outline
-                                else MaterialTheme.colorScheme.tertiary,
-                            )
                         }
-                        IconButton(enabled = !operationInFlight, onClick = {
-                            if (selectedPaths.isNotEmpty()) {
-                                singleActionDialog = false
-                                showDeleteConfirm = true
-                            }
-                        }) {
-                            Icon(
-                                Icons.Outlined.DeleteForever,
-                                contentDescription = "移入回收站",
-                                tint = if (selectedPaths.isEmpty()) MaterialTheme.colorScheme.outline
-                                else MaterialTheme.colorScheme.error,
-                            )
-                        }
+                    } else {
+                        null
                     },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                    ),
                 )
             } else {
-                TopAppBar(
-                    title = { Text("失败任务 (${items.size})") },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
-                        }
-                    },
+                LocalAlbumSubScreenTopBar(
+                    title = "失败任务 (${items.size})",
+                    onBack = onBack,
                     actions = {
                         if (items.isNotEmpty()) {
                             TextButton(
@@ -239,6 +214,40 @@ fun FailedTasksScreen(
                 )
             }
         },
+        bottomBar = {
+            if (isSelectionMode) {
+                val hasSelection = selectedPaths.isNotEmpty()
+                MediaSelectionBottomBar(
+                    actions = listOf(
+                        SelectionAction(
+                            label = "忽略",
+                            icon = Icons.Outlined.Report,
+                            contentDescription = "忽略",
+                            enabled = hasSelection && !operationInFlight,
+                            onClick = {
+                                if (selectedPaths.isNotEmpty()) {
+                                    singleActionDialog = false
+                                    showIgnoreConfirm = true
+                                }
+                            },
+                        ),
+                        SelectionAction(
+                            label = "移入回收站",
+                            icon = Icons.Outlined.DeleteForever,
+                            contentDescription = "移入回收站",
+                            isDestructive = true,
+                            enabled = hasSelection && !operationInFlight,
+                            onClick = {
+                                if (selectedPaths.isNotEmpty()) {
+                                    singleActionDialog = false
+                                    showDeleteConfirm = true
+                                }
+                            },
+                        ),
+                    ),
+                )
+            }
+        },
     ) { padding ->
         AnimatedVisibility(
             visible = operationInFlight,
@@ -250,40 +259,19 @@ fun FailedTasksScreen(
         }
 
         if (items.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        imageVector = Icons.Default.CheckCircle,
-                        contentDescription = null,
-                        modifier = Modifier.size(72.dp),
-                        tint = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Text(
-                        text = "没有失败任务",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "分析或缩略图持续失败的文件会出现在这里，由你决定忽略或删除",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.outline,
-                    )
-                }
-            }
+            EmptyStateView(
+                icon = Icons.Default.CheckCircle,
+                title = "没有失败任务",
+                description = "分析或缩略图持续失败的文件会出现在这里，由你决定忽略或删除",
+                modifier = Modifier.padding(padding),
+            )
             return@Scaffold
         }
 
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Small),
+            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
         ) {
             item(key = "hint") {
                 Text(
@@ -356,15 +344,16 @@ private fun FailedTaskRow(
                 onClick = onClick,
                 onLongClick = onLongClick,
             ),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
         colors = CardDefaults.cardColors(
-            containerColor = if (isSelected) MaterialTheme.colorScheme.tertiaryContainer
-            else MaterialTheme.colorScheme.surface,
+            containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+            else MaterialTheme.colorScheme.surfaceContainerLow,
         ),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
+                .padding(LocalAlbumSpacing.Medium),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (isSelectionMode) {
@@ -374,14 +363,14 @@ private fun FailedTaskRow(
                     contentDescription = if (isSelected) "已选中" else "未选中",
                     tint = if (isSelected) MaterialTheme.colorScheme.primary
                     else MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.padding(end = 8.dp).size(24.dp),
+                    modifier = Modifier.padding(end = LocalAlbumSpacing.Small).size(24.dp),
                 )
             }
 
             Box(
                 modifier = Modifier
                     .size(64.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center,
             ) {
@@ -431,9 +420,9 @@ private fun FailedTaskRow(
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Surface(
-                        shape = RoundedCornerShape(6.dp),
+                        shape = RoundedCornerShape(LocalAlbumRadius.Compact),
                         color = MaterialTheme.colorScheme.secondaryContainer,
-                        modifier = Modifier.padding(end = 8.dp),
+                        modifier = Modifier.padding(end = LocalAlbumSpacing.Small),
                     ) {
                         Text(
                             text = item.kind.label,

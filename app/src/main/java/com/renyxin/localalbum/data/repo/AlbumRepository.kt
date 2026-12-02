@@ -2382,6 +2382,17 @@ class AlbumRepository(
         diversifiedRecommendationPool = recommendationFileRotator.build(diversified, allMedia)
     }
 
+    /** 清除内存与磁盘上的推荐缓存（用于语义/场景模型切换后失效旧向量空间推荐）。 */
+    suspend fun invalidateRecommendations() {
+        recommendationMutex.withLock {
+            diversifiedRecommendationPool = emptyList()
+            recommendationCursor = 0
+            pendingRestoredCursor = null
+            _recommendations.value = emptyList()
+            recommendationSnapshotStore?.clear()
+        }
+    }
+
     /** 把当前批次与游标写入快照（调用方必须已持有 [recommendationMutex]）。 */
     private fun persistRecommendationSnapshot() {
         val store = recommendationSnapshotStore ?: return

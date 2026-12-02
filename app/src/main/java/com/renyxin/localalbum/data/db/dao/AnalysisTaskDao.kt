@@ -179,6 +179,46 @@ abstract class AnalysisTaskDao {
     ): Int
 
     @Query(
+        "UPDATE analysis_tasks SET status = 'SUPERSEDED', leaseUntil = 0, " +
+            "leaseToken = NULL, lastError = :reason, updatedAt = :now " +
+            "WHERE scanId = :scanId AND status = 'PENDING' " +
+            "AND pipelineScope NOT IN (:claimableScopes)",
+    )
+    protected abstract suspend fun supersedePendingNotInScopesForScan(
+        scanId: String,
+        claimableScopes: List<String>,
+        reason: String,
+        now: Long,
+    ): Int
+
+    @Query(
+        "UPDATE analysis_tasks SET status = 'SUPERSEDED', leaseUntil = 0, " +
+            "leaseToken = NULL, lastError = :reason, updatedAt = :now " +
+            "WHERE scanId = :scanId AND status = 'PENDING'",
+    )
+    protected abstract suspend fun supersedeAllPendingForScan(
+        scanId: String,
+        reason: String,
+        now: Long,
+    ): Int
+
+    open suspend fun supersedeUnclaimableForScan(
+        scanId: String,
+        claimableScopes: List<String>,
+        reason: String,
+        now: Long = System.currentTimeMillis(),
+    ): Int = if (claimableScopes.isEmpty()) {
+        supersedeAllPendingForScan(scanId = scanId, reason = reason, now = now)
+    } else {
+        supersedePendingNotInScopesForScan(
+            scanId = scanId,
+            claimableScopes = claimableScopes,
+            reason = reason,
+            now = now,
+        )
+    }
+
+    @Query(
         "UPDATE analysis_tasks SET status = 'PENDING', leaseUntil = 0, " +
             "leaseToken = NULL, updatedAt = :now " +
             "WHERE status = 'RUNNING' AND leaseToken IN (:leaseTokens)",

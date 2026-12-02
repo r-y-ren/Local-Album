@@ -6,6 +6,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -229,10 +230,10 @@ class FullAiUserJourneysE2eTest {
         // 5. H20: PluginManagerScreen updated copy + navigate to FaceSwapScreen
         ComposeE2eUtils.selectMainTab(composeRule, "设置")
         ComposeE2eUtils.waitUntilText(composeRule, "AI 插件管理").performClick()
-        ComposeE2eUtils.waitUntilText(composeRule, "查看核心 AI 功能的模型是否正常可用").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilExists(composeRule, hasTestTag("saf_import_card")).assertIsDisplayed()
         composeRule.onNodeWithText("进入换脸").performClick()
         ComposeE2eUtils.waitUntilText(composeRule, "换脸").assertIsDisplayed()
-        composeRule.onNodeWithText("返回").performClick()
-        ComposeE2eUtils.waitUntilText(composeRule, "核心功能模型状态").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("返回").performClick()
+        ComposeE2eUtils.waitUntilExists(composeRule, hasTestTag("saf_import_card")).assertIsDisplayed()
     }
 }

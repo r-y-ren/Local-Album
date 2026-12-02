@@ -3,177 +3,105 @@ package com.renyxin.localalbum.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.AccountTree
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.CleaningServices
-import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Face
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.FolderSpecial
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.filled.SwipeLeft
-import androidx.compose.material.icons.outlined.AutoAwesome
-import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.Favorite
+import androidx.compose.material.icons.outlined.FolderSpecial
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.SaveableStateHolder
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.foundation.clickable
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
 import androidx.paging.compose.collectAsLazyPagingItems
 import com.renyxin.localalbum.core.model.Album
 import com.renyxin.localalbum.core.model.DirectoryMediaQuery
 import com.renyxin.localalbum.core.model.DirectoryMediaSort
-import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaQueryContext
 import com.renyxin.localalbum.core.model.MediaType
+import com.renyxin.localalbum.core.pipeline.ProgressManager
 import com.renyxin.localalbum.core.recommendation.Recommendation
 import com.renyxin.localalbum.data.repo.MediaSearchQuery
+import com.renyxin.localalbum.data.repo.ScanState
 import com.renyxin.localalbum.edition.EditionFeatures
 import com.renyxin.localalbum.edition.EditionSearchContribution
 import com.renyxin.localalbum.edition.EditionUiContribution
-import com.renyxin.localalbum.data.repo.AlbumSyncState
-import com.renyxin.localalbum.data.repo.ScanState
 import com.renyxin.localalbum.ui.components.AddToCustomAlbumDialog
-import com.renyxin.localalbum.ui.components.AlbumSyncStatusBanner
-import com.renyxin.localalbum.ui.components.DirectoryPickerDialog
+import com.renyxin.localalbum.ui.components.GlobalProgressIndicator
 import com.renyxin.localalbum.ui.components.TagManagerDialog
 import com.renyxin.localalbum.ui.components.TagPickerDialog
 import com.renyxin.localalbum.ui.screens.AlbumDetailScreen
-import com.renyxin.localalbum.ui.screens.CustomAlbumDetailScreen
-import com.renyxin.localalbum.ui.screens.MediaFilter
-import com.renyxin.localalbum.ui.screens.SortMode
-import com.renyxin.localalbum.ui.screens.ViewMode
-import com.renyxin.localalbum.ui.screens.AnalysisPerformanceScreen
-import com.renyxin.localalbum.ui.screens.MediaViewerScreen
 import com.renyxin.localalbum.ui.screens.AlbumsTab
+import com.renyxin.localalbum.ui.screens.AnalysisMaintenanceScreen
+import com.renyxin.localalbum.ui.screens.AnalysisPerformanceScreen
+import com.renyxin.localalbum.ui.screens.CustomAlbumDetailScreen
+import com.renyxin.localalbum.ui.screens.DuplicatePhotosScreen
+import com.renyxin.localalbum.ui.screens.FaceSwapScreen
+import com.renyxin.localalbum.ui.screens.FailedTasksScreen
 import com.renyxin.localalbum.ui.screens.GestureGuideOverlay
-import com.renyxin.localalbum.ui.screens.PhotosTab
-import com.renyxin.localalbum.ui.screens.RememberRestoreEffect
+import com.renyxin.localalbum.ui.screens.MediaFilter
+import com.renyxin.localalbum.ui.screens.MediaViewerScreen
 import com.renyxin.localalbum.ui.screens.OnboardingScreen
+import com.renyxin.localalbum.ui.screens.PhotosTab
+import com.renyxin.localalbum.ui.screens.PluginManagerScreen
 import com.renyxin.localalbum.ui.screens.RecommendationDetailScreen
 import com.renyxin.localalbum.ui.screens.RecommendationTab
+import com.renyxin.localalbum.ui.screens.RememberRestoreEffect
 import com.renyxin.localalbum.ui.screens.SearchScreen
+import com.renyxin.localalbum.ui.screens.SortMode
 import com.renyxin.localalbum.ui.screens.TagDetailScreen
-import com.renyxin.localalbum.ui.screens.DuplicatePhotosScreen
-import com.renyxin.localalbum.ui.screens.AnalysisMaintenanceScreen
-import com.renyxin.localalbum.ui.screens.FailedTasksScreen
 import com.renyxin.localalbum.ui.screens.TrashScreen
-import com.renyxin.localalbum.ui.screens.PluginManagerScreen
+import com.renyxin.localalbum.ui.screens.ViewMode
 import com.renyxin.localalbum.ui.screens.settings.SettingsTab
-import com.renyxin.localalbum.ui.screens.FaceSwapScreen
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import com.renyxin.localalbum.ui.theme.LocalAlbumTheme
-import com.renyxin.localalbum.ui.theme.ThemeMode
-import com.renyxin.localalbum.core.pipeline.ProgressManager
-import com.renyxin.localalbum.ui.components.GlobalProgressIndicator
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import com.renyxin.localalbum.ui.vm.FaceSwapViewModel
 import com.renyxin.localalbum.ui.vm.PluginViewModel
@@ -191,7 +119,7 @@ private data class NavDestination(
 private val navDestinations = listOf(
     NavDestination("照片", Icons.Filled.PhotoLibrary, Icons.Outlined.PhotoLibrary),
     NavDestination("搜索", Icons.Filled.Search, Icons.Outlined.Search),
-    NavDestination("相册", Icons.Filled.FolderSpecial, Icons.Outlined.PhotoLibrary),
+    NavDestination("相册", Icons.Filled.FolderSpecial, Icons.Outlined.FolderSpecial),
     NavDestination("设置", Icons.Filled.Settings, Icons.Outlined.Settings),
 )
 
@@ -853,16 +781,9 @@ fun LocalAlbumApp(
                 },
                 topBar = {
                     if (!isFavoritesSelecting) {
-                        TopAppBar(
-                            title = { Text("收藏") },
-                            navigationIcon = {
-                                IconButton(onClick = { goBack() }) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                        contentDescription = "返回",
-                                    )
-                                }
-                            },
+                        LocalAlbumSubScreenTopBar(
+                            title = "收藏",
+                            onBack = { goBack() },
                         )
                     }
                 },
@@ -1072,6 +993,7 @@ fun LocalAlbumApp(
             PluginManagerScreen(
                 viewModel = requireNotNull(pluginViewModel) { "Plugin manager is disabled for this edition" },
                 onNavigateToFaceSwap = { navigateTo(Screen.FaceSwap) },
+                onNavigateToAnalysisMaintenance = { navigateTo(Screen.AnalysisMaintenance) },
                 onBack = { goBack() },
             )
         }
@@ -1119,7 +1041,7 @@ fun LocalAlbumApp(
                             .background(MaterialTheme.colorScheme.surface)
                             .statusBarsPadding(),
                     ) {
-                        Box(modifier = Modifier.fillMaxWidth().height(4.dp)) {
+                        Box(modifier = Modifier.fillMaxWidth().height(LocalAlbumSpacing.XSmall)) {
                             if (coreScanActive) {
                                 LinearProgressIndicator(
                                     modifier = Modifier.fillMaxSize(),
@@ -1178,49 +1100,9 @@ fun LocalAlbumApp(
                             }
                             Spacer(Modifier.weight(1f))
                         }
-                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                        tabStateHolder.SaveableStateProvider("main-tab:$currentTab") {
-                            currentTabContent(
-                                currentTab = currentTab,
-                                albumsSourceTab = albumsSourceTab,
-                                onAlbumsSourceTabChange = { albumsSourceTab = it },
-                                albumViewModel = albumViewModel,
-                                settingsViewModel = settingsViewModel,
-                                editionFeatures = editionFeatures,
-                                navigateTo = ::navigateTo,
-                                onSwitchTab = { currentTab = it },
-                                onOpenTagManager = { showTagManagerDialog = true },
-                                onOpenTagsHub = {
-                                    albumsSourceTab = AlbumSourceTab.TAGS
-                                    currentTab = MainTabIndex.ALBUMS
-                                },
-                                onBatchTag = { paths -> if (paths.isNotEmpty()) batchTagPaths = paths },
-                                onBatchAddToAlbum = { paths -> if (paths.isNotEmpty()) batchAlbumPaths = paths },
-                                onSelectionModeChanged = { hasActiveMainTabSelection = it },
-                            )
-                        }
-                        // Phase 5.2: 全局进度指示器浮层；多选态避让底栏，设置仅隐藏 UI，不中止后台扫描/识别。
-                        if (!hasActiveMainTabSelection && shouldShowGlobalProgressIndicator(
-                            showAnalysisProgressUi = settingsState.showAnalysisProgressUi,
-                            hasProgressManager = progressManager != null,
-                        )) {
-                            GlobalProgressIndicator(
-                                progressManager = requireNotNull(progressManager),
-                                pipelineState = pipelineState,
-                                automaticAnalysisEnabled = editionFeatures.scanFeaturePolicy
-                                    .stageIds(com.renyxin.localalbum.core.pipeline.AnalysisPlanType.ENHANCEMENT)
-                                    .isNotEmpty(),
-                                onCancel = albumViewModel::cancelTask,
-                                modifier = Modifier.align(Alignment.BottomCenter),
-                                scanMessage = progressScanMessage,
-                            )
-                        }
-                    }
-                }
-            } else {
-                Box(modifier = Modifier.fillMaxSize().padding(padding)) {
-                    tabStateHolder.SaveableStateProvider("main-tab:$currentTab") {
-                        currentTabContent(
+                        MainTabScaffoldBody(
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                            tabStateHolder = tabStateHolder,
                             currentTab = currentTab,
                             albumsSourceTab = albumsSourceTab,
                             onAlbumsSourceTabChange = { albumsSourceTab = it },
@@ -1237,26 +1119,40 @@ fun LocalAlbumApp(
                             onBatchTag = { paths -> if (paths.isNotEmpty()) batchTagPaths = paths },
                             onBatchAddToAlbum = { paths -> if (paths.isNotEmpty()) batchAlbumPaths = paths },
                             onSelectionModeChanged = { hasActiveMainTabSelection = it },
-                        )
-                    }
-                    // Phase 5.2: 全局进度指示器浮层；多选态避让底栏，设置仅隐藏 UI，不中止后台扫描/识别。
-                    if (!hasActiveMainTabSelection && shouldShowGlobalProgressIndicator(
-                        showAnalysisProgressUi = settingsState.showAnalysisProgressUi,
-                        hasProgressManager = progressManager != null,
-                    )) {
-                        GlobalProgressIndicator(
-                            progressManager = requireNotNull(progressManager),
+                            hasActiveMainTabSelection = hasActiveMainTabSelection,
+                            showAnalysisProgressUi = settingsState.showAnalysisProgressUi,
+                            progressManager = progressManager,
                             pipelineState = pipelineState,
-                            automaticAnalysisEnabled = editionFeatures.scanFeaturePolicy
-                                .stageIds(com.renyxin.localalbum.core.pipeline.AnalysisPlanType.ENHANCEMENT)
-                                .isNotEmpty(),
-                            onCancel = albumViewModel::cancelTask,
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                            scanMessage = progressScanMessage,
+                            progressScanMessage = progressScanMessage,
                         )
                     }
+                } else {
+                    MainTabScaffoldBody(
+                        modifier = Modifier.fillMaxSize().padding(padding),
+                        tabStateHolder = tabStateHolder,
+                        currentTab = currentTab,
+                        albumsSourceTab = albumsSourceTab,
+                        onAlbumsSourceTabChange = { albumsSourceTab = it },
+                        albumViewModel = albumViewModel,
+                        settingsViewModel = settingsViewModel,
+                        editionFeatures = editionFeatures,
+                        navigateTo = ::navigateTo,
+                        onSwitchTab = { currentTab = it },
+                        onOpenTagManager = { showTagManagerDialog = true },
+                        onOpenTagsHub = {
+                            albumsSourceTab = AlbumSourceTab.TAGS
+                            currentTab = MainTabIndex.ALBUMS
+                        },
+                        onBatchTag = { paths -> if (paths.isNotEmpty()) batchTagPaths = paths },
+                        onBatchAddToAlbum = { paths -> if (paths.isNotEmpty()) batchAlbumPaths = paths },
+                        onSelectionModeChanged = { hasActiveMainTabSelection = it },
+                        hasActiveMainTabSelection = hasActiveMainTabSelection,
+                        showAnalysisProgressUi = settingsState.showAnalysisProgressUi,
+                        progressManager = progressManager,
+                        pipelineState = pipelineState,
+                        progressScanMessage = progressScanMessage,
+                    )
                 }
-            }
             }
         }
         }
@@ -1376,6 +1272,66 @@ internal fun mainScaffoldContentWindowInsets(
         base
     }
 
+
+@Composable
+private fun MainTabScaffoldBody(
+    modifier: Modifier,
+    tabStateHolder: SaveableStateHolder,
+    currentTab: Int,
+    albumsSourceTab: AlbumSourceTab,
+    onAlbumsSourceTabChange: (AlbumSourceTab) -> Unit,
+    albumViewModel: AlbumViewModel,
+    settingsViewModel: SettingsViewModel,
+    editionFeatures: EditionFeatures,
+    navigateTo: (Screen) -> Unit,
+    onSwitchTab: (Int) -> Unit,
+    onOpenTagManager: () -> Unit,
+    onOpenTagsHub: () -> Unit,
+    onBatchTag: (List<String>) -> Unit,
+    onBatchAddToAlbum: (List<String>) -> Unit,
+    onSelectionModeChanged: (Boolean) -> Unit,
+    hasActiveMainTabSelection: Boolean,
+    showAnalysisProgressUi: Boolean,
+    progressManager: ProgressManager?,
+    pipelineState: com.renyxin.localalbum.data.db.entity.LibraryPipelineState,
+    progressScanMessage: String?,
+) {
+    Box(modifier = modifier) {
+        tabStateHolder.SaveableStateProvider("main-tab:$currentTab") {
+            currentTabContent(
+                currentTab = currentTab,
+                albumsSourceTab = albumsSourceTab,
+                onAlbumsSourceTabChange = onAlbumsSourceTabChange,
+                albumViewModel = albumViewModel,
+                settingsViewModel = settingsViewModel,
+                editionFeatures = editionFeatures,
+                navigateTo = navigateTo,
+                onSwitchTab = onSwitchTab,
+                onOpenTagManager = onOpenTagManager,
+                onOpenTagsHub = onOpenTagsHub,
+                onBatchTag = onBatchTag,
+                onBatchAddToAlbum = onBatchAddToAlbum,
+                onSelectionModeChanged = onSelectionModeChanged,
+            )
+        }
+        // Phase 5.2: 全局进度指示器浮层；多选态避让底栏，设置仅隐藏 UI，不中止后台扫描/识别。
+        if (!hasActiveMainTabSelection && shouldShowGlobalProgressIndicator(
+            showAnalysisProgressUi = showAnalysisProgressUi,
+            hasProgressManager = progressManager != null,
+        )) {
+            GlobalProgressIndicator(
+                progressManager = requireNotNull(progressManager),
+                pipelineState = pipelineState,
+                automaticAnalysisEnabled = editionFeatures.scanFeaturePolicy
+                    .stageIds(com.renyxin.localalbum.core.pipeline.AnalysisPlanType.ENHANCEMENT)
+                    .isNotEmpty(),
+                onCancel = albumViewModel::cancelTask,
+                modifier = Modifier.align(Alignment.BottomCenter),
+                scanMessage = progressScanMessage,
+            )
+        }
+    }
+}
 
 @Composable
 private fun currentTabContent(

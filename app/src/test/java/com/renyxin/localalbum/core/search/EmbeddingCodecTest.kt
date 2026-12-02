@@ -113,6 +113,8 @@ class EmbeddingCodecTest {
         override suspend fun getByFilePath(filePath: String): MediaEmbedding? = map[filePath]
         override suspend fun getByFilePathInSpace(filePath: String, spaceId: String): MediaEmbedding? =
             map[filePath]?.takeIf { it.spaceId == spaceId }
+        override suspend fun getByFilePathsInSpace(filePaths: List<String>, spaceId: String): List<MediaEmbedding> =
+            filePaths.mapNotNull { path -> map[path]?.takeIf { it.spaceId == spaceId } }
         @Deprecated("Legacy")
         override suspend fun getAllForLegacyExport(): List<MediaEmbedding> = map.values.toList()
         override suspend fun getPaged(limit: Int, offset: Int): List<MediaEmbedding> =

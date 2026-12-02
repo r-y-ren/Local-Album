@@ -12,10 +12,19 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -24,12 +33,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.renyxin.localalbum.ui.LocalAlbumApp
+import com.renyxin.localalbum.ui.SectionCard
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import com.renyxin.localalbum.ui.theme.LocalAlbumTheme
+import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 import com.renyxin.localalbum.ui.theme.ThemeMode
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import com.renyxin.localalbum.ui.vm.FaceSwapViewModel
@@ -49,7 +64,7 @@ class MainActivity : ComponentActivity() {
                 AlbumViewModel(
                     repository = container.albumRepository,
                     application = application,
-                    progressManager = container.pluginAnalysisPipeline.progressManager,
+                    progressManager = container.analysisProgressManager,
                 ) as T
         }
     }
@@ -72,6 +87,9 @@ class MainActivity : ComponentActivity() {
             modelStorageManager = container.modelStorageManager,
             modelDownloadManager = container.modelDownloadManager,
             modelCatalog = container.modelCatalog,
+            modelSelectionCoordinator = container.modelSelectionCoordinator,
+            modelPackageImporter = container.modelPackageImporter,
+            editionFeatures = container.editionFeatures,
         )
     }
 
@@ -110,7 +128,7 @@ class MainActivity : ComponentActivity() {
                             },
                             faceSwapViewModel = faceSwapViewModel,
                             editionFeatures = container.editionFeatures,
-                            progressManager = container.pluginAnalysisPipeline.progressManager,
+                            progressManager = container.analysisProgressManager,
                         )
                     }
                 }
@@ -190,29 +208,58 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun PermissionGate(onRequest: () -> Unit) {
+internal fun PermissionGate(onRequest: () -> Unit) {
     Box(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(LocalAlbumSpacing.Large),
         contentAlignment = Alignment.Center,
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
+        SectionCard(
+            contentPadding = PaddingValues(LocalAlbumSpacing.Large),
             verticalArrangement = Arrangement.Center,
         ) {
-            Text(
-                when {
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
-                        "需要“照片和视频”权限以扫描本地媒体"
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
-                        "需要“所有文件访问权限”以扫描本地媒体"
-                    else ->
-                        "需要“存储读取权限”以扫描本地媒体"
-                },
-                style = MaterialTheme.typography.bodyLarge,
-            )
-            Spacer(Modifier.height(12.dp))
-            Button(onClick = onRequest) {
-                Text("去授权")
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.PhotoLibrary,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(56.dp),
+                )
+                Spacer(Modifier.height(LocalAlbumSpacing.Standard))
+                Text(
+                    text = "需要存储权限",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(LocalAlbumSpacing.Small))
+                Text(
+                    text = when {
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                            "需要“照片和视频”权限以扫描本地媒体"
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                            "需要“所有文件访问权限”以扫描本地媒体"
+                        else ->
+                            "需要“存储读取权限”以扫描本地媒体"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(LocalAlbumSpacing.Large))
+                Button(
+                    onClick = onRequest,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = LocalAlbumTouchTarget.MinSize),
+                    shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                ) {
+                    Text("去授权")
+                }
             }
         }
     }

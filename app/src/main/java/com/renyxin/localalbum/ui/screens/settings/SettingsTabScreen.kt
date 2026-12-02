@@ -7,7 +7,6 @@ package com.renyxin.localalbum.ui.screens.settings
  * 并按顺序编排 7 个 Section Composable（更多功能/扫描根目录/忽略规则/
  * 显示开关/排序/扫描操作/备份恢复）。各 Section 实现见同目录其余文件。
  */
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
@@ -19,11 +18,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.renyxin.localalbum.edition.EditionFeatures
 import com.renyxin.localalbum.ui.components.DirectoryPickerDialog
 import com.renyxin.localalbum.ui.isCoreScanActive
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import com.renyxin.localalbum.ui.vm.SettingsViewModel
 
@@ -66,8 +65,13 @@ internal fun SettingsTab(
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = PaddingValues(
+            start = LocalAlbumSpacing.Standard,
+            top = LocalAlbumSpacing.Standard,
+            end = LocalAlbumSpacing.Standard,
+            bottom = LocalAlbumSpacing.FloatingProgressClearance + LocalAlbumSpacing.Large,
+        ),
+        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Standard),
     ) {
         // Section 0: 更多功能入口
         item {

@@ -2,6 +2,8 @@ package com.renyxin.localalbum.core.plugin.capability.builtin
 
 import android.content.Context
 import android.util.Log
+import com.renyxin.localalbum.core.plugin.capability.AnchorCacheableSceneProvider
+import com.renyxin.localalbum.core.plugin.capability.BatchSceneProvider
 import com.renyxin.localalbum.core.plugin.capability.SceneProvider
 import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
 import com.renyxin.localalbum.core.search.EmbeddingCodec
@@ -30,7 +32,7 @@ class ClipZeroShotSceneProvider(
     private val embeddingDao: EmbeddingDao,
     private val semanticProviderFactory: () -> SemanticEmbedProvider?,
     private val fallbackProvider: SceneProvider,
-) : SceneProvider {
+) : BatchSceneProvider, AnchorCacheableSceneProvider {
 
     companion object {
         private const val TAG = "ClipZeroShotScene"
@@ -93,8 +95,23 @@ class ClipZeroShotSceneProvider(
             }
         }
 
+    private suspend fun getOrComputeAnchorsSafely(): Pair<SemanticVectorSpace, Map<String, FloatArray>>? =
+        try {
+            getOrComputeAnchors()
+        } catch (e: Throwable) {
+            if (
+                e is kotlinx.coroutines.CancellationException ||
+                e is com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException ||
+                e is com.renyxin.localalbum.core.concurrent.AutomaticWorkPreemptedException
+            ) {
+                throw e
+            }
+            Log.w(TAG, "获取 CLIP 锚点失败，回退备用分类器: ${e.message}")
+            null
+        }
+
     override suspend fun classify(file: File): SceneProvider.SceneResult = withContext(Dispatchers.IO) {
-        val anchorBundle = runCatching { getOrComputeAnchors() }.getOrNull()
+        val anchorBundle = getOrComputeAnchorsSafely()
         if (anchorBundle != null) {
             val (space, anchors) = anchorBundle
             // 严格隔离向量空间：仅读取当前 CLIP spaceId 的向量；缺失时走下方 fallbackProvider，
@@ -121,9 +138,94 @@ class ClipZeroShotSceneProvider(
         fallbackProvider.classify(file)
     }
 
+    override suspend fun classifyBatch(files: List<File>): Map<String, Result<SceneProvider.SceneResult>> =
+        withContext(Dispatchers.IO) {
+            if (files.isEmpty()) return@withContext emptyMap()
+            val results = LinkedHashMap<String, Result<SceneProvider.SceneResult>>(files.size)
+            val fallbackFiles = ArrayList<File>()
+            val anchorBundle = getOrComputeAnchorsSafely()
+            if (anchorBundle != null) {
+                val (space, anchors) = anchorBundle
+                val paths = files.map { it.absolutePath }
+                val rowsByPath = LinkedHashMap<String, com.renyxin.localalbum.data.db.entity.MediaEmbedding>(paths.size)
+                paths.chunked(500).forEach { chunk ->
+                    @Suppress("USELESS_CAST")
+                    (embeddingDao.getByFilePathsInSpace(chunk, space.spaceId) as List<com.renyxin.localalbum.data.db.entity.MediaEmbedding>?)
+                        .orEmpty()
+                        .forEach { row ->
+                            rowsByPath[row.filePath] = row
+                        }
+                }
+                for (file in files) {
+                    val blob = rowsByPath[file.absolutePath]?.embeddingBlob
+                    val imageVec = blob?.let { runCatching { EmbeddingCodec.decode(it) }.getOrNull() }
+                    val classified = if (imageVec != null && imageVec.size == space.dimension) {
+                        ClipZeroShotTaxonomy.classifyEmbedding(imageVec, anchors)
+                    } else {
+                        null
+                    }
+                    if (classified != null) {
+                        results[file.absolutePath] = Result.success(
+                            SceneProvider.SceneResult(
+                                topLabel = classified.topSceneLabel,
+                                confidence = classified.topSceneConfidence,
+                                allScores = classified.allScores,
+                                mediaDomain = classified.mediaDomain,
+                                aiLabels = classified.topTags,
+                            ),
+                        )
+                    } else {
+                        fallbackFiles += file
+                    }
+                }
+            } else {
+                fallbackFiles.addAll(files)
+            }
+            for (file in fallbackFiles) {
+                com.renyxin.localalbum.core.concurrent.EnhancementResourceGate.checkAutomaticPreemption()
+                results[file.absolutePath] = try {
+                    Result.success(fallbackProvider.classify(file))
+                } catch (e: Throwable) {
+                    if (
+                        e is kotlinx.coroutines.CancellationException ||
+                        e is com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException ||
+                        e is com.renyxin.localalbum.core.concurrent.AutomaticWorkPreemptedException
+                    ) {
+                        throw e
+                    }
+                    Result.failure(e)
+                }
+            }
+            results
+        }
+
     override suspend fun release() {
-        runCatching { semanticProviderFactory()?.release() }
         fallbackProvider.release()
+    }
+
+    override suspend fun invalidateAnchors(spaceId: String?) {
+        anchorMutex.withLock {
+            if (spaceId == null) {
+                cachedSpaceId = null
+                cachedAnchors = null
+                val dir = File(context.filesDir, "models")
+                if (dir.isDirectory) {
+                    dir.listFiles { file ->
+                        file.isFile &&
+                            file.name.startsWith("clip_anchors_v") &&
+                            (file.name.endsWith(".bin") || file.name.endsWith(".bin.tmp"))
+                    }?.forEach { runCatching { it.delete() } }
+                }
+            } else {
+                if (cachedSpaceId == spaceId) {
+                    cachedSpaceId = null
+                    cachedAnchors = null
+                }
+                val file = anchorCacheFile(spaceId)
+                runCatching { file.delete() }
+                runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
+            }
+        }
     }
 
     private fun anchorCacheFile(spaceId: String): File {

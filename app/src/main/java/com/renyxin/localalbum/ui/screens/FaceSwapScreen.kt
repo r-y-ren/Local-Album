@@ -24,6 +24,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -46,10 +48,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -71,6 +72,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.renyxin.localalbum.core.plugin.extension.OnDemandRuntimeState
+import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
+import com.renyxin.localalbum.ui.SectionCard
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
+import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 import com.renyxin.localalbum.ui.vm.FaceSwapViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -174,26 +180,83 @@ fun FaceSwapScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("换脸") },
-                navigationIcon = {
-                    TextButton(onClick = onBack) { Text("返回") }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    titleContentColor = MaterialTheme.colorScheme.onSurface,
-                ),
+            LocalAlbumSubScreenTopBar(
+                title = "换脸",
+                onBack = onBack,
             )
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            Surface(
+                tonalElevation = 3.dp,
+                shadowElevation = 8.dp,
+                color = MaterialTheme.colorScheme.surface,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(
+                            horizontal = LocalAlbumSpacing.Standard,
+                            vertical = LocalAlbumSpacing.Medium,
+                        ),
+                    verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                ) {
+                    val canSwap = actionable && sourceFile != null && targetFile != null &&
+                        faceSwapState !is FaceSwapViewModel.UiState.Loading
+
+                    Button(
+                        onClick = {
+                            val s = sourceFile ?: return@Button
+                            val t = targetFile ?: return@Button
+                            viewModel.perform(s, t)
+                        },
+                        enabled = canSwap,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = LocalAlbumTouchTarget.MinSize),
+                        shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                    ) {
+                        if (faceSwapState is FaceSwapViewModel.UiState.Loading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(modifier = Modifier.width(LocalAlbumSpacing.Small))
+                            Text(
+                                if (readiness == OnDemandRuntimeState.WAITING_FOR_CORE) {
+                                    "等待核心扫描…"
+                                } else {
+                                    "按需加载并换脸…"
+                                },
+                            )
+                        } else {
+                            Text("开始换脸")
+                        }
+                    }
+                    if (faceSwapState is FaceSwapViewModel.UiState.Loading) {
+                        OutlinedButton(
+                            onClick = viewModel::cancel,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = LocalAlbumTouchTarget.MinSize),
+                            shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                        ) {
+                            Text("取消并释放模型")
+                        }
+                    }
+                }
+            }
+        },
     ) { padding ->
         Column(
             modifier = Modifier
                 .padding(padding)
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .padding(LocalAlbumSpacing.Standard),
+            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Standard),
         ) {
             // ── 按需运行时状态提示 ────────────────────────────
             ModelReadinessBanner(readiness = readiness)
@@ -227,48 +290,6 @@ fun FaceSwapScreen(
                     viewModel.reset()
                 },
             )
-
-            // ── 执行换脸 ──────────────────────────────────────
-            val canSwap = actionable && sourceFile != null && targetFile != null &&
-                faceSwapState !is FaceSwapViewModel.UiState.Loading
-
-            Button(
-                onClick = {
-                    val s = sourceFile ?: return@Button
-                    val t = targetFile ?: return@Button
-                    viewModel.perform(s, t)
-                },
-                enabled = canSwap,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-            ) {
-                if (faceSwapState is FaceSwapViewModel.UiState.Loading) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        if (readiness == OnDemandRuntimeState.WAITING_FOR_CORE) {
-                            "等待核心扫描…"
-                        } else {
-                            "按需加载并换脸…"
-                        },
-                    )
-                } else {
-                    Text("开始换脸")
-                }
-            }
-            if (faceSwapState is FaceSwapViewModel.UiState.Loading) {
-                OutlinedButton(
-                    onClick = viewModel::cancel,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Text("取消并释放模型")
-                }
-            }
 
             // ── 结果预览 ──────────────────────────────────────
             when (val s = faceSwapState) {
@@ -317,7 +338,7 @@ private fun ModelReadinessBanner(
     }
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
         colors = CardDefaults.cardColors(
             containerColor = if (available)
                 MaterialTheme.colorScheme.primaryContainer
@@ -325,7 +346,7 @@ private fun ModelReadinessBanner(
         ),
     ) {
         Row(
-            modifier = Modifier.padding(12.dp),
+            modifier = Modifier.padding(LocalAlbumSpacing.Medium),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -366,64 +387,56 @@ private fun ImagePickerCard(
     onPick: () -> Unit,
     onClear: () -> Unit,
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-    ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Spacer(modifier = Modifier.weight(1f))
-                if (bitmap != null) {
-                    TextButton(onClick = onClear) { Text("清除") }
-                }
+    SectionCard(verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.weight(1f))
+            if (bitmap != null) {
+                TextButton(onClick = onClear) { Text("清除") }
             }
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(1.5f)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .border(
-                        1.dp,
-                        MaterialTheme.colorScheme.outlineVariant,
-                        RoundedCornerShape(10.dp),
+        }
+        Text(
+            subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(if (bitmap != null) 1.5f else 2.0f)
+                .clip(RoundedCornerShape(LocalAlbumRadius.Button))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .border(
+                    1.dp,
+                    MaterialTheme.colorScheme.outlineVariant,
+                    RoundedCornerShape(LocalAlbumRadius.Button),
+                )
+                .clickable { onPick() },
+            contentAlignment = Alignment.Center,
+        ) {
+            val bmp = bitmap
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = title,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        Icons.Filled.AddPhotoAlternate,
+                        contentDescription = null,
+                        modifier = Modifier.size(36.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    .clickable { onPick() },
-                contentAlignment = Alignment.Center,
-            ) {
-                val bmp = bitmap
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = title,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        "点击选择图片",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
                     )
-                } else {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            Icons.Filled.AddPhotoAlternate,
-                            contentDescription = null,
-                            modifier = Modifier.size(36.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            "点击选择图片",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
                 }
             }
         }
@@ -436,41 +449,39 @@ private fun ResultPreviewCard(
     onSave: () -> Unit,
     onRedo: () -> Unit,
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-    ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Text("换脸结果", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Spacer(modifier = Modifier.height(8.dp))
-            Image(
-                bitmap = bitmap.asImageBitmap(),
-                contentDescription = "换脸结果",
-                contentScale = ContentScale.Fit,
+    SectionCard(verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium)) {
+        Text("换脸结果", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = "换脸结果",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1.5f)
+                .clip(RoundedCornerShape(LocalAlbumRadius.Button))
+                .background(Color.Black),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
+        ) {
+            OutlinedButton(
+                onClick = onRedo,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(1.5f)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color.Black),
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(
-                    onClick = onRedo,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                ) { Text("重新选择") }
-                Button(
-                    onClick = onSave,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                ) {
-                    Icon(Icons.Filled.Save, null, Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("保存到相册")
-                }
+                    .weight(1f)
+                    .heightIn(min = LocalAlbumTouchTarget.MinSize),
+                shape = RoundedCornerShape(LocalAlbumRadius.Button),
+            ) { Text("重新选择") }
+            Button(
+                onClick = onSave,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = LocalAlbumTouchTarget.MinSize),
+                shape = RoundedCornerShape(LocalAlbumRadius.Button),
+            ) {
+                Icon(Icons.Filled.Save, null, Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("保存到相册")
             }
         }
     }

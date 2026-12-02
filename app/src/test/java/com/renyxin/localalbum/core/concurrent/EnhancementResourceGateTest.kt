@@ -311,6 +311,69 @@ class EnhancementResourceGateTest {
             assertTrue(EnhancementResourceGate.currentExclusiveEpoch > afterCore)
         }
 
+    @Test
+    fun `interactive ai preempts long automatic batch between waves instead of starving until timeout`() =
+        runBlocking {
+            val tmpDir = java.nio.file.Files.createTempDirectory("gate_preempt_test").toFile()
+            try {
+                val files = (1..5).map { idx ->
+                    java.io.File(tmpDir, "photo_$idx.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }.absolutePath
+                }
+                val firstWaveStarted = CompletableDeferred<Unit>()
+                val releaseFirstWave = CompletableDeferred<Unit>()
+                var processedCount = 0
+                var caughtPreemption = false
+
+                val automatic = async {
+                    EnhancementResourceGate.tryWithAutomaticEnhancement {
+                        try {
+                            com.renyxin.localalbum.core.pipeline.ParallelFileProcessor.mapParallel(
+                                filePaths = files,
+                                enhancedCallback = { _, _, _, _ -> },
+                                concurrency = 1,
+                            ) {
+                                processedCount++
+                                if (processedCount == 1) {
+                                    firstWaveStarted.complete(Unit)
+                                    releaseFirstWave.await()
+                                }
+                                "ok"
+                            }
+                        } catch (_: AutomaticWorkPreemptedException) {
+                            caughtPreemption = true
+                        }
+                    }
+                }
+
+                firstWaveStarted.await()
+
+                val interactiveResult = async {
+                    EnhancementResourceGate.withInteractiveAi { "face-swap-done" }
+                }
+                awaitCondition { EnhancementResourceGate.isInteractiveAiRequested }
+                // Once the in-flight single photo finishes, wave 2 must yield immediately instead of running all 5 files.
+                releaseFirstWave.complete(Unit)
+
+                assertEquals("face-swap-done", withTimeout(TEST_TIMEOUT_MS) { interactiveResult.await() })
+                automatic.await()
+                assertTrue("Automatic enhancement must yield via AutomaticWorkPreemptedException", caughtPreemption)
+                assertEquals("Must stop immediately after in-flight wave 1 without running remaining files", 1, processedCount)
+            } finally {
+                tmpDir.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `checkAutomaticPreemption is a no-op outside automatic enhancement lane`() = runBlocking {
+        // Calling checkAutomaticPreemption inside interactive AI itself (or directly in tests) must NEVER throw.
+        val result = EnhancementResourceGate.withInteractiveAi {
+            EnhancementResourceGate.checkAutomaticPreemption()
+            "interactive-safe"
+        }
+        assertEquals("interactive-safe", result)
+        EnhancementResourceGate.checkAutomaticPreemption()
+    }
+
     private suspend fun awaitCondition(condition: () -> Boolean) {
         withTimeout(TEST_TIMEOUT_MS) {
             while (!condition()) yield()

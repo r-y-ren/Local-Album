@@ -30,6 +30,10 @@ class SemanticClusterRecommenderTest {
         override suspend fun insertEmbeddings(embeddings: List<MediaEmbedding>) {}
         override suspend fun getByFilePath(filePath: String): MediaEmbedding? = embeddings.find { it.filePath == filePath }
         override suspend fun getByFilePathInSpace(filePath: String, spaceId: String) = embeddings.find { it.filePath == filePath && it.spaceId == spaceId }
+        override suspend fun getByFilePathsInSpace(filePaths: List<String>, spaceId: String): List<MediaEmbedding> {
+            val wanted = filePaths.toHashSet()
+            return embeddings.filter { it.filePath in wanted && it.spaceId == spaceId }
+        }
         @Suppress("OVERRIDE_DEPRECATION")
         override suspend fun getAllForLegacyExport(): List<MediaEmbedding> {
             getAllCalls++

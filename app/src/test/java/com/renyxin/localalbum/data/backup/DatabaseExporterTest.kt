@@ -367,6 +367,8 @@ class DatabaseExporterTest {
         }
         override suspend fun getByFilePath(filePath: String): MediaEmbedding? = store[filePath]
         override suspend fun getByFilePathInSpace(filePath: String, spaceId: String) = store[filePath]?.takeIf { it.spaceId == spaceId }
+        override suspend fun getByFilePathsInSpace(filePaths: List<String>, spaceId: String) =
+            filePaths.mapNotNull { path -> store[path]?.takeIf { it.spaceId == spaceId } }
         @Suppress("OVERRIDE_DEPRECATION")
         override suspend fun getAllForLegacyExport(): List<MediaEmbedding> = store.values.toList()
         override suspend fun getPaged(limit: Int, offset: Int): List<MediaEmbedding> =

@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -162,14 +163,14 @@ class FullSmokeE2eTest {
 
         // 1. Open PluginManagerScreen
         ComposeE2eUtils.waitUntilText(composeRule, "AI 插件管理").performClick()
-        ComposeE2eUtils.waitUntilText(composeRule, "核心功能模型状态").assertIsDisplayed()
-        ComposeE2eUtils.waitUntilText(composeRule, "人脸聚类").assertIsDisplayed()
-        ComposeE2eUtils.waitUntilText(composeRule, "语义识别").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilExists(composeRule, hasTestTag("saf_import_card")).assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "语义检索").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "人脸识别与聚类").assertIsDisplayed()
         ComposeE2eUtils.waitUntilText(composeRule, "换脸功能").assertIsDisplayed()
         ComposeE2eUtils.waitUntilText(composeRule, "进入换脸").assertIsDisplayed().assertIsEnabled()
 
-        // PluginManagerScreen back button is TextButton { Text("返回") }
-        composeRule.onNodeWithText("返回").performClick()
+        // PluginManagerScreen uses ArrowBack IconButton ("返回")
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, "返回").performClick()
         ComposeE2eUtils.waitUntilText(composeRule, "更多功能").assertIsDisplayed()
 
         // 2. Open AiAnalysisPreferencesScreen

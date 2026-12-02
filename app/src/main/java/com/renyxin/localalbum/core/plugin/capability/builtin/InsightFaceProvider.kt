@@ -116,6 +116,10 @@ class InsightFaceProvider internal constructor(
         private const val DET_NMS_THRESHOLD = 0.4f
         private const val MAX_FACES_PER_IMAGE = 8
 
+        /** 256 项预计算查表（1 KB 驻留 L1 Cache），与原浮点除法逐比特等价。 */
+        private val DET_NORM_LUT = FloatArray(256) { (it - 127.5f) / 128.0f }
+        private val REC_NORM_LUT = FloatArray(256) { it / 127.5f - 1f }
+
         private val consumerSeq = AtomicLong(0L)
 
         /** 是否启用 5 关键点对齐；当前实现为纯 Kotlin 数学 + Canvas 重采样（无 OpenCV）。 */
@@ -394,28 +398,48 @@ class InsightFaceProvider internal constructor(
         }
     }
 
-    private fun preprocessDetection(bitmap: Bitmap): FloatBuffer {
-        // SCRFD det_10g 输入：NCHW，RGB，(pixel-127.5)/128.0 归一化（Reactor 标准）
+    internal fun preprocessDetection(bitmap: Bitmap): FloatBuffer {
+        // SCRFD det_10g 输入：NCHW，RGB，(pixel-127.5)/128.0 归一化（单遍 LUT + 一次批量拷贝入 DirectBuffer）
         val s = DET_INPUT_SIZE
-        val buf = ByteBuffer.allocateDirect(s * s * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        val px = IntArray(s * s)
+        val planeSize = s * s
+        val px = IntArray(planeSize)
         bitmap.getPixels(px, 0, s, 0, 0, s, s)
-        for (p in px) buf.put(((p shr 16 and 0xFF) - 127.5f) / 128.0f) // R plane
-        for (p in px) buf.put(((p shr 8 and 0xFF) - 127.5f) / 128.0f)  // G plane
-        for (p in px) buf.put(((p and 0xFF) - 127.5f) / 128.0f)         // B plane
-        buf.rewind(); return buf
+        val floats = FloatArray(planeSize * 3)
+        val lut = DET_NORM_LUT
+        val gOffset = planeSize
+        val bOffset = planeSize * 2
+        for (i in 0 until planeSize) {
+            val p = px[i]
+            floats[i] = lut[(p shr 16) and 0xFF]
+            floats[gOffset + i] = lut[(p shr 8) and 0xFF]
+            floats[bOffset + i] = lut[p and 0xFF]
+        }
+        val buf = ByteBuffer.allocateDirect(planeSize * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        buf.put(floats)
+        buf.rewind()
+        return buf
     }
 
-    private fun preprocessRecognition(bitmap: Bitmap): FloatBuffer {
-        // ArcFace w600k_r50 输入：NCHW，RGB，(x/127.5 - 1) 归一化到 [-1,1]
+    internal fun preprocessRecognition(bitmap: Bitmap): FloatBuffer {
+        // ArcFace w600k_r50 输入：NCHW，RGB，(x/127.5 - 1) 归一化到 [-1,1]（单遍 LUT + 一次批量拷贝）
         val s = REC_INPUT_SIZE
-        val buf = ByteBuffer.allocateDirect(s * s * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        val px = IntArray(s * s)
+        val planeSize = s * s
+        val px = IntArray(planeSize)
         bitmap.getPixels(px, 0, s, 0, 0, s, s)
-        for (p in px) buf.put((p shr 16 and 0xFF) / 127.5f - 1f) // R plane
-        for (p in px) buf.put((p shr 8 and 0xFF) / 127.5f - 1f)  // G plane
-        for (p in px) buf.put((p and 0xFF) / 127.5f - 1f)         // B plane
-        buf.rewind(); return buf
+        val floats = FloatArray(planeSize * 3)
+        val lut = REC_NORM_LUT
+        val gOffset = planeSize
+        val bOffset = planeSize * 2
+        for (i in 0 until planeSize) {
+            val p = px[i]
+            floats[i] = lut[(p shr 16) and 0xFF]
+            floats[gOffset + i] = lut[(p shr 8) and 0xFF]
+            floats[bOffset + i] = lut[p and 0xFF]
+        }
+        val buf = ByteBuffer.allocateDirect(planeSize * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        buf.put(floats)
+        buf.rewind()
+        return buf
     }
 
     /**

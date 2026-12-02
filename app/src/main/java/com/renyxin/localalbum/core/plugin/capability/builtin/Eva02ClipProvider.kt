@@ -13,8 +13,10 @@ import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
 import com.renyxin.localalbum.core.concurrent.InferenceDispatchers
 import com.renyxin.localalbum.core.concurrent.InferenceMetrics
 import com.renyxin.localalbum.core.concurrent.OnnxOptimizationCache
+import com.renyxin.localalbum.core.concurrent.OnnxThreadPolicy
 import com.renyxin.localalbum.core.concurrent.ThermalGuard
 import com.renyxin.localalbum.core.image.AnalysisBitmapResolver
+import com.renyxin.localalbum.core.plugin.capability.PipelinedSemanticEmbedProvider
 import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
 import com.renyxin.localalbum.core.runtime.NativeAiRuntime
 import kotlinx.coroutines.Dispatchers
@@ -62,7 +64,7 @@ class Eva02ClipProvider(
     private val context: Context,
     private val assetDir: String = DEFAULT_ASSET_DIR,
     private val spec: Eva02ClipSpec = resolvePreferredSpec(context, assetDir),
-) : SemanticEmbedProvider {
+) : PipelinedSemanticEmbedProvider {
 
     companion object {
         private const val TAG = "Eva02Clip"
@@ -98,6 +100,9 @@ class Eva02ClipProvider(
         private const val CONTEXT_LENGTH = 77
         private val NORM_MEAN = floatArrayOf(0.48145466f, 0.4578275f, 0.40821073f)
         private val NORM_STD = floatArrayOf(0.26862954f, 0.26130258f, 0.27577711f)
+        private val NORM_LUT_R = FloatArray(256) { ((it * (1f / 255f)) - NORM_MEAN[0]) * (1f / NORM_STD[0]) }
+        private val NORM_LUT_G = FloatArray(256) { ((it * (1f / 255f)) - NORM_MEAN[1]) * (1f / NORM_STD[1]) }
+        private val NORM_LUT_B = FloatArray(256) { ((it * (1f / 255f)) - NORM_MEAN[2]) * (1f / NORM_STD[2]) }
 
         /**
          * 自动探测可用模型规格：若轻量同系无审查 B-16(224) 已放置于 `filesDir/models/eva02_clip/`
@@ -151,24 +156,11 @@ class Eva02ClipProvider(
         accelerationPrefs.edit().putBoolean("eva02_visual_nnapi_disabled:v1", true).apply()
     }
 
-    private fun adaptiveIntraOpThreads(isVisual: Boolean): Int {
-        if (!isVisual) return 2.coerceAtMost(Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
-        val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
-        val thermalStatus = ThermalGuard.currentStatus()
-        if (thermalStatus >= android.os.PowerManager.THERMAL_STATUS_MODERATE) return 1
-        val base = when (AnalysisSchedulingRuntime.profile.effectiveMode) {
-            AnalysisSchedulingMode.STABILITY -> 1
-            AnalysisSchedulingMode.BALANCED -> minOf(3, (cores / 2).coerceAtLeast(2))
-            AnalysisSchedulingMode.PERFORMANCE,
-            AnalysisSchedulingMode.AUTO,
-            -> minOf(4, (cores / 2).coerceAtLeast(2))
-        }
-        return if (thermalStatus >= android.os.PowerManager.THERMAL_STATUS_LIGHT) {
-            base.coerceAtMost(2)
-        } else {
-            base
-        }
-    }
+    private fun adaptiveIntraOpThreads(isVisual: Boolean): Int =
+        OnnxThreadPolicy.resolve(
+            if (isVisual) OnnxThreadPolicy.WorkloadKind.SINGLE_FLIGHT_BACKGROUND
+            else OnnxThreadPolicy.WorkloadKind.LIGHTWEIGHT_TEXT,
+        )
 
     /** 视觉模型固定单飞与固定输入形状，可安全启用 memoryPattern 与 arena 避免逐图反复 malloc/free。 */
     private fun createSessionOptions(
@@ -327,11 +319,10 @@ class Eva02ClipProvider(
         return target
     }
 
-    override suspend fun embedImage(
+    override suspend fun prepareImageInput(
         file: File,
         context: SemanticEmbedProvider.ImageContext?,
-    ): FloatArray? = withContext(Dispatchers.IO) {
-        if (!ensureVisualLoaded()) return@withContext null
+    ): Any? = withContext(Dispatchers.IO) {
         // 优先复用 ThumbnailCacheDao 中已解码并旋转校正的 1280px 预览图（对 B-16 甚至允许复用 256px grid 或视频封面帧）
         val minCacheDim = if (imageSize <= 224) 256 else 512
         val bitmap = AnalysisBitmapResolver.decodeForAnalysis(
@@ -341,17 +332,29 @@ class Eva02ClipProvider(
             allowVideoPoster = true,
             allowCroppedGridFallback = imageSize <= 224,
         ) ?: return@withContext null
-        val input = try {
+        try {
             preprocessImage(bitmap)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "EVA02 图像预处理失败: ${file.name}", e)
-            return@withContext null
+            null
         } finally {
             if (!bitmap.isRecycled) bitmap.recycle()
         }
+    }
+
+    override suspend fun embedPreparedInput(
+        preparedInput: Any,
+        file: File,
+        context: SemanticEmbedProvider.ImageContext?,
+    ): FloatArray? = withContext(Dispatchers.IO) {
+        val input = preparedInput as? java.nio.FloatBuffer ?: return@withContext null
+        if (!ensureVisualLoaded()) return@withContext null
         try {
             // 视觉模型是语义扫描主瓶颈；统一记录 CPU/NNAPI 的 P50/P95 对照数据。
             withVisualSession { session ->
+                input.rewind()
                 val tensor = OnnxTensor.createTensor(
                     env, input,
                     longArrayOf(1, 3, imageSize.toLong(), imageSize.toLong()),
@@ -372,10 +375,21 @@ class Eva02ClipProvider(
                     runCatching { tensor.close() }
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "EVA02 图像嵌入失败: ${file.name}", e)
             null
         }
+    }
+
+    override suspend fun embedImage(
+        file: File,
+        context: SemanticEmbedProvider.ImageContext?,
+    ): FloatArray? = withContext(Dispatchers.IO) {
+        if (!ensureVisualLoaded()) return@withContext null
+        val prepared = prepareImageInput(file, context) ?: return@withContext null
+        embedPreparedInput(prepared, file, context)
     }
 
     private val visualGeneration = java.util.concurrent.atomic.AtomicLong(0L)
@@ -476,51 +490,43 @@ class Eva02ClipProvider(
         }
     }
 
-    // ---- 图像预处理：短边缩放到 imageSize + 中心裁剪 imageSize，归一化，CHW ----
+    // ---- 图像预处理：短边缩放到 imageSize + 中心子矩形直接取像素 + 256 项 LUT 归一化，CHW ----
 
-    private fun preprocessImage(bitmap: Bitmap): java.nio.FloatBuffer {
-        val cropped = centerCrop(bitmap, imageSize)
-        val planeSize = imageSize * imageSize
+    internal fun preprocessImage(bitmap: Bitmap): java.nio.FloatBuffer {
+        val size = imageSize
+        val w = bitmap.width
+        val h = bitmap.height
+        val scale = size.toFloat() / minOf(w, h)
+        val sw = (w * scale).toInt().coerceAtLeast(size)
+        val sh = (h * scale).toInt().coerceAtLeast(size)
+        val scaled = if (sw != w || sh != h) Bitmap.createScaledBitmap(bitmap, sw, sh, true) else bitmap
+        val x = ((sw - size) / 2).coerceAtLeast(0)
+        val y = ((sh - size) / 2).coerceAtLeast(0)
+        val planeSize = size * size
         val px = IntArray(planeSize)
         try {
-            cropped.getPixels(px, 0, imageSize, 0, 0, imageSize, imageSize)
+            // 直接从 scaled 的中心 (x, y) 子区域提取像素，省去一次中间裁剪 Bitmap 的分配与拷贝
+            scaled.getPixels(px, 0, size, x, y, size, size)
         } finally {
-            if (cropped !== bitmap && !cropped.isRecycled) cropped.recycle()
+            if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
         }
         val floats = FloatArray(planeSize * 3)
-        val meanR = NORM_MEAN[0]; val invStdR = 1f / NORM_STD[0]
-        val meanG = NORM_MEAN[1]; val invStdG = 1f / NORM_STD[1]
-        val meanB = NORM_MEAN[2]; val invStdB = 1f / NORM_STD[2]
-        val inv255 = 1f / 255f
+        val lutR = NORM_LUT_R
+        val lutG = NORM_LUT_G
+        val lutB = NORM_LUT_B
         val gOffset = planeSize
         val bOffset = planeSize * 2
         for (i in 0 until planeSize) {
             val argb = px[i]
-            floats[i] = (((argb shr 16) and 0xFF) * inv255 - meanR) * invStdR
-            floats[gOffset + i] = (((argb shr 8) and 0xFF) * inv255 - meanG) * invStdG
-            floats[bOffset + i] = ((argb and 0xFF) * inv255 - meanB) * invStdB
+            floats[i] = lutR[(argb shr 16) and 0xFF]
+            floats[gOffset + i] = lutG[(argb shr 8) and 0xFF]
+            floats[bOffset + i] = lutB[argb and 0xFF]
         }
         val buf = ByteBuffer.allocateDirect(planeSize * 3 * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         buf.put(floats)
         buf.rewind()
         return buf
-    }
-
-    private fun centerCrop(src: Bitmap, size: Int): Bitmap {
-        val w = src.width
-        val h = src.height
-        val scale = size.toFloat() / minOf(w, h)
-        val sw = (w * scale).toInt().coerceAtLeast(size)
-        val sh = (h * scale).toInt().coerceAtLeast(size)
-        val scaled = if (sw != w || sh != h) Bitmap.createScaledBitmap(src, sw, sh, true) else src
-        val x = ((sw - size) / 2).coerceAtLeast(0)
-        val y = ((sh - size) / 2).coerceAtLeast(0)
-        val cropped = Bitmap.createBitmap(scaled, x, y, size, size)
-        if (scaled !== src && scaled !== cropped && !scaled.isRecycled) {
-            scaled.recycle()
-        }
-        return cropped
     }
 
     /**

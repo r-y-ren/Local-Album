@@ -1,10 +1,18 @@
 package com.renyxin.localalbum.core.pipeline.stages
 
+import android.os.PowerManager
 import android.util.Log
+import com.renyxin.localalbum.core.concurrent.AutomaticWorkPreemptedException
+import com.renyxin.localalbum.core.concurrent.EnhancementResourceGate
+import com.renyxin.localalbum.core.concurrent.InferenceDispatchers
+import com.renyxin.localalbum.core.concurrent.InferenceMetrics
+import com.renyxin.localalbum.core.concurrent.ThermalGuard
+import com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException
 import com.renyxin.localalbum.core.plugin.FeatureSchema
 import com.renyxin.localalbum.core.search.EmbeddingCodec
 import com.renyxin.localalbum.core.plugin.PluginJsonCodec
 import com.renyxin.localalbum.core.search.SemanticVectorSpace
+import com.renyxin.localalbum.core.plugin.capability.PipelinedSemanticEmbedProvider
 import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
 import com.renyxin.localalbum.core.pipeline.AnalysisStage
 import com.renyxin.localalbum.core.pipeline.EnhancedProgressCallback
@@ -19,6 +27,13 @@ import com.renyxin.localalbum.data.db.dao.MediaDao
 import com.renyxin.localalbum.data.db.dao.SemanticDao
 import com.renyxin.localalbum.data.db.entity.FeatureStoreEntity
 import com.renyxin.localalbum.data.db.entity.MediaEmbedding
+import com.renyxin.localalbum.data.db.entity.MediaEntity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
@@ -70,7 +85,18 @@ class SemanticStage(
         const val MODEL_VERSION = 3
         /** 每批完成后立即落库，使语义搜索可在扫描尚未结束时查询已分析照片。 */
         internal const val INDEX_WRITE_BATCH_SIZE = 32
+        /** 预解码流水线缓冲上限（2 槽 FloatBuffer 合计约 2.7 MB），在单飞推理期间并行隐藏 I/O 与解码耗时。 */
+        internal const val PIPELINE_PREFETCH_CAPACITY = 2
     }
+
+    private data class PreparedSemanticItem(
+        val path: String,
+        val file: File,
+        val context: SemanticEmbedProvider.ImageContext? = null,
+        val prepared: Any? = null,
+        val prepareError: Throwable? = null,
+        val missing: Boolean = false,
+    )
 
     // EVA02 视觉模型固定单 session，外层并发大于 1 只会增加解码和等待开销。
     override val fileConcurrency = 1
@@ -107,41 +133,47 @@ class SemanticStage(
             var completedBeforeBatch = 0
             for (pathsInBatch in filePaths.chunked(INDEX_WRITE_BATCH_SIZE)) {
                 val batchOffset = completedBeforeBatch
-                val results = ParallelFileProcessor.mapParallel(
-                    pathsInBatch,
-                    { processed, _, path, status ->
-                        // ParallelFileProcessor 的计数在每个批次内从零开始；转换为整个语义阶段的
-                        // 累计进度，避免 UI 在批次切换时回退或停留在首批进度。
-                        enhancedCallback(batchOffset + processed, total, path, status)
-                    },
-                    concurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
-                        .effectiveStageConcurrency(stageId, fileConcurrency),
-                ) { path ->
-                    val entity = mediaDao.getByFilePathLight(path)
-                    val context = SemanticEmbedProvider.ImageContext(
-                        sceneType = entity?.sceneType,
-                        ocrText = entity?.ocrText,
-                        qualityScore = entity?.qualityScore ?: 0f,
+                // 单次批查替代每图一次 SQLite 查询（32 次查询 → 1 次）；兼容未打桩 mock 返回 null
+                @Suppress("USELESS_CAST")
+                val entitiesByPath = (mediaDao.getByFilePathsLight(pathsInBatch) as List<MediaEntity>?)
+                    .orEmpty()
+                    .associateBy { it.filePath }
+                val effectiveConcurrency = com.renyxin.localalbum.core.concurrent.AnalysisSchedulingRuntime
+                    .effectiveStageConcurrency(stageId, fileConcurrency)
+                val results = if (
+                    embedProvider is PipelinedSemanticEmbedProvider &&
+                    effectiveConcurrency == 1 &&
+                    pathsInBatch.size > 1
+                ) {
+                    executePipelinedBatch(
+                        embedProvider = embedProvider,
+                        space = space,
+                        pathsInBatch = pathsInBatch,
+                        entitiesByPath = entitiesByPath,
+                        batchOffset = batchOffset,
+                        total = total,
+                        enhancedCallback = enhancedCallback,
                     )
-                    val vec = embedProvider.embedImage(File(path), context)
-                    require(vec != null && vec.any { it != 0f }) { "semantic_empty_vector" }
-                    MediaEmbedding(
-                        filePath = path,
-                        // 写入自描述 SQ8 Int8 量化 BLOB（512d 仅 524B，较 FP32 缩减约 4×，余弦误差 <0.002）；
-                        // spaceId 保持兼容既有空间以便与存量 Float32 向量无缝混搜，行级 codecId 显式标记为 sq8-v1。
-                        embedding = "",
-                        embeddingBlob = EmbeddingCodec.encodeQuantized(vec),
-                        modelVersion = embedProvider.modelVersion,
-                        generatedAtMs = System.currentTimeMillis(),
-                        source = embedProvider.providerId.split(":").firstOrNull() ?: "plugin",
-                        providerId = space.providerId,
-                        modelId = space.modelId,
-                        dimension = space.dimension,
-                        spaceId = space.spaceId,
-                        generation = 1,
-                        codecId = EmbeddingCodec.CODEC_ID_SQ8,
-                        formatVersion = space.formatVersion,
-                    )
+                } else {
+                    ParallelFileProcessor.mapParallel(
+                        pathsInBatch,
+                        { processed, _, path, status ->
+                            // ParallelFileProcessor 的计数在每个批次内从零开始；转换为整个语义阶段的
+                            // 累计进度，避免 UI 在批次切换时回退或停留在首批进度。
+                            enhancedCallback(batchOffset + processed, total, path, status)
+                        },
+                        concurrency = effectiveConcurrency,
+                        metricOperation = "pipeline:file:$stageId",
+                    ) { path ->
+                        val entity = entitiesByPath[path]
+                        val context = SemanticEmbedProvider.ImageContext(
+                            sceneType = entity?.sceneType,
+                            ocrText = entity?.ocrText,
+                            qualityScore = entity?.qualityScore ?: 0f,
+                        )
+                        val vec = embedProvider.embedImage(File(path), context)
+                        buildMediaEmbedding(path, vec, embedProvider, space)
+                    }
                 }
                 val batchEmbeddings = results.mapNotNull { result ->
                     if (!result.success) {
@@ -185,6 +217,8 @@ class SemanticStage(
             }
         } catch (pause: com.renyxin.localalbum.core.concurrent.ThermalThrottlePauseException) {
             throw pause
+        } catch (preempted: com.renyxin.localalbum.core.concurrent.AutomaticWorkPreemptedException) {
+            throw preempted
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
@@ -233,5 +267,136 @@ class SemanticStage(
             extra = mapOf("providerId" to embedProvider.providerId),
             failedPaths = failedInferencePaths,
         )
+    }
+
+    private fun buildMediaEmbedding(
+        path: String,
+        vec: FloatArray?,
+        embedProvider: SemanticEmbedProvider,
+        space: SemanticVectorSpace,
+    ): MediaEmbedding {
+        require(vec != null && vec.any { it != 0f }) { "semantic_empty_vector" }
+        return MediaEmbedding(
+            filePath = path,
+            // 写入自描述 SQ8 Int8 量化 BLOB（512d 仅 524B，较 FP32 缩减约 4×，余弦误差 <0.002）；
+            // spaceId 保持兼容既有空间以便与存量 Float32 向量无缝混搜，行级 codecId 显式标记为 sq8-v1。
+            embedding = "",
+            embeddingBlob = EmbeddingCodec.encodeQuantized(vec),
+            modelVersion = embedProvider.modelVersion,
+            generatedAtMs = System.currentTimeMillis(),
+            source = embedProvider.providerId.split(":").firstOrNull() ?: "plugin",
+            providerId = space.providerId,
+            modelId = space.modelId,
+            dimension = space.dimension,
+            spaceId = space.spaceId,
+            generation = 1,
+            codecId = EmbeddingCodec.CODEC_ID_SQ8,
+            formatVersion = space.formatVersion,
+        )
+    }
+
+    private suspend fun executePipelinedBatch(
+        embedProvider: PipelinedSemanticEmbedProvider,
+        space: SemanticVectorSpace,
+        pathsInBatch: List<String>,
+        entitiesByPath: Map<String, MediaEntity>,
+        batchOffset: Int,
+        total: Int,
+        enhancedCallback: EnhancedProgressCallback,
+    ): List<ParallelFileProcessor.FileResult<MediaEmbedding>> = coroutineScope {
+        EnhancementResourceGate.checkAutomaticPreemption()
+        if (ThermalGuard.currentStatus() >= PowerManager.THERMAL_STATUS_SEVERE) {
+            ThermalGuard.checkAndApplyBeforeWave()
+        }
+        val channel = Channel<PreparedSemanticItem>(capacity = PIPELINE_PREFETCH_CAPACITY)
+        val producer = launch(Dispatchers.IO) {
+            try {
+                for (path in pathsInBatch) {
+                    EnhancementResourceGate.checkAutomaticPreemption()
+                    val file = File(path)
+                    if (!file.exists()) {
+                        channel.send(PreparedSemanticItem(path = path, file = file, missing = true))
+                        continue
+                    }
+                    val entity = entitiesByPath[path]
+                    val imgContext = SemanticEmbedProvider.ImageContext(
+                        sceneType = entity?.sceneType,
+                        ocrText = entity?.ocrText,
+                        qualityScore = entity?.qualityScore ?: 0f,
+                    )
+                    val preparedResult = try {
+                        Result.success(embedProvider.prepareImageInput(file, imgContext))
+                    } catch (e: Throwable) {
+                        if (
+                            e is CancellationException ||
+                            e is ThermalThrottlePauseException ||
+                            e is AutomaticWorkPreemptedException
+                        ) {
+                            throw e
+                        }
+                        Result.failure(e)
+                    }
+                    channel.send(
+                        PreparedSemanticItem(
+                            path = path,
+                            file = file,
+                            context = imgContext,
+                            prepared = preparedResult.getOrNull(),
+                            prepareError = preparedResult.exceptionOrNull(),
+                        ),
+                    )
+                }
+            } finally {
+                channel.close()
+            }
+        }
+        val results = ArrayList<ParallelFileProcessor.FileResult<MediaEmbedding>>(pathsInBatch.size)
+        var processed = 0
+        try {
+            for (item in channel) {
+                EnhancementResourceGate.checkAutomaticPreemption()
+                ThermalGuard.checkAndApplyBeforeWave()
+                if (item.missing) {
+                    processed++
+                    enhancedCallback(batchOffset + processed, total, item.path, FileProcessingStatus.FAILED)
+                    results.add(ParallelFileProcessor.FileResult(item.path, success = false))
+                    continue
+                }
+                enhancedCallback(batchOffset + processed, total, item.path, FileProcessingStatus.PROCESSING)
+                val result = try {
+                    val embedding = withContext(InferenceDispatchers.cpuBound) {
+                        InferenceMetrics.measure(
+                            operation = "pipeline:file:$stageId",
+                            backend = InferenceMetrics.Backend.CPU_DEFAULT,
+                        ) {
+                            item.prepareError?.let { throw it }
+                            val prepared = item.prepared ?: throw IllegalStateException("semantic_empty_vector")
+                            val vec = embedProvider.embedPreparedInput(prepared, item.file, item.context)
+                            buildMediaEmbedding(item.path, vec, embedProvider, space)
+                        }
+                    }
+                    processed++
+                    enhancedCallback(batchOffset + processed, total, item.path, FileProcessingStatus.COMPLETED)
+                    ParallelFileProcessor.FileResult(item.path, success = true, value = embedding)
+                } catch (e: Throwable) {
+                    if (
+                        e is CancellationException ||
+                        e is ThermalThrottlePauseException ||
+                        e is AutomaticWorkPreemptedException
+                    ) {
+                        throw e
+                    }
+                    processed++
+                    enhancedCallback(batchOffset + processed, total, item.path, FileProcessingStatus.FAILED)
+                    ParallelFileProcessor.FileResult(item.path, success = false, error = e)
+                }
+                results.add(result)
+            }
+            producer.join()
+        } finally {
+            producer.cancel()
+            channel.close()
+        }
+        results
     }
 }

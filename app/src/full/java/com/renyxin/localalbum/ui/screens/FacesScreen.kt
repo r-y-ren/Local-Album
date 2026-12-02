@@ -11,10 +11,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -30,7 +28,6 @@ import androidx.paging.compose.itemKey
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Group
@@ -41,8 +38,6 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -52,7 +47,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,13 +56,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.renyxin.localalbum.core.model.MediaItem
@@ -76,7 +68,14 @@ import com.renyxin.localalbum.core.pipeline.StageFileProgress
 import com.renyxin.localalbum.data.repo.FaceCluster
 import com.renyxin.localalbum.data.repo.FaceMergeSuggestion
 import com.renyxin.localalbum.data.repo.FaceStats
+import com.renyxin.localalbum.ui.EmptyStateView
+import com.renyxin.localalbum.ui.LoadingStateView
+import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
+import com.renyxin.localalbum.ui.SectionCard
 import com.renyxin.localalbum.ui.components.AnalysisProgressGrid
+import com.renyxin.localalbum.ui.components.MediaGridCell
+import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -135,29 +134,17 @@ fun FacesScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
-            CenterAlignedTopAppBar(
-                title = {
-                    Text(
-                        if (selectedClusterId != null) {
-                            selectedCluster?.personName ?: "人物 ${selectedClusterId?.take(6)}"
-                        } else {
-                            "人物"
-                        },
-                        fontWeight = FontWeight.Bold,
-                    )
+            LocalAlbumSubScreenTopBar(
+                title = if (selectedClusterId != null) {
+                    selectedCluster?.personName ?: "人物 ${selectedClusterId?.take(6)}"
+                } else {
+                    "人物"
                 },
-                navigationIcon = {
-                    IconButton(onClick = {
-                        if (selectedClusterId != null) {
-                            selectedClusterId = null
-                        } else {
-                            onBack()
-                        }
-                    }) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "返回",
-                        )
+                onBack = {
+                    if (selectedClusterId != null) {
+                        selectedClusterId = null
+                    } else {
+                        onBack()
                     }
                 },
                 actions = {
@@ -188,9 +175,6 @@ fun FacesScreen(
                         }
                     }
                 },
-                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                ),
             )
         },
     ) { padding ->
@@ -227,16 +211,10 @@ fun FacesScreen(
                     }
                 }
             } else if (isLoading && faceClusters.isEmpty()) {
-                Box(
+                LoadingStateView(
+                    message = "正在加载人脸聚类…",
                     modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator()
-                        Spacer(Modifier.height(16.dp))
-                        Text("正在加载人脸聚类…", style = MaterialTheme.typography.bodyLarge)
-                    }
-                }
+                )
             } else if (faceClusters.isEmpty()) {
                 EmptyFacesState(modifier = Modifier.fillMaxSize())
             } else {
@@ -315,7 +293,7 @@ fun FacesScreen(
                     label = { Text("人物名称") },
                     placeholder = { Text("输入名称（留空取消命名，命名后可直接搜索）") },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(LocalAlbumRadius.Button),
                     modifier = Modifier.fillMaxWidth(),
                 )
             },
@@ -360,7 +338,7 @@ fun FacesScreen(
                     lazyListItems(candidates, key = { it.clusterId }) { target ->
                         val sim = suggestedScoreByTarget[target.clusterId]
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(LocalAlbumRadius.Button),
                             color = if (sim != null) {
                                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                             } else {
@@ -501,15 +479,12 @@ private fun FaceClusterGrid(
     modifier: Modifier = Modifier,
 ) {
     Column(modifier = modifier) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
+        SectionCard(
+            modifier = Modifier.padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Small),
+            contentPadding = PaddingValues(LocalAlbumSpacing.Medium),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
                 StatItem(label = "人物", value = "${faceStats.clusterCount}")
@@ -520,9 +495,9 @@ private fun FaceClusterGrid(
         LazyVerticalGrid(
             columns = GridCells.Adaptive(minSize = 110.dp),
             modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Small),
+            horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
+            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
         ) {
             items(faceClusters, key = { it.clusterId }) { cluster ->
                 FaceClusterCard(
@@ -548,25 +523,18 @@ private fun FaceClusterDetailContent(
     onMediaLongClick: (MediaItem) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     val pagedItems = clusterPhotos.collectAsLazyPagingItems()
     if (pagedItems.itemCount == 0 && pagedItems.loadState.refresh is androidx.paging.LoadState.Loading) {
-        Box(
+        LoadingStateView(
+            message = "正在加载照片…",
             modifier = modifier,
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                CircularProgressIndicator()
-                Spacer(Modifier.height(16.dp))
-                Text("正在加载照片…", style = MaterialTheme.typography.bodyLarge)
-            }
-        }
+        )
         return
     }
     LazyVerticalGrid(
         columns = GridCells.Fixed(3),
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(4.dp),
+        contentPadding = PaddingValues(LocalAlbumSpacing.XSmall),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -575,26 +543,11 @@ private fun FaceClusterDetailContent(
             key = pagedItems.itemKey { it.filePath },
         ) { index ->
             val item = pagedItems[index] ?: return@items
-            Box(
-                modifier = Modifier
-                    .aspectRatio(1f)
-                    .clip(RoundedCornerShape(4.dp))
-                    .combinedClickable(
-                        onClick = { onMediaClick(item, clusterId) },
-                        onLongClick = { onMediaLongClick(item) },
-                    ),
-            ) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(java.io.File(item.thumbnailPath ?: item.filePath))
-                        .crossfade(true)
-                        .size(256)
-                        .build(),
-                    contentDescription = item.fileName,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
-                )
-            }
+            MediaGridCell(
+                item = item,
+                onClick = { onMediaClick(item, clusterId) },
+                onLongClick = { onMediaLongClick(item) },
+            )
         }
     }
 }
@@ -613,9 +566,9 @@ private fun FaceClusterCard(
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(LocalAlbumRadius.Card))
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ),
@@ -716,41 +669,10 @@ private fun StatItem(
 
 @Composable
 private fun EmptyFacesState(modifier: Modifier = Modifier) {
-    Box(
+    EmptyStateView(
+        icon = Icons.Default.Face,
+        title = "暂未检测到人脸",
+        description = "扫描完成后，系统会自动检测照片中的人脸并在此分组展示。",
         modifier = modifier,
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(32.dp),
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier.size(80.dp),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        Icons.Default.Face,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(40.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.height(16.dp))
-            Text(
-                text = "暂未检测到人脸",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = "扫描完成后，系统会自动检测照片中的人脸并在此分组展示。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.outline,
-            )
-        }
-    }
+    )
 }

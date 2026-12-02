@@ -63,3 +63,25 @@ interface SemanticEmbedProvider {
         val qualityScore: Float = 0f,
     )
 }
+
+/**
+ * 支持「解码/预处理」与「模型推理」解耦流水线执行的 [SemanticEmbedProvider] 扩展接口。
+ *
+ * 单飞视觉模型（`fileConcurrency == 1`）在执行当前照片 ViT 推理的同时，可在有界小缓冲
+ * （例如 2 槽，约 2~3 MB）内并行预解码并归一化下一张照片，从而在不改动模型、不增加
+ * 额外模型会话内存的前提下隐藏几乎全部存储 I/O 与 JPEG/HEIF 解码耗时。
+ */
+interface PipelinedSemanticEmbedProvider : SemanticEmbedProvider {
+    /** 仅执行图像解码与张量预处理（实现方须在本方法内及时回收中间 Bitmap），失败返回 null。 */
+    suspend fun prepareImageInput(
+        file: File,
+        context: SemanticEmbedProvider.ImageContext? = null,
+    ): Any?
+
+    /** 对 [prepareImageInput] 产出的张量输入执行模型前向推理并返回 L2 归一化向量。 */
+    suspend fun embedPreparedInput(
+        preparedInput: Any,
+        file: File,
+        context: SemanticEmbedProvider.ImageContext? = null,
+    ): FloatArray?
+}
