@@ -251,6 +251,14 @@ abstract class MediaChangeDao {
     @Query("SELECT * FROM media_store_references WHERE stableKey IN (:stableKeys)")
     abstract suspend fun getReferences(stableKeys: List<String>): List<MediaStoreReferenceEntity>
 
+    @Query(
+        """SELECT contentUri FROM media_store_references
+           WHERE filePath = :filePath
+           ORDER BY observedAtMs DESC
+           LIMIT 1""",
+    )
+    abstract suspend fun getLatestContentUriByPath(filePath: String): String?
+
     /** Bounded keyset page used to validate deletions missed while the observer was unregistered. */
     @Query(
         "SELECT * FROM media_store_references WHERE profileId = :profileId " +

@@ -2,12 +2,21 @@ package com.renyxin.localalbum
 
 import android.app.Activity
 import android.app.Application
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.drawable.BitmapDrawable
 import android.os.Bundle
 import coil.ImageLoader
 import coil.ImageLoaderFactory
+import coil.decode.DecodeResult
+import coil.decode.Decoder
 import coil.decode.VideoFrameDecoder
 import coil.disk.DiskCache
+import coil.fetch.SourceResult
 import coil.memory.MemoryCache
+import coil.request.Options
+import coil.size.Dimension
+import com.renyxin.localalbum.data.source.MediaSource
 import java.io.File
 
 class LocalAlbumApplication : Application(), ImageLoaderFactory {
@@ -36,8 +45,54 @@ class LocalAlbumApplication : Application(), ImageLoaderFactory {
             .respectCacheHeaders(false)
             .components {
                 add(VideoFrameDecoder.Factory())
+                add(ImageDecoderFallbackDecoderFactory())
             }
             .build()
+    }
+
+    /**
+     * Coil 2.7.0 默认仅用 BitmapFactoryDecoder；针对 AVIF / 10-bit HEIC / DNG / 16-bit PNG 等
+     * BitmapFactory 连边界都读不出的静态图格式，透明回退到平台 ImageDecoder，避免原图回退变纯灰。
+     */
+    private class ImageDecoderFallbackDecoderFactory : Decoder.Factory {
+        override fun create(
+            result: SourceResult,
+            options: Options,
+            imageLoader: ImageLoader,
+        ): Decoder? {
+            val file = result.source.fileOrNull()?.toFile() ?: return null
+            if (!file.isFile) return null
+            if (file.extension.lowercase() in MediaSource.VIDEO_EXTS) return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) return null
+            return Decoder {
+                val targetW = (options.size.width as? Dimension.Pixels)?.px
+                val targetH = (options.size.height as? Dimension.Pixels)?.px
+                var sampled = false
+                val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val srcW = info.size.width
+                    val srcH = info.size.height
+                    if (srcW > 0 && srcH > 0 && (targetW != null || targetH != null)) {
+                        val maxW = targetW ?: srcW
+                        val maxH = targetH ?: srcH
+                        var sample = 1
+                        while (srcW / (sample * 2) >= maxW && srcH / (sample * 2) >= maxH) {
+                            sample *= 2
+                        }
+                        if (sample > 1) {
+                            sampled = true
+                            decoder.setTargetSampleSize(sample)
+                        }
+                    }
+                }
+                DecodeResult(
+                    drawable = BitmapDrawable(options.context.resources, bitmap),
+                    isSampled = sampled,
+                )
+            }
+        }
     }
 
     override fun onCreate() {

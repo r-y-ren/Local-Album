@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
+import android.os.ParcelFileDescriptor
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.RandomAccessFile
@@ -20,16 +21,18 @@ import java.io.RandomAccessFile
  */
 object RobustImageDecode {
 
-    /** 路径解码（语义分析等）：先按 maxDim 采样解码，null 再走 ImageDecoder。 */
+    /** 路径解码（语义分析等）：先按 maxDim 采样解码，bounds/解码失败再走 ImageDecoder。 */
     fun decodeFile(file: File, maxDim: Int): Bitmap? {
+        if (!file.isFile) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        val opts = BitmapFactory.Options().apply {
-            inSampleSize = powerOfTwoSample(bounds.outWidth, bounds.outHeight, maxDim)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+        if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = powerOfTwoSample(bounds.outWidth, bounds.outHeight, maxDim)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeFile(file.absolutePath, opts)?.let { return it }
         }
-        BitmapFactory.decodeFile(file.absolutePath, opts)?.let { return it }
         return decodeViaImageDecoder(ImageDecoder.createSource(file), maxDim)
     }
 
@@ -39,16 +42,18 @@ object RobustImageDecode {
      * 忽略 EXIF 导致侧躺人脸漏检。ImageDecoder 兜底链本身已处理方向。
      */
     fun decodeFileWithExif(file: File, maxDim: Int): Bitmap? {
+        if (!file.isFile) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        val opts = BitmapFactory.Options().apply {
-            inSampleSize = powerOfTwoSample(bounds.outWidth, bounds.outHeight, maxDim)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val bitmap = BitmapFactory.decodeFile(file.absolutePath, opts)
-        if (bitmap != null) {
-            return applyExifOrientation(bitmap, file)
+        if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = powerOfTwoSample(bounds.outWidth, bounds.outHeight, maxDim)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bitmap = BitmapFactory.decodeFile(file.absolutePath, opts)
+            if (bitmap != null) {
+                return applyExifOrientation(bitmap, file)
+            }
         }
         // ImageDecoder 默认自动应用 EXIF 方向，无需二次旋转
         return decodeViaImageDecoder(ImageDecoder.createSource(file), maxDim)
@@ -96,35 +101,34 @@ object RobustImageDecode {
      * createScaledBitmap 两步缩放。最长边本就不超过 maxDim 的图走 [decodeFile] 原样返回。
      */
     fun decodeFileScaled(file: File, maxDim: Int): Bitmap? {
+        require(maxDim > 0) { "maxDim must be positive: $maxDim" }
+        if (!file.isFile) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
-        if (maxSide <= maxDim) return decodeFile(file, maxDim)
-
-        val scale = maxDim.toFloat() / maxSide
-        val targetW = (bounds.outWidth * scale).toInt().coerceAtLeast(1)
-        val targetH = (bounds.outHeight * scale).toInt().coerceAtLeast(1)
+        if (bounds.outWidth > 0 && bounds.outHeight > 0 && maxOf(bounds.outWidth, bounds.outHeight) <= maxDim) {
+            return decodeFile(file, maxDim)
+        }
 
         val viaImageDecoder = runCatching {
-            ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, _, _ ->
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                decoder.setTargetSize(targetW, targetH)
+                val srcW = info.size.width
+                val srcH = info.size.height
+                if (srcW > 0 && srcH > 0 && maxOf(srcW, srcH) > maxDim) {
+                    val (targetW, targetH) = computeScaledTargetDimensions(srcW, srcH, maxDim)
+                    decoder.setTargetSize(targetW, targetH)
+                }
             }.asArgb8888()
         }.getOrNull()
         if (viaImageDecoder != null) return viaImageDecoder
 
-        // 兜底链：2 的幂采样留 2 倍余量解码，再精确缩到目标尺寸（解码含 16-bit PNG 回退）
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        // 兜底链：2 的幂采样留 2 倍余量解码，再精确缩到目标尺寸
         val sampled = decodeFile(file, maxDim * 2) ?: return null
         val sampledMax = maxOf(sampled.width, sampled.height)
         if (sampledMax <= maxDim) return sampled
-        val s = maxDim.toFloat() / sampledMax
-        return Bitmap.createScaledBitmap(
-            sampled,
-            (sampled.width * s).toInt().coerceAtLeast(1),
-            (sampled.height * s).toInt().coerceAtLeast(1),
-            true,
-        )
+        val (targetW, targetH) = computeScaledTargetDimensions(sampled.width, sampled.height, maxDim)
+        return Bitmap.createScaledBitmap(sampled, targetW, targetH, true)
     }
 
     /**
@@ -134,6 +138,7 @@ object RobustImageDecode {
      */
     fun decodeFileScaledWithExif(file: File, maxDim: Int): Bitmap? {
         require(maxDim > 0) { "maxDim must be positive: $maxDim" }
+        if (!file.isFile) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         if (bounds.outWidth > 0 && bounds.outHeight > 0 && maxOf(bounds.outWidth, bounds.outHeight) <= maxDim) {
@@ -172,22 +177,24 @@ object RobustImageDecode {
     }
 
     /**
-     * 已校验 fd 解码（缩略图生成）：BitmapFactory 主链沿用单 fd 语义（每次解码前 seek(0)）。
-     * ImageDecoder 没有 FileDescriptor 重载，兜底改按 [canonicalPath] 打开；
+     * 已校验 fd 解码（缩略图生成）：BitmapFactory 主链沿用单 fd 语义（每次解码前 seek(0)），
+     * 并按 EXIF Orientation 转正；ImageDecoder 没有 FileDescriptor 重载，bounds 或解码失败时
+     * 兜底按 [canonicalPath] 打开并自动应用 EXIF 方向。
      * 调用方（generateThumbnailSync）在解码后仍做 before/after/path 三重签名校验，
      * 兜底期间文件被替换的情况依旧会被拒绝发布。
      */
     fun decodeFd(source: RandomAccessFile, canonicalPath: String, targetPx: Int): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        source.seek(0L)
-        BitmapFactory.decodeFileDescriptor(source.fd, null, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        val opts = BitmapFactory.Options().apply {
-            inSampleSize = powerOfTwoSample(bounds.outWidth, bounds.outHeight, targetPx)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+        decodeFdWithDup(source, bounds)
+        if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = powerOfTwoSample(bounds.outWidth, bounds.outHeight, targetPx)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            decodeFdWithDup(source, opts)?.let { decoded ->
+                return applyExifOrientation(decoded, File(canonicalPath))
+            }
         }
-        source.seek(0L)
-        BitmapFactory.decodeFileDescriptor(source.fd, null, opts)?.let { return it }
         val decoded = runCatching {
             decodeViaImageDecoder(ImageDecoder.createSource(File(canonicalPath)), targetPx)
         }.getOrNull()
@@ -195,7 +202,17 @@ object RobustImageDecode {
         return decoded
     }
 
-    /** 16-bit PNG 等冷门编码：BitmapFactory 拒绝，ImageDecoder 兜底。 */
+    private fun decodeFdWithDup(source: RandomAccessFile, opts: BitmapFactory.Options): Bitmap? {
+        source.seek(0L)
+        val dup = runCatching { ParcelFileDescriptor.dup(source.fd) }.getOrNull()
+        return if (dup != null) {
+            dup.use { pfd -> BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, opts) }
+        } else {
+            BitmapFactory.decodeFileDescriptor(source.fd, null, opts)
+        }
+    }
+
+    /** 16-bit PNG / AVIF / 10-bit HEIC 等编码：BitmapFactory 拒绝，ImageDecoder 兜底。 */
     private fun decodeViaImageDecoder(imageSource: ImageDecoder.Source, maxDim: Int): Bitmap? =
         runCatching {
             val decoded = ImageDecoder.decodeBitmap(imageSource) { decoder, info, _ ->
@@ -207,9 +224,12 @@ object RobustImageDecode {
             decoded.asArgb8888()
         }.getOrNull()
 
-    private fun Bitmap.asArgb8888(): Bitmap =
-        if (config == Bitmap.Config.ARGB_8888) this
-        else copy(Bitmap.Config.ARGB_8888, false)
+    private fun Bitmap.asArgb8888(): Bitmap {
+        if (config == Bitmap.Config.ARGB_8888) return this
+        val converted = copy(Bitmap.Config.ARGB_8888, false) ?: return this
+        if (converted !== this && !isRecycled) recycle()
+        return converted
+    }
 
     private fun powerOfTwoSample(width: Int, height: Int, maxDim: Int): Int {
         var sample = 1

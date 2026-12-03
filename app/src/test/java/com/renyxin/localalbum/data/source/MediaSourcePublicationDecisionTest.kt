@@ -64,6 +64,18 @@ class MediaSourcePublicationDecisionTest {
     }
 
     @Test
+    fun `media extension sets cover modern image and video containers`() {
+        assertTrue("avif" in MediaSource.IMAGE_EXTS)
+        assertTrue("jfif" in MediaSource.IMAGE_EXTS)
+        assertTrue("tif" in MediaSource.IMAGE_EXTS)
+        assertTrue("tiff" in MediaSource.IMAGE_EXTS)
+        assertTrue("mpeg" in MediaSource.VIDEO_EXTS)
+        assertTrue("mpg" in MediaSource.VIDEO_EXTS)
+        assertTrue("wmv" in MediaSource.VIDEO_EXTS)
+        assertTrue("mts" in MediaSource.VIDEO_EXTS)
+    }
+
+    @Test
     fun `scanner fingerprint identity matches physical validation for files larger than head window`() {
         val file = File.createTempFile("thumbnail-fingerprint", ".jpg")
         try {

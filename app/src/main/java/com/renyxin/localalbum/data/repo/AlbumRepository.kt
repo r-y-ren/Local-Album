@@ -2248,6 +2248,15 @@ class AlbumRepository(
         rebuildTreeFromDirectorySummaries(summaries, rebuildRecommendations = false)
     }
 
+    /** 缩略图发布阶段刷新相册快照后，重载内存相册树使封面立即可见。 */
+    suspend fun reloadAlbumTreeFromSnapshot() {
+        val summaries = database?.albumSnapshotDao()?.getDirectories()?.map { it.toDirectorySummary() }
+            ?: return
+        if (summaries.isNotEmpty()) {
+            rebuildTreeFromDirectorySummaries(summaries, rebuildRecommendations = false)
+        }
+    }
+
     
 
     fun isCoreScanActive(): Boolean = when (coreScanState.value) {

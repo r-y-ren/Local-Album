@@ -53,6 +53,7 @@ private data class PipelineWakePlan(
     val handoffWorker: Boolean = false,
     val analysisWorker: Boolean = false,
     val semanticClusterMaintenance: Boolean = false,
+    val notifySnapshotPublished: Boolean = false,
     val userTasks: UserTaskAdmission = UserTaskAdmission(),
     val appendUserAnalysis: Boolean = false,
 ) {
@@ -63,6 +64,7 @@ private data class PipelineWakePlan(
         handoffWorker = handoffWorker || other.handoffWorker,
         analysisWorker = analysisWorker || other.analysisWorker,
         semanticClusterMaintenance = semanticClusterMaintenance || other.semanticClusterMaintenance,
+        notifySnapshotPublished = notifySnapshotPublished || other.notifySnapshotPublished,
         userTasks = UserTaskAdmission(
             analysis = userTasks.analysis || other.userTasks.analysis,
             thumbnails = userTasks.thumbnails || other.userTasks.thumbnails,
@@ -99,6 +101,9 @@ class LibraryPipelineCoordinator(
     private var processRecoveryCompleted = false
     /** Plans are accumulated only while [mutex] is held and dispatched after Room work commits. */
     private var pendingWakePlan = PipelineWakePlan()
+    /** 主页/相册快照在事务发布完成（且释放 coordinator 锁）后的轻量 UI 树刷新钩子。 */
+    @Volatile
+    var onSnapshotPublished: (suspend () -> Unit)? = null
 
     /** UI admission derives from the same persisted rule used by every explicit retry mutation. */
     val userTaskRetryAllowed: Flow<Boolean> = dao.observe()
@@ -151,6 +156,9 @@ class LibraryPipelineCoordinator(
         if (plan.analysisWorker) AnalysisWorker.appendSuccessor(context)
         if (plan.semanticClusterMaintenance) {
             com.renyxin.localalbum.edition.EditionConfiguration.enqueueSemanticClusterMaintenance(context)
+        }
+        if (plan.notifySnapshotPublished) {
+            onSnapshotPublished?.invoke()
         }
         if (plan.userTasks.hasWork) {
             enqueueAdmittedUserTasks(
@@ -254,7 +262,9 @@ class LibraryPipelineCoordinator(
                 com.renyxin.localalbum.data.db.entity.EnhancementState.COMPLETED_WITH_FAILURES.name
             ) {
                 val previousGate = taskDao.thumbnailGateSnapshot(repairId)
-                if (previousGate.failures > 0 || previousGate.interactiveActive > 0) {
+                if (previousGate.interactiveActive > 0 ||
+                    (previousGate.failures > 0 && currentFacts.eligibleGapCount <= previousGate.failures)
+                ) {
                     return@withTransaction null
                 }
             }
@@ -936,8 +946,26 @@ class LibraryPipelineCoordinator(
         } else {
             state.candidateGeneration
         }
+        val now = System.currentTimeMillis()
         database.withTransaction {
             database.homeMediaSnapshotDao().replaceFromCanonical(publicationGeneration)
+            // 同步刷新目录级相册快照封面：核心扫描结束时 thumbnailPath 尚为空，
+            // 缩略图阶段收敛发布后需将已生成的 coverThumbnailPath 写入相册快照。
+            val summaries = database.mediaDao().getDirectorySummaries()
+            database.albumSnapshotDao().replaceSnapshot(
+                entries = summaries.map { summary ->
+                    com.renyxin.localalbum.data.db.entity.AlbumSnapshotDirectoryEntity(
+                        directoryPath = summary.parentPath,
+                        mediaCount = summary.mediaCount,
+                        latestCapturedAtMs = summary.latestCapturedAtMs,
+                        coverThumbnailPath = summary.coverThumbnailPath,
+                        coverFilePath = summary.coverFilePath,
+                        snapshotVersion = now,
+                    )
+                },
+                version = now,
+                updatedAtMs = now,
+            )
             if (thumbnailOnlyRepair) {
                 check(
                     database.scanRunDao().markThumbnailRepairTerminal(
@@ -948,7 +976,7 @@ class LibraryPipelineCoordinator(
                         } else {
                             com.renyxin.localalbum.data.db.entity.EnhancementState.COMPLETED.name
                         },
-                        now = System.currentTimeMillis(),
+                        now = now,
                     ),
                 ) { "Thumbnail repair run terminal transition lost" }
                 check(
@@ -969,6 +997,7 @@ class LibraryPipelineCoordinator(
                 ) { "Pipeline publication transition lost: $stage -> $analysisStage" }
             }
         }
+        recordWakePlanLocked(PipelineWakePlan(notifySnapshotPublished = true))
         if (thumbnailOnlyRepair) {
             startQueuedWorkIfIdleLocked()
         } else {

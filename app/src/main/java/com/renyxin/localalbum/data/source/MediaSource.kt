@@ -809,9 +809,22 @@ class MediaSource(
         val totalMs: Long,
     )
 
+    sealed class ThumbnailGenerationResult {
+        data class Success(val thumbnail: GeneratedThumbnail) : ThumbnailGenerationResult()
+        data class Failure(val code: String, val isPermanent: Boolean) : ThumbnailGenerationResult()
+    }
+
+    private sealed class VideoFrameDecodeResult {
+        data class Decoded(val bitmap: Bitmap) : VideoFrameDecodeResult()
+        data object TimedOut : VideoFrameDecodeResult()
+        data class Failed(val cause: Throwable? = null) : VideoFrameDecodeResult()
+    }
+
     /** 路径、类型、mtime、size、可用 dev/inode 与 fingerprint 的当前路径签名。 */
     fun physicalSourceSignature(file: File, type: MediaType): PhysicalSourceSignature? = runCatching {
-        if (!file.isFile || detectMediaType(file.name) != type) return@runCatching null
+        if (!file.isFile) return@runCatching null
+        val detected = detectMediaType(file.name)
+        if (detected != null && detected != type) return@runCatching null
         val canonical = ThumbnailIdentity.canonicalizePath(file.path)
         val stat = android.system.Os.stat(canonical)
         PhysicalSourceSignature(
@@ -886,50 +899,211 @@ class MediaSource(
         taskId: Long,
         leaseToken: String,
         publicationNonce: String = UUID.randomUUID().toString(),
-    ): GeneratedThumbnail? {
-        val dir = thumbDir ?: return null
+    ): GeneratedThumbnail? =
+        (generateThumbnailResult(
+            file = file,
+            type = type,
+            identity = identity,
+            taskId = taskId,
+            leaseToken = leaseToken,
+            publicationNonce = publicationNonce,
+        ) as? ThumbnailGenerationResult.Success)?.thumbnail
+
+    fun generateThumbnailResult(
+        @Suppress("UNUSED_PARAMETER") file: File,
+        type: MediaType,
+        identity: ThumbnailIdentity,
+        taskId: Long,
+        leaseToken: String,
+        publicationNonce: String = UUID.randomUUID().toString(),
+        contentUri: String? = null,
+    ): ThumbnailGenerationResult {
+        val dir = thumbDir ?: return ThumbnailGenerationResult.Failure("thumb_dir_unavailable", isPermanent = false)
         val identityHash = identity.sha256()
         val leaseHash = sha256Hex(leaseToken).take(16)
         val staged = File(
             dir,
             ".staged_${taskId}_${leaseHash}_${identityHash}_${publicationNonce}.tmp",
         )
-        return runCatching {
-            val startedAt = SystemClock.elapsedRealtime()
-            val canonicalPath = identity.canonicalPath
-            RandomAccessFile(canonicalPath,"r").use { source ->
-                val before = physicalFdSignature(source,canonicalPath,type) ?: error("source_missing")
-                check(sourceMatchesIdentity(before,identity)) { "source_changed_before_decode" }
-                val targetPx = ThumbnailSpec.targetPx(identity.sizeClass)
-                source.seek(0L)
+        val startedAt = SystemClock.elapsedRealtime()
+        val canonicalPath = identity.canonicalPath
+        val targetPx = ThumbnailSpec.targetPx(identity.sizeClass)
+
+        fun fail(
+            code: String,
+            isPermanent: Boolean,
+            error: Throwable? = null,
+        ): ThumbnailGenerationResult.Failure {
+            staged.delete()
+            Log.w(
+                TAG,
+                "thumbnail failed type=${type.name} size=${identity.sizeClass} " +
+                    "code=$code permanent=$isPermanent err=${error?.javaClass?.simpleName}",
+            )
+            return ThumbnailGenerationResult.Failure(code, isPermanent)
+        }
+
+        return try {
+            val source = try {
+                RandomAccessFile(canonicalPath, "r")
+            } catch (openError: Throwable) {
+                if (openError is OutOfMemoryError) {
+                    return fail("out_of_memory", isPermanent = false, error = openError)
+                }
+                if (contentUri != null && context != null) {
+                    val uriFallback = generateViaContentResolver(
+                        contentUri = contentUri,
+                        canonicalPath = canonicalPath,
+                        type = type,
+                        identity = identity,
+                        targetPx = targetPx,
+                        staged = staged,
+                        startedAt = startedAt,
+                    )
+                    if (uriFallback != null) return uriFallback
+                }
+                val isPermissionDenied = openError is SecurityException ||
+                    openError.message?.contains("EACCES", ignoreCase = true) == true ||
+                    openError.message?.contains("Permission denied", ignoreCase = true) == true
+                return when {
+                    isPermissionDenied -> fail("permission_denied", isPermanent = true, error = openError)
+                    !File(canonicalPath).exists() -> fail("source_missing", isPermanent = true, error = openError)
+                    else -> fail("source_open_failed", isPermanent = true, error = openError)
+                }
+            }
+
+            source.use { raf ->
+                val before = physicalFdSignature(raf, canonicalPath, type)
+                    ?: return fail("source_missing", isPermanent = true)
+                if (!sourceMatchesIdentity(before, identity)) {
+                    return fail("source_changed_before_decode", isPermanent = true)
+                }
+                raf.seek(0L)
                 val decodeStartedAt = SystemClock.elapsedRealtime()
                 val bitmap = when (type) {
-                    // RobustImageDecode 内含 ImageDecoder 兜底：BitmapFactory 解不了的
-                    // 16-bit PNG 等编码仍可解码，避免被误判为 decode_failed。
                     MediaType.IMAGE -> com.renyxin.localalbum.core.image.RobustImageDecode
-                        .decodeFd(source, canonicalPath, targetPx)
-                    MediaType.VIDEO -> decodeVideoFrameForTarget(source, targetPx)
-                } ?: error("decode_failed")
+                        .decodeFd(raf, canonicalPath, targetPx)
+                        ?: return fail("decode_failed", isPermanent = true)
+                    MediaType.VIDEO -> when (val videoResult = decodeVideoFrameForTarget(raf, canonicalPath, targetPx)) {
+                        is VideoFrameDecodeResult.Decoded -> videoResult.bitmap
+                        VideoFrameDecodeResult.TimedOut -> return fail("video_decode_timeout", isPermanent = false)
+                        is VideoFrameDecodeResult.Failed -> return fail(
+                            "video_decode_failed",
+                            isPermanent = true,
+                            error = videoResult.cause,
+                        )
+                    }
+                }
                 val decodeMs = SystemClock.elapsedRealtime() - decodeStartedAt
                 val encodeStartedAt = SystemClock.elapsedRealtime()
-                encodeThumbnail(bitmap,staged,identity.sizeClass)
+                encodeThumbnail(bitmap, staged, identity.sizeClass)
                 val encodeMs = SystemClock.elapsedRealtime() - encodeStartedAt
-                check(staged.isFile && staged.length() > 0L && validateGeneratedThumbnail(staged)) {
-                    "staging_validation_failed"
+                if (!staged.isFile || staged.length() <= 0L || !validateGeneratedThumbnail(staged)) {
+                    return fail("staging_validation_failed", isPermanent = false)
                 }
-                val after = physicalFdSignature(source,canonicalPath,type)
-                    ?: error("source_missing_after_decode")
-                val currentPath = physicalSourceSignature(File(canonicalPath),type)
-                    ?: error("path_missing_or_type_changed_after_decode")
-                check(sourceSnapshotsAllowPublication(before,after,currentPath,identity)) {
-                    "source_changed_after_decode"
+                val after = physicalFdSignature(raf, canonicalPath, type)
+                    ?: return fail("source_missing_after_decode", isPermanent = false)
+                val currentPath = physicalSourceSignature(File(canonicalPath), type)
+                    ?: return fail("source_changed_after_decode", isPermanent = false)
+                if (!sourceSnapshotsAllowPublication(before, after, currentPath, identity)) {
+                    return fail("source_changed_after_decode", isPermanent = false)
                 }
-                GeneratedThumbnail(
-                    staged.absolutePath,before,after,decodeMs,encodeMs,
-                    SystemClock.elapsedRealtime() - startedAt,
+                ThumbnailGenerationResult.Success(
+                    GeneratedThumbnail(
+                        staged.absolutePath, before, after, decodeMs, encodeMs,
+                        SystemClock.elapsedRealtime() - startedAt,
+                    ),
                 )
             }
-        }.onFailure { staged.delete() }.getOrNull()
+        } catch (oom: OutOfMemoryError) {
+            fail("out_of_memory", isPermanent = false, error = oom)
+        } catch (error: Throwable) {
+            fail("decode_or_source_validation_failed", isPermanent = false, error = error)
+        }
+    }
+
+    private fun generateViaContentResolver(
+        contentUri: String,
+        canonicalPath: String,
+        type: MediaType,
+        identity: ThumbnailIdentity,
+        targetPx: Int,
+        staged: File,
+        startedAt: Long,
+    ): ThumbnailGenerationResult.Success? {
+        val currentPath = physicalSourceSignature(File(canonicalPath), type) ?: return null
+        if (!sourceMatchesIdentity(currentPath, identity)) return null
+        val decodeStartedAt = SystemClock.elapsedRealtime()
+        val bitmap = decodeViaContentResolver(Uri.parse(contentUri), type, targetPx) ?: return null
+        val decodeMs = SystemClock.elapsedRealtime() - decodeStartedAt
+        val encodeStartedAt = SystemClock.elapsedRealtime()
+        encodeThumbnail(bitmap, staged, identity.sizeClass)
+        val encodeMs = SystemClock.elapsedRealtime() - encodeStartedAt
+        if (!staged.isFile || staged.length() <= 0L || !validateGeneratedThumbnail(staged)) {
+            staged.delete()
+            return null
+        }
+        val afterPath = physicalSourceSignature(File(canonicalPath), type) ?: run {
+            staged.delete()
+            return null
+        }
+        if (!sourceSnapshotsAllowPublication(currentPath, afterPath, afterPath, identity)) {
+            staged.delete()
+            return null
+        }
+        return ThumbnailGenerationResult.Success(
+            GeneratedThumbnail(
+                staged.absolutePath, currentPath, afterPath, decodeMs, encodeMs,
+                SystemClock.elapsedRealtime() - startedAt,
+            ),
+        )
+    }
+
+    private fun decodeViaContentResolver(uri: Uri, type: MediaType, targetPx: Int): Bitmap? {
+        val resolver = context?.contentResolver ?: return null
+        val decoded = when (type) {
+            MediaType.IMAGE -> runCatching {
+                val src = android.graphics.ImageDecoder.createSource(resolver, uri)
+                android.graphics.ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                    decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                    val w = info.size.width
+                    val h = info.size.height
+                    if (w > 0 && h > 0) {
+                        var sample = 1
+                        while (w / sample > targetPx || h / sample > targetPx) sample *= 2
+                        decoder.setTargetSampleSize(sample)
+                    }
+                }.let(::ensureSoftwareArgb8888)
+            }.getOrNull() ?: runCatching {
+                resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, bounds)
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@use null
+                    var sample = 1
+                    while (bounds.outWidth / sample > targetPx || bounds.outHeight / sample > targetPx) sample *= 2
+                    val opts = android.graphics.BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    android.graphics.BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, opts)
+                }
+            }.getOrNull()
+            MediaType.VIDEO -> runCatching {
+                resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(pfd.fileDescriptor)
+                        extractBestVideoFrame(retriever, canonicalPath = null, targetPx = targetPx)
+                    } finally {
+                        runCatching { retriever.release() }
+                    }
+                }
+            }.getOrNull()
+        }
+        if (decoded != null) return ensureSoftwareArgb8888(decoded)
+        return runCatching {
+            resolver.loadThumbnail(uri, Size(targetPx, targetPx), null)?.let(::ensureSoftwareArgb8888)
+        }.getOrNull()
     }
 
     /**
@@ -974,52 +1148,114 @@ class MediaSource(
         }.onFailure { staged.delete() }.getOrNull()
     }
 
-    /**
-     * 损坏/异常视频的 MediaMetadataRetriever 原生提取单次可卡 20-40 秒甚至挂死，
-     * 曾整段占住后台增强资源道。视频帧提取统一走本线程池，调用侧用看门狗超时兜底。
-     */
-    private val videoDecodeExecutor: java.util.concurrent.ExecutorService by lazy {
-        java.util.concurrent.Executors.newCachedThreadPool { runnable ->
-            Thread(runnable, "video-frame-decode").apply { isDaemon = true }
+    /** minSdk 29：retriever 始终绑定已校验的同一只读 fd；有限并发 + 多策略取帧 + 看门狗超时兜底。 */
+    private fun decodeVideoFrameForTarget(
+        source: RandomAccessFile,
+        canonicalPath: String,
+        targetPx: Int,
+    ): VideoFrameDecodeResult {
+        try {
+            videoDecodeSemaphore.acquire()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return VideoFrameDecodeResult.Failed(e)
+        }
+        return try {
+            val retriever = MediaMetadataRetriever()
+            val future = videoDecodeExecutor.submit(
+                java.util.concurrent.Callable {
+                    try {
+                        try {
+                            retriever.setDataSource(source.fd)
+                        } catch (_: RuntimeException) {
+                            retriever.setDataSource(canonicalPath)
+                        }
+                        extractBestVideoFrame(retriever, canonicalPath, targetPx)
+                    } finally {
+                        runCatching { retriever.release() }
+                    }
+                },
+            )
+            try {
+                val bitmap = future.get(VIDEO_FRAME_DECODE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                if (bitmap != null) VideoFrameDecodeResult.Decoded(bitmap) else VideoFrameDecodeResult.Failed()
+            } catch (_: java.util.concurrent.TimeoutException) {
+                // 从调用侧 release 以中断原生提取；超时文件经任务重试走向 FAILED 终态，
+                // 不再以每条 20-40s 的代价反复重试拖死缩略图车道。
+                runCatching { retriever.release() }
+                future.cancel(true)
+                VideoFrameDecodeResult.TimedOut
+            } catch (e: java.util.concurrent.ExecutionException) {
+                VideoFrameDecodeResult.Failed(e.cause ?: e)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                VideoFrameDecodeResult.Failed(e)
+            }
+        } finally {
+            videoDecodeSemaphore.release()
         }
     }
 
-    /** minSdk 29：retriever 始终绑定已校验的同一只读 fd；超时即判本文件解码失败。 */
-    private fun decodeVideoFrameForTarget(source: RandomAccessFile, targetPx: Int): Bitmap? {
-        val retriever = MediaMetadataRetriever()
-        val future = videoDecodeExecutor.submit(
-            java.util.concurrent.Callable {
-                try {
-                    retriever.setDataSource(source.fd)
-                    val durationMs = retriever.extractMetadata(
-                        MediaMetadataRetriever.METADATA_KEY_DURATION,
-                    )?.toLongOrNull() ?: 0L
-                    val frameTimeUs = if (durationMs > 0) durationMs * 1000 / 3 else 0L
+    private fun extractBestVideoFrame(
+        retriever: MediaMetadataRetriever,
+        canonicalPath: String?,
+        targetPx: Int,
+    ): Bitmap? {
+        val startedAt = SystemClock.elapsedRealtime()
+        fun canContinueFallback(): Boolean =
+            !Thread.currentThread().isInterrupted &&
+                (SystemClock.elapsedRealtime() - startedAt) < VIDEO_FALLBACK_BUDGET_MS
+
+        var raw = runCatching {
+            retriever.getScaledFrameAtTime(
+                0L,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                targetPx,
+                targetPx,
+            )
+        }.getOrNull()
+        if (raw == null && canContinueFallback()) {
+            raw = runCatching {
+                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }.getOrNull()
+        }
+        if (raw == null && canContinueFallback()) {
+            raw = runCatching { retriever.getFrameAtTime(-1L) }.getOrNull()
+        }
+        if (raw == null && canContinueFallback()) {
+            val durationMs = runCatching {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+            }.getOrNull() ?: 0L
+            if (durationMs > 0L && canContinueFallback()) {
+                val frameTimeUs = minOf(durationMs * 1_000L / 3L, MAX_VIDEO_SEEK_US)
+                raw = runCatching {
                     retriever.getScaledFrameAtTime(
                         frameTimeUs,
                         MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                         targetPx,
                         targetPx,
                     )
-                } finally {
-                    runCatching { retriever.release() }
-                }
-            },
-        )
-        return try {
-            future.get(VIDEO_FRAME_DECODE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-        } catch (e: java.util.concurrent.TimeoutException) {
-            // 从调用侧 release 以中断原生提取；超时文件经任务重试走向 FAILED 终态，
-            // 不再以每条 20-40s 的代价反复重试拖死缩略图车道。
-            runCatching { retriever.release() }
-            future.cancel(true)
-            null
-        } catch (e: java.util.concurrent.ExecutionException) {
-            null
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            null
+                }.getOrNull()
+            }
         }
+        if (raw == null && canonicalPath != null && canContinueFallback()) {
+            raw = runCatching {
+                ThumbnailUtils.createVideoThumbnail(
+                    File(canonicalPath),
+                    Size(targetPx, targetPx),
+                    null,
+                )
+            }.getOrNull()
+        }
+        return raw?.let(::ensureSoftwareArgb8888)
+    }
+
+    private fun ensureSoftwareArgb8888(bitmap: Bitmap): Bitmap {
+        val config = bitmap.config
+        if (config == Bitmap.Config.ARGB_8888 || config == Bitmap.Config.RGB_565) return bitmap
+        val copied = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return bitmap
+        if (copied !== bitmap && !bitmap.isRecycled) bitmap.recycle()
+        return copied
     }
 
     private fun validateGeneratedThumbnail(file: File): Boolean {
@@ -1170,13 +1406,16 @@ class MediaSource(
     }
 
     private fun mimeTypeForExtension(ext: String): String = when (ext.lowercase()) {
-        "jpg", "jpeg" -> "image/jpeg"
+        "jpg", "jpeg", "jfif" -> "image/jpeg"
         "png" -> "image/png"
         "webp" -> "image/webp"
         "gif" -> "image/gif"
         "bmp" -> "image/bmp"
         "heic" -> "image/heic"
         "heif" -> "image/heif"
+        "avif" -> "image/avif"
+        "tif", "tiff" -> "image/tiff"
+        "jxl" -> "image/jxl"
         "dng" -> "image/x-adobe-dng"
         "raw" -> "image/x-raw"
         else -> "image/*"
@@ -1185,14 +1424,31 @@ class MediaSource(
     internal companion object {
         /** 单个视频帧提取的看门狗上限；4K 长视频的合法提取远低于此值。 */
         internal const val VIDEO_FRAME_DECODE_TIMEOUT_MS = 10_000L
+        /** 视频兜底策略总预算：首次抽帧已耗尽解码器重试时，不再叠加后续兜底导致超时退避。 */
+        private const val VIDEO_FALLBACK_BUDGET_MS = 5_000L
+        private const val MAX_VIDEO_SEEK_US = 5_000_000L
+        private const val MAX_CONCURRENT_VIDEO_DECODES = 2
         const val MAX_MEDIASTORE_RESOLVE_BATCH = 500
         const val TAG = "MediaSource"
 
+        /**
+         * 跨实例共享的视频帧提取线程池与并发信号量：避免高内存设备（thumbnailConcurrency=6）
+         * 同时拉起过多原生 MediaMetadataRetriever 导致联发科/硬件解码实例耗尽或 10s 超时。
+         */
+        private val videoDecodeSemaphore = java.util.concurrent.Semaphore(MAX_CONCURRENT_VIDEO_DECODES)
+        private val videoDecodeExecutor: java.util.concurrent.ExecutorService by lazy {
+            Executors.newCachedThreadPool { runnable ->
+                Thread(runnable, "video-frame-decode").apply { isDaemon = true }
+            }
+        }
+
         val IMAGE_EXTS = setOf(
             "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "dng", "raw",
+            "avif", "jfif", "tif", "tiff", "jxl", "ico", "arw", "cr2", "nef", "orf", "rw2", "srw", "heics",
         )
         val VIDEO_EXTS = setOf(
             "mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v", "flv", "ts",
+            "mpeg", "mpg", "wmv", "mts", "m2ts", "rmvb", "f4v", "ogv",
         )
 
         /** androidx ExifInterface 不支持的图片扩展名：构造实例只会白付一次嗅探 I/O。 */

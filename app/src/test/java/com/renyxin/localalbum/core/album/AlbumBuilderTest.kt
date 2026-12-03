@@ -83,5 +83,10 @@ class AlbumBuilderTest {
         assertEquals(120_000, leaves.first { it.name == "Camera" }.mediaCount)
         assertEquals(emptyList<MediaItem>(), leaves.first().mediaItems)
         assertEquals("/cache/camera.webp", leaves.first { it.name == "Camera" }.coverPath)
+        assertEquals(
+            mapOf("/cache/camera.webp" to "/storage/DCIM/Camera/latest.jpg"),
+            leaves.first { it.name == "Camera" }.summaryCoverFallbackPaths,
+        )
+        assertEquals(emptyMap<String, String>(), leaves.first { it.name == "Screenshots" }.summaryCoverFallbackPaths)
     }
 }

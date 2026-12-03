@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-03
+
+### Fixed
+
+- **Thumbnail Pipeline Fast Convergence & Progress Bar Stall (#3)**: `ThumbnailWorker` now differentiates permanent vs. transient failures (`effectiveMaxAttempts`: permanent failures converge in `1` attempt, `video_decode_timeout` capped at `2` attempts) and guards `extractBestVideoFrame()` with a 5 s elapsed-time fallback budget and interrupt checks, eliminating the multi-minute backoff stall on `"准备主页缩略图"`.
+- **Image & Video Decode Fallbacks & Permission Resilience**:
+  - `RobustImageDecode` adds `ImageDecoder` fallback when `BitmapFactory` returns `outWidth <= 0`, prevents `BitmapFactory.decodeFileDescriptor` from closing caller `RandomAccessFile` via `ParcelFileDescriptor.dup`, applies EXIF orientation in `decodeFd`, and hardens `asArgb8888()` recycling.
+  - `MediaSource` expands supported `IMAGE_EXTS`/`VIDEO_EXTS` (including `avif`, `jfif`, `tiff`, `jxl`, camera RAW formats, `mpeg`/`m2ts`/`rmvb`/etc.), adds a shared `Semaphore(2)` for video decoding, extracts keyframe `0L` first under `runCatching`, and adds a `MediaStore` `contentUri` fallback (`MediaChangeDao.getLatestContentUriByPath`) when direct file access hits `permission_denied`.
+- **Album Cover Priority, Cache Protection & Grid Fallback**: `MediaDao.getDirectorySummaries()` and `getDirectorySummariesForPaths()` prefer items with non-empty `thumbnailPath` so a single unplayable newest file never blanks the folder cover; `LibraryPipelineCoordinator` refreshes `album_snapshot_directories` during snapshot publication and triggers album-tree reload; `ThumbnailCacheDao` protects album cover paths from LRU eviction; Coil (`ImageDecoderFallbackDecoderFactory`), `AlbumsTabScreen`, and `MediaGridCell` fall back to original `filePath` or icons instead of solid gray tiles.
+- **Accurate Failure Descriptions in Settings**: `FailedTasksScreen` replaces hardcoded `"文件损坏"` with `previewFailureLabel()` and expands `describeFailureToken()` for decode/permission/timeout/missing-source error codes.
+- **Face-Swap High-Res Quality & ArcFace FP32 (`685fc5a`)**: Restored high-res source/target decode, 5-point LSQ alignment, bicubic paste-back, and FP32 ArcFace handling.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

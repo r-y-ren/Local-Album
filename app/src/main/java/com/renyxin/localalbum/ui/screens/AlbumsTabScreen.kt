@@ -1418,6 +1418,18 @@ private fun collectAlbumCoverPaths(album: Album): List<String> {
     return result.toList()
 }
 
+private fun collectAlbumCoverFallbacks(album: Album): Map<String, String> {
+    val result = LinkedHashMap<String, String>()
+    fun visit(node: Album) {
+        node.summaryCoverFallbackPaths.forEach { (primary, fallback) ->
+            result.putIfAbsent(primary, fallback)
+        }
+        node.children.forEach { visit(it) }
+    }
+    visit(album)
+    return result
+}
+
 @Composable
 internal fun AlbumCover(
     album: Album,
@@ -1427,7 +1439,15 @@ internal fun AlbumCover(
     val coverPaths = remember(album.id, album.coverPaths, album.children) {
         collectAlbumCoverPaths(album)
     }
-    AlbumPathsCover(coverPaths = coverPaths, size = size, modifier = modifier)
+    val fallbackPaths = remember(album.id, album.summaryCoverFallbackPaths, album.children) {
+        collectAlbumCoverFallbacks(album)
+    }
+    AlbumPathsCover(
+        coverPaths = coverPaths,
+        size = size,
+        modifier = modifier,
+        fallbackPaths = fallbackPaths,
+    )
 }
 
 @Composable
@@ -1435,8 +1455,8 @@ internal fun AlbumPathsCover(
     coverPaths: List<String>,
     size: Dp? = null,
     modifier: Modifier = Modifier,
+    fallbackPaths: Map<String, String> = emptyMap(),
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
     val baseModifier = if (size != null) modifier.size(size) else modifier
 
     Box(
@@ -1455,15 +1475,11 @@ internal fun AlbumPathsCover(
                     .size((size ?: 96.dp) * 0.55f),
             )
         } else if (coverPaths.size == 1) {
-            AsyncImage(
-                model = coil.request.ImageRequest.Builder(context)
-                    .data(java.io.File(coverPaths[0]))
-                    .crossfade(true)
-                    .size(requestSize)
-                    .build(),
-                contentDescription = null,
+            CoverTileImage(
+                path = coverPaths[0],
+                fallbackPath = fallbackPaths[coverPaths[0]],
+                requestSize = requestSize,
                 modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
             )
         } else {
             Column(modifier = Modifier.fillMaxSize()) {
@@ -1475,17 +1491,13 @@ internal fun AlbumPathsCover(
                             .fillMaxWidth(),
                     ) {
                         rowPaths.forEach { path ->
-                            AsyncImage(
-                                model = coil.request.ImageRequest.Builder(context)
-                                    .data(java.io.File(path))
-                                    .crossfade(true)
-                                    .size(requestSize)
-                                    .build(),
-                                contentDescription = null,
+                            CoverTileImage(
+                                path = path,
+                                fallbackPath = fallbackPaths[path],
+                                requestSize = requestSize,
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxHeight(),
-                                contentScale = ContentScale.Crop,
                             )
                         }
                         repeat(2 - rowPaths.size) {
@@ -1507,6 +1519,52 @@ internal fun AlbumPathsCover(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CoverTileImage(
+    path: String,
+    fallbackPath: String?,
+    requestSize: Int,
+    modifier: Modifier = Modifier,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val effectiveFallback = fallbackPath?.takeIf { it.isNotBlank() && it != path }
+    var loadStage by remember(path, effectiveFallback) { mutableIntStateOf(0) }
+    val activePath = when (loadStage) {
+        0 -> path
+        1 -> effectiveFallback ?: path
+        else -> null
+    }
+    if (activePath != null) {
+        AsyncImage(
+            model = coil.request.ImageRequest.Builder(context)
+                .data(java.io.File(activePath))
+                .crossfade(true)
+                .size(requestSize)
+                .build(),
+            contentDescription = null,
+            onState = { state ->
+                if (state is coil.compose.AsyncImagePainter.State.Error) {
+                    loadStage = if (loadStage == 0 && effectiveFallback != null) 1 else 2
+                }
+            },
+            modifier = modifier,
+            contentScale = ContentScale.Crop,
+        )
+    } else {
+        Box(
+            modifier = modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Default.Folder,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier.size(28.dp),
+            )
         }
     }
 }

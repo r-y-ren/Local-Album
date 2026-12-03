@@ -109,6 +109,15 @@ class AlbumBuilder {
             val node = nodes.getValue(path)
             val summary = node.summary
             val children = node.childPaths.map { build(it, path, depth + 1) }
+            val coverFallbackPaths = if (
+                summary?.coverThumbnailPath != null &&
+                summary.coverFilePath != null &&
+                summary.coverThumbnailPath != summary.coverFilePath
+            ) {
+                mapOf(summary.coverThumbnailPath to summary.coverFilePath)
+            } else {
+                emptyMap()
+            }
             val album = Album(
                 id = albumId(path),
                 name = path.substringAfterLast('/').ifEmpty { path },
@@ -121,6 +130,7 @@ class AlbumBuilder {
                 summaryCoverPaths = listOfNotNull(
                     summary?.coverThumbnailPath ?: summary?.coverFilePath,
                 ),
+                summaryCoverFallbackPaths = coverFallbackPaths,
             )
             return album.copy(children = children.sortedWith(albumComparator(sortMode)))
         }

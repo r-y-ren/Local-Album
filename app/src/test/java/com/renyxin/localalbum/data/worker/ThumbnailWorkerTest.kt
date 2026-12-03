@@ -32,6 +32,15 @@ class ThumbnailWorkerTest {
     }
 
     @Test
+    fun `permanent failures converge in one attempt while transient failures remain bounded`() {
+        assertEquals(1, ThumbnailWorker.effectiveMaxAttempts(isPermanent = true, code = "permission_denied"))
+        assertEquals(1, ThumbnailWorker.effectiveMaxAttempts(isPermanent = true, code = "decode_failed"))
+        assertEquals(1, ThumbnailWorker.effectiveMaxAttempts(isPermanent = true, code = "video_decode_failed"))
+        assertEquals(2, ThumbnailWorker.effectiveMaxAttempts(isPermanent = false, code = "video_decode_timeout"))
+        assertEquals(4, ThumbnailWorker.effectiveMaxAttempts(isPermanent = false, code = "out_of_memory"))
+    }
+
+    @Test
     fun `thumbnail pump keeps fixed batch and run bound`() {
         assertEquals(8,ThumbnailWorker.BATCH_SIZE)
         assertEquals(64,ThumbnailWorker.MAX_BATCHES_PER_RUN)

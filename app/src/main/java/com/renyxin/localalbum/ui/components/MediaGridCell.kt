@@ -23,11 +23,15 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,6 +75,7 @@ fun MediaGridCell(
     path: String,
     contentDescription: String?,
     modifier: Modifier = Modifier,
+    fallbackPath: String? = null,
     isVideo: Boolean = false,
     durationMs: Long? = null,
     isFavorite: Boolean = false,
@@ -86,19 +91,28 @@ fun MediaGridCell(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val cellShape = RoundedCornerShape(cornerRadius)
-    val cacheKey = if (thumbnailSizePx == THUMB_REQUEST_SIZE_GRID) {
-        "grid:$path"
-    } else {
-        "grid:$thumbnailSizePx:$path"
+    val effectiveFallback = fallbackPath?.takeIf { it.isNotBlank() && it != path }
+    var loadStage by remember(path, effectiveFallback) { mutableIntStateOf(0) }
+    val activePath = when (loadStage) {
+        0 -> path
+        1 -> effectiveFallback ?: path
+        else -> null
     }
-    val imageRequest = remember(path, thumbnailSizePx, context) {
-        ImageRequest.Builder(context)
-            .data(File(path))
-            .size(thumbnailSizePx, thumbnailSizePx)
-            .allowRgb565(true)
-            .crossfade(false)
-            .memoryCacheKey(cacheKey)
-            .build()
+    val cacheKey = if (thumbnailSizePx == THUMB_REQUEST_SIZE_GRID) {
+        "grid:${activePath ?: path}"
+    } else {
+        "grid:$thumbnailSizePx:${activePath ?: path}"
+    }
+    val imageRequest = remember(activePath, thumbnailSizePx, context) {
+        activePath?.let { target ->
+            ImageRequest.Builder(context)
+                .data(File(target))
+                .size(thumbnailSizePx, thumbnailSizePx)
+                .allowRgb565(true)
+                .crossfade(false)
+                .memoryCacheKey(cacheKey)
+                .build()
+        }
     }
     val effectiveLongClick = onLongClick?.let { callback ->
         {
@@ -116,14 +130,35 @@ fun MediaGridCell(
                 onLongClick = effectiveLongClick,
             ),
     ) {
-        AsyncImage(
-            model = imageRequest,
-            contentDescription = contentDescription,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-        )
+        if (imageRequest != null) {
+            AsyncImage(
+                model = imageRequest,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                onState = { state ->
+                    if (state is coil.compose.AsyncImagePainter.State.Error) {
+                        loadStage = if (loadStage == 0 && effectiveFallback != null) 1 else 2
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.BrokenImage,
+                    contentDescription = contentDescription,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+        }
 
         if (inSelectionMode && isSelected) {
             Box(
@@ -254,6 +289,7 @@ fun MediaGridCell(
 ) {
     MediaGridCell(
         path = item.thumbnailPath ?: item.filePath,
+        fallbackPath = item.thumbnailPath?.takeIf { it != item.filePath }?.let { item.filePath },
         contentDescription = item.fileName,
         modifier = modifier,
         isVideo = item.isVideo,

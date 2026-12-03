@@ -793,7 +793,11 @@ class AppContainer(context: Context) {
         },
         allowFaceClusterMaintenance = editionFeatures.allowFaceClusterMaintenance,
         context = appContext,
-    )
+    ).also { repo ->
+        libraryPipelineCoordinator.onSnapshotPublished = {
+            runCatching { repo.reloadAlbumTreeFromSnapshot() }
+        }
+    }
 
     val modelSelectionCoordinator: ModelSelectionCoordinator by lazy {
         ModelSelectionCoordinator(

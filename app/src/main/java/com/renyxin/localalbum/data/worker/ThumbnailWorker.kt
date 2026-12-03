@@ -125,14 +125,18 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
                             // 结束后才返回，租约清理语义与波模型一致。
                             val taskResults = mapWithConcurrency(tasks,thumbnailConcurrency) { task ->
                                 withContext(Dispatchers.IO) {
-                                    val error = processTask(task,laneId,leaseToken,database,mediaSource)
-                                    if (error == null) {
+                                    val failure = processTask(task,laneId,leaseToken,database,mediaSource)
+                                    if (failure == null) {
                                         TaskProcessingResult(processed=1,failed=0)
                                     } else {
                                         val completed = System.currentTimeMillis()
                                         dao.markFailed(
-                                            task.taskId,leaseToken,error.take(MAX_ERROR_LENGTH),
-                                            completed + retryDelayMs(task.attemptCount),MAX_ATTEMPTS,completed,
+                                            task.taskId,
+                                            leaseToken,
+                                            failure.code.take(MAX_ERROR_LENGTH),
+                                            completed + retryDelayMs(task.attemptCount),
+                                            effectiveMaxAttempts(failure.isPermanent, failure.code),
+                                            completed,
                                         )
                                         TaskProcessingResult(processed=0,failed=1)
                                     }
@@ -221,14 +225,14 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
         return database.thumbnailTaskDao().finalizeRun(laneId,runToken,System.currentTimeMillis())
     }
 
-    /** null 成功；错误摘要不含隐私路径。 */
+    /** null 成功；失败摘要不含隐私路径。 */
     private suspend fun processTask(
         task: ThumbnailTaskEntity,
         laneId: String,
         leaseToken: String,
         database: AppDatabase,
         mediaSource: MediaSource,
-    ): String? {
+    ): TaskFailure? {
         val taskStartedAt = SystemClock.elapsedRealtime()
         var decodeMs = 0L
         var encodeMs = 0L
@@ -250,7 +254,7 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
             )
         }.getOrElse {
             logTask("invalid_identity")
-            return "invalid_identity"
+            return TaskFailure("invalid_identity", isPermanent = true)
         }
         val media = database.mediaDao().getByFilePathLight(task.filePath)
         if (media == null || media.isTrashed || media.mediaType.name != task.mediaType) {
@@ -275,11 +279,38 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
         val publicationNonce = UUID.randomUUID().toString()
         var staged: String? = null
         var installed: String? = null
+        var generationResult = mediaSource.generateThumbnailResult(
+            file = File(identity.canonicalPath),
+            type = MediaType.valueOf(identity.mediaType),
+            identity = identity,
+            taskId = task.taskId,
+            leaseToken = leaseToken,
+            publicationNonce = publicationNonce,
+        )
+        if (generationResult is MediaSource.ThumbnailGenerationResult.Failure &&
+            generationResult.code == "permission_denied"
+        ) {
+            val contentUri = database.mediaChangeDao().getLatestContentUriByPath(identity.canonicalPath)
+            if (contentUri != null) {
+                generationResult = mediaSource.generateThumbnailResult(
+                    file = File(identity.canonicalPath),
+                    type = MediaType.valueOf(identity.mediaType),
+                    identity = identity,
+                    taskId = task.taskId,
+                    leaseToken = leaseToken,
+                    publicationNonce = publicationNonce,
+                    contentUri = contentUri,
+                )
+            }
+        }
+        val generated = when (generationResult) {
+            is MediaSource.ThumbnailGenerationResult.Success -> generationResult.thumbnail
+            is MediaSource.ThumbnailGenerationResult.Failure -> {
+                logTask(generationResult.code)
+                return TaskFailure(generationResult.code, generationResult.isPermanent)
+            }
+        }
         val failure = runCatching {
-            val generated = mediaSource.generateThumbnailSync(
-                File(identity.canonicalPath),MediaType.valueOf(identity.mediaType),identity,
-                task.taskId,leaseToken,publicationNonce,
-            ) ?: error("decode_or_source_validation_failed")
             decodeMs = generated.decodeMs
             encodeMs = generated.encodeMs
             staged = generated.stagedPath
@@ -317,10 +348,16 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
             }
         }.exceptionOrNull()
         if (failure is CancellationException) throw failure
-        val outcome = failure?.let { it.message ?: it::class.simpleName }
-        logTask(outcome ?: "ok")
-        return outcome
+        if (failure != null) {
+            val code = failure.message ?: failure::class.simpleName ?: "publish_failed"
+            logTask(code)
+            return TaskFailure(code, isPermanent = false)
+        }
+        logTask("ok")
+        return null
     }
+
+    internal data class TaskFailure(val code: String, val isPermanent: Boolean)
 
     internal data class TaskProcessingResult(val processed: Int, val failed: Int)
 
@@ -340,6 +377,13 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
         private const val TASK_LEASE_MS = 10 * 60_000L
         private const val RUN_LEASE_MS = 12 * 60_000L
         private const val MAX_ERROR_LENGTH = 240
+
+        /** 永久性失败立即收敛至 FAILED，避免在 1+2+4 分钟退避链中拖死首次主页门禁。 */
+        internal fun effectiveMaxAttempts(isPermanent: Boolean, code: String): Int = when {
+            isPermanent -> 1
+            code == "video_decode_timeout" -> 2
+            else -> MAX_ATTEMPTS
+        }
 
         internal fun retryDelayMs(attemptCount: Int): Long =
             60_000L * (1L shl (attemptCount - 1).coerceIn(0,10))

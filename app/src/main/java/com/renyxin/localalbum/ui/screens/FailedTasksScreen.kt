@@ -382,7 +382,7 @@ private fun FailedTaskRow(
                             color = MaterialTheme.colorScheme.error,
                         )
                         Text(
-                            text = "文件损坏",
+                            text = previewFailureLabel(item.lastError),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.error,
                         )
@@ -532,8 +532,25 @@ private fun describeFailureToken(token: String): String {
     return when (token) {
         "semantic_empty_vector" -> "图像解码失败或模型未产出结果"
         "decode_failed" -> "图像解码失败"
+        "decode_or_source_validation_failed" -> "缩略图解码或源文件校验失败"
+        "permission_denied" -> "无权限读取（可能位于隐私空间或受系统限制）"
+        "source_missing" -> "源文件不存在或已被移动"
+        "source_open_failed" -> "无法打开源文件"
+        "source_changed_before_decode", "source_changed_after_decode" ->
+            "文件在读取期间已变更，重新扫描即可恢复"
+        "video_decode_timeout" -> "视频抽帧超时"
+        "video_decode_failed" -> "视频解码失败或格式不受支持"
+        "out_of_memory" -> "内存不足，可稍后重试"
+        "staging_validation_failed", "atomic_install_failed" -> "缩略图缓存写入失败"
         else -> token
     }
+}
+
+internal fun previewFailureLabel(rawError: String?): String = when (rawError?.trim()) {
+    "permission_denied" -> "无权访问"
+    "source_missing" -> "文件缺失"
+    "video_decode_timeout" -> "加载超时"
+    else -> "无法解码"
 }
 
 private fun formatTimestamp(epochMs: Long): String {

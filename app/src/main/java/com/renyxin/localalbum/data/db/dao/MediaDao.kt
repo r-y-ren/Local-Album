@@ -335,10 +335,10 @@ interface MediaDao {
         SELECT parentPath, COUNT(*) AS mediaCount, MAX(capturedAtMs) AS latestCapturedAtMs,
                (SELECT m2.thumbnailPath FROM media_items m2
                 WHERE m2.parentPath = m1.parentPath AND m2.isTrashed = 0
-                ORDER BY m2.capturedAtMs DESC LIMIT 1) AS coverThumbnailPath,
+                ORDER BY CASE WHEN m2.thumbnailPath IS NOT NULL AND m2.thumbnailPath != '' THEN 0 ELSE 1 END ASC, m2.capturedAtMs DESC, m2.filePath ASC LIMIT 1) AS coverThumbnailPath,
                (SELECT m2.filePath FROM media_items m2
                 WHERE m2.parentPath = m1.parentPath AND m2.isTrashed = 0
-                ORDER BY m2.capturedAtMs DESC LIMIT 1) AS coverFilePath
+                ORDER BY CASE WHEN m2.thumbnailPath IS NOT NULL AND m2.thumbnailPath != '' THEN 0 ELSE 1 END ASC, m2.capturedAtMs DESC, m2.filePath ASC LIMIT 1) AS coverFilePath
         FROM media_items m1
         WHERE isTrashed = 0
         GROUP BY parentPath
@@ -351,10 +351,10 @@ interface MediaDao {
         SELECT parentPath, COUNT(*) AS mediaCount, MAX(capturedAtMs) AS latestCapturedAtMs,
                (SELECT m2.thumbnailPath FROM media_items m2
                 WHERE m2.parentPath = m1.parentPath AND m2.isTrashed = 0
-                ORDER BY m2.capturedAtMs DESC, m2.filePath ASC LIMIT 1) AS coverThumbnailPath,
+                ORDER BY CASE WHEN m2.thumbnailPath IS NOT NULL AND m2.thumbnailPath != '' THEN 0 ELSE 1 END ASC, m2.capturedAtMs DESC, m2.filePath ASC LIMIT 1) AS coverThumbnailPath,
                (SELECT m2.filePath FROM media_items m2
                 WHERE m2.parentPath = m1.parentPath AND m2.isTrashed = 0
-                ORDER BY m2.capturedAtMs DESC, m2.filePath ASC LIMIT 1) AS coverFilePath
+                ORDER BY CASE WHEN m2.thumbnailPath IS NOT NULL AND m2.thumbnailPath != '' THEN 0 ELSE 1 END ASC, m2.capturedAtMs DESC, m2.filePath ASC LIMIT 1) AS coverFilePath
         FROM media_items m1
         WHERE isTrashed = 0 AND parentPath IN (:parentPaths)
         GROUP BY parentPath

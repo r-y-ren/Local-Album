@@ -501,4 +501,34 @@ class M3RepositoryAndSearchFixesTest {
         assertEquals(1, imageBuckets.sumOf { it.cnt })
         repo.dispose()
     }
+
+    @Test
+    fun `directory summaries prefer items with generated thumbnailPath over newer missing-thumbnail items`() = runBlocking {
+        val olderWithThumb = sampleMedia("/DCIM/Videos/ok.mp4", capturedAtMs = 1_000L)
+            .copy(mediaType = MediaType.VIDEO, thumbnailPath = "/cache/thumb_ok.webp")
+        val newerNoThumb = sampleMedia("/DCIM/Videos/broken.mp4", capturedAtMs = 2_000L)
+            .copy(mediaType = MediaType.VIDEO, thumbnailPath = null)
+        val noThumbOld = sampleMedia("/DCIM/NoThumb/old.mp4", capturedAtMs = 1_000L)
+            .copy(mediaType = MediaType.VIDEO, thumbnailPath = null)
+        val noThumbNew = sampleMedia("/DCIM/NoThumb/new.mp4", capturedAtMs = 3_000L)
+            .copy(mediaType = MediaType.VIDEO, thumbnailPath = null)
+        db.mediaDao().insertAll(listOf(olderWithThumb, newerNoThumb, noThumbOld, noThumbNew))
+
+        val allSummaries = db.mediaDao().getDirectorySummaries().associateBy { it.parentPath }
+        val filteredSummaries = db.mediaDao()
+            .getDirectorySummariesForPaths(listOf("/DCIM/Videos", "/DCIM/NoThumb"))
+            .associateBy { it.parentPath }
+
+        listOf(allSummaries, filteredSummaries).forEach { summaries ->
+            val videos = summaries.getValue("/DCIM/Videos")
+            assertEquals(2, videos.mediaCount)
+            assertEquals("/cache/thumb_ok.webp", videos.coverThumbnailPath)
+            assertEquals(olderWithThumb.filePath, videos.coverFilePath)
+
+            val noThumb = summaries.getValue("/DCIM/NoThumb")
+            assertEquals(2, noThumb.mediaCount)
+            assertNull(noThumb.coverThumbnailPath)
+            assertEquals(noThumbNew.filePath, noThumb.coverFilePath)
+        }
+    }
 }

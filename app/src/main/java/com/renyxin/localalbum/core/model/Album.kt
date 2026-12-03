@@ -17,6 +17,7 @@ data class Album(
     val directMediaCount: Int = mediaItems.size,
     val latestCapturedAtMs: Long = 0L,
     val summaryCoverPaths: List<String> = emptyList(),
+    val summaryCoverFallbackPaths: Map<String, String> = emptyMap(),
 ) {
     val mediaCount: Int
         get() = directMediaCount

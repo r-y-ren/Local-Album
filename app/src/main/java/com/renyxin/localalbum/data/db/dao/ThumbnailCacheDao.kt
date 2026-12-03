@@ -97,6 +97,8 @@ interface ThumbnailCacheDao {
                                  AND media.mediaType = thumbnail_cache_entries.mediaType
                                  AND media.isTrashed = 0
                                  AND media.thumbnailPath = thumbnail_cache_entries.path)
+                     OR EXISTS(SELECT 1 FROM album_snapshot_directories album
+                               WHERE album.coverThumbnailPath = thumbnail_cache_entries.path)
                  )
              )
              AND (
@@ -134,7 +136,9 @@ interface ThumbnailCacheDao {
                               AND home.thumbnailState = 'READY' AND home.thumbnailPath = :path)
              AND NOT EXISTS(SELECT 1 FROM media_items media
                             WHERE :sizeClass = 'grid' AND media.filePath = :filePath
-                              AND media.isTrashed = 0 AND media.thumbnailPath = :path)""",
+                              AND media.isTrashed = 0 AND media.thumbnailPath = :path)
+             AND NOT EXISTS(SELECT 1 FROM album_snapshot_directories album
+                            WHERE :sizeClass = 'grid' AND album.coverThumbnailPath = :path)""",
     )
     suspend fun beginEviction(
         filePath: String,
