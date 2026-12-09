@@ -8,6 +8,7 @@ Runnable with either:
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -15,6 +16,7 @@ import stat
 import struct
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 import zipfile
@@ -105,6 +107,58 @@ def _make_conv_or_identity_onnx(
     model = helper.make_model(graph, opset_imports=opsets)
     model.ir_version = ir_version
     return model.SerializeToString()
+
+
+def _encode_varint(value: int) -> bytes:
+    out = bytearray()
+    v = int(value)
+    while v >= 0x80:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.append(v)
+    return bytes(out)
+
+
+def _pb_bytes(field_number: int, payload: bytes) -> bytes:
+    tag = (field_number << 3) | 2
+    return _encode_varint(tag) + _encode_varint(len(payload)) + payload
+
+
+def _pb_float(field_number: int, value: float) -> bytes:
+    tag = (field_number << 3) | 5
+    return _encode_varint(tag) + struct.pack("<f", value)
+
+
+def _make_synthetic_sp_model(pieces: list[tuple[str, float]] | None = None) -> bytes:
+    """Build a valid SentencePiece ModelProto wire-format binary."""
+    if pieces is None:
+        pieces = [("<unk>", 0.0), ("<s>", 0.0), ("</s>", 0.0), ("\u2581hello", -2.5), ("\u2581world", -3.0)]
+    buf = bytearray()
+    for piece_str, score in pieces:
+        sp_entry = _pb_bytes(1, piece_str.encode("utf-8")) + _pb_float(2, score)
+        buf.extend(_pb_bytes(1, sp_entry))
+    return bytes(buf)
+
+
+def _make_minimal_tokenizer_json(
+    *,
+    model_type: str = "Unigram",
+    vocab: dict[str, int] | list[list[object]] | None = None,
+) -> str:
+    if vocab is None:
+        if model_type == "Unigram":
+            vocab = [["<unk>", 0.0], ["<s>", 0.0], ["</s>", 0.0], ["\u2581cat", -1.2], ["\u2581dog", -1.5]]
+        else:
+            vocab = {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "cat": 4, "##s": 5}
+    return json.dumps(
+        {
+            "version": "1.0",
+            "model": {
+                "type": model_type,
+                "vocab": vocab,
+            },
+        }
+    )
 
 
 def _build_minimal_tflite(
@@ -1183,6 +1237,701 @@ class TestPackageModelZip(unittest.TestCase):
         report = pmz.validate_zip(zp)
         self.assertEqual(report.manifest["displayName"], "中文场景模型测试")
         self.assertEqual(report.manifest["slotId"], "scene")
+
+    def test_pack_and_validate_v2_text_only_companion_sentencepiece(self) -> None:
+        txt_2in = self._write(
+            "siglip2_text.onnx",
+            _make_conv_or_identity_onnx(
+                [
+                    ("input_ids", TensorProto.INT64, ["batch", 64]),
+                    ("attention_mask", TensorProto.INT64, ["batch", 64]),
+                ],
+                [("last_hidden_state", TensorProto.FLOAT, ["batch", 64, 768])],
+                ir_version=9,
+            ),
+        )
+        tok_json = self._write("tokenizer.json", _make_minimal_tokenizer_json(model_type="Unigram"))
+        out_zip = self.root / "siglip2_companion.zip"
+
+        rc = pmz.main(
+            [
+                "pack",
+                "--schema-version",
+                "2",
+                "--slot",
+                "semantic",
+                "--mode",
+                "text_only_companion",
+                "--provider-id",
+                "imported:semantic:siglip2_base",
+                "--model-id",
+                "siglip2-base-patch16-224",
+                "--display-name",
+                "SigLIP2 Base (Text Companion)",
+                "--model-version",
+                "1",
+                "--text-model",
+                str(txt_2in),
+                "--tokenizer-type",
+                "sentencepiece",
+                "--tokenizer-json",
+                str(tok_json),
+                "--embedding-dim",
+                "768",
+                "--max-seq-len",
+                "64",
+                "--lowercase",
+                "--nfkc-normalize",
+                "--skip-english-translation",
+                "--pooling",
+                "eos",
+                "--input-bindings",
+                json.dumps(
+                    {
+                        "input_ids": "input_ids",
+                        "attention_mask": "attention_mask",
+                        "token_type_ids": None,
+                        "dtype": "int64",
+                    }
+                ),
+                "--output",
+                str(out_zip),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        report = pmz.validate_zip(out_zip)
+        self.assertEqual(report.manifest["schemaVersion"], 2)
+        self.assertEqual(report.manifest["mode"], "text_only_companion")
+        self.assertNotIn("visualModel", report.manifest["files"])
+        self.assertIn("tokenizerJson", report.manifest["files"])
+        self.assertTrue(report.manifest["contract"]["skipEnglishTranslation"])
+        self.assertEqual(report.manifest["contract"]["tokenizerType"], "sentencepiece")
+        self.assertEqual(report.manifest["contract"]["pooling"], "eos")
+        self.assertEqual(report.manifest["contract"]["maxSeqLen"], 64)
+        self.assertEqual(len(report.models["textModel"]["inputs"]), 2)
+        self.assertEqual(report.models["textModel"]["outputs"][0]["dims"], ["batch", 64, 768])
+
+        # Also verify SentencePiece .model protobuf asset roundtrip
+        sp_model = self._write("spiece.model", _make_synthetic_sp_model())
+        sp_zip = self.root / "sp_model_companion.zip"
+        rc_sp = pmz.main(
+            [
+                "pack",
+                "--slot",
+                "semantic",
+                "--mode",
+                "text_only_companion",
+                "--provider-id",
+                "imported:semantic:sp_model_test",
+                "--model-id",
+                "sp-model-test",
+                "--display-name",
+                "SP Model Companion",
+                "--text-model",
+                str(txt_2in),
+                "--tokenizer-type",
+                "sentencepiece",
+                "--sp-model",
+                str(sp_model),
+                "--embedding-dim",
+                "768",
+                "--max-seq-len",
+                "64",
+                "--pooling",
+                "mean",
+                "--input-bindings",
+                '{"input_ids":"input_ids","attention_mask":"attention_mask","dtype":"int64"}',
+                "--output",
+                str(sp_zip),
+            ]
+        )
+        self.assertEqual(rc_sp, 0)
+        sp_report = pmz.validate_zip(sp_zip)
+        self.assertEqual(sp_report.manifest["schemaVersion"], 2)
+        self.assertEqual(sp_report.assets["sp_model_pieces"], 5)
+
+    def test_v2_wordpiece_multi_tensor_rejects_external_data_and_v1_missing_visual(self) -> None:
+        # 1. Valid 3-input WordPiece text_only_companion (INT64 and INT32)
+        txt_3in_i64 = self._write(
+            "wp_text_i64.onnx",
+            _make_conv_or_identity_onnx(
+                [
+                    ("input_ids", TensorProto.INT64, ["batch", 128]),
+                    ("attention_mask", TensorProto.INT64, ["batch", 128]),
+                    ("token_type_ids", TensorProto.INT64, ["batch", 128]),
+                ],
+                [("sentence_embedding", TensorProto.FLOAT, ["batch", 384])],
+                ir_version=9,
+            ),
+        )
+        vocab_txt = self._write("vocab.txt", "[PAD]\n[UNK]\n[CLS]\n[SEP]\ncat\ndog\n")
+        wp_zip = self.root / "wp_companion.zip"
+        rc = pmz.main(
+            [
+                "pack",
+                "--slot",
+                "semantic",
+                "--mode",
+                "text_only_companion",
+                "--provider-id",
+                "imported:semantic:bge_small_zh",
+                "--model-id",
+                "bge-small-zh-v1.5",
+                "--display-name",
+                "BGE Small ZH (Text Companion)",
+                "--text-model",
+                str(txt_3in_i64),
+                "--tokenizer-type",
+                "wordpiece",
+                "--vocab-txt",
+                str(vocab_txt),
+                "--embedding-dim",
+                "384",
+                "--max-seq-len",
+                "128",
+                "--pooling",
+                "cls",
+                "--skip-english-translation",
+                "--input-bindings",
+                json.dumps(
+                    {
+                        "input_ids": "input_ids",
+                        "attention_mask": "attention_mask",
+                        "token_type_ids": "token_type_ids",
+                        "dtype": "int64",
+                    }
+                ),
+                "--output",
+                str(wp_zip),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        wp_report = pmz.validate_zip(wp_zip)
+        self.assertEqual(wp_report.assets["vocab_txt_size"], 6)
+        self.assertEqual(len(wp_report.models["textModel"]["inputs"]), 3)
+
+        # INT32 3-input WordPiece with tokenizer.json
+        txt_3in_i32 = self._write(
+            "wp_text_i32.onnx",
+            _make_conv_or_identity_onnx(
+                [
+                    ("ids", TensorProto.INT32, ["batch", 64]),
+                    ("mask", TensorProto.INT32, ["batch", 64]),
+                    ("seg", TensorProto.INT32, ["batch", 64]),
+                ],
+                [("emb", TensorProto.FLOAT, ["batch", 384])],
+                ir_version=9,
+            ),
+        )
+        wp_tok_json = self._write("wp_tokenizer.json", _make_minimal_tokenizer_json(model_type="WordPiece"))
+        wp_i32_manifest = {
+            "schemaVersion": 2,
+            "slotId": "semantic",
+            "mode": "text_only_companion",
+            "architectureFamily": "clip_dual_encoder_onnx",
+            "providerId": "imported:semantic:wp_i32",
+            "modelId": "wp-i32",
+            "displayName": "WP Int32",
+            "modelVersion": 1,
+            "runtime": "onnx",
+            "files": {"textModel": "text.onnx", "tokenizerJson": "tokenizer.json"},
+            "contract": {
+                "embeddingDim": 384,
+                "maxSeqLen": 64,
+                "tokenizerType": "wordpiece",
+                "pooling": "first_output",
+                "inputBindings": {
+                    "input_ids": "ids",
+                    "attention_mask": "mask",
+                    "token_type_ids": "seg",
+                    "dtype": "int32",
+                },
+            },
+        }
+        pmz.pack_model_zip(
+            wp_i32_manifest,
+            {"textModel": txt_3in_i32, "tokenizerJson": wp_tok_json},
+            self.root / "wp_i32.zip",
+        )
+
+        # 2. Reject EXTERNAL = 1 tensor data on v2 multi-tensor textModel
+        txt_ext = self._write(
+            "wp_ext.onnx",
+            _make_conv_or_identity_onnx(
+                [
+                    ("input_ids", TensorProto.INT64, ["batch", 64]),
+                    ("attention_mask", TensorProto.INT64, ["batch", 64]),
+                ],
+                [("emb", TensorProto.FLOAT, ["batch", 384])],
+                external_initializer=True,
+                ir_version=9,
+            ),
+        )
+        bad_ext_manifest = dict(wp_i32_manifest)
+        bad_ext_manifest["contract"] = dict(
+            wp_i32_manifest["contract"],
+            inputBindings={"input_ids": "input_ids", "attention_mask": "attention_mask", "dtype": "int64"},
+        )
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                bad_ext_manifest,
+                {"textModel": txt_ext, "tokenizerJson": wp_tok_json},
+                self.root / "bad_v2_ext.zip",
+            )
+
+        # 3. Reject ir_version > 10 and custom domain on v2
+        txt_ir11 = self._write(
+            "wp_ir11.onnx",
+            _make_conv_or_identity_onnx(
+                [("input_ids", TensorProto.INT64, ["batch", 64])],
+                [("emb", TensorProto.FLOAT, ["batch", 384])],
+                ir_version=11,
+            ),
+        )
+        bad_ir_manifest = dict(wp_i32_manifest)
+        bad_ir_manifest["contract"] = {
+            "embeddingDim": 384,
+            "maxSeqLen": 64,
+            "tokenizerType": "wordpiece",
+            "pooling": "cls",
+        }
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                bad_ir_manifest,
+                {"textModel": txt_ir11, "tokenizerJson": wp_tok_json},
+                self.root / "bad_v2_ir11.zip",
+            )
+
+        txt_bad_domain = self._write(
+            "wp_bad_dom.onnx",
+            _make_conv_or_identity_onnx(
+                [("input_ids", TensorProto.INT64, ["batch", 64])],
+                [("emb", TensorProto.FLOAT, ["batch", 384])],
+                node_domain="com.evil",
+            ),
+        )
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                bad_ir_manifest,
+                {"textModel": txt_bad_domain, "tokenizerJson": wp_tok_json},
+                self.root / "bad_v2_dom.zip",
+            )
+
+        # 4. Reject v1 manifest missing visualModel or setting mode = text_only_companion
+        m_v1, s_v1 = self._make_semantic_sources()
+        m_v1_no_vis = dict(m_v1)
+        m_v1_no_vis["files"] = {k: v for k, v in m_v1["files"].items() if k != "visualModel"}
+        s_v1_no_vis = {k: v for k, v in s_v1.items() if k != "visualModel"}
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(m_v1_no_vis, s_v1_no_vis, self.root / "bad_v1_novis.zip")
+
+        m_v1_companion = dict(m_v1, mode="text_only_companion")
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.validate_manifest_schema(m_v1_companion)
+
+        # 5. Reject v2 text_only_companion on non-semantic slots
+        for bad_slot, bad_arch in (
+            ("scene", "image_classifier_onnx"),
+            ("face", "scrfd_arcface_onnx"),
+            ("ocr", "ppocr_db_ctc_onnx"),
+        ):
+            with self.assertRaises(pmz.PackageValidationError):
+                pmz.validate_manifest_schema(
+                    {
+                        "schemaVersion": 2,
+                        "slotId": bad_slot,
+                        "mode": "text_only_companion",
+                        "architectureFamily": bad_arch,
+                        "providerId": f"imported:{bad_slot}:bad_comp",
+                        "modelId": "bad-comp",
+                        "displayName": "Bad Companion",
+                        "modelVersion": 1,
+                        "runtime": "onnx",
+                        "files": {"model": "m.onnx"},
+                        "contract": {},
+                    }
+                )
+
+        # 6. Reject text_only_companion with visualModel in files
+        m_v2_with_vis = dict(wp_i32_manifest)
+        m_v2_with_vis["files"] = dict(wp_i32_manifest["files"], visualModel="vis.onnx")
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                m_v2_with_vis,
+                {"visualModel": s_v1["visualModel"], "textModel": txt_3in_i32, "tokenizerJson": wp_tok_json},
+                self.root / "bad_v2_vis.zip",
+            )
+
+        # 7. Reject > 3 inputs and missing/unbound inputBindings
+        txt_4in = self._write(
+            "wp_4in.onnx",
+            _make_conv_or_identity_onnx(
+                [
+                    ("a", TensorProto.INT64, ["batch", 64]),
+                    ("b", TensorProto.INT64, ["batch", 64]),
+                    ("c", TensorProto.INT64, ["batch", 64]),
+                    ("d", TensorProto.INT64, ["batch", 64]),
+                ],
+                [("emb", TensorProto.FLOAT, ["batch", 384])],
+            ),
+        )
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                bad_ir_manifest,
+                {"textModel": txt_4in, "tokenizerJson": wp_tok_json},
+                self.root / "bad_4in.zip",
+            )
+
+        # Multi-input without inputBindings
+        txt_2in = self._write(
+            "wp_2in.onnx",
+            _make_conv_or_identity_onnx(
+                [
+                    ("input_ids", TensorProto.INT64, ["batch", 64]),
+                    ("attention_mask", TensorProto.INT64, ["batch", 64]),
+                ],
+                [("emb", TensorProto.FLOAT, ["batch", 384])],
+            ),
+        )
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                bad_ir_manifest,
+                {"textModel": txt_2in, "tokenizerJson": wp_tok_json},
+                self.root / "bad_unbound.zip",
+            )
+
+        # inputBindings pointing to missing tensor name
+        m_bad_binding = dict(wp_i32_manifest)
+        m_bad_binding["contract"] = {
+            "embeddingDim": 384,
+            "maxSeqLen": 64,
+            "tokenizerType": "wordpiece",
+            "pooling": "cls",
+            "inputBindings": {"input_ids": "input_ids", "attention_mask": "wrong_mask", "dtype": "int64"},
+        }
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                m_bad_binding,
+                {"textModel": txt_2in, "tokenizerJson": wp_tok_json},
+                self.root / "bad_bind_name.zip",
+            )
+
+        # 8. Reject corrupt spModel, empty/corrupt vocabTxt, bad tokenizerJson, bad pooling, reserved filename
+        for bad_sp_name, bad_sp_bytes in (
+            ("not_pb", b"not a protobuf file"),
+            ("field0", b"\x00\x01"),
+            ("trunc_len", b"\x0a\x10abc"),
+            ("no_pieces", _pb_bytes(2, b"trainer_spec")),
+        ):
+            bad_sp = self._write(f"bad_{bad_sp_name}.model", bad_sp_bytes)
+            m_bad_sp = {
+                "schemaVersion": 2,
+                "slotId": "semantic",
+                "mode": "text_only_companion",
+                "architectureFamily": "clip_dual_encoder_onnx",
+                "providerId": "imported:semantic:bad_sp",
+                "modelId": "bad-sp",
+                "displayName": "Bad SP",
+                "modelVersion": 1,
+                "runtime": "onnx",
+                "files": {"textModel": "text.onnx", "spModel": "spiece.model"},
+                "contract": {
+                    "embeddingDim": 384,
+                    "maxSeqLen": 64,
+                    "tokenizerType": "sentencepiece",
+                    "pooling": "eos",
+                },
+            }
+            txt_1in = self._write(
+                "txt_1in_384.onnx",
+                _make_conv_or_identity_onnx(
+                    [("input_ids", TensorProto.INT64, ["batch", 64])],
+                    [("emb", TensorProto.FLOAT, ["batch", 384])],
+                ),
+            )
+            with self.assertRaises(pmz.PackageValidationError):
+                pmz.pack_model_zip(
+                    m_bad_sp,
+                    {"textModel": txt_1in, "spModel": bad_sp},
+                    self.root / f"bad_sp_{bad_sp_name}.zip",
+                )
+
+        # Reserved metadata filename in manifest.files
+        m_reserved = dict(wp_i32_manifest)
+        m_reserved["files"] = {"textModel": "text.onnx", "tokenizerJson": "import_meta.json"}
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.validate_manifest_schema(m_reserved)
+
+        # Invalid pooling mode
+        m_bad_pool = dict(bad_ir_manifest)
+        m_bad_pool["contract"] = dict(bad_ir_manifest["contract"], pooling="max")
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                m_bad_pool,
+                {"textModel": txt_1in, "tokenizerJson": wp_tok_json},
+                self.root / "bad_pool.zip",
+            )
+
+        # v1 manifest with v2-only contract keys rejected
+        m_v1_v2keys = dict(m_v1)
+        m_v1_v2keys["contract"] = dict(m_v1["contract"], pooling="eos")
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(m_v1_v2keys, s_v1, self.root / "bad_v1_v2keys.zip")
+
+        # Empty/blank vocabTxt and invalid tokenizerJson rejected
+        blank_vocab = self._write("blank_vocab.txt", "[PAD]\n   \n[UNK]\n")
+        m_wp_vtxt = {
+            "schemaVersion": 2,
+            "slotId": "semantic",
+            "mode": "text_only_companion",
+            "architectureFamily": "clip_dual_encoder_onnx",
+            "providerId": "imported:semantic:bad_vtxt",
+            "modelId": "bad-vtxt",
+            "displayName": "Bad VTXT",
+            "modelVersion": 1,
+            "runtime": "onnx",
+            "files": {"textModel": "text.onnx", "vocabTxt": "vocab.txt"},
+            "contract": {
+                "embeddingDim": 384,
+                "maxSeqLen": 64,
+                "tokenizerType": "wordpiece",
+                "pooling": "cls",
+            },
+        }
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                m_wp_vtxt,
+                {"textModel": txt_1in, "vocabTxt": blank_vocab},
+                self.root / "bad_blank_vtxt.zip",
+            )
+
+        bad_tj = self._write("bad_tok.json", json.dumps({"model": {"type": "WordPiece", "vocab": {}}}))
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                bad_ir_manifest,
+                {"textModel": txt_1in, "tokenizerJson": bad_tj},
+                self.root / "bad_empty_tj.zip",
+            )
+
+        # Mixing incompatible tokenizer files (vocab/merges with wordpiece)
+        m_mix = dict(m_wp_vtxt)
+        m_mix["files"] = {"textModel": "text.onnx", "vocabTxt": "vocab.txt", "vocab": "vocab.json"}
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                m_mix,
+                {"textModel": txt_1in, "vocabTxt": vocab_txt, "vocab": s_v1["vocab"]},
+                self.root / "bad_mix_tok.zip",
+            )
+
+        # v2 full_dual_encoder with byte_bpe succeeds
+        m_v2_dual = dict(m_v1, schemaVersion=2, mode="full_dual_encoder")
+        m_v2_dual["contract"] = dict(
+            m_v1["contract"],
+            tokenizerType="byte_bpe",
+            maxSeqLen=77,
+            pooling="eos",
+            skipEnglishTranslation=False,
+        )
+        r_v2_dual = pmz.pack_model_zip(m_v2_dual, s_v1, self.root / "v2_dual.zip")
+        self.assertEqual(r_v2_dual.manifest["schemaVersion"], 2)
+        self.assertEqual(r_v2_dual.manifest["mode"], "full_dual_encoder")
+
+    def test_v2_verify_ort_multi_tensor_with_mock_and_missing_ort(self) -> None:
+        txt_2in = self._write(
+            "ort_2in.onnx",
+            _make_conv_or_identity_onnx(
+                [
+                    ("input_ids", TensorProto.INT64, ["batch", 64]),
+                    ("attention_mask", TensorProto.INT64, ["batch", 64]),
+                ],
+                [("last_hidden_state", TensorProto.FLOAT, ["batch", 64, 768])],
+            ),
+        )
+        tok_json = self._write("ort_tok.json", _make_minimal_tokenizer_json(model_type="Unigram"))
+        zip_2in = self.root / "ort_2in.zip"
+        pmz.pack_model_zip(
+            {
+                "schemaVersion": 2,
+                "slotId": "semantic",
+                "mode": "text_only_companion",
+                "architectureFamily": "clip_dual_encoder_onnx",
+                "providerId": "imported:semantic:ort_2in",
+                "modelId": "ort-2in",
+                "displayName": "ORT 2-in",
+                "modelVersion": 1,
+                "runtime": "onnx",
+                "files": {"textModel": "text.onnx", "tokenizerJson": "tokenizer.json"},
+                "contract": {
+                    "embeddingDim": 768,
+                    "maxSeqLen": 64,
+                    "tokenizerType": "sentencepiece",
+                    "pooling": "eos",
+                    "inputBindings": {
+                        "input_ids": "input_ids",
+                        "attention_mask": "attention_mask",
+                        "token_type_ids": None,
+                        "dtype": "int64",
+                    },
+                },
+            },
+            {"textModel": txt_2in, "tokenizerJson": tok_json},
+            zip_2in,
+        )
+
+        # Missing onnxruntime raises PackageValidationError
+        with mock.patch.dict(sys.modules, {"onnxruntime": None}):
+            with self.assertRaises(pmz.PackageValidationError) as ctx:
+                pmz.validate_zip(zip_2in, verify_ort=True)
+            self.assertIn("onnxruntime", str(ctx.exception))
+
+        # Mock onnxruntime verifying 2-input rank-3 and 3-input INT32 rank-2
+        recorded_feeds: list[dict[str, np.ndarray]] = []
+
+        class FakeNodeArg:
+            def __init__(self, name: str, typ: str) -> None:
+                self.name = name
+                self.type = typ
+
+        class FakeSessionOptions:
+            pass
+
+        class FakeInferenceSession:
+            def __init__(self, onnx_bytes: bytes, sess_options=None, providers=None) -> None:
+                summary = pmz.inspect_onnx_bytes(onnx_bytes, label="mock_ort.onnx")
+                self._summary = summary
+                self._inputs = [
+                    FakeNodeArg(inp.name, f"tensor({inp.dtype.lower()})")
+                    for inp in summary.inputs
+                ]
+
+            def get_inputs(self):
+                return self._inputs
+
+            def run(self, output_names, feed_dict):
+                recorded_feeds.append(feed_dict)
+                out_spec = self._summary.outputs[0]
+                shape = [1 if not isinstance(d, int) else d for d in out_spec.dims]
+                return [np.zeros(shape, dtype=np.float32)]
+
+        fake_ort = types.SimpleNamespace(
+            SessionOptions=FakeSessionOptions,
+            InferenceSession=FakeInferenceSession,
+        )
+
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort}):
+            report2 = pmz.validate_zip(zip_2in, verify_ort=True)
+            self.assertTrue(report2.ort_verified)
+            self.assertEqual(report2.ort_outputs["textModel"], [1, 64, 768])
+            self.assertNotIn("visualModel", report2.ort_outputs)
+            self.assertEqual(set(recorded_feeds[-1].keys()), {"input_ids", "attention_mask"})
+            self.assertEqual(recorded_feeds[-1]["input_ids"].shape, (1, 64))
+            self.assertEqual(recorded_feeds[-1]["input_ids"].dtype, np.int64)
+            self.assertEqual(recorded_feeds[-1]["attention_mask"].dtype, np.int64)
+
+        # 3-input INT32 package
+        txt_3in_i32 = self._write(
+            "ort_3in_i32.onnx",
+            _make_conv_or_identity_onnx(
+                [
+                    ("ids", TensorProto.INT32, ["batch", 32]),
+                    ("mask", TensorProto.INT32, ["batch", 32]),
+                    ("seg", TensorProto.INT32, ["batch", 32]),
+                ],
+                [("emb", TensorProto.FLOAT, ["batch", 384])],
+            ),
+        )
+        vocab_txt = self._write("ort_vocab.txt", "[PAD]\n[UNK]\n[CLS]\n[SEP]\nhello\n")
+        zip_3in = self.root / "ort_3in.zip"
+        pmz.pack_model_zip(
+            {
+                "schemaVersion": 2,
+                "slotId": "semantic",
+                "mode": "text_only_companion",
+                "architectureFamily": "clip_dual_encoder_onnx",
+                "providerId": "imported:semantic:ort_3in",
+                "modelId": "ort-3in",
+                "displayName": "ORT 3-in",
+                "modelVersion": 1,
+                "runtime": "onnx",
+                "files": {"textModel": "text.onnx", "vocabTxt": "vocab.txt"},
+                "contract": {
+                    "embeddingDim": 384,
+                    "maxSeqLen": 32,
+                    "tokenizerType": "wordpiece",
+                    "pooling": "cls",
+                    "inputBindings": {
+                        "input_ids": "ids",
+                        "attention_mask": "mask",
+                        "token_type_ids": "seg",
+                        "dtype": "int32",
+                    },
+                },
+            },
+            {"textModel": txt_3in_i32, "vocabTxt": vocab_txt},
+            zip_3in,
+        )
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort}):
+            report3 = pmz.validate_zip(zip_3in, verify_ort=True)
+            self.assertTrue(report3.ort_verified)
+            self.assertEqual(report3.ort_outputs["textModel"], [1, 384])
+            self.assertEqual(set(recorded_feeds[-1].keys()), {"ids", "mask", "seg"})
+            self.assertEqual(recorded_feeds[-1]["ids"].dtype, np.int32)
+            self.assertEqual(recorded_feeds[-1]["mask"].dtype, np.int32)
+            self.assertEqual(recorded_feeds[-1]["seg"].dtype, np.int32)
+
+    @unittest.skipUnless(importlib.util.find_spec("onnxruntime") is not None, "onnxruntime not installed")
+    def test_v2_verify_ort_real_onnxruntime_if_installed(self) -> None:
+        txt_2in = self._write(
+            "real_ort_2in.onnx",
+            _make_conv_or_identity_onnx(
+                [
+                    ("input_ids", TensorProto.INT64, ["batch", 16]),
+                    ("attention_mask", TensorProto.INT64, ["batch", 16]),
+                ],
+                [("emb", TensorProto.FLOAT, ["batch", 16])],
+            ),
+        )
+        # Cast INT64 to FLOAT is needed for real ORT output type match if Identity preserves INT64,
+        # so build a simple Cast node for real ORT verification.
+        in_vis = [
+            helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["batch", 16]),
+            helper.make_tensor_value_info("attention_mask", TensorProto.INT64, ["batch", 16]),
+        ]
+        out_vis = [helper.make_tensor_value_info("emb", TensorProto.FLOAT, ["batch", 16])]
+        n1 = helper.make_node("Add", inputs=["input_ids", "attention_mask"], outputs=["sum_ids"])
+        n2 = helper.make_node("Cast", inputs=["sum_ids"], outputs=["emb"], to=TensorProto.FLOAT)
+        graph = helper.make_graph([n1, n2], "real_ort_g", in_vis, out_vis)
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 9
+        txt_2in.write_bytes(model.SerializeToString())
+
+        tok_json = self._write("real_tok.json", _make_minimal_tokenizer_json(model_type="Unigram"))
+        out_zip = self.root / "real_ort_2in.zip"
+        report = pmz.pack_model_zip(
+            {
+                "schemaVersion": 2,
+                "slotId": "semantic",
+                "mode": "text_only_companion",
+                "architectureFamily": "clip_dual_encoder_onnx",
+                "providerId": "imported:semantic:real_ort_2in",
+                "modelId": "real-ort-2in",
+                "displayName": "Real ORT 2-in",
+                "modelVersion": 1,
+                "runtime": "onnx",
+                "files": {"textModel": "text.onnx", "tokenizerJson": "tokenizer.json"},
+                "contract": {
+                    "embeddingDim": 16,
+                    "maxSeqLen": 16,
+                    "tokenizerType": "sentencepiece",
+                    "pooling": "eos",
+                    "inputBindings": {"input_ids": "input_ids", "attention_mask": "attention_mask", "dtype": "int64"},
+                },
+            },
+            {"textModel": txt_2in, "tokenizerJson": tok_json},
+            out_zip,
+            verify_ort=True,
+        )
+        self.assertTrue(report.ort_verified)
 
 
 if __name__ == "__main__":

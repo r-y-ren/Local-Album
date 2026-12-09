@@ -5,6 +5,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -61,6 +63,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -83,20 +86,30 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items as rowItems
+import androidx.compose.foundation.lazy.itemsIndexed as rowItemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.ImageSearch
+import androidx.compose.material.icons.filled.Landscape
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.InputChip
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
@@ -115,10 +128,18 @@ import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.renyxin.localalbum.LocalAlbumApplication
 import com.renyxin.localalbum.core.exif.AigcMetadataExtractor
+import com.renyxin.localalbum.core.media.VideoTimelineMarker
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.exif.ExifExtractor
 import com.renyxin.localalbum.core.model.MediaType
+import com.renyxin.localalbum.core.storage.ExternalShareCache
+import com.renyxin.localalbum.core.storage.MediaCoilModel
+import com.renyxin.localalbum.core.storage.MediaLocator
+import com.renyxin.localalbum.core.storage.SeekableStorageDataSource
+import com.renyxin.localalbum.core.storage.StorageBackendRegistry
+import com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
 import com.renyxin.localalbum.data.db.entity.UserTagEntity
 import com.renyxin.localalbum.data.repo.PhotoFaceInfo
 import com.renyxin.localalbum.ui.components.TagColorDot
@@ -155,7 +176,16 @@ fun MediaViewerScreen(
     onRemoveTagFromFile: ((filePath: String, tagId: Long) -> Unit)? = null,
     onPromoteAiTagToUserTag: ((filePath: String, tagName: String) -> Unit)? = null,
     onFilterByTag: ((tagId: Long) -> Unit)? = null,
+    storageBackendRegistry: StorageBackendRegistry? = null,
+    externalShareCache: ExternalShareCache? = null,
+    initialSeekMs: Long? = null,
+    loadVideoMarkers: (suspend (String) -> List<VideoTimelineMarker>)? = null,
+    onVideoSeekTo: ((Long) -> Unit)? = null,
+    volumeAliases: Map<String, String> = emptyMap(),
 ) {
+    val appContainer = (LocalContext.current.applicationContext as? LocalAlbumApplication)?.container
+    val resolvedBackendRegistry = storageBackendRegistry ?: appContainer?.storageBackendRegistry
+    val resolvedShareCache = externalShareCache ?: appContainer?.externalShareCache
     val mediaItems = mediaPaging.collectAsLazyPagingItems()
     var hadMediaItems by remember(initialPath) { mutableStateOf(false) }
     LaunchedEffect(mediaItems.itemCount) {
@@ -369,7 +399,12 @@ fun MediaViewerScreen(
                                 gridItems(similarItems, key = { it.filePath }) { simItem ->
                                     AsyncImage(
                                         model = ImageRequest.Builder(context)
-                                            .data(File(simItem.thumbnailPath ?: simItem.filePath))
+                                            .data(
+                                                MediaCoilModel.forPath(
+                                                    simItem.thumbnailPath ?: simItem.filePath,
+                                                    ThumbnailIdentity.SIZE_GRID,
+                                                ),
+                                            )
                                             .size(256)
                                             .allowRgb565(true)
                                             .crossfade(true)
@@ -406,9 +441,9 @@ fun MediaViewerScreen(
         LaunchedEffect(item.filePath) {
             if (item.type == MediaType.IMAGE) {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    exifInfo = ExifExtractor.extract(item.filePath)
+                    exifInfo = ExifExtractor.extractFromPath(item.filePath, resolvedBackendRegistry)
                     if (item.aigcPrompt.isNullOrBlank() && item.aigcModel.isNullOrBlank()) {
-                        liveAigc = AigcMetadataExtractor.extract(item.filePath)
+                        liveAigc = AigcMetadataExtractor.extractFromPath(item.filePath, resolvedBackendRegistry)
                     }
                 }
             } else {
@@ -461,9 +496,18 @@ fun MediaViewerScreen(
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium)) {
                                     rowItems(photoFaces, key = { it.faceId }) { face ->
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            val faceThumb = face.avatarPath?.let { avatar ->
+                                                if (avatar.startsWith(".localalbum/") && MediaLocator.isExternalPath(item.filePath)) {
+                                                    MediaLocator.parseExternalPath(item.filePath)?.let { parts ->
+                                                        runCatching { MediaLocator.toExternalPath(parts.libraryId, avatar) }.getOrNull()
+                                                    } ?: avatar
+                                                } else {
+                                                    avatar
+                                                }
+                                            } ?: item.filePath
                                             AsyncImage(
                                                 model = ImageRequest.Builder(context)
-                                                    .data(File(face.avatarPath ?: item.filePath))
+                                                    .data(MediaCoilModel.forPath(faceThumb, MediaCoilModel.SIZE_FACES))
                                                     .size(128)
                                                     .build(),
                                                 contentDescription = face.personName,
@@ -745,7 +789,11 @@ fun MediaViewerScreen(
                     }
 
                     // ---- 路径信息 ----
-                    Text("路径: ${item.filePath}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "路径: ${formatViewerDisplayPath(item.filePath, volumeAliases)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             },
             confirmButton = {
@@ -815,6 +863,10 @@ fun MediaViewerScreen(
                     onToggleChrome = { showOverlay = !showOverlay },
                     onChromeAutoHide = { showOverlay = false },
                     onPlaybackActiveChanged = { videoPlaybackActive = it },
+                    storageBackendRegistry = resolvedBackendRegistry,
+                    initialSeekMs = initialSeekMs?.takeIf { it >= 0L && item.filePath == initialPath },
+                    loadVideoMarkers = loadVideoMarkers,
+                    onSeekTo = onVideoSeekTo,
                 )
             }
         }
@@ -895,23 +947,61 @@ fun MediaViewerScreen(
                     }
                     // Share button
                     IconButton(onClick = {
-                        val shareUri = runCatching {
-                            FileProvider.getUriForFile(
-                                context,
-                                "${context.packageName}.fileprovider",
-                                File(currentItem.filePath),
-                            )
-                        }.getOrNull()
-                        if (shareUri == null) {
-                            Toast.makeText(context, "无法生成分享链接", Toast.LENGTH_SHORT).show()
-                            return@IconButton
+                        val targetPath = currentItem.filePath
+                        val targetType = currentItem.type
+                        if (MediaLocator.isExternalPath(targetPath)) {
+                            val cache = resolvedShareCache
+                            if (cache == null) {
+                                Toast.makeText(context, "无法生成分享链接", Toast.LENGTH_SHORT).show()
+                                return@IconButton
+                            }
+                            coroutineScope.launch {
+                                val cachedFile = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    cache.getOrFetch(targetPath)
+                                }
+                                val shareUri = cachedFile?.let { file ->
+                                    runCatching {
+                                        FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.fileprovider",
+                                            file,
+                                        )
+                                    }.getOrNull()
+                                }
+                                if (shareUri == null) {
+                                    Toast.makeText(context, "无法生成分享链接", Toast.LENGTH_SHORT).show()
+                                    return@launch
+                                }
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = if (targetType == MediaType.IMAGE) "image/*" else "video/*"
+                                    putExtra(Intent.EXTRA_STREAM, shareUri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                runCatching {
+                                    context.startActivity(Intent.createChooser(shareIntent, "分享媒体"))
+                                }
+                            }
+                        } else {
+                            val shareUri = runCatching {
+                                FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    File(targetPath),
+                                )
+                            }.getOrNull()
+                            if (shareUri == null) {
+                                Toast.makeText(context, "无法生成分享链接", Toast.LENGTH_SHORT).show()
+                                return@IconButton
+                            }
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = if (targetType == MediaType.IMAGE) "image/*" else "video/*"
+                                putExtra(Intent.EXTRA_STREAM, shareUri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            runCatching {
+                                context.startActivity(Intent.createChooser(shareIntent, "分享媒体"))
+                            }
                         }
-                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = if (currentItem.type == MediaType.IMAGE) "image/*" else "video/*"
-                            putExtra(Intent.EXTRA_STREAM, shareUri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        context.startActivity(Intent.createChooser(shareIntent, "分享媒体"))
                     }) {
                         Icon(
                             Icons.Default.Share,
@@ -977,8 +1067,8 @@ fun MediaViewerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = currentItem.filePath,
-                                color = Color.White.copy(alpha = 0.5f),
+                                text = formatViewerDisplayPath(currentItem.filePath, volumeAliases),
+                                color = Color.White.copy(alpha = 0.65f),
                                 style = MaterialTheme.typography.bodySmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -1085,7 +1175,7 @@ private fun ZoomableImageContent(
     val imageState = rememberZoomableImageState(zoomableState)
     val originalRequest = remember(sources.originalPath) {
         ImageRequest.Builder(context)
-            .data(File(sources.originalPath))
+            .data(MediaCoilModel.forPath(sources.originalPath, MediaCoilModel.SIZE_ORIGINAL))
             // 查看器大图禁用 RGB_565 降色，确保色彩精度与分块子采样一致性
             .allowRgb565(false)
             .build()
@@ -1093,7 +1183,7 @@ private fun ZoomableImageContent(
     val previewRequest = remember(sources.previewPlaceholderPath) {
         sources.previewPlaceholderPath?.let { path ->
             ImageRequest.Builder(context)
-                .data(File(path))
+                .data(MediaCoilModel.forPath(path, ThumbnailIdentity.SIZE_PREVIEW))
                 .build()
         }
     }
@@ -1178,7 +1268,7 @@ private fun ZoomableImageContent(
 }
 
 @Composable
-private fun VideoContent(
+internal fun VideoContent(
     filePath: String,
     durationMs: Long,
     isCurrentPage: Boolean = true,
@@ -1187,6 +1277,11 @@ private fun VideoContent(
     onToggleChrome: () -> Unit,
     onChromeAutoHide: () -> Unit,
     onPlaybackActiveChanged: (Boolean) -> Unit,
+    storageBackendRegistry: StorageBackendRegistry? = null,
+    initialSeekMs: Long? = null,
+    loadVideoMarkers: (suspend (String) -> List<VideoTimelineMarker>)? = null,
+    onSeekTo: ((Long) -> Unit)? = null,
+    playerFactory: ((Context) -> androidx.media3.common.Player)? = null,
 ) {
     val context = LocalContext.current
 
@@ -1194,13 +1289,30 @@ private fun VideoContent(
     // POSTER：详情态——Coil 视频帧海报 + 播放按钮 + 时长徽标，零播放器实例；
     // PLAYING：播放态——首次点播才创建 ExoPlayer + 自绘控制栏（跟随查看器 chrome）；
     // ENDED：重播态——画面停在结尾，进度条停在末尾，居中重播按钮。
-    var playbackState by remember(filePath) { mutableStateOf(VideoPlaybackState.POSTER) }
+    var playbackState by remember(filePath) {
+        mutableStateOf(
+            if (initialSeekMs != null && initialSeekMs >= 0L) VideoPlaybackState.PLAYING else VideoPlaybackState.POSTER,
+        )
+    }
     var isPlaying by remember { mutableStateOf(false) }
-    var currentPosition by remember { mutableStateOf(0L) }
-    var duration by remember { mutableStateOf(durationMs) }
+    var currentPosition by remember(filePath) { mutableStateOf(initialSeekMs?.takeIf { it >= 0L } ?: 0L) }
+    var duration by remember(filePath) { mutableStateOf(durationMs) }
     var playbackSpeed by remember { mutableFloatStateOf(1f) }
     // 标记用户是否正在拖拽进度条，避免轮询与手动拖拽冲突导致位置跳变
     var isUserSeeking by remember { mutableStateOf(false) }
+    var pendingInitialSeekMs by remember(filePath, initialSeekMs) {
+        mutableStateOf(initialSeekMs?.takeIf { it >= 0L })
+    }
+    var pendingPlayerSeekMs by remember(filePath) { mutableStateOf<Long?>(null) }
+    var markers by remember(filePath) { mutableStateOf<List<VideoTimelineMarker>>(emptyList()) }
+
+    LaunchedEffect(filePath, loadVideoMarkers) {
+        markers = if (loadVideoMarkers != null) {
+            runCatching { loadVideoMarkers(filePath) }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+    }
 
     // 播放态上报父级：仅当前页为 PLAYING 时为 true（避免离屏页翻回时错乱触发）
     LaunchedEffect(isCurrentPage, playbackState) {
@@ -1211,20 +1323,39 @@ private fun VideoContent(
 
     // 播放器懒创建：海报态零解码器；进入播放态才 build（remember 键含 playbackState 的"已开始"位）
     val hasStarted = playbackState != VideoPlaybackState.POSTER
-    val player = remember(filePath, hasStarted) {
-        if (!hasStarted) null else ExoPlayer.Builder(context).build().apply {
-            setAudioAttributes(
-                androidx.media3.common.AudioAttributes.Builder()
-                    .setUsage(androidx.media3.common.C.USAGE_MEDIA)
-                    .setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE)
-                    .build(),
-                /* handleAudioFocus= */ true,
-            )
-            // 拔出耳机自动暂停（Media3 官方推荐）
-            setHandleAudioBecomingNoisy(true)
-            setMediaItem(Media3Item.fromUri(com.renyxin.localalbum.ui.localFileUri(filePath)))
-            prepare()
-            playWhenReady = true
+    val player = remember(filePath, hasStarted, playerFactory) {
+        if (!hasStarted) {
+            null
+        } else if (playerFactory != null) {
+            playerFactory(context)
+        } else {
+            runCatching {
+                ExoPlayer.Builder(context).build().apply {
+                    setAudioAttributes(
+                        androidx.media3.common.AudioAttributes.Builder()
+                            .setUsage(androidx.media3.common.C.USAGE_MEDIA)
+                            .setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE)
+                            .build(),
+                        /* handleAudioFocus= */ true,
+                    )
+                    // 拔出耳机自动暂停（Media3 官方推荐）
+                    setHandleAudioBecomingNoisy(true)
+                    if (MediaLocator.isExternalPath(filePath) && storageBackendRegistry != null) {
+                        val mediaItem = Media3Item.Builder()
+                            .setUri(SeekableStorageDataSource.toMedia3Uri(filePath))
+                            .setCustomCacheKey(filePath)
+                            .build()
+                        val mediaSource = androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(
+                            SeekableStorageDataSource.Factory(storageBackendRegistry),
+                        ).createMediaSource(mediaItem)
+                        setMediaSource(mediaSource)
+                    } else if (!MediaLocator.isExternalPath(filePath)) {
+                        setMediaItem(Media3Item.fromUri(com.renyxin.localalbum.ui.localFileUri(filePath)))
+                    }
+                    prepare()
+                    playWhenReady = true
+                }
+            }.getOrNull()
         }
     }
 
@@ -1242,13 +1373,42 @@ private fun VideoContent(
         // 播放状态跟踪 + 生命周期（切后台暂停）
         val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
         DisposableEffect(player, lifecycleOwner) {
+            fun applyReadySeek() {
+                duration = player.duration.takeIf { it > 0 } ?: durationMs
+                val initialTarget = pendingInitialSeekMs
+                if (initialTarget != null) {
+                    val clamped = if (duration > 0L) {
+                        initialTarget.coerceIn(0L, duration)
+                    } else {
+                        initialTarget.coerceAtLeast(0L)
+                    }
+                    pendingInitialSeekMs = null
+                    pendingPlayerSeekMs = null
+                    currentPosition = clamped
+                    player.seekTo(clamped)
+                    onSeekTo?.invoke(clamped)
+                } else {
+                    val manualTarget = pendingPlayerSeekMs
+                    if (manualTarget != null) {
+                        val clamped = if (duration > 0L) {
+                            manualTarget.coerceIn(0L, duration)
+                        } else {
+                            manualTarget.coerceAtLeast(0L)
+                        }
+                        pendingPlayerSeekMs = null
+                        currentPosition = clamped
+                        player.seekTo(clamped)
+                    }
+                }
+            }
+
             val listener = object : androidx.media3.common.Player.Listener {
                 override fun onIsPlayingChanged(playing: Boolean) {
                     isPlaying = playing
                 }
                 override fun onPlaybackStateChanged(state: Int) {
                     if (state == androidx.media3.common.Player.STATE_READY) {
-                        duration = player.duration.takeIf { it > 0 } ?: durationMs
+                        applyReadySeek()
                     }
                     // 播放结束进入重播态：画面与进度条都停在结尾（原实现进度归零与画面不一致）
                     if (state == androidx.media3.common.Player.STATE_ENDED) {
@@ -1258,6 +1418,9 @@ private fun VideoContent(
                 }
             }
             player.addListener(listener)
+            if (player.playbackState == androidx.media3.common.Player.STATE_READY) {
+                applyReadySeek()
+            }
             val lifecycleObserver = androidx.lifecycle.LifecycleEventObserver { _, event ->
                 if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
                     player.pause()
@@ -1290,6 +1453,29 @@ private fun VideoContent(
         }
     }
 
+    val jumpToMarker: (VideoTimelineMarker) -> Unit = { marker ->
+        val clamped = if (duration > 0L) {
+            marker.timestampMs.coerceIn(0L, duration)
+        } else {
+            marker.timestampMs.coerceAtLeast(0L)
+        }
+        currentPosition = clamped
+        pendingInitialSeekMs = null
+        if (playbackState == VideoPlaybackState.POSTER) {
+            pendingPlayerSeekMs = clamped
+            playbackState = VideoPlaybackState.PLAYING
+            onShowChrome()
+        } else {
+            pendingPlayerSeekMs = null
+            player?.seekTo(clamped)
+            if (playbackState == VideoPlaybackState.ENDED) {
+                playbackState = VideoPlaybackState.PLAYING
+            }
+            player?.play()
+        }
+        onSeekTo?.invoke(clamped)
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1298,7 +1484,7 @@ private fun VideoContent(
         // ---- 海报（详情态 / 重播前的底图） ----
         if (playbackState == VideoPlaybackState.POSTER) {
             AsyncImage(
-                model = File(filePath),
+                model = MediaCoilModel.forPath(filePath, ThumbnailIdentity.SIZE_PREVIEW),
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Fit,
@@ -1323,7 +1509,7 @@ private fun VideoContent(
             AndroidView(
                 factory = { ctx ->
                     androidx.media3.ui.PlayerView(ctx).apply {
-                        this.player = player
+                        runCatching { this.player = player }
                         useController = false
                     }
                 },
@@ -1392,6 +1578,23 @@ private fun VideoContent(
             }
         }
 
+        // ---- 非播放态（POSTER / ENDED）时间轴事件标记气泡（置于元数据栏上方） ----
+        AnimatedVisibility(
+            visible = chromeVisible && playbackState != VideoPlaybackState.PLAYING && markers.isNotEmpty(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(start = 12.dp, end = 12.dp, bottom = 116.dp),
+        ) {
+            VideoTimelineMarkerRow(
+                markers = markers,
+                currentPositionMs = currentPosition,
+                onMarkerClick = jumpToMarker,
+            )
+        }
+
         // ---- 自绘控制栏：可见性 = chromeVisible && 播放态（与顶栏同源同步） ----
         AnimatedVisibility(
             visible = chromeVisible && playbackState == VideoPlaybackState.PLAYING,
@@ -1399,78 +1602,161 @@ private fun VideoContent(
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
+            var speedMenuExpanded by remember { mutableStateOf(false) }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .background(Color.Black.copy(alpha = 0.6f))
+                    .background(Color.Black.copy(alpha = 0.68f))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
-                // Seek bar
-                androidx.compose.material3.Slider(
-                    value = if (duration > 0) (currentPosition.toFloat() / duration).coerceIn(0f, 1f) else 0f,
-                    onValueChange = { fraction ->
-                        isUserSeeking = true
-                        currentPosition = (fraction * duration).toLong()
-                    },
-                    onValueChangeFinished = {
-                        player?.seekTo(currentPosition)
-                        isUserSeeking = false
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = androidx.compose.material3.SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = Color.White,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.4f),
-                    ),
-                )
+                if (markers.isNotEmpty()) {
+                    VideoTimelineMarkerRow(
+                        markers = markers,
+                        currentPositionMs = currentPosition,
+                        onMarkerClick = jumpToMarker,
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
+                // Seek bar + color-coded scrub-bar tick markers
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    androidx.compose.material3.Slider(
+                        value = if (duration > 0) (currentPosition.toFloat() / duration).coerceIn(0f, 1f) else 0f,
+                        onValueChange = { fraction ->
+                            isUserSeeking = true
+                            currentPosition = (fraction * duration).toLong()
+                        },
+                        onValueChangeFinished = {
+                            player?.seekTo(currentPosition)
+                            isUserSeeking = false
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = androidx.compose.material3.SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = Color.White,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.38f),
+                        ),
+                    )
+                    if (duration > 0L && markers.isNotEmpty()) {
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(14.dp)
+                                .align(Alignment.Center),
+                        ) {
+                            val padPx = 10.dp.toPx()
+                            val usableWidth = (size.width - padPx * 2f).coerceAtLeast(1f)
+                            markers.forEach { marker ->
+                                val fraction = (marker.timestampMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+                                val x = padPx + fraction * usableWidth
+                                drawCircle(
+                                    color = markerKindAccentColor(marker.kind),
+                                    radius = 3.5.dp.toPx(),
+                                    center = Offset(x, size.height / 2f),
+                                )
+                            }
+                        }
+                    }
+                }
                 // Time labels
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(formatVideoTime(currentPosition), color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp)
-                    Text(formatVideoTime(duration), color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp)
+                    Text(formatVideoTime(currentPosition), color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp)
+                    Text(formatVideoTime(duration), color = Color.White.copy(alpha = 0.75f), fontSize = 12.sp)
                 }
 
-                Spacer(Modifier.size(4.dp))
+                Spacer(Modifier.height(2.dp))
 
-                // Playback controls row
+                // Playback controls row: -10s / Play-Pause / +10s + compact speed pill dropdown
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    // Play/Pause
-                    IconButton(onClick = {
-                        if (isPlaying) player?.pause() else player?.play()
-                    }) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (isPlaying) "暂停" else "播放",
-                            tint = Color.White,
-                        )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        IconButton(onClick = {
+                            val target = (currentPosition - 10_000L).coerceAtLeast(0L)
+                            currentPosition = target
+                            player?.seekTo(target)
+                        }) {
+                            Icon(
+                                imageVector = Icons.Filled.Replay10,
+                                contentDescription = "快退 10 秒",
+                                tint = Color.White.copy(alpha = 0.9f),
+                            )
+                        }
+                        IconButton(onClick = {
+                            if (isPlaying) player?.pause() else player?.play()
+                        }) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (isPlaying) "暂停" else "播放",
+                                tint = Color.White,
+                                modifier = Modifier.size(28.dp),
+                            )
+                        }
+                        IconButton(onClick = {
+                            val maxDur = duration.coerceAtLeast(0L)
+                            val target = if (maxDur > 0L) (currentPosition + 10_000L).coerceAtMost(maxDur) else currentPosition + 10_000L
+                            currentPosition = target
+                            player?.seekTo(target)
+                        }) {
+                            Icon(
+                                imageVector = Icons.Filled.Forward10,
+                                contentDescription = "快进 10 秒",
+                                tint = Color.White.copy(alpha = 0.9f),
+                            )
+                        }
                     }
 
-                    // Speed selector
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        listOf(0.5f, 0.75f, 1f, 1.5f, 2f).forEach { speed ->
-                            TextButton(
-                                onClick = {
-                                    playbackSpeed = speed
-                                    player?.setPlaybackSpeed(speed)
-                                },
-                                modifier = Modifier.defaultMinSize(
-                                    minWidth = LocalAlbumTouchTarget.MinSize,
-                                    minHeight = LocalAlbumTouchTarget.MinSize,
-                                ),
-                                contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                    // Compact speed selector pill (avoids narrow-screen crowding)
+                    Box {
+                        Surface(
+                            onClick = { speedMenuExpanded = true },
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color.White.copy(alpha = if (abs(playbackSpeed - 1f) < 0.01f) 0.14f else 0.28f),
+                            modifier = Modifier.defaultMinSize(minWidth = 56.dp, minHeight = 36.dp),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                             ) {
                                 Text(
-                                    text = "${speed}x",
-                                    color = if (abs(playbackSpeed - speed) < 0.01f) Color.White else Color.White.copy(alpha = 0.5f),
-                                    fontSize = 11.sp,
-                                    fontWeight = if (abs(playbackSpeed - speed) < 0.01f) FontWeight.Bold else FontWeight.Normal,
+                                    text = formatSpeedLabel(playbackSpeed),
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = speedMenuExpanded,
+                            onDismissRequest = { speedMenuExpanded = false },
+                        ) {
+                            listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { speed ->
+                                val selected = abs(playbackSpeed - speed) < 0.01f
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = formatSpeedLabel(speed),
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        )
+                                    },
+                                    trailingIcon = if (selected) {
+                                        { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                    } else null,
+                                    onClick = {
+                                        playbackSpeed = speed
+                                        player?.setPlaybackSpeed(speed)
+                                        speedMenuExpanded = false
+                                    },
                                 )
                             }
                         }
@@ -1483,6 +1769,103 @@ private fun VideoContent(
 
 /** 视频三态：详情海报 → 播放 → 结束（重播）。 */
 private enum class VideoPlaybackState { POSTER, PLAYING, ENDED }
+
+@Composable
+private fun VideoTimelineMarkerRow(
+    markers: List<VideoTimelineMarker>,
+    currentPositionMs: Long,
+    onMarkerClick: (VideoTimelineMarker) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val activeIndex = remember(markers, currentPositionMs) {
+        if (markers.isEmpty()) -1
+        else {
+            var best = -1
+            var bestTs = Long.MIN_VALUE
+            markers.forEachIndexed { idx, m ->
+                if (m.timestampMs <= currentPositionMs + 500L && m.timestampMs >= bestTs) {
+                    best = idx
+                    bestTs = m.timestampMs
+                }
+            }
+            best
+        }
+    }
+    LazyRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        rowItemsIndexed(markers, key = { idx, it -> "$idx:${it.timestampMs}:${it.kind}" }) { idx, marker ->
+            val accent = markerKindAccentColor(marker.kind)
+            val isActive = idx == activeIndex && currentPositionMs > 0L
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (isActive) accent.copy(alpha = 0.24f) else Color.Black.copy(alpha = 0.74f),
+                border = BorderStroke(
+                    width = if (isActive) 1.5.dp else 1.dp,
+                    color = if (isActive) accent else accent.copy(alpha = 0.4f),
+                ),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { onMarkerClick(marker) },
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = markerKindIcon(marker.kind),
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = "${formatVideoTime(marker.timestampMs)} · ${marker.label}",
+                        color = if (isActive) Color.White else accent,
+                        fontSize = 12.sp,
+                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun markerKindAccentColor(kind: String): Color = when (kind.lowercase()) {
+    "face", "person" -> Color(0xFFFFD54F)
+    "asr", "speech", "audio" -> Color(0xFF81D4FA)
+    "ocr", "text" -> Color(0xFFA5D6A7)
+    "scene" -> Color(0xFFCE93D8)
+    else -> Color(0xFFFFE082)
+}
+
+private fun markerKindIcon(kind: String) = when (kind.lowercase()) {
+    "face", "person" -> Icons.Filled.Person
+    "asr", "speech", "audio" -> Icons.Filled.GraphicEq
+    "ocr", "text" -> Icons.Filled.TextFields
+    "scene" -> Icons.Filled.Landscape
+    else -> Icons.Filled.AutoAwesome
+}
+
+private fun formatSpeedLabel(speed: Float): String = when {
+    abs(speed - 1f) < 0.01f -> "1x"
+    abs(speed - 2f) < 0.01f -> "2x"
+    else -> "${speed}x"
+}
+
+private fun formatViewerDisplayPath(
+    filePath: String,
+    volumeAliases: Map<String, String>,
+): String {
+    if (!MediaLocator.isExternalPath(filePath)) return filePath
+    val parsed = MediaLocator.parseExternalPath(filePath) ?: return filePath
+    val alias = volumeAliases[parsed.libraryId]?.takeIf { it.isNotBlank() } ?: "外置库"
+    val rel = parsed.relativePath.trimStart('/')
+    return if (rel.isEmpty()) alias else "$alias / $rel"
+}
 
 private fun formatVideoTime(ms: Long): String {
     val totalSeconds = ms / 1000

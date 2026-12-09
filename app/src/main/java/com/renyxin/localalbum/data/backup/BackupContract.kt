@@ -61,6 +61,8 @@ object BackupContract {
         Table("custom_album_media.ndjson", "custom_album_media", false, CAP_USER_ORGANIZATION),
         Table("user_tags.ndjson", "user_tags", false, CAP_USER_ORGANIZATION),
         Table("media_tag_refs.ndjson", "media_tag_refs", false, CAP_USER_ORGANIZATION),
+        Table("video_segment_embeddings.ndjson", "video_segment_embeddings", false, CAP_EMBEDDING_SPACES, setOf("embeddingBlob")),
+        Table("face_cluster_tags.ndjson", "face_cluster_tags", false, CAP_FACE_CLUSTERS),
     )
 
     val byEntry = tables.associateBy(Table::entry)
@@ -81,6 +83,7 @@ object BackupContract {
         "backup_import_staging",
         "semantic_maintenance_runs", "duplicate_hash_staging", "duplicate_groups", "duplicate_members",
         "maintenance_runs:DUPLICATE_EXACT",
+        "library_volumes", "sync_device_cursors", "lan_upgrade_checkpoints", "pending_portable_deltas",
     )
 }
 

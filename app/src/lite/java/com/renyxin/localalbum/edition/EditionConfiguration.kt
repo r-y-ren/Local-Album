@@ -4,6 +4,8 @@ import android.content.Context
 import com.renyxin.localalbum.core.pipeline.LiteScanFeaturePolicy
 import com.renyxin.localalbum.core.plugin.capability.CapabilityRegistryV2
 import com.renyxin.localalbum.core.plugin.model.ModelManager
+import com.renyxin.localalbum.core.plugin.modelimport.NoOpTextCompanionLookup
+import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionLookup
 import com.renyxin.localalbum.core.search.KeywordSearchProfile
 import com.renyxin.localalbum.data.db.dao.EmbeddingDao
 
@@ -44,4 +46,26 @@ object EditionConfiguration {
 
     @Suppress("UNUSED_PARAMETER")
     fun enqueueSemanticMaintenance(context: Context) = Unit
+
+    @Suppress("UNUSED_PARAMETER")
+    fun createTextCompanionLookup(appContext: Context): TextCompanionLookup =
+        NoOpTextCompanionLookup
+
+    @Suppress("UNUSED_PARAMETER")
+    fun createMobileFallbackRunner(
+        appContext: Context,
+        database: com.renyxin.localalbum.data.db.AppDatabase,
+        storageBackendRegistry: com.renyxin.localalbum.core.storage.StorageBackendRegistry,
+        capabilityRegistry: CapabilityRegistryV2,
+        prefsStore: com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesStore,
+        externalShareCache: com.renyxin.localalbum.core.storage.ExternalShareCache?,
+        syncEngineSupplier: () -> com.renyxin.localalbum.core.portable.PortableSnapshotSyncEngine,
+    ): com.renyxin.localalbum.core.portable.PortableMobileFallbackRunner? = null
+
+    @Suppress("UNUSED_PARAMETER")
+    fun createMediaUpgradeSupport(
+        appContext: Context,
+        database: com.renyxin.localalbum.data.db.AppDatabase,
+        textCompanionLookup: TextCompanionLookup,
+    ): Any? = null
 }

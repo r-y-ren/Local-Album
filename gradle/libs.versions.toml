@@ -34,6 +34,8 @@ coroutines = "1.11.0"
 # ── 第三方 ──
 coil = "2.7.0"
 telephoto = "0.19.0"           # 需 Kotlin≥2.1 消费；0.14 为 Kotlin 1.9 上限
+androidxDocumentfile = "1.0.1"
+smbj = "0.13.0"
 
 # ── ML Kit / ML 运行时（三运行时并存是设计使然，均已证实使用）──
 mlkitTextRecognition = "16.0.1"
@@ -49,6 +51,7 @@ json = "20240303"
 mockito = "5.5.0"
 androidxTestExtJunit = "1.2.1"
 androidxTestCore = "1.6.1"
+androidxTestRunner = "1.6.2"
 robolectric = "4.18.1"
 # 仅 JVM 单测使用：桌面版 OpenCV，用于与纯 Kotlin 对齐数学对拍验证等价性
 opencvDesktop = "4.9.0-0"
@@ -59,6 +62,7 @@ androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = 
 androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycle" }
 androidx-lifecycle-viewmodel-compose = { group = "androidx.lifecycle", name = "lifecycle-viewmodel-compose", version.ref = "lifecycle" }
 androidx-lifecycle-runtime-compose = { group = "androidx.lifecycle", name = "lifecycle-runtime-compose", version.ref = "lifecycle" }
+androidx-lifecycle-process = { group = "androidx.lifecycle", name = "lifecycle-process", version.ref = "lifecycle" }
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
 
 # ── Compose（全部由 BOM 接管）──
@@ -74,6 +78,7 @@ google-material = { group = "com.google.android.material", name = "material", ve
 
 # ── 数据 / 后台 ──
 androidx-datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version.ref = "datastore" }
+androidx-documentfile = { group = "androidx.documentfile", name = "documentfile", version.ref = "androidxDocumentfile" }
 androidx-exifinterface = { group = "androidx.exifinterface", name = "exifinterface", version.ref = "exifinterface" }
 androidx-room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
 androidx-room-ktx = { group = "androidx.room", name = "room-ktx", version.ref = "room" }
@@ -100,6 +105,7 @@ coil-compose = { group = "io.coil-kt", name = "coil-compose", version.ref = "coi
 telephoto-zoomable = { group = "me.saket.telephoto", name = "zoomable", version.ref = "telephoto" }
 telephoto-zoomable-image-coil = { group = "me.saket.telephoto", name = "zoomable-image-coil", version.ref = "telephoto" }
 coil-video = { group = "io.coil-kt", name = "coil-video", version.ref = "coil" }
+smbj = { group = "com.hierynomus", name = "smbj", version.ref = "smbj" }
 
 # ── ML Kit ──
 mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitTextRecognition" }
@@ -121,6 +127,7 @@ json = { group = "org.json", name = "json", version.ref = "json" }
 mockito-core = { group = "org.mockito", name = "mockito-core", version.ref = "mockito" }
 androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxTestExtJunit" }
 androidx-test-core-ktx = { group = "androidx.test", name = "core-ktx", version.ref = "androidxTestCore" }
+androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidxTestRunner" }
 robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }
 opencv-desktop = { group = "org.openpnp", name = "opencv", version.ref = "opencvDesktop" }
 

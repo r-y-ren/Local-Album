@@ -384,6 +384,7 @@ class HybridIndexer(
                 "WHERE pipelineScope = ? AND status != 'RUNNING' AND EXISTS (" +
                 "SELECT 1 FROM media_items media " +
                 "WHERE media.filePath = analysis_tasks.filePath AND media.isTrashed = 0 " +
+                "AND media.isOnline = 1 AND media.libraryId IS NULL " +
                 "AND media.mediaType = ? " +
                 "AND analysis_tasks.sourceVersion = CAST(media.modifiedAtMs AS TEXT) || ':' || " +
                 "CAST(media.fileSize AS TEXT))",
@@ -402,7 +403,7 @@ class HybridIndexer(
                 "SELECT media.filePath, CAST(media.modifiedAtMs AS TEXT) || ':' || " +
                 "CAST(media.fileSize AS TEXT), ?, ?, 'PENDING', 0, 0, 0, NULL, NULL, " +
                 "?, ?, NULL FROM media_items media " +
-                "WHERE media.isTrashed = 0 AND media.mediaType = ?",
+                "WHERE media.isTrashed = 0 AND media.isOnline = 1 AND media.libraryId IS NULL AND media.mediaType = ?",
             arrayOf<Any>(
                 scope,
                 AnalysisTaskEntity.PRIORITY_USER,
@@ -1441,7 +1442,9 @@ class HybridIndexer(
         requireScanRunDao().markCoreState(scanId, com.renyxin.localalbum.data.db.entity.CoreScanState.RECONCILING_DELETES.name)
         var deleted = 0
         while (true) {
-            val orphaned = mediaDao.getPathsOutsideGeneration(generation, DATABASE_BATCH_SIZE)
+            val rawOrphaned = mediaDao.getPathsOutsideGeneration(generation, DATABASE_BATCH_SIZE)
+            if (rawOrphaned.isEmpty()) break
+            val orphaned = rawOrphaned.filterNot { it.startsWith("ext://") }
             if (orphaned.isEmpty()) break
             orphaned.forEach { path ->
                 if (affectedDirectories.size < RECOMMENDATION_DIRECTORY_WINDOW_LIMIT) {
@@ -1733,7 +1736,8 @@ class HybridIndexer(
         val dao = enhancementOutboxDao ?: return
         if (entities.isEmpty()) return
         val scope = currentPipelineScope()
-        val analysisEnabled = currentPluginPipeline?.requiredStageIds?.isNotEmpty() == true
+        val pcOnlyAi = com.renyxin.localalbum.data.worker.AnalysisResumePrefs.isPcOnlyAiMode(context)
+        val analysisEnabled = !pcOnlyAi && currentPluginPipeline?.requiredStageIds?.isNotEmpty() == true
         dao.enqueueAll(
             entities.map { entity ->
                 EnhancementOutboxEntity(

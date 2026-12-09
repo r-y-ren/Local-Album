@@ -1,5 +1,6 @@
 package com.renyxin.localalbum.data.repo
 
+import com.renyxin.localalbum.core.storage.MediaLocator
 import java.io.File
 
 /**
@@ -30,6 +31,15 @@ internal object PhysicalFileDeletion {
         paths: List<String>,
         deleteExisting: (File) -> Boolean = File::delete,
     ): Result = Result(paths.distinct().map { path ->
+        if (MediaLocator.isExternalPath(path)) {
+            return@map ItemResult(
+                path = path,
+                outcome = Outcome.FAILED,
+                errorType = "ExternalPathRequiresSyncEngine",
+                errorCode = "EXTERNAL_UNSUPPORTED",
+                safeErrorMessage = "外置存储路径需通过同步引擎删除",
+            )
+        }
         val file = File(path)
         try {
             when {

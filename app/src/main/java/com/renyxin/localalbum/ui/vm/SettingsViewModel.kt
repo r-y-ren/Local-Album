@@ -5,15 +5,19 @@ import androidx.lifecycle.viewModelScope
 import com.renyxin.localalbum.core.analysis.AiAnalysisPreferences
 import com.renyxin.localalbum.core.analysis.AiAnalysisPreferencesRuntime
 import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingMode
+import com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesSnapshot
+import com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesStore
 import com.renyxin.localalbum.data.repo.SettingsRepository
 import com.renyxin.localalbum.data.repo.SettingsState
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class SettingsViewModel(
     private val repository: SettingsRepository,
+    private val externalVolumePreferencesStore: ExternalVolumePreferencesStore? = null,
 ) : ViewModel() {
 
     val state: StateFlow<SettingsState> = repository.state.stateIn(
@@ -27,6 +31,14 @@ class SettingsViewModel(
         SharingStarted.Eagerly,
         false,
     )
+
+    val externalVolumePreferences: StateFlow<ExternalVolumePreferencesSnapshot> =
+        (externalVolumePreferencesStore?.preferences ?: flowOf(ExternalVolumePreferencesSnapshot()))
+            .stateIn(
+                viewModelScope,
+                SharingStarted.Eagerly,
+                ExternalVolumePreferencesSnapshot(),
+            )
 
     fun setThemeMode(mode: Int) = viewModelScope.launch { repository.setThemeMode(mode) }
     fun setAnalysisSchedulingMode(mode: AnalysisSchedulingMode) = viewModelScope.launch {
@@ -59,5 +71,29 @@ class SettingsViewModel(
     }
     fun setGestureGuideShown(shown: Boolean) = viewModelScope.launch {
         repository.setGestureGuideShown(shown)
+    }
+
+    fun setAutoMountSmbOnWifi(enabled: Boolean) = viewModelScope.launch {
+        externalVolumePreferencesStore?.setAutoMountSmbOnWifi(enabled)
+    }
+
+    fun setAutoMountUsbOnAttach(enabled: Boolean) = viewModelScope.launch {
+        externalVolumePreferencesStore?.setAutoMountUsbOnAttach(enabled)
+    }
+
+    fun setForegroundProbeEnabled(enabled: Boolean) = viewModelScope.launch {
+        externalVolumePreferencesStore?.setForegroundProbeEnabled(enabled)
+    }
+
+    fun setClearThumbsOnDisconnectDefault(enabled: Boolean) = viewModelScope.launch {
+        externalVolumePreferencesStore?.setClearThumbsOnDisconnectDefault(enabled)
+    }
+
+    fun setAutoLanUpgradeOnWifiCharging(enabled: Boolean) = viewModelScope.launch {
+        externalVolumePreferencesStore?.setAutoLanUpgradeOnWifiCharging(enabled)
+    }
+
+    fun setPcOnlyAiMode(enabled: Boolean) = viewModelScope.launch {
+        externalVolumePreferencesStore?.setPcOnlyAiMode(enabled)
     }
 }

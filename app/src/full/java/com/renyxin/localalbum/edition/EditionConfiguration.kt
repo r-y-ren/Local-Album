@@ -15,6 +15,8 @@ import com.renyxin.localalbum.core.plugin.capability.builtin.MlKitOcrProvider
 import com.renyxin.localalbum.core.plugin.capability.builtin.PaddleOCRProvider
 import com.renyxin.localalbum.core.plugin.model.GLMOcrProvider
 import com.renyxin.localalbum.core.plugin.model.ModelManager
+import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionLookup
+import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionRegistry
 import com.renyxin.localalbum.core.search.KeywordSearchProfile
 import com.renyxin.localalbum.data.db.dao.EmbeddingDao
 
@@ -120,4 +122,36 @@ object EditionConfiguration {
         if (!features.enableSemanticSearch) return
         com.renyxin.localalbum.data.worker.SemanticMaintenanceWorker.enqueue(context)
     }
+
+    fun createTextCompanionLookup(appContext: Context): TextCompanionLookup =
+        TextCompanionRegistry(appContext)
+
+    fun createMobileFallbackRunner(
+        appContext: Context,
+        database: com.renyxin.localalbum.data.db.AppDatabase,
+        storageBackendRegistry: com.renyxin.localalbum.core.storage.StorageBackendRegistry,
+        capabilityRegistry: CapabilityRegistryV2,
+        prefsStore: com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesStore,
+        externalShareCache: com.renyxin.localalbum.core.storage.ExternalShareCache?,
+        syncEngineSupplier: () -> com.renyxin.localalbum.core.portable.PortableSnapshotSyncEngine,
+    ): com.renyxin.localalbum.core.portable.PortableMobileFallbackRunner =
+        com.renyxin.localalbum.core.portable.ExternalMobileFallbackScanner(
+            context = appContext,
+            database = database,
+            storageBackendRegistry = storageBackendRegistry,
+            capabilityRegistry = capabilityRegistry,
+            prefsStore = prefsStore,
+            syncEngineSupplier = syncEngineSupplier,
+            externalShareCache = externalShareCache,
+        )
+
+    fun createMediaUpgradeSupport(
+        appContext: Context,
+        database: com.renyxin.localalbum.data.db.AppDatabase,
+        textCompanionLookup: TextCompanionLookup,
+    ): Any = com.renyxin.localalbum.core.lan.LanMediaUpgradeClient(
+        context = appContext,
+        database = database,
+        textCompanionRegistry = textCompanionLookup as? TextCompanionRegistry,
+    )
 }

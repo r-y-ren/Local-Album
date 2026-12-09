@@ -52,6 +52,7 @@ import com.renyxin.localalbum.ui.theme.LocalAlbumTouchTarget
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.launch
 
 /** 主 Tab 索引：与导航宿主的 navDestinations 顺序一一对应（0=照片，1=搜索，2=相册，3=设置）。 */
 internal object MainTabIndex {
@@ -274,21 +275,61 @@ internal fun formatInstant(instant: Instant): String {
 internal fun localFileUri(path: String): android.net.Uri =
     android.net.Uri.fromFile(java.io.File(path))
 
-/** 多选媒体系统分享（支持单张与多张，跳过缺失文件并安全捕获 Activity 启动异常）。 */
-internal fun shareMultipleMediaFiles(context: android.content.Context, paths: List<String>) {
-    val uris = ArrayList(
-        paths.mapNotNull { path ->
-            val file = java.io.File(path)
-            if (!file.exists()) return@mapNotNull null
-            runCatching {
+/** 多选媒体系统分享（支持单张与多张，跳过缺失文件并安全捕获 Activity 启动异常；支持 `ext://` 外置媒体通过 [ExternalShareCache] 缓存后分享）。 */
+internal fun shareMultipleMediaFiles(
+    context: android.content.Context,
+    paths: List<String>,
+    externalShareCache: com.renyxin.localalbum.core.storage.ExternalShareCache? =
+        (context.applicationContext as? com.renyxin.localalbum.LocalAlbumApplication)?.container?.externalShareCache,
+) {
+    val distinct = paths.distinct()
+    if (distinct.isEmpty()) return
+    val hasExternal = distinct.any { com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(it) }
+    if (!hasExternal) {
+        val uris = ArrayList(
+            distinct.mapNotNull { path ->
+                val file = java.io.File(path)
+                if (!file.exists()) return@mapNotNull null
+                runCatching {
+                    androidx.core.content.FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        file,
+                    )
+                }.getOrNull()
+            },
+        )
+        launchShareIntent(context, uris)
+        return
+    }
+    kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO,
+    ).launch {
+        val uris = ArrayList<android.net.Uri>()
+        for (path in distinct) {
+            val file = if (com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(path)) {
+                externalShareCache?.getOrFetch(path)
+            } else {
+                java.io.File(path).takeIf { it.exists() }
+            } ?: continue
+            val uri = runCatching {
                 androidx.core.content.FileProvider.getUriForFile(
                     context,
                     "${context.packageName}.fileprovider",
                     file,
                 )
             }.getOrNull()
-        },
-    )
+            if (uri != null) uris += uri
+        }
+        if (uris.isNotEmpty()) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                launchShareIntent(context, uris)
+            }
+        }
+    }
+}
+
+private fun launchShareIntent(context: android.content.Context, uris: ArrayList<android.net.Uri>) {
     if (uris.isEmpty()) return
     val intent = if (uris.size == 1) {
         android.content.Intent(android.content.Intent.ACTION_SEND).apply {

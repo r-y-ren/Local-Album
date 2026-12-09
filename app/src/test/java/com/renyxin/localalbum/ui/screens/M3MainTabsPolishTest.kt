@@ -254,7 +254,7 @@ class M3MainTabsPolishTest {
                         onClear = {},
                     ),
                     onBack = {},
-                    onMediaClick = { _, _, _ -> },
+                    onMediaClick = { _, _, _, _ -> },
                 )
             }
         }
@@ -318,7 +318,7 @@ class M3MainTabsPolishTest {
                     userTags = listOf(tag),
                     initialTagId = 1L,
                     onBack = {},
-                    onMediaClick = { _, _, _ -> },
+                    onMediaClick = { _, _, _, _ -> },
                 )
             }
         }
@@ -366,7 +366,7 @@ class M3MainTabsPolishTest {
                         onClear = {},
                     ),
                     onBack = {},
-                    onMediaClick = { _, _, _ -> },
+                    onMediaClick = { _, _, _, _ -> },
                 )
             }
         }
@@ -422,7 +422,7 @@ class M3MainTabsPolishTest {
                         pagedSearch = { flowOf(PagingData.empty()) },
                         cameraModels = emptyList(),
                         onBack = {},
-                        onMediaClick = { _, _, _ -> },
+                        onMediaClick = { _, _, _, _ -> },
                     )
                 }
             }
@@ -513,10 +513,10 @@ class M3MainTabsPolishTest {
             ComposeE2eUtils.waitUntilText(composeRule, "换脸").assertIsDisplayed()
         }
 
-        ComposeE2eUtils.scrollVerticalListToText(composeRule, "导入数据库（选择文件）")
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "导入 / 恢复")
         var previousBottom = Float.MAX_VALUE
         repeat(4) {
-            val currentBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入数据库（选择文件）")
+            val currentBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入 / 恢复")
                 .fetchSemanticsNode().boundsInRoot.bottom
             if (kotlin.math.abs(previousBottom - currentBottom) < 1f) return@repeat
             previousBottom = currentBottom
@@ -530,7 +530,7 @@ class M3MainTabsPolishTest {
             composeRule,
             hasText("正在整理媒体库") and hasClickAction(),
         ).fetchSemanticsNode().boundsInRoot.top
-        val importBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入数据库（选择文件）")
+        val importBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入 / 恢复")
             .fetchSemanticsNode().boundsInRoot.bottom
         assertTrue(
             "Settings bottom button (bottom=$importBottom) must scroll completely clear above GlobalProgressIndicator (top=$progressCardTop)",
@@ -559,10 +559,10 @@ class M3MainTabsPolishTest {
         h.mountPhoneApp(composeRule)
 
         ComposeE2eUtils.selectMainTab(composeRule, "设置")
-        ComposeE2eUtils.scrollVerticalListToText(composeRule, "导入数据库（选择文件）")
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "导入 / 恢复")
         var previousBottom = Float.MAX_VALUE
         repeat(4) {
-            val currentBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入数据库（选择文件）")
+            val currentBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入 / 恢复")
                 .fetchSemanticsNode().boundsInRoot.bottom
             if (kotlin.math.abs(previousBottom - currentBottom) < 1f) return@repeat
             previousBottom = currentBottom
@@ -575,7 +575,7 @@ class M3MainTabsPolishTest {
         val scanTitleTop = ComposeE2eUtils.waitUntilText(composeRule, "正在扫描媒体库")
             .fetchSemanticsNode().boundsInRoot.top
         val scanCardInnerTop = scanTitleTop - with(composeRule.density) { 10.dp.toPx() }
-        val importBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入数据库（选择文件）")
+        val importBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入 / 恢复")
             .fetchSemanticsNode().boundsInRoot.bottom
         assertTrue(
             "Settings bottom button (bottom=$importBottom) must clear ScanProgressCard inner top ($scanCardInnerTop)",
@@ -747,7 +747,7 @@ class M3MainTabsPolishTest {
                         cameraModels = emptyList(),
                         optionalSearchMode = modeState,
                         onBack = {},
-                        onMediaClick = { _, _, _ -> },
+                        onMediaClick = { _, _, _, _ -> },
                     )
                 }
             }

@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
 import java.io.RandomAccessFile
@@ -50,9 +51,12 @@ class ZipModelSecurityValidator(
         private const val UNIX_SYMLINK_TYPE = 0xA000
         private const val MANIFEST_ENTRY = "manifest.json"
 
-        private val TEXT_ASSET_KEYS = setOf(
+        val TEXT_ASSET_KEYS: Set<String> = setOf(
             "vocab",
             "merges",
+            "tokenizerJson",
+            "vocabTxt",
+            "spModel",
             "tokenizerConfig",
             "labels",
             "dictionary",
@@ -200,6 +204,22 @@ class ZipModelSecurityValidator(
             }
             if (key in TEXT_ASSET_KEYS && file.length() > maxTextAssetBytes) {
                 throw ModelImportException("文本资源 '$key' 超出大小限制 (${file.length()} > $maxTextAssetBytes)")
+            }
+            when (key) {
+                "vocabTxt" -> {
+                    TextAssetSyntaxValidator.decodeStrictUtf8(file, "vocabTxt")
+                }
+                "tokenizerJson" -> {
+                    val jsonText = TextAssetSyntaxValidator.decodeStrictUtf8(file, "tokenizerJson")
+                    try {
+                        JSONObject(jsonText)
+                    } catch (e: Exception) {
+                        throw ModelImportException("tokenizerJson 不是有效的 JSON 对象: ${e.message}", e)
+                    }
+                }
+                "spModel" -> {
+                    TextAssetSyntaxValidator.validateSentencePieceModelProto(file)
+                }
             }
         }
 

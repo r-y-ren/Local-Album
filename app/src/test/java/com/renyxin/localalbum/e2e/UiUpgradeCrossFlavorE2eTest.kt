@@ -200,7 +200,7 @@ class UiUpgradeCrossFlavorE2eTest {
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "扫描文件夹根目录").assertIsDisplayed()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "忽略规则（正则）").assertIsDisplayed()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "显示 .nomedia 目录").assertIsDisplayed()
-        ComposeE2eUtils.scrollVerticalListToText(composeRule, "相册排序方式").assertIsDisplayed()
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "备份与恢复").assertIsDisplayed()
 
         // AnalysisPerformanceScreen
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "扫描与分析性能").performClick()
@@ -854,12 +854,12 @@ class UiUpgradeCrossFlavorE2eTest {
         pm.beginPipeline(10, listOf("core:face"))
         pm.onStageStart("core:face", "人脸识别", 10)
         ComposeE2eUtils.selectMainTab(composeRule, "设置")
-        ComposeE2eUtils.scrollVerticalListToText(composeRule, "导入数据库（选择文件）")
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "导入 / 恢复")
 
         // Scroll past performScrollToNode to the very bottom of Settings LazyColumn's 96dp contentPadding
         var previousBottom = Float.MAX_VALUE
         repeat(4) {
-            val currentBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入数据库（选择文件）")
+            val currentBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入 / 恢复")
                 .fetchSemanticsNode().boundsInRoot.bottom
             if (kotlin.math.abs(previousBottom - currentBottom) < 1f) return@repeat
             previousBottom = currentBottom
@@ -873,7 +873,7 @@ class UiUpgradeCrossFlavorE2eTest {
             composeRule,
             hasText("正在整理媒体库") and hasClickAction(),
         ).fetchSemanticsNode().boundsInRoot.top
-        val importBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入数据库（选择文件）")
+        val importBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入 / 恢复")
             .fetchSemanticsNode().boundsInRoot.bottom
         assertTrue(
             "Settings bottom button (bottom=$importBottom) must scroll completely clear above GlobalProgressIndicator card (top=$progressCardTop)",

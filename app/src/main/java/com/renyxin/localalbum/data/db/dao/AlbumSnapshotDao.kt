@@ -10,7 +10,17 @@ import com.renyxin.localalbum.data.db.entity.AlbumSnapshotMetaEntity
 
 @Dao
 abstract class AlbumSnapshotDao {
-    @Query("SELECT * FROM album_snapshot_directories ORDER BY latestCapturedAtMs DESC")
+    @Query("""
+        SELECT * FROM album_snapshot_directories d
+        WHERE NOT (
+            d.directoryPath LIKE 'ext://%'
+            AND NOT EXISTS (
+                SELECT 1 FROM media_items m
+                WHERE m.parentPath = d.directoryPath AND m.isTrashed = 0 AND m.isOnline = 1
+            )
+        )
+        ORDER BY d.latestCapturedAtMs DESC
+    """)
     abstract suspend fun getDirectories(): List<AlbumSnapshotDirectoryEntity>
 
     @Query("SELECT * FROM album_snapshot_meta WHERE id = 1 LIMIT 1")
@@ -66,6 +76,29 @@ abstract class AlbumSnapshotDao {
                 activeVersion = version,
                 updatedAtMs = updatedAtMs,
             ),
+        )
+    }
+
+    /** Rebuilds snapshot directories from already-filtered online [DirectorySummary] rows. */
+    @Transaction
+    open suspend fun rebuildFromDirectorySummaries(
+        summaries: List<DirectorySummary>,
+        version: Long,
+        updatedAtMs: Long,
+    ) {
+        replaceSnapshot(
+            entries = summaries.map { summary ->
+                AlbumSnapshotDirectoryEntity(
+                    directoryPath = summary.parentPath,
+                    mediaCount = summary.mediaCount,
+                    latestCapturedAtMs = summary.latestCapturedAtMs,
+                    coverThumbnailPath = summary.coverThumbnailPath,
+                    coverFilePath = summary.coverFilePath,
+                    snapshotVersion = version,
+                )
+            },
+            version = version,
+            updatedAtMs = updatedAtMs,
         )
     }
 

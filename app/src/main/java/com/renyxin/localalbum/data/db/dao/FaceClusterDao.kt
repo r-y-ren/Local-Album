@@ -73,13 +73,30 @@ abstract class FaceClusterDao {
     @Query("SELECT personName FROM face_cluster_meta WHERE clusterId = :clusterId AND personName IS NOT NULL ORDER BY generation DESC LIMIT 1")
     abstract suspend fun latestPersonName(clusterId: String): String?
 
+    @Query("SELECT personName FROM faces WHERE clusterId = :clusterId AND personName IS NOT NULL AND personName != '' LIMIT 1")
+    protected abstract suspend fun latestFacePersonName(clusterId: String): String?
+
     @Query("SELECT status FROM face_cluster_meta WHERE clusterId = :clusterId ORDER BY generation DESC LIMIT 1")
     abstract suspend fun latestStatus(clusterId: String): String?
 
-    @Query("UPDATE face_cluster_meta SET personName = :name, updatedAt = :now WHERE clusterId = :clusterId")
+    @Query("""
+        SELECT COALESCE(
+            (SELECT clusterUuid FROM face_cluster_meta WHERE clusterId = :clusterId AND clusterUuid IS NOT NULL AND clusterUuid != '' ORDER BY generation DESC LIMIT 1),
+            (SELECT clusterUuid FROM faces WHERE clusterId = :clusterId AND clusterUuid IS NOT NULL AND clusterUuid != '' LIMIT 1)
+        )
+    """)
+    abstract suspend fun latestClusterUuid(clusterId: String): String?
+
+    @Query("UPDATE face_cluster_meta SET clusterUuid = :clusterUuid, updatedAt = :now WHERE clusterId = :clusterId AND (clusterUuid IS NULL OR clusterUuid = '')")
+    protected abstract suspend fun backfillClusterUuidInMeta(clusterId: String, clusterUuid: String, now: Long): Int
+
+    @Query("UPDATE faces SET clusterUuid = :clusterUuid WHERE clusterId = :clusterId AND (clusterUuid IS NULL OR clusterUuid = '')")
+    protected abstract suspend fun backfillClusterUuidInFaces(clusterId: String, clusterUuid: String): Int
+
+    @Query("UPDATE face_cluster_meta SET personName = :name, clusterUuid = COALESCE(NULLIF(clusterUuid, ''), 'clu-' || clusterId), updatedAt = :now WHERE clusterId = :clusterId")
     protected abstract suspend fun updateNameInAllGenerations(clusterId: String, name: String?, now: Long): Int
 
-    @Query("UPDATE face_cluster_meta SET status = :status, updatedAt = :now WHERE clusterId = :clusterId")
+    @Query("UPDATE face_cluster_meta SET status = :status, clusterUuid = COALESCE(NULLIF(clusterUuid, ''), 'clu-' || clusterId), updatedAt = :now WHERE clusterId = :clusterId")
     protected abstract suspend fun updateStatusInAllGenerations(clusterId: String, status: String, now: Long): Int
 
     @Query("UPDATE faces SET personName = :name WHERE clusterId = :clusterId")
@@ -113,12 +130,54 @@ abstract class FaceClusterDao {
         return nextGeneration
     }
 
+    /** 写入或更新人物簇元数据并确保 deterministic `clusterUuid`。 */
+    open suspend fun upsertMetaWithClusterUuid(meta: FaceClusterMetaEntity) {
+        val resolvedUuid = meta.clusterUuid?.takeIf { it.isNotBlank() } ?: defaultClusterUuid(meta.clusterId)
+        upsertMeta(meta.copy(clusterUuid = resolvedUuid))
+    }
+
+    /** 保证指定 clusterId 拥有非空 `clusterUuid` 并同步回填至 `face_cluster_meta` 与 `faces`。 */
+    @Transaction
+    open suspend fun ensureClusterUuid(clusterId: String, now: Long = System.currentTimeMillis()): String {
+        val resolvedUuid = latestClusterUuid(clusterId)?.takeIf { it.isNotBlank() }
+            ?: defaultClusterUuid(clusterId)
+        val updated = backfillClusterUuidInMeta(clusterId, resolvedUuid, now)
+        if (updated == 0) {
+            val gen = activeRun()?.generation ?: 0L
+            if (getMeta(gen, clusterId) == null) {
+                val inheritedName = latestPersonName(clusterId)?.takeIf { it.isNotBlank() }
+                    ?: latestFacePersonName(clusterId)?.takeIf { it.isNotBlank() }
+                upsertMeta(
+                    FaceClusterMetaEntity(
+                        generation = gen,
+                        clusterId = clusterId,
+                        personName = inheritedName,
+                        status = latestStatus(clusterId) ?: FaceClusterMetaEntity.STATUS_ACTIVE,
+                        providerScope = "manual",
+                        modelScope = "manual",
+                        createdAt = now,
+                        updatedAt = now,
+                        clusterUuid = resolvedUuid,
+                    ),
+                )
+            }
+        }
+        backfillClusterUuidInFaces(clusterId, resolvedUuid)
+        return resolvedUuid
+    }
+
     /** 人工名称双写稳定 metadata 与 v22 faces 兼容字段；若尚无 metadata 行（首次维护前）则补写一条记录。 */
     @Transaction
     open suspend fun setPersonName(clusterId: String, name: String?, now: Long = System.currentTimeMillis()) {
         val updated = updateNameInAllGenerations(clusterId, name, now)
-        if (updated == 0 && name != null) {
+        if (updated > 0) {
+            val resolvedUuid = latestClusterUuid(clusterId)?.takeIf { it.isNotBlank() }
+                ?: defaultClusterUuid(clusterId)
+            backfillClusterUuidInFaces(clusterId, resolvedUuid)
+        } else if (name != null) {
             val gen = activeRun()?.generation ?: 0L
+            val resolvedUuid = latestClusterUuid(clusterId)?.takeIf { it.isNotBlank() }
+                ?: defaultClusterUuid(clusterId)
             upsertMeta(
                 FaceClusterMetaEntity(
                     generation = gen,
@@ -129,8 +188,10 @@ abstract class FaceClusterDao {
                     modelScope = "manual",
                     createdAt = now,
                     updatedAt = now,
+                    clusterUuid = resolvedUuid,
                 ),
             )
+            backfillClusterUuidInFaces(clusterId, resolvedUuid)
         }
         updateLegacyFaceNames(clusterId, name)
     }
@@ -143,21 +204,27 @@ abstract class FaceClusterDao {
         now: Long = System.currentTimeMillis(),
     ) {
         val updated = updateStatusInAllGenerations(clusterId, status, now)
+        val resolvedUuid = latestClusterUuid(clusterId)?.takeIf { it.isNotBlank() }
+            ?: defaultClusterUuid(clusterId)
         if (updated == 0) {
             val gen = activeRun()?.generation ?: 0L
+            val inheritedName = latestPersonName(clusterId)?.takeIf { it.isNotBlank() }
+                ?: latestFacePersonName(clusterId)?.takeIf { it.isNotBlank() }
             upsertMeta(
                 FaceClusterMetaEntity(
                     generation = gen,
                     clusterId = clusterId,
-                    personName = latestPersonName(clusterId),
+                    personName = inheritedName,
                     status = status,
                     providerScope = "manual",
                     modelScope = "manual",
                     createdAt = now,
                     updatedAt = now,
+                    clusterUuid = resolvedUuid,
                 ),
             )
         }
+        backfillClusterUuidInFaces(clusterId, resolvedUuid)
     }
 
     @Query("""
@@ -199,5 +266,9 @@ abstract class FaceClusterDao {
         if (activate(generation, now, taskType) != 1) return false
         deactivateOtherActive(taskType, generation)
         return true
+    }
+
+    companion object {
+        fun defaultClusterUuid(clusterId: String): String = "clu-$clusterId"
     }
 }

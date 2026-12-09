@@ -1,7 +1,7 @@
-# LocalAlbum Standardized AI Model Package Specification (`manifest.json` v1)
+# LocalAlbum Standardized AI Model Package Specification (`manifest.json` v1 & v2)
 
-**Status:** Canonical v1 Specification (Milestone M1)  
-**Scope:** LocalAlbum (`full` edition) offline/local `.zip` model import across all 4 capability slots (`semantic`, `scene`, `face`, `ocr`).  
+**Status:** Canonical v1 & v2 Specification (Milestone M1)  
+**Scope:** LocalAlbum (`full` edition) offline/local `.zip` model import across all 4 capability slots (`semantic`, `scene`, `face`, `ocr`), plus v2 `text_only_companion` semantic search spaces (`.localalbum/models/<spaceId>/text_package.zip` and LAN companion packages).  
 **Runtimes Targeted:** ONNX Runtime (`1.19.2` on Android) and TensorFlow Lite (`2.17.0` on Android).
 
 ---
@@ -47,19 +47,20 @@ Both the Python packager/validator (`scripts/package_model_zip.py`) and the Andr
 | `MAX_UNCOMPRESSED_BYTES` | `2,147,483,648` (`2 GiB`) | Cap total extracted payload size |
 | `MAX_COMPRESSION_RATIO` | `50x` (for entries `> 1 MiB`) | Reject Zip Bomb decompression expansion |
 | `MAX_MANIFEST_BYTES` | `1,048,576` (`1 MiB`) | Bound JSON parsing memory |
-| `MAX_TEXT_ASSET_BYTES` | `33,554,432` (`32 MiB`) | Bound `vocab`, `merges`, `labels`, `dictionary`, configs |
+| `MAX_TEXT_ASSET_BYTES` | `33,554,432` (`32 MiB`) | Bound `vocab`, `merges`, `tokenizerJson`, `vocabTxt`, `spModel`, `labels`, `dictionary`, configs |
 | Import / dummy-inference timeout | Bounded per-stage (e.g., `60s` extract, `30s` smoke test) | Prevent UI/worker hangs on malformed graphs |
 
 ---
 
-## 3. `manifest.json` v1 Schema
+## 3. `manifest.json` Schema (v1 & v2)
 
 ### 3.1 Top-Level Fields
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": "1 | 2",
   "slotId": "semantic | scene | face | ocr",
+  "mode": "full_dual_encoder | text_only_companion (v2 semantic only)",
   "architectureFamily": "clip_dual_encoder_onnx | image_classifier_onnx | image_classifier_tflite | scrfd_arcface_onnx | ppocr_db_ctc_onnx",
   "providerId": "imported:<slotId>:<id>",
   "modelId": "<string>",
@@ -74,8 +75,9 @@ Both the Python packager/validator (`scripts/package_model_zip.py`) and the Andr
 
 | Field | Type | Required | Constraints |
 |---|---|---|---|
-| `schemaVersion` | `int` | Yes | Must equal `1`. |
+| `schemaVersion` | `int` | Yes | Must be `1` or `2`. |
 | `slotId` | `string` | Yes | One of `"semantic"`, `"scene"`, `"face"`, `"ocr"`. |
+| `mode` | `string \| null` | No | v2 `semantic` only: `"full_dual_encoder"` (default) or `"text_only_companion"`. Must be omitted or `"full_dual_encoder"` when `schemaVersion == 1`. |
 | `architectureFamily` | `string` | Yes | Must match `(slotId, runtime)` per Section 3.2. |
 | `providerId` | `string` | Yes | Must match `^imported:(semantic\|scene\|face\|ocr):[a-z0-9][a-z0-9._-]{0,63}$` and its `<slotId>` segment **MUST** equal `manifest.slotId`. |
 | `modelId` | `string` | Yes | Non-blank string matching `^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}$`. |
@@ -83,7 +85,7 @@ Both the Python packager/validator (`scripts/package_model_zip.py`) and the Andr
 | `modelVersion` | `int` | Yes | Integer `>= 1` (used for vector-space and pipeline-scope isolation). |
 | `runtime` | `string` | Yes | `"onnx"` or `"tflite"`, matching `architectureFamily`. |
 | `description` | `string \| null` | No | Optional human-readable description. |
-| `files` | `object<string, string>` | Yes | Slot-specific required and optional relative zip paths. |
+| `files` | `object<string, string>` | Yes | Slot-specific required and optional relative zip paths. Reserved metadata names (`"manifest.json"`, `"import_meta.json"`) are forbidden. |
 | `contract` | `object` | Yes | Slot-specific contract parameters. |
 
 ### 3.2 Slot ↔ `architectureFamily` ↔ `runtime` Matrix
@@ -98,43 +100,115 @@ Both the Python packager/validator (`scripts/package_model_zip.py`) and the Andr
 
 Any other combination is invalid and **MUST** be rejected.
 
+### 3.3 `manifest.json` v2 Schema (`mode`, Tokenizers & Input Bindings)
+
+`schemaVersion: 2` extends the `semantic` slot to support lightweight **text-only companion query encoders** (`mode = "text_only_companion"`) alongside `WordPiece` and `SentencePiece` tokenizers, multi-tensor text inputs, output pooling modes, and `skipEnglishTranslation`.
+
+#### v1 vs. v2 Compatibility Rules
+1. **`schemaVersion == 1` (strict legacy compatibility)**:
+   - `mode` **MUST** be omitted (or `"full_dual_encoder"`). Setting `mode = "text_only_companion"` with `schemaVersion == 1` **MUST** be rejected.
+   - `visualModel`, `vocab`, `merges`, and `contract.imageSize` remain strictly required for `semantic`.
+   - v2-only `files` roles (`tokenizerJson`, `vocabTxt`, `spModel`) and v2-only `contract` keys (`tokenizerType`, `maxSeqLen`, `lowercase`, `nfkcNormalize`, `skipEnglishTranslation`, `pooling`, `inputBindings`) **MUST** be rejected under `schemaVersion == 1`.
+2. **`schemaVersion == 2`**:
+   - `mode` defaults to `"full_dual_encoder"` for `semantic` (omitted on `scene`/`face`/`ocr`).
+   - `mode = "text_only_companion"` is **ONLY** valid when `slotId == "semantic"` (`architectureFamily == "clip_dual_encoder_onnx"`, `runtime == "onnx"`); using it on `scene`, `face`, or `ocr` **MUST** be rejected.
+   - `text_only_companion` packages **MUST NOT** include `visualModel` in `manifest.files`, and register exclusively into `TextCompanionRegistry` (search query space) without displacing `CapabilityRegistryV2` `"semantic"` image indexing (`EVA02-CLIP`).
+
+#### Canonical v2 `text_only_companion` Example
+
+```json
+{
+  "schemaVersion": 2,
+  "slotId": "semantic",
+  "mode": "text_only_companion",
+  "architectureFamily": "clip_dual_encoder_onnx",
+  "providerId": "imported:semantic:siglip2_base",
+  "modelId": "siglip2-base-patch16-224",
+  "displayName": "SigLIP2 Base (Text Companion)",
+  "modelVersion": 1,
+  "runtime": "onnx",
+  "files": {
+    "textModel": "text_model.onnx",
+    "tokenizerJson": "tokenizer.json"
+  },
+  "contract": {
+    "embeddingDim": 768,
+    "contextLength": 64,
+    "maxSeqLen": 64,
+    "tokenizerType": "sentencepiece",
+    "lowercase": true,
+    "nfkcNormalize": true,
+    "skipEnglishTranslation": true,
+    "l2Normalize": true,
+    "pooling": "eos",
+    "inputBindings": {
+      "input_ids": "input_ids",
+      "attention_mask": "attention_mask",
+      "token_type_ids": null,
+      "dtype": "int64"
+    }
+  }
+}
+```
+
 ---
 
 ## 4. Per-Slot Contracts & Tensor / Pre-Postprocessing Invariants
 
 ### 4.1 Slot `semantic` — `clip_dual_encoder_onnx` (`runtime = "onnx"`)
 
-Dual-encoder CLIP / EVA02-CLIP architecture providing normalized image and text embeddings in a shared vector space isolated by `SemanticVectorSpace` (`providerId`, `modelId`, `modelVersion`, `embeddingDim`).
+Dual-encoder CLIP / EVA02-CLIP architecture (`mode = "full_dual_encoder"`) or text-only search companion (`mode = "text_only_companion"`, v2 only) providing normalized embeddings in a vector space isolated by `SemanticVectorSpace` (`providerId`, `modelId`, `modelVersion`, `embeddingDim`).
 
-#### `files`
-- `visualModel` *(required)*: ONNX visual encoder (`.onnx`).
+#### `files` Matrix by `(mode, tokenizerType)`
+- `visualModel` *(conditional)*: ONNX visual encoder (`.onnx`). **Required** when `mode == "full_dual_encoder"`; **forbidden** when `mode == "text_only_companion"`.
 - `textModel` *(required)*: ONNX text encoder (`.onnx`).
-- `vocab` *(required)*: JSON object mapping BPE token strings to integer IDs (`vocab.json`). Must contain entries for `sotTokenId` and `eotTokenId`.
-- `merges` *(required)*: UTF-8 BPE merge table (`merges.txt`) containing at least one non-comment merge pair.
-- `tokenizerConfig` *(optional)*: JSON tokenizer metadata (`tokenizer_config.json`).
+- Tokenizer assets (each bounded by `MAX_TEXT_ASSET_BYTES = 32 MiB`):
+  - `tokenizerType == "byte_bpe"` *(default)*:
+    - `vocab` *(required)*: JSON object mapping BPE token strings to integer IDs (`vocab.json`), containing entries for `sotTokenId` and `eotTokenId`.
+    - `merges` *(required)*: UTF-8 BPE merge table (`merges.txt`) containing at least one non-comment merge pair.
+    - `tokenizerConfig` *(optional)*: JSON tokenizer metadata (`tokenizer_config.json`).
+  - `tokenizerType == "wordpiece"` *(v2 only)*:
+    - `vocabTxt` and/or `tokenizerJson` *(at least one required)*: `vocabTxt` is a UTF-8 newline-delimited vocabulary file (`vocab.txt`); `tokenizerJson` is a UTF-8 HuggingFace `tokenizer.json` JSON object with non-empty `model.vocab`. (`vocab`, `merges`, `spModel` are forbidden.)
+    - `tokenizerConfig` *(optional)*.
+  - `tokenizerType == "sentencepiece"` *(v2 only)*:
+    - `spModel` and/or `tokenizerJson` *(at least one required)*: `spModel` is a non-empty valid Protobuf `ModelProto` binary (`.model`) containing `pieces`; `tokenizerJson` is a UTF-8 HuggingFace `tokenizer.json` JSON object with non-empty `model.vocab`. (`vocab`, `merges`, `vocabTxt` are forbidden.)
+    - `tokenizerConfig` *(optional)*.
 
 #### `contract`
 | Key | Type | Default | Constraint |
 |---|---|---|---|
-| `imageSize` | `int` | *(required)* | `> 0` (e.g. `224` or `336`) |
-| `contextLength` | `int` | `77` | `> 0` |
+| `imageSize` | `int` | *(required in `full_dual_encoder`; optional in `text_only_companion`)* | `> 0` (e.g. `224` or `336`) |
+| `contextLength` | `int` | `77` (or `maxSeqLen` in v2) | `> 0` |
 | `embeddingDim` | `int` | *(required)* | `> 0` (e.g. `512` or `768`) |
-| `mean` | `float[3]` | `[0.48145466, 0.4578275, 0.40821073]` | 3 finite floats |
-| `std` | `float[3]` | `[0.26862954, 0.26130258, 0.27577711]` | 3 finite floats `> 0` |
-| `sotTokenId` | `int` | `49406` | `>= 0` (present in `vocab` values) |
-| `eotTokenId` | `int` | `49407` | `>= 0` (present in `vocab` values) |
+| `mean` | `float[3]` | `[0.48145466, 0.4578275, 0.40821073]` | 3 finite floats (used in `full_dual_encoder`) |
+| `std` | `float[3]` | `[0.26862954, 0.26130258, 0.27577711]` | 3 finite floats `> 0` (used in `full_dual_encoder`) |
+| `sotTokenId` | `int` | `49406` | `>= 0` (present in `vocab` values for `byte_bpe`) |
+| `eotTokenId` | `int` | `49407` | `>= 0` (present in `vocab` values for `byte_bpe`) |
 | `l2Normalize` | `bool` | `true` | boolean |
+| `tokenizerType` *(v2)* | `string` | `"byte_bpe"` | `"byte_bpe"`, `"wordpiece"`, or `"sentencepiece"` |
+| `maxSeqLen` *(v2)* | `int` | `contextLength` | `> 0` (if both `contextLength` and `maxSeqLen` are present, `maxSeqLen <= contextLength`) |
+| `lowercase` *(v2)* | `bool` | `true` | boolean |
+| `nfkcNormalize` *(v2)* | `bool` | `false` | boolean |
+| `skipEnglishTranslation` *(v2)* | `bool` | `false` | When `true`, Android skips `BilingualQueryBridge` English translation and passes the user's native query directly to the tokenizer |
+| `pooling` *(v2)* | `string` | `"eos"` | One of `"eos"`, `"cls"`, `"mean"`, `"first_output"` |
+| `inputBindings` *(v2)* | `object` | *(optional for 1-input models; required for 2–3 inputs)* | `{ "input_ids": "<name>", "attention_mask": "<name\|null>", "token_type_ids": "<name\|null>", "dtype": "int64\|int32" }` |
 
 #### Tensor & Pre/Postprocessing Invariants
-- **`visualModel`**:
+- **`visualModel`** *(present only when `mode == "full_dual_encoder"`)*:
   - Inputs: exactly 1 non-initializer input of type `FLOAT` (`float32`), rank 4 NCHW `[B, 3, imageSize, imageSize]` (`C == 3`; `H` and `W` must equal `imageSize` if statically specified, or be dynamic/symbolic).
   - Outputs: 1 primary `FLOAT` output of rank 2 `[B, embeddingDim]` or rank 3 `[B, N, embeddingDim]` (trailing dim must equal `embeddingDim` if static; rank-3 tokens are mean-pooled along axis `1`).
   - Preprocessing: scale short side to `imageSize`, center-crop `imageSize × imageSize`, convert to RGB `float32` in `[0, 1]` (`pixel / 255.0`), normalize `(x - mean[c]) / std[c]`, pack NCHW.
 - **`textModel`**:
-  - Inputs: exactly 1 non-initializer input of type `INT64` (preferred) or `INT32`, rank 2 `[B, contextLength]` (`L == contextLength` if static, or dynamic).
-  - Outputs: 1 primary `FLOAT` output of rank 2 `[B, embeddingDim]` (trailing dim must equal `embeddingDim` if static).
-  - Preprocessing: BPE-encode text wrapped in `[sotTokenId, ..., eotTokenId]` and pad trailing positions to `contextLength` with `0`.
-- Postprocessing: apply L2 normalization when `l2Normalize = true`.
+  - Inputs:
+    - **v1**: exactly 1 non-initializer input of type `INT64` or `INT32`, rank 2 `[B, contextLength]`.
+    - **v2**: `1..3` non-initializer inputs, each of type `INT64` or `INT32` (matching `inputBindings.dtype` if specified), rank 2 `[B, L]` (`L == maxSeqLen` if static, or dynamic). Every non-null `inputBindings` tensor name (`input_ids`, `attention_mask`, `token_type_ids`) **MUST** exist in `textModel` inputs, and every `textModel` input **MUST** be bound (models with `> 1` input **MUST** provide `inputBindings`).
+  - Outputs:
+    - **v1**: 1 primary `FLOAT` output of rank 2 `[B, embeddingDim]` (trailing dim must equal `embeddingDim` if static).
+    - **v2**: primary `FLOAT` output of rank 2 `[B, embeddingDim]` or rank 3 `[B, L, embeddingDim]` (trailing dim must equal `embeddingDim` if static; rank-3 sequences are pooled per `contract.pooling`).
+  - Preprocessing:
+    - `byte_bpe`: BPE-encode text wrapped in `[sotTokenId, ..., eotTokenId]` and pad trailing positions to `maxSeqLen` with `0`.
+    - `wordpiece` / `sentencepiece`: apply `nfkcNormalize` / `lowercase` per contract, tokenize to `input_ids`, `attention_mask`, and `token_type_ids` padded/truncated to `maxSeqLen`, feeding only bound tensor names.
+- Postprocessing: apply `pooling` (for rank-3 v2 outputs) and L2 normalization when `l2Normalize = true`.
 
 ---
 
@@ -311,4 +385,27 @@ python3 scripts/package_model_zip.py validate dist/model_packages/ppocr-v6det-v5
 python scripts/export_eva02_b16_onnx.py \
   --output-dir /path/to/export_tmp \
   --package-zip dist/model_packages/eva02-clip-b16-224.zip
+```
+
+### Pack a v2 `text_only_companion` SentencePiece package
+```bash
+/usr/bin/python3 scripts/package_model_zip.py pack \
+  --schema-version 2 \
+  --slot semantic \
+  --mode text_only_companion \
+  --provider-id imported:semantic:siglip2_base \
+  --model-id siglip2-base-patch16-224 \
+  --display-name "SigLIP2 Base (Text Companion)" \
+  --model-version 1 \
+  --text-model path/to/text_model.onnx \
+  --tokenizer-type sentencepiece \
+  --tokenizer-json path/to/tokenizer.json \
+  --embedding-dim 768 \
+  --max-seq-len 64 \
+  --lowercase \
+  --nfkc-normalize \
+  --skip-english-translation \
+  --pooling eos \
+  --input-bindings '{"input_ids":"input_ids","attention_mask":"attention_mask","token_type_ids":null,"dtype":"int64"}' \
+  --output dist/model_packages/siglip2-base-text-companion.zip
 ```

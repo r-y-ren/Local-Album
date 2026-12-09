@@ -73,7 +73,10 @@ class MainActivity : ComponentActivity() {
         object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                SettingsViewModel(container.settingsRepository) as T
+                SettingsViewModel(
+                    repository = container.settingsRepository,
+                    externalVolumePreferencesStore = container.externalVolumePreferencesStore,
+                ) as T
         }
     }
 

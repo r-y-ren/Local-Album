@@ -361,7 +361,12 @@ private fun DuplicatePhotoThumb(
     ) {
         AsyncImage(
             model = ImageRequest.Builder(context)
-                .data(java.io.File(path))
+                .data(
+                    com.renyxin.localalbum.core.storage.MediaCoilModel.forPath(
+                        path,
+                        com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.SIZE_GRID,
+                    ),
+                )
                 .allowRgb565(true)
                 .crossfade(true)
                 .size(256)

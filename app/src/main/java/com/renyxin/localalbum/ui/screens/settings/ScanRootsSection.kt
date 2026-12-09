@@ -5,42 +5,86 @@ package com.renyxin.localalbum.ui.screens.settings
  *
  * 内容：常用预设目录 FlowRow、图形化目录选择入口与已配置根目录列表。
  */
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.FolderSpecial
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.Storage
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.renyxin.localalbum.core.portable.PortableLibraryProbe
+import com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity
+import com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesSnapshot
+import com.renyxin.localalbum.edition.EditionUiContribution
 import com.renyxin.localalbum.ui.SectionCard
+import com.renyxin.localalbum.ui.components.DirectoryPickerDialog
 import com.renyxin.localalbum.ui.presetDirectories
 import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
 import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
+import com.renyxin.localalbum.ui.vm.AlbumViewModel
 import com.renyxin.localalbum.ui.vm.SettingsViewModel
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -49,6 +93,7 @@ internal fun ScanRootsSection(
     scanRoots: List<String>,
     viewModel: SettingsViewModel,
     onOpenPicker: () -> Unit,
+    externalPrefs: ExternalVolumePreferencesSnapshot = ExternalVolumePreferencesSnapshot(),
 ) {
     SectionCard(
         verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
@@ -161,5 +206,940 @@ internal fun ScanRootsSection(
                 }
             }
         }
+
+        EditionUiContribution.ScanRootsPcOnlyAiToggle(
+            externalPrefs = externalPrefs,
+            settingsViewModel = viewModel,
+        )
     }
+}
+
+@Composable
+internal fun ExternalVolumesSection(
+    volumes: List<LibraryVolumeEntity>,
+    externalPrefs: ExternalVolumePreferencesSnapshot,
+    settingsViewModel: SettingsViewModel,
+    albumViewModel: AlbumViewModel,
+) {
+    var pendingRemovalVolume by remember { mutableStateOf<LibraryVolumeEntity?>(null) }
+    var showProbeDialog by remember { mutableStateOf(false) }
+    var showColdArchiveDialog by remember { mutableStateOf(false) }
+    val activeLeases by albumViewModel.activePortableLeases.collectAsStateWithLifecycle()
+    val probeState by albumViewModel.probeUiState.collectAsStateWithLifecycle()
+    val backupState by albumViewModel.backupState.collectAsStateWithLifecycle()
+    val fallbackRunning by albumViewModel.mobileFallbackRunning.collectAsStateWithLifecycle()
+    val fallbackMessage by albumViewModel.mobileFallbackStatusMessage.collectAsStateWithLifecycle()
+
+    if (showColdArchiveDialog) {
+        ColdArchiveMigrationDialog(
+            onlineVolumes = volumes.filter { it.isOnline },
+            initialLocalPaths = emptyList(),
+            onDismiss = { showColdArchiveDialog = false },
+            onConfirm = { paths, targetLibraryId, targetSubdir, cleanupPolicy ->
+                showColdArchiveDialog = false
+                albumViewModel.coldArchiveLocalPathsToVolume(
+                    localPaths = paths,
+                    targetLibraryId = targetLibraryId,
+                    targetSubdir = targetSubdir,
+                    cleanupPolicy = cleanupPolicy,
+                )
+            },
+        )
+    }
+
+    if (showProbeDialog) {
+        PortableLibraryProbeDialog(
+            probeState = probeState,
+            onProbe = albumViewModel::probePortableCandidate,
+            onClaim = { candidate, backend, metadata, initMissing, alias ->
+                albumViewModel.claimOrMergePortableCandidate(
+                    candidate = candidate,
+                    backend = backend,
+                    metadata = metadata,
+                    initializeIfMissing = initMissing,
+                    aliasOverride = alias,
+                )
+            },
+            onDismiss = {
+                albumViewModel.clearProbeState()
+                showProbeDialog = false
+            },
+        )
+    }
+
+    pendingRemovalVolume?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingRemovalVolume = null },
+            title = { Text("彻底移除该库") },
+            text = {
+                Text(
+                    "确认从本机移除外置库“${target.alias}”？" +
+                        "此操作将清除本机关联索引、缓存缩略图及已保存的访问凭据，不会删除外置盘或 NAS 上的原文件。",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        albumViewModel.removeVolumeCompletely(target.libraryId)
+                        pendingRemovalVolume = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Text("彻底移除该库")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemovalVolume = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    SectionCard(
+        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
+    ) {
+        val onlineCount = volumes.count { it.isOnline }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "外置存储与共享卷",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            if (volumes.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (onlineCount > 0) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHighest
+                    },
+                ) {
+                    Text(
+                        text = "$onlineCount/${volumes.size} 在线",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (onlineCount > 0) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                    )
+                }
+            }
+        }
+        Text(
+            text = "支持 USB 移动硬盘与路由器 SMB 共享卷。断连时自动隐藏离线媒体并保留索引，重连即秒级恢复。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        Button(
+            onClick = { showProbeDialog = true },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("open_portable_probe_wizard"),
+            shape = RoundedCornerShape(LocalAlbumRadius.Button),
+        ) {
+            Icon(Icons.Default.Add, contentDescription = null)
+            Spacer(Modifier.width(LocalAlbumSpacing.Small))
+            Text("探测并挂载外置库 / NAS")
+        }
+
+        if (volumes.isNotEmpty()) {
+            OutlinedButton(
+                onClick = { showColdArchiveDialog = true },
+                enabled = backupState !is AlbumViewModel.BackupState.InProgress && onlineCount > 0,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(LocalAlbumRadius.Button),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.DriveFileMove,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(LocalAlbumSpacing.Small))
+                Text("迁移本机照片到外置卷（冷归档）", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text(
+                text = "也可在「照片」页长按多选本地照片后点底栏「归档」直接搬运腾出空间。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        fallbackMessage?.let { msg ->
+            Surface(
+                shape = RoundedCornerShape(LocalAlbumRadius.Compact),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
+        }
+
+        Text(
+            text = "已登记外置卷 (${volumes.size})",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        if (volumes.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "尚未登记外置盘或 NAS 共享卷，点击上方按钮自动探测 .localalbum/ 索引。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                )
+            }
+        } else {
+            volumes.forEach { volume ->
+                val lease = activeLeases.firstOrNull { it.libraryId == volume.libraryId }
+                val writable = albumViewModel.isVolumeChannelWritable(volume.libraryId)
+                val channels = buildList {
+                    if (!volume.localRootPath.isNullOrBlank()) add("本地")
+                    if (!volume.safTreeUri.isNullOrBlank()) add("USB")
+                    if (!volume.smbHost.isNullOrBlank()) add("SMB")
+                }.ifEmpty { listOf(volume.transportKind) }.joinToString(" + ")
+
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(LocalAlbumRadius.Card),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(LocalAlbumSpacing.Medium),
+                        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
+                                    .background(
+                                        if (volume.isOnline) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceContainerHighest
+                                        },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Storage,
+                                    contentDescription = null,
+                                    tint = if (volume.isOnline) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(LocalAlbumSpacing.Medium))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = volume.alias,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (volume.isOnline) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.outline
+                                                },
+                                            ),
+                                    )
+                                    Text(
+                                        text = "$channels · ${if (volume.isOnline) "在线" else "离线"}" +
+                                            if (volume.lastSnapshotVersion.isNullOrBlank()) " · 待电脑识别" else "",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (volume.isOnline) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (lease != null) {
+                                    Text(
+                                        text = "${lease.ownerName} 索引中 (${lease.processedCount}/${lease.totalCount}) · 当前仍可浏览",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { albumViewModel.triggerVolumeSyncNow(volume.libraryId) },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "立即同步",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(
+                                onClick = { pendingRemovalVolume = volume },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = "彻底移除该库",
+                                    tint = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+
+                        EditionUiContribution.PortableMobileFallbackAction(
+                            volume = volume,
+                            activeLease = lease,
+                            isRunning = fallbackRunning,
+                            isWritable = writable,
+                            onRunFallback = albumViewModel::runPortableMobileFallback,
+                        )
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "此卷断连时清空缩略图缓存",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = volume.clearThumbsOnDisconnect,
+                                onCheckedChange = { enabled ->
+                                    albumViewModel.setVolumeClearThumbsOnDisconnect(
+                                        libraryId = volume.libraryId,
+                                        enabled = enabled,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+        Text(
+            text = "默认挂载与缓存策略",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "连接 Wi-Fi 时自动挂载 SMB",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Switch(
+                checked = externalPrefs.autoMountSmbOnWifi,
+                onCheckedChange = settingsViewModel::setAutoMountSmbOnWifi,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "插入 USB 时自动挂载",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Switch(
+                checked = externalPrefs.autoMountUsbOnAttach,
+                onCheckedChange = settingsViewModel::setAutoMountUsbOnAttach,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "新卷默认断连清空缩略图缓存",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    text = "断开后自动清理本机缓存的预览缩略图",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = externalPrefs.clearThumbsOnDisconnectDefault,
+                onCheckedChange = settingsViewModel::setClearThumbsOnDisconnectDefault,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun PortableLibraryProbeDialog(
+    probeState: AlbumViewModel.ProbeUiState,
+    onProbe: (PortableLibraryProbe.ProbeCandidate) -> Unit,
+    onClaim: (
+        PortableLibraryProbe.ProbeCandidate,
+        com.renyxin.localalbum.core.storage.StorageBackend,
+        PortableLibraryProbe.LibraryMetadata?,
+        Boolean,
+        String?,
+    ) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    var mode by remember { mutableStateOf("SMB") }
+    var localPath by remember { mutableStateOf("") }
+    var safTreeUri by remember { mutableStateOf("") }
+    var smbHost by remember { mutableStateOf("") }
+    var smbPort by remember { mutableStateOf("445") }
+    var smbShare by remember { mutableStateOf("") }
+    var smbSubdir by remember { mutableStateOf("") }
+    var smbUser by remember { mutableStateOf("") }
+    var smbPassword by remember { mutableStateOf("") }
+    var aliasOverride by remember { mutableStateOf("") }
+    var showLocalDirPicker by remember { mutableStateOf(false) }
+
+    val safTreePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            }
+            safTreeUri = uri.toString()
+        }
+    }
+
+    if (showLocalDirPicker) {
+        DirectoryPickerDialog(
+            onDismissRequest = { showLocalDirPicker = false },
+            onDirectorySelected = { selected ->
+                localPath = selected
+                showLocalDirPicker = false
+            },
+        )
+    }
+
+    fun dispatchProbe() {
+        val cand = when (mode) {
+            "LOCAL" -> PortableLibraryProbe.ProbeCandidate.Local(
+                rootPath = localPath.trim(),
+                alias = aliasOverride.ifBlank { null },
+            )
+            "SAF" -> PortableLibraryProbe.ProbeCandidate.Saf(
+                treeUri = safTreeUri.trim(),
+                displayName = aliasOverride.ifBlank { null },
+            )
+            else -> PortableLibraryProbe.ProbeCandidate.Smb(
+                host = smbHost.trim(),
+                port = smbPort.toIntOrNull() ?: 445,
+                share = smbShare.trim(),
+                subdir = smbSubdir.trim(),
+                username = smbUser.trim().ifBlank { null },
+                password = smbPassword.ifBlank { null },
+                alias = aliasOverride.ifBlank { null },
+            )
+        }
+        onProbe(cand)
+    }
+
+    val modeOptions = remember {
+        listOf("SMB" to "SMB", "SAF" to "USB", "LOCAL" to "本地")
+    }
+    val existingResult = (probeState as? AlbumViewModel.ProbeUiState.Result)
+        ?.takeIf { it.probeResult is PortableLibraryProbe.ProbeResult.ExistingLibrary && it.backend != null }
+    val existingLibrary = existingResult?.probeResult as? PortableLibraryProbe.ProbeResult.ExistingLibrary
+    val isClaimed = probeState is AlbumViewModel.ProbeUiState.Claimed
+    val isProbing = probeState is AlbumViewModel.ProbeUiState.Probing
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("智能路径探测") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+            ) {
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    modeOptions.forEachIndexed { index, (key, label) ->
+                        SegmentedButton(
+                            selected = mode == key,
+                            onClick = { mode = key },
+                            shape = SegmentedButtonDefaults.itemShape(index = index, count = modeOptions.size),
+                            label = {
+                                Text(
+                                    text = label,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            },
+                        )
+                    }
+                }
+                when (mode) {
+                    "LOCAL" -> {
+                        OutlinedTextField(
+                            value = localPath,
+                            onValueChange = { localPath = it },
+                            label = { Text("本地目录路径") },
+                            placeholder = { Text("/storage/emulated/0/...") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                            trailingIcon = {
+                                IconButton(onClick = { showLocalDirPicker = true }) {
+                                    Icon(
+                                        imageVector = Icons.Default.FolderOpen,
+                                        contentDescription = "浏览本地目录",
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = "提示：Android 11+ 读取外置或公共目录的 .localalbum/ 建议优先使用「USB」选择器。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    "SAF" -> {
+                        OutlinedButton(
+                            onClick = { safTreePicker.launch(null) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(LocalAlbumSpacing.Small))
+                            Text(
+                                text = if (safTreeUri.isBlank()) {
+                                    "选择 USB / 外置文件夹"
+                                } else {
+                                    "已选：${formatSafTreeDisplayLabel(safTreeUri)}"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (safTreeUri.isNotBlank()) {
+                            Text(
+                                text = "已获取系统目录访问授权，点击下方「开始探测」检测便携库索引。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    else -> {
+                        OutlinedTextField(
+                            value = smbHost,
+                            onValueChange = { smbHost = it },
+                            label = { Text("SMB 主机 / IP") },
+                            placeholder = { Text("192.168.8.1") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small)) {
+                            OutlinedTextField(
+                                value = smbPort,
+                                onValueChange = { smbPort = it },
+                                label = { Text("端口") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                                modifier = Modifier.weight(0.34f),
+                            )
+                            OutlinedTextField(
+                                value = smbShare,
+                                onValueChange = { smbShare = it },
+                                label = { Text("共享名") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                                modifier = Modifier.weight(0.66f),
+                            )
+                        }
+                        OutlinedTextField(
+                            value = smbSubdir,
+                            onValueChange = { smbSubdir = it },
+                            label = { Text("子目录（可选）") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small)) {
+                            OutlinedTextField(
+                                value = smbUser,
+                                onValueChange = { smbUser = it },
+                                label = { Text("用户名") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedTextField(
+                                value = smbPassword,
+                                onValueChange = { smbPassword = it },
+                                label = { Text("密码") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = aliasOverride,
+                    onValueChange = { aliasOverride = it },
+                    label = { Text("显示别名（可选）") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                when (probeState) {
+                    AlbumViewModel.ProbeUiState.Idle -> Unit
+                    AlbumViewModel.ProbeUiState.Probing -> {
+                        Surface(
+                            shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(LocalAlbumSpacing.Small))
+                                Text("正在探测目录结构（2秒超时保护）…", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                    is AlbumViewModel.ProbeUiState.Error -> {
+                        ProbeStatusCard(
+                            isError = true,
+                            message = probeState.message,
+                        )
+                    }
+                    is AlbumViewModel.ProbeUiState.Claimed -> {
+                        Surface(
+                            shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                                modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "已挂载「${probeState.volume.alias}」，现在可在照片与相册中浏览。",
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                    is AlbumViewModel.ProbeUiState.Result -> {
+                        when (val res = probeState.probeResult) {
+                            is PortableLibraryProbe.ProbeResult.NestedRootRejected -> {
+                                ProbeStatusCard(isError = true, message = res.reason)
+                            }
+                            is PortableLibraryProbe.ProbeResult.Timeout -> {
+                                ProbeStatusCard(
+                                    isError = true,
+                                    message = "探测超时 (${res.timeoutMs}ms)，请检查网络、共享服务或 USB 连接。",
+                                )
+                            }
+                            is PortableLibraryProbe.ProbeResult.Unreachable -> {
+                                val needsPermission = res.message.contains("无权限")
+                                ProbeStatusCard(
+                                    isError = true,
+                                    message = "目录不可达：${res.message}",
+                                ) {
+                                    if (needsPermission) {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                                            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
+                                        ) {
+                                            TextButton(onClick = { mode = "SAF" }) {
+                                                Text("改用 USB (SAF)")
+                                            }
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                                TextButton(
+                                                    onClick = {
+                                                        val intent = Intent(
+                                                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                                            Uri.parse("package:${context.packageName}"),
+                                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        runCatching { context.startActivity(intent) }
+                                                    },
+                                                ) {
+                                                    Text("去授所有文件权限")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            is PortableLibraryProbe.ProbeResult.UnindexedDirectory -> {
+                                Surface(
+                                    shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                                        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                                    ) {
+                                        Text(
+                                            "未检测到 .localalbum/library.json（${res.statusLabel}）。" +
+                                                if (res.writable) "可初始化新便携库，或先登记路径等待电脑扫描。" else "当前目录只读。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                                            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                                        ) {
+                                            if (res.writable && probeState.backend != null) {
+                                                Button(
+                                                    onClick = {
+                                                        onClaim(
+                                                            probeState.candidate,
+                                                            probeState.backend,
+                                                            null,
+                                                            true,
+                                                            aliasOverride.ifBlank { null },
+                                                        )
+                                                    },
+                                                ) { Text("初始化便携库", maxLines = 1, softWrap = false) }
+                                            }
+                                            if (probeState.backend != null) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        onClaim(
+                                                            probeState.candidate,
+                                                            probeState.backend,
+                                                            null,
+                                                            false,
+                                                            aliasOverride.ifBlank { null },
+                                                        )
+                                                    },
+                                                ) { Text("仅登记路径", maxLines = 1, softWrap = false) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            is PortableLibraryProbe.ProbeResult.ExistingLibrary -> {
+                                val mergeHint = if (res.existingVolume != null) " · 将自动合并为双通道" else ""
+                                Surface(
+                                    shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            "已发现便携库「${res.metadata.alias}」$mergeHint",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        )
+                                        res.manifestSummary?.let { ms ->
+                                            Text(
+                                                "共 ${ms.mediaCount} 项媒体 · 快照 ${ms.snapshotVersion}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                            )
+                                        }
+                                        Text(
+                                            "库 ID：${res.metadata.libraryId}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
+                                        )
+                                        if (res.hasActiveLease && res.lease != null) {
+                                            Text(
+                                                "${res.lease.ownerName} 正在索引 (${res.lease.processedCount}/${res.lease.totalCount}) · 当前仍可流畅浏览",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.tertiary,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                isClaimed -> {
+                    Button(onClick = onDismiss) { Text("完成") }
+                }
+                existingResult != null && existingLibrary != null -> {
+                    Button(
+                        onClick = {
+                            onClaim(
+                                existingResult.candidate,
+                                existingResult.backend!!,
+                                existingLibrary.metadata,
+                                false,
+                                aliasOverride.ifBlank { null },
+                            )
+                        },
+                    ) {
+                        Text(if (existingLibrary.existingVolume != null) "合并并挂载通道" else "一键挂载便携库")
+                    }
+                }
+                else -> {
+                    Button(
+                        enabled = !isProbing,
+                        onClick = ::dispatchProbe,
+                    ) {
+                        Text(if (isProbing) "探测中…" else "开始探测")
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (existingResult != null) {
+                    TextButton(enabled = !isProbing, onClick = ::dispatchProbe) {
+                        Text("重新探测")
+                    }
+                }
+                if (!isClaimed) {
+                    TextButton(onClick = onDismiss) {
+                        Text("关闭")
+                    }
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun ProbeStatusCard(
+    isError: Boolean,
+    message: String,
+    actions: (@Composable () -> Unit)? = null,
+) {
+    Surface(
+        shape = RoundedCornerShape(LocalAlbumRadius.Button),
+        color = if (isError) {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ErrorOutline,
+                    contentDescription = null,
+                    tint = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = message,
+                    color = if (isError) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            actions?.invoke()
+        }
+    }
+}
+
+private fun formatSafTreeDisplayLabel(rawUri: String): String {
+    val parsed = runCatching { Uri.parse(rawUri.trim()) }.getOrNull() ?: return rawUri
+    val encodedPath = parsed.encodedPath.orEmpty()
+    val marker = "/tree/"
+    val idx = encodedPath.indexOf(marker)
+    val docId = if (idx >= 0) Uri.decode(encodedPath.substring(idx + marker.length)) else rawUri
+    val colonIdx = docId.indexOf(':')
+    if (colonIdx < 0) return docId.ifBlank { rawUri }
+    val volume = docId.substring(0, colonIdx)
+    val rel = docId.substring(colonIdx + 1).trimStart('/')
+    val volumeLabel = if (volume.equals("primary", ignoreCase = true)) "内部存储" else "外置卷($volume)"
+    return if (rel.isEmpty()) volumeLabel else "$volumeLabel/$rel"
 }

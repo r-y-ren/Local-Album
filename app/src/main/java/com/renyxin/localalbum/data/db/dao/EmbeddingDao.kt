@@ -46,8 +46,25 @@ interface EmbeddingDao {
     @Query("SELECT * FROM media_embeddings WHERE :afterPath IS NULL OR filePath > :afterPath ORDER BY filePath LIMIT :limit")
     suspend fun getPagedAfter(afterPath: String?, limit: Int): List<MediaEmbedding>
 
-    /** 架构边界：Exact 搜索和聚类只能显式扫描一个向量空间。 */
-    @Query("SELECT * FROM media_embeddings WHERE spaceId = :spaceId AND (:afterPath IS NULL OR filePath > :afterPath) ORDER BY filePath LIMIT :limit")
+    /** 仅备份/maintenance 可跨空间复合主键分页（filePath, spaceId）；运行时检索禁止调用。 */
+    @Query("""
+        SELECT * FROM media_embeddings
+        WHERE (:afterPath IS NULL OR filePath > :afterPath OR (filePath = :afterPath AND (:afterSpaceId IS NULL OR spaceId > :afterSpaceId)))
+        ORDER BY filePath ASC, spaceId ASC
+        LIMIT :limit
+    """)
+    suspend fun getPagedAfterComposite(afterPath: String?, afterSpaceId: String?, limit: Int): List<MediaEmbedding>
+
+    /** 架构边界：Exact 搜索和聚类只能显式扫描一个向量空间（同时过滤离线/已回收媒体）。 */
+    @Query("""
+        SELECT e.* FROM media_embeddings e
+        LEFT JOIN media_items m ON m.filePath = e.filePath
+        WHERE e.spaceId = :spaceId
+          AND (m.filePath IS NULL OR (m.isOnline = 1 AND m.isTrashed = 0))
+          AND (:afterPath IS NULL OR e.filePath > :afterPath)
+        ORDER BY e.filePath ASC
+        LIMIT :limit
+    """)
     suspend fun getPagedAfterInSpace(spaceId: String, afterPath: String?, limit: Int): List<MediaEmbedding>
 
     /** 回填候选可跨 legacy；Worker 以 filePath keyset 有界处理。 */
@@ -75,10 +92,19 @@ interface EmbeddingDao {
     @Query("SELECT filePath FROM media_embeddings")
     suspend fun getAllFilePaths(): List<String>
 
-    @Query("SELECT COUNT(*) FROM media_embeddings")
+    @Query("""
+        SELECT COUNT(*) FROM media_embeddings e
+        LEFT JOIN media_items m ON m.filePath = e.filePath
+        WHERE (m.filePath IS NULL OR (m.isOnline = 1 AND m.isTrashed = 0))
+    """)
     suspend fun getCount(): Int
 
-    @Query("SELECT COUNT(*) FROM media_embeddings WHERE spaceId = :spaceId")
+    @Query("""
+        SELECT COUNT(*) FROM media_embeddings e
+        LEFT JOIN media_items m ON m.filePath = e.filePath
+        WHERE e.spaceId = :spaceId
+          AND (m.filePath IS NULL OR (m.isOnline = 1 AND m.isTrashed = 0))
+    """)
     suspend fun getCountInSpace(spaceId: String): Int
 
     @Query("SELECT COUNT(*) FROM media_embeddings WHERE modelVersion = :modelVersion")
@@ -91,6 +117,10 @@ interface EmbeddingDao {
     @Transaction
     suspend fun deleteByFilePaths(filePaths: List<String>)
 
+    @Query("DELETE FROM media_embeddings WHERE filePath IN (:filePaths) AND spaceId = :spaceId")
+    @Transaction
+    suspend fun deleteByFilePathsInSpace(filePaths: List<String>, spaceId: String)
+
     @Query("DELETE FROM media_embeddings")
     @Transaction
     suspend fun clearAll()
@@ -101,10 +131,29 @@ interface EmbeddingDao {
     @Query("""
         SELECT m.filePath FROM media_items m
         LEFT JOIN media_embeddings e ON m.filePath = e.filePath
-        WHERE m.isTrashed = 0 AND e.filePath IS NULL
+        WHERE m.isTrashed = 0 AND m.isOnline = 1 AND e.filePath IS NULL
         LIMIT :limit
     """)
     suspend fun getMissingEmbeddings(limit: Int): List<String>
+
+    /** 按指定向量空间查询尚缺嵌入的在线非回收媒体路径。 */
+    @Query("""
+        SELECT m.filePath FROM media_items m
+        LEFT JOIN media_embeddings e ON m.filePath = e.filePath AND e.spaceId = :spaceId
+        WHERE m.isTrashed = 0 AND m.isOnline = 1 AND e.filePath IS NULL
+        ORDER BY m.filePath ASC
+        LIMIT :limit
+    """)
+    suspend fun getMissingEmbeddingsInSpace(spaceId: String, limit: Int): List<String>
+
+    /** 查询当前拥有在线非回收媒体的活跃语义空间列表。 */
+    @Query("""
+        SELECT DISTINCT e.spaceId FROM media_embeddings e
+        INNER JOIN media_items m ON m.filePath = e.filePath
+        WHERE m.isTrashed = 0 AND m.isOnline = 1 AND e.spaceId != ''
+        ORDER BY e.spaceId ASC
+    """)
+    suspend fun getDistinctSpaces(): List<String>
 
     /**
      * 查询模型版本过期的嵌入记录路径（模型升级后需重建）。

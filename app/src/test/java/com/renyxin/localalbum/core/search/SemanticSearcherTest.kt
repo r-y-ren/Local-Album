@@ -45,6 +45,10 @@ class SemanticSearcherTest {
 
         override suspend fun getPagedAfter(afterPath: String?, limit: Int): List<MediaEmbedding> =
             store.toSortedMap().values.filter { afterPath == null || it.filePath > afterPath }.take(limit)
+        override suspend fun getPagedAfterComposite(afterPath: String?, afterSpaceId: String?, limit: Int): List<MediaEmbedding> =
+            store.values.sortedWith(compareBy<MediaEmbedding> { it.filePath }.thenBy { it.spaceId })
+                .filter { afterPath == null || it.filePath > afterPath || (it.filePath == afterPath && (afterSpaceId == null || it.spaceId > afterSpaceId)) }
+                .take(limit)
         override suspend fun getPagedAfterInSpace(spaceId: String, afterPath: String?, limit: Int) =
             store.toSortedMap().values.filter { it.spaceId == spaceId && (afterPath == null || it.filePath > afterPath) }.take(limit)
         override suspend fun getLegacyBackfillPage(legacySpaceId: String, afterPath: String?, limit: Int) =
@@ -67,11 +71,19 @@ class SemanticSearcherTest {
             for (p in filePaths) store.remove(p)
         }
 
+        override suspend fun deleteByFilePathsInSpace(filePaths: List<String>, spaceId: String) {
+            for (p in filePaths) if (store[p]?.spaceId == spaceId) store.remove(p)
+        }
+
         override suspend fun clearAll() {
             store.clear()
         }
 
         override suspend fun getMissingEmbeddings(limit: Int): List<String> = emptyList()
+
+        override suspend fun getMissingEmbeddingsInSpace(spaceId: String, limit: Int): List<String> = emptyList()
+
+        override suspend fun getDistinctSpaces(): List<String> = store.values.map { it.spaceId }.distinct().sorted()
 
         override suspend fun getStaleEmbeddings(currentVersion: Int): List<String> =
             store.values.filter { it.modelVersion != currentVersion }.map { it.filePath }

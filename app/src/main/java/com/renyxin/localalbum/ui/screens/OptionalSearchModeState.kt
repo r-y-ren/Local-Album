@@ -5,6 +5,7 @@ import com.renyxin.localalbum.core.model.MediaItem
 data class OptionalSearchResult(
     val mediaItem: MediaItem,
     val relevance: Float,
+    val initialSeekMs: Long? = null,
 )
 
 enum class OptionalSearchStatus {

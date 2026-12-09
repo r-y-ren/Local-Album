@@ -92,7 +92,7 @@ class FullSmokeE2eTest {
         ComposeE2eUtils.waitUntilText(composeRule, "已聚类").assertIsDisplayed()
 
         // Open cluster detail and verify photos load
-        composeRule.onNodeWithText("小明").performClick()
+        composeRule.onNodeWithContentDescription("小明").performClick()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "命名人物").assertIsDisplayed()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "ming_1.png").assertIsDisplayed()
 

@@ -477,7 +477,12 @@ private fun TagHubGridCard(
                 if (!cover.isNullOrBlank()) {
                     val req = remember(cover) {
                         ImageRequest.Builder(context)
-                            .data(File(cover))
+                            .data(
+                                com.renyxin.localalbum.core.storage.MediaCoilModel.forPath(
+                                    cover,
+                                    com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.SIZE_GRID,
+                                ),
+                            )
                             .size(THUMB_REQUEST_SIZE_GRID)
                             .allowRgb565(true)
                             .crossfade(true)
@@ -656,7 +661,12 @@ private fun TagCompactListRow(
                 if (!cover.isNullOrBlank()) {
                     val req = remember(cover) {
                         ImageRequest.Builder(context)
-                            .data(File(cover))
+                            .data(
+                                com.renyxin.localalbum.core.storage.MediaCoilModel.forPath(
+                                    cover,
+                                    com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.SIZE_GRID,
+                                ),
+                            )
                             .size(THUMB_REQUEST_SIZE_COVER)
                             .allowRgb565(true)
                             .build()

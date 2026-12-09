@@ -53,14 +53,21 @@ class SemanticClusterRecommenderTest {
             largestRequestedPage = maxOf(largestRequestedPage, limit)
             return embeddings.filter { afterPath == null || it.filePath > afterPath }.take(limit)
         }
+        override suspend fun getPagedAfterComposite(afterPath: String?, afterSpaceId: String?, limit: Int): List<MediaEmbedding> =
+            embeddings.sortedWith(compareBy<MediaEmbedding> { it.filePath }.thenBy { it.spaceId })
+                .filter { afterPath == null || it.filePath > afterPath || (it.filePath == afterPath && (afterSpaceId == null || it.spaceId > afterSpaceId)) }
+                .take(limit)
         override suspend fun getAllFilePaths(): List<String> = embeddings.map { it.filePath }
         override suspend fun getCount(): Int = embeddings.size
         override suspend fun getCountInSpace(spaceId: String) = embeddings.count { it.spaceId == spaceId }
         override suspend fun getCountByModelVersion(modelVersion: Int): Int = embeddings.count { it.modelVersion == modelVersion }
         override suspend fun deleteByFilePath(filePath: String) {}
         override suspend fun deleteByFilePaths(filePaths: List<String>) {}
+        override suspend fun deleteByFilePathsInSpace(filePaths: List<String>, spaceId: String) {}
         override suspend fun clearAll() {}
         override suspend fun getMissingEmbeddings(limit: Int): List<String> = emptyList()
+        override suspend fun getMissingEmbeddingsInSpace(spaceId: String, limit: Int): List<String> = emptyList()
+        override suspend fun getDistinctSpaces(): List<String> = embeddings.map { it.spaceId }.distinct().sorted()
         override suspend fun getStaleEmbeddings(currentVersion: Int): List<String> = emptyList()
     }
 

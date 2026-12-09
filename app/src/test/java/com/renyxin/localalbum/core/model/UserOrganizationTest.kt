@@ -143,10 +143,13 @@ class UserOrganizationTest {
             Mockito.verify(customAlbumDao).removeMembers(3L, paths)
             Mockito.verify(customAlbumDao, Mockito.never()).removeMembers(2L, paths)
 
-            // 删除父分类会级联删除子树索引（1, 2, 3），不会触发任何 mediaDao 删除
+            // 删除父分类会软删子树索引（1, 2, 3），不会触发任何 mediaDao 删除
             repo.deleteCustomAlbum(1L)
             Mockito.verify(customAlbumDao).deleteMembersByAlbumIds(listOf(1L, 2L, 3L))
-            Mockito.verify(customAlbumDao).deleteAlbumsByIds(listOf(1L, 2L, 3L))
+            Mockito.verify(customAlbumDao).softDeleteAlbumsByIds(
+                Mockito.eq(listOf(1L, 2L, 3L)) ?: emptyList(),
+                Mockito.anyLong(),
+            )
             Mockito.verify(mediaDao, Mockito.never()).deleteByPaths(Mockito.anyList())
         } finally {
             repo.dispose()
@@ -188,7 +191,7 @@ class UserOrganizationTest {
 
             repo.deleteUserTag(10L)
             Mockito.verify(userTagDao).deleteRefsByTagId(10L)
-            Mockito.verify(userTagDao).deleteTagById(10L)
+            Mockito.verify(userTagDao).softDeleteTagById(Mockito.eq(10L), Mockito.anyLong())
             Mockito.verify(mediaDao, Mockito.times(2)).syncFtsRowsFromMainTable(files)
         } finally {
             repo.dispose()

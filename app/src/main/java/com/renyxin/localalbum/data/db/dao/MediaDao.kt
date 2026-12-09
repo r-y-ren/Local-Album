@@ -23,7 +23,7 @@ interface MediaDao {
     suspend fun getAllForLegacyExport(): List<MediaEntity>
 
     // ---- 分页查询 (Paging 3 支持) ----
-    @Query("SELECT * FROM media_items WHERE isTrashed = 0 ORDER BY capturedAtMs DESC LIMIT :limit OFFSET :offset")
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND isOnline = 1 ORDER BY capturedAtMs DESC LIMIT :limit OFFSET :offset")
     suspend fun getPaged(limit: Int, offset: Int): List<MediaEntity>
 
     /** P2-A 备份稳定 keyset；包含回收站记录，避免恢复后丢失用户状态。 */
@@ -37,10 +37,10 @@ interface MediaDao {
     @Query("""
         SELECT filePath, fileSize, qualityScore, modifiedAtMs
         FROM media_items
-        WHERE isTrashed = 0 AND fileSize > 0
+        WHERE isTrashed = 0 AND isOnline = 1 AND libraryId IS NULL AND fileSize > 0
           AND fileSize IN (
               SELECT fileSize FROM media_items
-              WHERE isTrashed = 0 AND fileSize > 0
+              WHERE isTrashed = 0 AND isOnline = 1 AND libraryId IS NULL AND fileSize > 0
               GROUP BY fileSize HAVING COUNT(*) >= 2
           )
           AND (:afterPath IS NULL OR filePath > :afterPath)
@@ -49,7 +49,7 @@ interface MediaDao {
     suspend fun getDuplicateCandidatesAfter(afterPath: String?, limit: Int): List<DuplicateCandidate>
 
     // ---- Paging 3 PagingSource (Room 原生分页) ----
-    @Query("SELECT * FROM media_items WHERE isTrashed = 0 ORDER BY capturedAtMs DESC, filePath ASC")
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND isOnline = 1 ORDER BY capturedAtMs DESC, filePath ASC")
     fun pagingSource(): PagingSource<Int, MediaEntity>
 
     /** 目录、类型和有限排序均由类型安全查询模型映射为受观察的 SQL。 */
@@ -59,13 +59,13 @@ interface MediaDao {
     /** P1-A + Phase 8 + 统一标签：关键词、自定义多标签（AND/OR）、类型、日期、机型、内容域与 AIGC 筛选全部下推 SQL。 */
     @Query("""
         SELECT m.* FROM media_items m
-        WHERE m.isTrashed = 0
+        WHERE m.isTrashed = 0 AND m.isOnline = 1
           AND (
               m.filePath IN (SELECT filePath FROM media_items_fts WHERE media_items_fts MATCH :ftsQuery)
               OR (:tagKeyword IS NOT NULL AND :tagKeyword != '' AND EXISTS (
                   SELECT 1 FROM media_tag_refs tr
                   INNER JOIN user_tags ut ON ut.tagId = tr.tagId
-                  WHERE tr.filePath = m.filePath AND ut.normalizedName LIKE '%' || :tagKeyword || '%' ESCAPE '\'
+                  WHERE tr.filePath = m.filePath AND ut.isDeleted = 0 AND ut.normalizedName LIKE '%' || :tagKeyword || '%' ESCAPE '\'
               ))
           )
           AND (:mediaType IS NULL OR m.mediaType = :mediaType)
@@ -77,9 +77,13 @@ interface MediaDao {
           AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
           AND (:onlyFavorite = 0 OR m.isFavorite = 1)
           AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
+          AND (:sourceScope = 'ALL'
+               OR (:sourceScope = 'LOCAL_ONLY' AND m.libraryId IS NULL)
+               OR (:sourceScope = 'EXTERNAL_ONLY' AND m.libraryId IS NOT NULL))
           AND (:hasTags = 0 OR (
               SELECT COUNT(DISTINCT tr2.tagId) FROM media_tag_refs tr2
-              WHERE tr2.filePath = m.filePath AND tr2.tagId IN (:tagIds)
+              INNER JOIN user_tags ut2 ON ut2.tagId = tr2.tagId
+              WHERE tr2.filePath = m.filePath AND ut2.isDeleted = 0 AND tr2.tagId IN (:tagIds)
           ) >= :requiredTagCount)
         ORDER BY m.capturedAtMs DESC, m.filePath ASC
     """)
@@ -98,16 +102,17 @@ interface MediaDao {
         tagIds: List<Long> = listOf(-1L),
         requiredTagCount: Int = 1,
         tagKeyword: String? = null,
+        sourceScope: String = "ALL",
     ): PagingSource<Int, MediaEntity>
 
     /** 无关键词纯条件筛选 / 仅命中用户标签名（符号/emoji 等无 FTS token） / 主页统一标签时间线分页。 */
     @Query("""
         SELECT m.* FROM media_items m
-        WHERE m.isTrashed = 0
+        WHERE m.isTrashed = 0 AND m.isOnline = 1
           AND (:tagKeyword IS NULL OR :tagKeyword = '' OR EXISTS (
               SELECT 1 FROM media_tag_refs tr
               INNER JOIN user_tags ut ON ut.tagId = tr.tagId
-              WHERE tr.filePath = m.filePath AND ut.normalizedName LIKE '%' || :tagKeyword || '%' ESCAPE '\'
+              WHERE tr.filePath = m.filePath AND ut.isDeleted = 0 AND ut.normalizedName LIKE '%' || :tagKeyword || '%' ESCAPE '\'
           ))
           AND (:mediaType IS NULL OR m.mediaType = :mediaType)
           AND (:startMs IS NULL OR m.capturedAtMs >= :startMs)
@@ -118,9 +123,13 @@ interface MediaDao {
           AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
           AND (:onlyFavorite = 0 OR m.isFavorite = 1)
           AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
+          AND (:sourceScope = 'ALL'
+               OR (:sourceScope = 'LOCAL_ONLY' AND m.libraryId IS NULL)
+               OR (:sourceScope = 'EXTERNAL_ONLY' AND m.libraryId IS NOT NULL))
           AND (:hasTags = 0 OR (
               SELECT COUNT(DISTINCT tr2.tagId) FROM media_tag_refs tr2
-              WHERE tr2.filePath = m.filePath AND tr2.tagId IN (:tagIds)
+              INNER JOIN user_tags ut2 ON ut2.tagId = tr2.tagId
+              WHERE tr2.filePath = m.filePath AND ut2.isDeleted = 0 AND tr2.tagId IN (:tagIds)
           ) >= :requiredTagCount)
         ORDER BY m.capturedAtMs DESC, m.filePath ASC
     """)
@@ -138,44 +147,45 @@ interface MediaDao {
         tagIds: List<Long> = listOf(-1L),
         requiredTagCount: Int = 1,
         tagKeyword: String? = null,
+        sourceScope: String = "ALL",
     ): PagingSource<Int, MediaEntity>
 
     /** 混合检索（RRF）使用的有界 FTS4 Top-K 路径召回（上限由调用方控制）。 */
     @Query("""
         SELECT m.filePath FROM media_items m
         INNER JOIN media_items_fts f ON m.filePath = f.filePath
-        WHERE media_items_fts MATCH :ftsQuery AND m.isTrashed = 0
+        WHERE media_items_fts MATCH :ftsQuery AND m.isTrashed = 0 AND m.isOnline = 1
         ORDER BY m.capturedAtMs DESC, m.filePath ASC
         LIMIT :limit
     """)
     suspend fun searchTopPathsByFts(ftsQuery: String, limit: Int): List<String>
 
     /** P1-A：回收站不再常驻完整实体 Flow。 */
-    @Query("SELECT * FROM media_items WHERE isTrashed = 1 ORDER BY deletedAtMs DESC, filePath ASC")
+    @Query("SELECT * FROM media_items WHERE isTrashed = 1 AND isOnline = 1 ORDER BY deletedAtMs DESC, filePath ASC")
     fun trashPagingSource(): PagingSource<Int, MediaEntity>
 
     /** P1-A + 多人合照：按 faces 表 EXISTS 过滤，使合照同时出现在每位出镜人物的相册中。 */
     @Query("""
         SELECT m.* FROM media_items m
-        WHERE m.isTrashed = 0
+        WHERE m.isTrashed = 0 AND m.isOnline = 1
           AND EXISTS (SELECT 1 FROM faces f WHERE f.filePath = m.filePath AND f.clusterId = :clusterId)
         ORDER BY m.capturedAtMs DESC, m.filePath ASC
     """)
     fun faceClusterPagingSource(clusterId: String): PagingSource<Int, MediaEntity>
 
     /** 查看器以初始媒体在稳定排序中的偏移作为 Paging initialKey。 */
-    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND (capturedAtMs > :capturedAtMs OR (capturedAtMs = :capturedAtMs AND filePath < :path))")
+    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND (capturedAtMs > :capturedAtMs OR (capturedAtMs = :capturedAtMs AND filePath < :path))")
     suspend fun timelineOffset(capturedAtMs: Long, path: String): Int
 
     @RawQuery
     suspend fun directoryOffset(query: SupportSQLiteQuery): Int
 
-    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND isFavorite = 1 AND (capturedAtMs > :capturedAtMs OR (capturedAtMs = :capturedAtMs AND filePath < :path))")
+    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND isFavorite = 1 AND (capturedAtMs > :capturedAtMs OR (capturedAtMs = :capturedAtMs AND filePath < :path))")
     suspend fun favoritesOffset(capturedAtMs: Long, path: String): Int
 
     @Query("""
         SELECT COUNT(*) FROM media_items m
-        WHERE m.isTrashed = 0
+        WHERE m.isTrashed = 0 AND m.isOnline = 1
           AND EXISTS (SELECT 1 FROM faces f WHERE f.filePath = m.filePath AND f.clusterId = :clusterId)
           AND (m.capturedAtMs > :capturedAtMs OR (m.capturedAtMs = :capturedAtMs AND m.filePath < :path))
     """)
@@ -183,13 +193,13 @@ interface MediaDao {
 
     @Query("""
         SELECT COUNT(*) FROM media_items m
-        WHERE m.isTrashed = 0
+        WHERE m.isTrashed = 0 AND m.isOnline = 1
           AND (
               m.filePath IN (SELECT filePath FROM media_items_fts WHERE media_items_fts MATCH :ftsQuery)
               OR (:tagKeyword IS NOT NULL AND :tagKeyword != '' AND EXISTS (
                   SELECT 1 FROM media_tag_refs tr
                   INNER JOIN user_tags ut ON ut.tagId = tr.tagId
-                  WHERE tr.filePath = m.filePath AND ut.normalizedName LIKE '%' || :tagKeyword || '%' ESCAPE '\'
+                  WHERE tr.filePath = m.filePath AND ut.isDeleted = 0 AND ut.normalizedName LIKE '%' || :tagKeyword || '%' ESCAPE '\'
               ))
           )
           AND (:mediaType IS NULL OR m.mediaType = :mediaType)
@@ -201,9 +211,13 @@ interface MediaDao {
           AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
           AND (:onlyFavorite = 0 OR m.isFavorite = 1)
           AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
+          AND (:sourceScope = 'ALL'
+               OR (:sourceScope = 'LOCAL_ONLY' AND m.libraryId IS NULL)
+               OR (:sourceScope = 'EXTERNAL_ONLY' AND m.libraryId IS NOT NULL))
           AND (:hasTags = 0 OR (
               SELECT COUNT(DISTINCT tr2.tagId) FROM media_tag_refs tr2
-              WHERE tr2.filePath = m.filePath AND tr2.tagId IN (:tagIds)
+              INNER JOIN user_tags ut2 ON ut2.tagId = tr2.tagId
+              WHERE tr2.filePath = m.filePath AND ut2.isDeleted = 0 AND tr2.tagId IN (:tagIds)
           ) >= :requiredTagCount)
           AND (m.capturedAtMs > :capturedAtMs OR (m.capturedAtMs = :capturedAtMs AND m.filePath < :path))
     """)
@@ -224,15 +238,16 @@ interface MediaDao {
         tagIds: List<Long> = listOf(-1L),
         requiredTagCount: Int = 1,
         tagKeyword: String? = null,
+        sourceScope: String = "ALL",
     ): Int
 
     @Query("""
         SELECT COUNT(*) FROM media_items m
-        WHERE m.isTrashed = 0
+        WHERE m.isTrashed = 0 AND m.isOnline = 1
           AND (:tagKeyword IS NULL OR :tagKeyword = '' OR EXISTS (
               SELECT 1 FROM media_tag_refs tr
               INNER JOIN user_tags ut ON ut.tagId = tr.tagId
-              WHERE tr.filePath = m.filePath AND ut.normalizedName LIKE '%' || :tagKeyword || '%' ESCAPE '\'
+              WHERE tr.filePath = m.filePath AND ut.isDeleted = 0 AND ut.normalizedName LIKE '%' || :tagKeyword || '%' ESCAPE '\'
           ))
           AND (:mediaType IS NULL OR m.mediaType = :mediaType)
           AND (:startMs IS NULL OR m.capturedAtMs >= :startMs)
@@ -243,9 +258,13 @@ interface MediaDao {
           AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
           AND (:onlyFavorite = 0 OR m.isFavorite = 1)
           AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
+          AND (:sourceScope = 'ALL'
+               OR (:sourceScope = 'LOCAL_ONLY' AND m.libraryId IS NULL)
+               OR (:sourceScope = 'EXTERNAL_ONLY' AND m.libraryId IS NOT NULL))
           AND (:hasTags = 0 OR (
               SELECT COUNT(DISTINCT tr2.tagId) FROM media_tag_refs tr2
-              WHERE tr2.filePath = m.filePath AND tr2.tagId IN (:tagIds)
+              INNER JOIN user_tags ut2 ON ut2.tagId = tr2.tagId
+              WHERE tr2.filePath = m.filePath AND ut2.isDeleted = 0 AND tr2.tagId IN (:tagIds)
           ) >= :requiredTagCount)
           AND (m.capturedAtMs > :capturedAtMs OR (m.capturedAtMs = :capturedAtMs AND m.filePath < :path))
     """)
@@ -265,14 +284,15 @@ interface MediaDao {
         tagIds: List<Long> = listOf(-1L),
         requiredTagCount: Int = 1,
         tagKeyword: String? = null,
+        sourceScope: String = "ALL",
     ): Int
 
     /** 搜索机型选项由数据库去重，不依赖当前结果窗口。 */
-    @Query("SELECT DISTINCT model FROM media_items WHERE isTrashed = 0 AND model IS NOT NULL AND model != '' ORDER BY model LIMIT 50")
+    @Query("SELECT DISTINCT model FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND model IS NOT NULL AND model != '' ORDER BY model LIMIT 50")
     suspend fun getDistinctModels(): List<String>
 
     /** 已提取的 AIGC 模型名去重列表（有界 Top-30），供搜索筛选栏展示。 */
-    @Query("SELECT DISTINCT aigcModel FROM media_items WHERE isTrashed = 0 AND aigcModel IS NOT NULL AND aigcModel != '' ORDER BY aigcModel LIMIT 30")
+    @Query("SELECT DISTINCT aigcModel FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND aigcModel IS NOT NULL AND aigcModel != '' ORDER BY aigcModel LIMIT 30")
     suspend fun getDistinctAigcModels(): List<String>
 
     /** 内容域实时聚合计数（有界 ≤ 10 行），供首页/搜索统一标签条隐藏 0 命中智能标签。 */
@@ -284,14 +304,14 @@ interface MediaDao {
     @Query("""
         SELECT mediaDomain, COUNT(*) AS cnt
         FROM media_items
-        WHERE isTrashed = 0 AND mediaDomain IS NOT NULL AND mediaDomain != ''
+        WHERE isTrashed = 0 AND isOnline = 1 AND mediaDomain IS NOT NULL AND mediaDomain != ''
         GROUP BY mediaDomain
     """)
     fun observeMediaDomainCounts(): Flow<List<DomainCount>>
 
     @Query("""
         SELECT COUNT(*) FROM media_items
-        WHERE isTrashed = 0
+        WHERE isTrashed = 0 AND isOnline = 1
           AND ((aigcModel IS NOT NULL AND aigcModel != '') OR (aigcPrompt IS NOT NULL AND aigcPrompt != ''))
     """)
     fun observeAigcCount(): Flow<Int>
@@ -306,14 +326,18 @@ interface MediaDao {
         SELECT strftime('%Y-%m', m.capturedAtMs / 1000, 'unixepoch', 'localtime') AS yearMonth,
                COUNT(*) AS cnt
         FROM media_items m
-        WHERE m.isTrashed = 0
+        WHERE m.isTrashed = 0 AND m.isOnline = 1
           AND (:mediaType IS NULL OR m.mediaType = :mediaType)
           AND (:mediaDomain IS NULL OR m.mediaDomain = :mediaDomain)
           AND (:onlyAigc = 0 OR (m.aigcModel IS NOT NULL AND m.aigcModel != '') OR (m.aigcPrompt IS NOT NULL AND m.aigcPrompt != ''))
           AND (:excludeScreenshotsAndDocs = 0 OR m.mediaDomain IS NULL OR m.mediaDomain NOT IN ('screenshot', 'document'))
+          AND (:sourceScope = 'ALL'
+               OR (:sourceScope = 'LOCAL_ONLY' AND m.libraryId IS NULL)
+               OR (:sourceScope = 'EXTERNAL_ONLY' AND m.libraryId IS NOT NULL))
           AND (:hasTags = 0 OR (
               SELECT COUNT(DISTINCT tr2.tagId) FROM media_tag_refs tr2
-              WHERE tr2.filePath = m.filePath AND tr2.tagId IN (:tagIds)
+              INNER JOIN user_tags ut2 ON ut2.tagId = tr2.tagId
+              WHERE tr2.filePath = m.filePath AND ut2.isDeleted = 0 AND tr2.tagId IN (:tagIds)
           ) >= :requiredTagCount)
         GROUP BY yearMonth
         ORDER BY yearMonth DESC
@@ -326,7 +350,30 @@ interface MediaDao {
         hasTags: Boolean = false,
         tagIds: List<Long> = listOf(-1L),
         requiredTagCount: Int = 1,
+        sourceScope: String = "ALL",
     ): List<MonthBucket>
+
+    /** 有界双端备份探测（复用 Index(fileSize, fingerprintHead)），仅对当前可见/预取窗口 paths 查询。 */
+    @Query("""
+        SELECT DISTINCT m_local.filePath FROM media_items m_local
+        WHERE m_local.isTrashed = 0 AND m_local.isOnline = 1
+          AND m_local.filePath IN (:paths)
+          AND m_local.fileSize > 0
+          AND EXISTS (
+              SELECT 1 FROM media_items m_other
+              WHERE m_other.isTrashed = 0 AND m_other.isOnline = 1
+                AND (m_local.libraryId IS NULL) != (m_other.libraryId IS NULL)
+                AND m_other.fileSize = m_local.fileSize
+                AND (
+                    (m_local.contentFingerprint IS NOT NULL AND m_local.contentFingerprint != '' AND m_other.contentFingerprint = m_local.contentFingerprint)
+                    OR (m_local.fingerprintHead IS NOT NULL AND m_local.fingerprintHead != '' AND m_other.fingerprintHead = m_local.fingerprintHead)
+                )
+          )
+    """)
+    suspend fun findDualBackedUpPaths(paths: List<String>): List<String>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM media_items WHERE libraryId IS NOT NULL AND isOnline = 1 AND isTrashed = 0)")
+    fun hasOnlineExternalMediaFlow(): Flow<Boolean>
 
     /**
      * 目录摘要，仅含构建相册树所需的信息。通过相关子查询取最新封面，避免全量媒体实体。
@@ -334,13 +381,13 @@ interface MediaDao {
     @Query("""
         SELECT parentPath, COUNT(*) AS mediaCount, MAX(capturedAtMs) AS latestCapturedAtMs,
                (SELECT m2.thumbnailPath FROM media_items m2
-                WHERE m2.parentPath = m1.parentPath AND m2.isTrashed = 0
+                WHERE m2.parentPath = m1.parentPath AND m2.isTrashed = 0 AND m2.isOnline = 1
                 ORDER BY CASE WHEN m2.thumbnailPath IS NOT NULL AND m2.thumbnailPath != '' THEN 0 ELSE 1 END ASC, m2.capturedAtMs DESC, m2.filePath ASC LIMIT 1) AS coverThumbnailPath,
                (SELECT m2.filePath FROM media_items m2
-                WHERE m2.parentPath = m1.parentPath AND m2.isTrashed = 0
+                WHERE m2.parentPath = m1.parentPath AND m2.isTrashed = 0 AND m2.isOnline = 1
                 ORDER BY CASE WHEN m2.thumbnailPath IS NOT NULL AND m2.thumbnailPath != '' THEN 0 ELSE 1 END ASC, m2.capturedAtMs DESC, m2.filePath ASC LIMIT 1) AS coverFilePath
         FROM media_items m1
-        WHERE isTrashed = 0
+        WHERE isTrashed = 0 AND isOnline = 1
         GROUP BY parentPath
         ORDER BY latestCapturedAtMs DESC
     """)
@@ -350,13 +397,13 @@ interface MediaDao {
     @Query("""
         SELECT parentPath, COUNT(*) AS mediaCount, MAX(capturedAtMs) AS latestCapturedAtMs,
                (SELECT m2.thumbnailPath FROM media_items m2
-                WHERE m2.parentPath = m1.parentPath AND m2.isTrashed = 0
+                WHERE m2.parentPath = m1.parentPath AND m2.isTrashed = 0 AND m2.isOnline = 1
                 ORDER BY CASE WHEN m2.thumbnailPath IS NOT NULL AND m2.thumbnailPath != '' THEN 0 ELSE 1 END ASC, m2.capturedAtMs DESC, m2.filePath ASC LIMIT 1) AS coverThumbnailPath,
                (SELECT m2.filePath FROM media_items m2
-                WHERE m2.parentPath = m1.parentPath AND m2.isTrashed = 0
+                WHERE m2.parentPath = m1.parentPath AND m2.isTrashed = 0 AND m2.isOnline = 1
                 ORDER BY CASE WHEN m2.thumbnailPath IS NOT NULL AND m2.thumbnailPath != '' THEN 0 ELSE 1 END ASC, m2.capturedAtMs DESC, m2.filePath ASC LIMIT 1) AS coverFilePath
         FROM media_items m1
-        WHERE isTrashed = 0 AND parentPath IN (:parentPaths)
+        WHERE isTrashed = 0 AND isOnline = 1 AND parentPath IN (:parentPaths)
         GROUP BY parentPath
         ORDER BY latestCapturedAtMs DESC
     """)
@@ -366,22 +413,22 @@ interface MediaDao {
      * 精选推荐池的稳定 keyset 分页输入。
      * 推荐轮换要求覆盖全部文件，因此按路径分批读取，避免 OFFSET 在大图库上的扫描放大。
      */
-    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND (:afterPath IS NULL OR filePath > :afterPath) ORDER BY filePath ASC LIMIT :limit")
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND (:afterPath IS NULL OR filePath > :afterPath) ORDER BY filePath ASC LIMIT :limit")
     suspend fun getRecommendationPageAfter(afterPath: String?, limit: Int): List<MediaEntity>
 
-    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0")
+    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND isOnline = 1")
     suspend fun getCount(): Int
 
     /**
      * 推荐快照恢复：按路径批量回查媒体行（快照只持久化路径，MediaItem 恢复时重建）。
      * 调用方需按 SQLite 宿主变量上限自行分批。
      */
-    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND filePath IN (:paths)")
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND filePath IN (:paths)")
     suspend fun getMediaByPaths(paths: List<String>): List<MediaEntity>
 
     // ---- 全文搜索 ----
     @Query(
-        """SELECT * FROM media_items WHERE isTrashed = 0 AND (
+        """SELECT * FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND (
             fileName LIKE '%' || :query || '%' OR
             make LIKE '%' || :query || '%' OR
             model LIKE '%' || :query || '%' OR
@@ -391,7 +438,7 @@ interface MediaDao {
     suspend fun search(query: String): List<MediaEntity>
 
     @Query(
-        """SELECT * FROM media_items WHERE isTrashed = 0 AND (
+        """SELECT * FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND (
             fileName LIKE '%' || :query || '%' OR
             make LIKE '%' || :query || '%' OR
             model LIKE '%' || :query || '%' OR
@@ -401,19 +448,19 @@ interface MediaDao {
     suspend fun searchPaged(query: String, limit: Int, offset: Int): List<MediaEntity>
 
     // ---- 按时间范围搜索 ----
-    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND capturedAtMs BETWEEN :startMs AND :endMs ORDER BY capturedAtMs DESC")
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND capturedAtMs BETWEEN :startMs AND :endMs ORDER BY capturedAtMs DESC")
     suspend fun searchByDateRange(startMs: Long, endMs: Long): List<MediaEntity>
 
     // ---- 按场景类型过滤 ----
-    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND sceneType = :sceneType ORDER BY capturedAtMs DESC")
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND sceneType = :sceneType ORDER BY capturedAtMs DESC")
     suspend fun getBySceneType(sceneType: String): List<MediaEntity>
 
     // ---- 收藏管理 ----
     /** 收藏页的大图库数据源，避免为展示收藏项订阅整个 media_items 表。 */
-    @Query("SELECT * FROM media_items WHERE isFavorite = 1 AND isTrashed = 0 ORDER BY capturedAtMs DESC, filePath ASC")
+    @Query("SELECT * FROM media_items WHERE isFavorite = 1 AND isTrashed = 0 AND isOnline = 1 ORDER BY capturedAtMs DESC, filePath ASC")
     fun favoritesPagingSource(): PagingSource<Int, MediaEntity>
 
-    @Query("SELECT COUNT(*) FROM media_items WHERE isFavorite = 1 AND isTrashed = 0")
+    @Query("SELECT COUNT(*) FROM media_items WHERE isFavorite = 1 AND isTrashed = 0 AND isOnline = 1")
     suspend fun getFavoriteCount(): Int
 
     /** 轻量查询单条媒体的收藏状态，避免 toggleFavorite 全量加载 */
@@ -428,24 +475,25 @@ interface MediaDao {
 
     // ---- 回收站 ----
     // P2-3: 使用 COUNT 查询获取回收站数量，避免加载全部行到内存
-    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 1")
+    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 1 AND isOnline = 1")
     suspend fun getTrashedCount(): Int
 
-    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 1")
+    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 1 AND isOnline = 1")
     fun getTrashedCountFlow(): Flow<Int>
 
     /**
      * 自动清理按路径 keyset 扫描过期项。游标允许跳过本轮删除失败的记录，
      * 防止无权限文件长期占据首批并饿死后续可清理项。
+     * 严格排除外置库条目（`libraryId IS NULL`），绝不自动清理外置卷文件。
      */
-    @Query("SELECT filePath FROM media_items WHERE isTrashed = 1 AND deletedAtMs > 0 AND deletedAtMs <= :before AND filePath > :afterPath ORDER BY filePath ASC LIMIT :limit")
+    @Query("SELECT filePath FROM media_items WHERE isTrashed = 1 AND libraryId IS NULL AND deletedAtMs > 0 AND deletedAtMs <= :before AND filePath > :afterPath ORDER BY filePath ASC LIMIT :limit")
     suspend fun getExpiredTrashPathsAfter(before: Long, afterPath: String, limit: Int): List<String>
 
     /**
      * 用户清空回收站时按路径 keyset 读取有限批次。
      * afterPath 让物理删除失败项不会反复占据首批并形成死循环。
      */
-    @Query("SELECT filePath FROM media_items WHERE isTrashed = 1 AND filePath > :afterPath ORDER BY filePath ASC LIMIT :limit")
+    @Query("SELECT filePath FROM media_items WHERE isTrashed = 1 AND isOnline = 1 AND filePath > :afterPath ORDER BY filePath ASC LIMIT :limit")
     suspend fun getTrashedPathsAfter(afterPath: String, limit: Int): List<String>
 
     @Query("UPDATE media_items SET isTrashed = 1, deletedAtMs = :deletedAtMs WHERE filePath IN (:paths)")
@@ -463,7 +511,7 @@ interface MediaDao {
     @Transaction
     suspend fun deleteByPaths(paths: List<String>)
 
-    @Query("DELETE FROM media_items WHERE isTrashed = 1")
+    @Query("DELETE FROM media_items WHERE isTrashed = 1 AND libraryId IS NULL")
     @Transaction
     suspend fun clearTrash()
 
@@ -471,12 +519,27 @@ interface MediaDao {
     @Transaction
     suspend fun clearAll()
 
+    @Query("UPDATE media_items SET isOnline = :online WHERE libraryId = :libraryId")
+    suspend fun setMediaOnlineStateForVolume(libraryId: String, online: Boolean): Int
+
+    @Query("UPDATE home_media_snapshot SET isOnline = :online WHERE libraryId = :libraryId")
+    suspend fun setSnapshotOnlineStateForVolume(libraryId: String, online: Boolean): Int
+
+    @Transaction
+    suspend fun setVolumeOnlineState(libraryId: String, online: Boolean) {
+        setMediaOnlineStateForVolume(libraryId, online)
+        setSnapshotOnlineStateForVolume(libraryId, online)
+    }
+
+    @Query("SELECT filePath FROM media_items WHERE libraryId = :libraryId AND filePath > :afterPath ORDER BY filePath ASC LIMIT :limit")
+    suspend fun getPathsByLibraryIdAfter(libraryId: String, afterPath: String, limit: Int): List<String>
+
     // ---- 增量扫描辅助 ----
     @Query("UPDATE media_items SET scanGeneration = :generation WHERE filePath IN (:paths)")
     suspend fun markScanGeneration(paths: List<String>, generation: Long)
 
-    /** 扫描结束后只领取有限孤儿路径，避免构造全库路径集合。 */
-    @Query("SELECT filePath FROM media_items WHERE scanGeneration != :generation ORDER BY filePath ASC LIMIT :limit")
+    /** 扫描结束后只领取有限孤儿路径，避免构造全库路径集合。严格排除外置卷（`libraryId IS NULL`）。 */
+    @Query("SELECT filePath FROM media_items WHERE libraryId IS NULL AND scanGeneration != :generation ORDER BY filePath ASC LIMIT :limit")
     suspend fun getPathsOutsideGeneration(generation: Long, limit: Int): List<String>
 
     @Query("SELECT filePath, modifiedAtMs, fingerprintHead FROM media_items")
@@ -487,19 +550,19 @@ interface MediaDao {
 
     @Query("""
         SELECT * FROM media_items 
-        WHERE isTrashed = 0 AND capturedAtMs BETWEEN :startMs AND :endMs 
+        WHERE isTrashed = 0 AND isOnline = 1 AND capturedAtMs BETWEEN :startMs AND :endMs 
         ORDER BY capturedAtMs DESC
     """)
     suspend fun getTimelineItemsByRange(startMs: Long, endMs: Long): List<MediaEntity>
 
-    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND capturedAtMs BETWEEN :startMs AND :endMs")
+    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND capturedAtMs BETWEEN :startMs AND :endMs")
     suspend fun getCountByDateRange(startMs: Long, endMs: Long): Int
 
     // ---- FTS4 全文搜索 (v3) ----
     @Query("""
         SELECT m.* FROM media_items m
         INNER JOIN media_items_fts f ON m.filePath = f.filePath
-        WHERE media_items_fts MATCH :ftsQuery AND m.isTrashed = 0
+        WHERE media_items_fts MATCH :ftsQuery AND m.isTrashed = 0 AND m.isOnline = 1
         ORDER BY capturedAtMs DESC
         LIMIT :limit OFFSET :offset
     """)
@@ -508,7 +571,7 @@ interface MediaDao {
     @Query("""
         SELECT COUNT(*) FROM media_items m
         INNER JOIN media_items_fts f ON m.filePath = f.filePath
-        WHERE media_items_fts MATCH :ftsQuery AND m.isTrashed = 0
+        WHERE media_items_fts MATCH :ftsQuery AND m.isTrashed = 0 AND m.isOnline = 1
     """)
     suspend fun countFts(ftsQuery: String): Int
 
@@ -562,11 +625,35 @@ interface MediaDao {
         SELECT r.filePath AS filePath, t.name AS tagName
         FROM media_tag_refs r
         INNER JOIN user_tags t ON t.tagId = r.tagId
-        WHERE r.filePath IN (:filePaths)
+        WHERE r.filePath IN (:filePaths) AND t.isDeleted = 0
     """)
     suspend fun getUserTagNamesByFilePaths(filePaths: List<String>): List<FileUserTagName>
 
-    /** 全量回填一批：按 500 条分块规避 SQLite 变量上限，主表读取 → 人物/用户标签/AI/AIGC/OCR 展开 → 重建 FTS 行。 */
+    data class FileFaceTagName(val filePath: String, val tagName: String)
+
+    @Query("""
+        SELECT DISTINCT f.filePath AS filePath, fct.tagName AS tagName
+        FROM faces f
+        INNER JOIN face_cluster_tags fct
+          ON fct.isDeleted = 0
+         AND fct.clusterUuid = COALESCE(
+              NULLIF(f.clusterUuid, ''),
+              (SELECT m.clusterUuid FROM face_cluster_meta m
+                WHERE m.clusterId = f.clusterId AND m.clusterUuid IS NOT NULL AND m.clusterUuid != ''
+                ORDER BY m.generation DESC LIMIT 1),
+              CASE WHEN f.clusterId IS NOT NULL AND f.clusterId != '' THEN 'clu-' || f.clusterId ELSE NULL END
+         )
+        WHERE f.filePath IN (:filePaths)
+          AND NOT EXISTS (
+              SELECT 1 FROM face_cluster_meta hm
+              WHERE hm.clusterId = f.clusterId
+                AND hm.status = 'HIDDEN'
+                AND hm.generation = (SELECT MAX(m3.generation) FROM face_cluster_meta m3 WHERE m3.clusterId = f.clusterId)
+          )
+    """)
+    suspend fun getFaceClusterTagNamesByFilePaths(filePaths: List<String>): List<FileFaceTagName>
+
+    /** 全量回填一批：按 500 条分块规避 SQLite 变量上限，主表读取 → 人物/身份标签/用户标签/AI/AIGC/OCR 展开 → 重建 FTS 行。 */
     @Transaction
     suspend fun rebuildFtsRowsFromEntities(entities: List<MediaEntity>) {
         if (entities.isEmpty()) return
@@ -576,9 +663,15 @@ interface MediaDao {
                 @Suppress("USELESS_CAST")
                 (getPersonNamesByFilePaths(paths) as List<FilePersonName>?).orEmpty()
                     .groupBy({ it.filePath }, { it.personName })
-                    .mapValues { (_, names) -> names.distinct().joinToString(" ") }
             }.onFailure { err ->
                 android.util.Log.w("MediaDao", "FTS 人物名回填查询失败", err)
+            }.getOrDefault(emptyMap())
+            val faceClusterTagsByPath = runCatching {
+                @Suppress("USELESS_CAST")
+                (getFaceClusterTagNamesByFilePaths(paths) as List<FileFaceTagName>?).orEmpty()
+                    .groupBy({ it.filePath }, { it.tagName })
+            }.onFailure { err ->
+                android.util.Log.w("MediaDao", "FTS 人物身份标签回填查询失败", err)
             }.getOrDefault(emptyMap())
             val userTagsByPath = runCatching {
                 @Suppress("USELESS_CAST")
@@ -591,9 +684,16 @@ interface MediaDao {
             deleteFtsEntries(paths)
             insertFtsAll(
                 batch.map { entity ->
+                    val mergedPersonNames = (personNamesByPath[entity.filePath].orEmpty() +
+                        faceClusterTagsByPath[entity.filePath].orEmpty())
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .distinct()
+                        .joinToString(" ")
+                        .ifEmpty { null }
                     com.renyxin.localalbum.data.db.entity.indexedMediaFtsOf(
                         entity = entity,
-                        personNames = personNamesByPath[entity.filePath],
+                        personNames = mergedPersonNames,
                         userTagNames = userTagsByPath[entity.filePath],
                     )
                 },
@@ -643,7 +743,7 @@ interface MediaDao {
 
     // ---- 全文搜索回退 (LIKE, 含 OCR) ----
     @Query("""
-        SELECT * FROM media_items WHERE isTrashed = 0 AND (
+        SELECT * FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND (
             fileName LIKE '%' || :query || '%' OR
             make LIKE '%' || :query || '%' OR
             model LIKE '%' || :query || '%' OR
@@ -674,7 +774,7 @@ interface MediaDao {
     @Query("UPDATE media_items SET perceptualHash = :hash WHERE filePath = :path")
     suspend fun updatePerceptualHash(path: String, hash: Long)
 
-    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND perceptualHash != 0")
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND perceptualHash != 0")
     suspend fun getWithPerceptualHash(): List<MediaEntity>
 
     // ---- 场景分类 ----
@@ -769,7 +869,7 @@ interface MediaDao {
         }
     }
 
-    @Query("SELECT filePath FROM media_items WHERE isTrashed = 0 AND latitude IS NOT NULL AND longitude IS NOT NULL")
+    @Query("SELECT filePath FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND latitude IS NOT NULL AND longitude IS NOT NULL")
     suspend fun getGeoPaths(): List<String>
 
     // ---- 年/月/日统计 (v2 时间线) ----
@@ -777,23 +877,23 @@ interface MediaDao {
         SELECT 
             CAST(strftime('%Y', capturedAtMs / 1000, 'unixepoch', 'localtime') AS INTEGER) AS bucket,
             COUNT(*) AS cnt
-        FROM media_items WHERE isTrashed = 0
+        FROM media_items WHERE isTrashed = 0 AND isOnline = 1
         GROUP BY bucket ORDER BY bucket DESC
     """)
     suspend fun getYearBuckets(): List<TimelineBucket>
 
     // ---- 地理位置 ----
-    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND latitude IS NOT NULL AND longitude IS NOT NULL")
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND latitude IS NOT NULL AND longitude IS NOT NULL")
     suspend fun getWithLocation(): List<MediaEntity>
 
     // ---- 统计 ----
-    @Query("SELECT sceneType, COUNT(*) as cnt FROM media_items WHERE isTrashed = 0 AND sceneType IS NOT NULL GROUP BY sceneType")
+    @Query("SELECT sceneType, COUNT(*) as cnt FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND sceneType IS NOT NULL GROUP BY sceneType")
     suspend fun getSceneTypeStats(): List<SceneTypeStat>
 
-    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0")
+    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND isOnline = 1")
     fun getTotalCountFlow(): Flow<Int>
 
-    @Query("SELECT COUNT(*) FROM media_items WHERE isFavorite = 1 AND isTrashed = 0")
+    @Query("SELECT COUNT(*) FROM media_items WHERE isFavorite = 1 AND isTrashed = 0 AND isOnline = 1")
     fun getFavoriteCountFlow(): Flow<Int>
 
     // ---- 损坏文件标记 ----
@@ -812,7 +912,7 @@ interface MediaDao {
     /** Bounded automatic recommendation refresh for explicitly affected directories. */
     @Query(
         """SELECT * FROM media_items
-           WHERE isTrashed = 0 AND parentPath IN (:parentPaths)
+           WHERE isTrashed = 0 AND isOnline = 1 AND parentPath IN (:parentPaths)
            ORDER BY capturedAtMs DESC, filePath ASC LIMIT :limit""",
     )
     suspend fun getRecommendationCandidatesForDirectories(
@@ -821,11 +921,11 @@ interface MediaDao {
     ): List<MediaEntity>
 
     // ---- 缩略图补齐（仅兼容/显式维护；自动 Worker 不得调用全库 seed） ----
-    @Query("SELECT * FROM media_items WHERE thumbnailPath IS NULL AND isTrashed = 0 LIMIT :limit")
+    @Query("SELECT * FROM media_items WHERE thumbnailPath IS NULL AND isTrashed = 0 AND isOnline = 1 LIMIT :limit")
     suspend fun getMissingThumbnails(limit: Int): List<MediaEntity>
 
     /** 按路径 keyset 分页建立持久化任务，避免失败项阻塞后续媒体或 OFFSET 放大。 */
-    @Query("SELECT * FROM media_items WHERE thumbnailPath IS NULL AND isTrashed = 0 AND filePath > :afterPath ORDER BY filePath ASC LIMIT :limit")
+    @Query("SELECT * FROM media_items WHERE thumbnailPath IS NULL AND isTrashed = 0 AND isOnline = 1 AND filePath > :afterPath ORDER BY filePath ASC LIMIT :limit")
     suspend fun getMissingThumbnailsAfter(afterPath: String, limit: Int): List<MediaEntity>
 
     /**
@@ -854,9 +954,49 @@ interface MediaDao {
     @Query("SELECT * FROM media_items WHERE filePath IN (:paths)")
     suspend fun getByFilePathsLight(paths: List<String>): List<MediaEntity>
 
-    /** 供 MediaQueryContext.StablePaths 查看器响应式观察有界路径集合（≤ 500 条），自动排除回收站项。 */
-    @Query("SELECT * FROM media_items WHERE filePath IN (:paths) AND isTrashed = 0")
+    /** 供 MediaQueryContext.StablePaths 查看器响应式观察有界路径集合（≤ 500 条），自动排除回收站及离线项。 */
+    @Query("SELECT * FROM media_items WHERE filePath IN (:paths) AND isTrashed = 0 AND isOnline = 1")
     fun observeNonTrashedByFilePaths(paths: List<String>): Flow<List<MediaEntity>>
+
+    /** 有界 keyset 查询待升级的本机在线非回收媒体（`syncTier != 'PC_HIGH'`），排除已终态完成或缺失跳过的项。 */
+    @Query("""
+        SELECT * FROM media_items
+        WHERE libraryId IS NULL AND isTrashed = 0 AND isOnline = 1 AND syncTier != 'PC_HIGH'
+          AND NOT EXISTS (
+              SELECT 1 FROM lan_upgrade_checkpoints c
+              WHERE c.filePath = media_items.filePath
+                AND c.status IN ('COMPLETED', 'SKIPPED_MISSING')
+          )
+          AND (:afterPath IS NULL OR filePath > :afterPath)
+        ORDER BY filePath ASC
+        LIMIT :limit
+    """)
+    suspend fun getLocalMediaPendingLanUpgradeAfter(afterPath: String?, limit: Int): List<MediaEntity>
+
+    /** 统计待局域网 AI 升级的本机在线非回收媒体总数。 */
+    @Query("""
+        SELECT COUNT(*) FROM media_items
+        WHERE libraryId IS NULL AND isTrashed = 0 AND isOnline = 1 AND syncTier != 'PC_HIGH'
+          AND NOT EXISTS (
+              SELECT 1 FROM lan_upgrade_checkpoints c
+              WHERE c.filePath = media_items.filePath
+                AND c.status IN ('COMPLETED', 'SKIPPED_MISSING')
+          )
+    """)
+    suspend fun countLocalMediaPendingLanUpgrade(): Int
+
+    /** 按媒体类型（IMAGE / VIDEO）统计待局域网 AI 升级的本机在线非回收媒体数量。 */
+    @Query("""
+        SELECT COUNT(*) FROM media_items
+        WHERE libraryId IS NULL AND isTrashed = 0 AND isOnline = 1 AND syncTier != 'PC_HIGH'
+          AND mediaType = :mediaType
+          AND NOT EXISTS (
+              SELECT 1 FROM lan_upgrade_checkpoints c
+              WHERE c.filePath = media_items.filePath
+                AND c.status IN ('COMPLETED', 'SKIPPED_MISSING')
+          )
+    """)
+    suspend fun countLocalMediaPendingLanUpgradeByType(mediaType: String): Int
 
     // ---- 人脸聚类 (Phase 3.3) ----
     @Query("UPDATE media_items SET faceClusterId = :clusterId WHERE filePath = :path")
@@ -878,10 +1018,10 @@ interface MediaDao {
     @Query("UPDATE media_items SET faceClusterId = NULL WHERE filePath IN (:paths)")
     suspend fun clearFaceClusterId(paths: List<String>)
 
-    @Query("SELECT DISTINCT faceClusterId FROM media_items WHERE isTrashed = 0 AND faceClusterId IS NOT NULL")
+    @Query("SELECT DISTINCT faceClusterId FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND faceClusterId IS NOT NULL")
     suspend fun getFaceClusterIds(): List<String>
 
-    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND faceClusterId IS NOT NULL ORDER BY capturedAtMs DESC")
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND faceClusterId IS NOT NULL ORDER BY capturedAtMs DESC")
     suspend fun getWithFaceCluster(): List<MediaEntity>
     companion object {
         const val ENHANCEMENT_WRITE_BATCH_SIZE = 250

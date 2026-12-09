@@ -66,6 +66,7 @@ abstract class ThumbnailTaskDao {
                       WHEN task.status = 'RUNNING' AND task.leaseUntil > :now THEN task.leaseUntil END) AS earliestFuture
            FROM thumbnail_tasks task
            WHERE task.status IN ('PENDING','RUNNING')
+             AND NOT EXISTS (SELECT 1 FROM media_items media WHERE media.filePath = task.filePath AND media.isOnline = 0)
              AND (
                (:laneId = 'interactive' AND task.scanId IS NULL) OR
                (:laneId = 'automatic' AND task.scanId IS NOT NULL AND EXISTS(
@@ -298,7 +299,7 @@ abstract class ThumbnailTaskDao {
 
     @Query(
         """SELECT EXISTS(SELECT 1 FROM media_items WHERE filePath = :filePath
-             AND mediaType = :mediaType AND isTrashed = 0
+             AND mediaType = :mediaType AND isTrashed = 0 AND isOnline = 1
              AND ('sv1|m=' || modifiedAtMs || '|s=' || fileSize || '|f=' ||
                   COALESCE(LOWER(fingerprintHead),'-')) = :sourceVersion)""",
     )
@@ -313,7 +314,7 @@ abstract class ThumbnailTaskDao {
         """SELECT ('sv1|m=' || modifiedAtMs || '|s=' || fileSize || '|f=' ||
                         COALESCE(LOWER(fingerprintHead),'-'))
            FROM media_items
-           WHERE filePath = :filePath AND mediaType = :mediaType AND isTrashed = 0
+           WHERE filePath = :filePath AND mediaType = :mediaType AND isTrashed = 0 AND isOnline = 1
              AND modifiedAtMs = :modifiedAtMs AND fileSize = :fileSize
            LIMIT 1""",
     )
@@ -372,12 +373,12 @@ abstract class ThumbnailTaskDao {
         )
     }
 
-    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND mediaType IN ('IMAGE','VIDEO')")
+    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND mediaType IN ('IMAGE','VIDEO')")
     abstract suspend fun countVisibleGridMedia(): Int
 
     @Query(
         """SELECT COUNT(*) FROM media_items media
-           WHERE media.isTrashed = 0 AND media.mediaType IN ('IMAGE','VIDEO')
+           WHERE media.isTrashed = 0 AND media.isOnline = 1 AND media.mediaType IN ('IMAGE','VIDEO')
              AND (
                NOT EXISTS(
                  SELECT 1 FROM home_media_snapshot home
@@ -406,7 +407,7 @@ abstract class ThumbnailTaskDao {
                updatedAt = :now
            WHERE sizeClass = 'grid' AND status = 'PENDING' AND EXISTS(
              SELECT 1 FROM media_items media WHERE media.filePath = thumbnail_tasks.filePath
-               AND media.isTrashed = 0 AND (
+               AND media.isTrashed = 0 AND media.isOnline = 1 AND (
                  media.mediaType != thumbnail_tasks.mediaType OR
                  ('sv1|m=' || media.modifiedAtMs || '|s=' || media.fileSize || '|f=' ||
                   COALESCE(LOWER(media.fingerprintHead),'-')) != thumbnail_tasks.sourceVersion OR
@@ -421,7 +422,7 @@ abstract class ThumbnailTaskDao {
            SELECT filePath,'grid','sv1|m=' || modifiedAtMs || '|s=' || fileSize || '|f=' ||
                   COALESCE(LOWER(fingerprintHead),'-'),mediaType,:formatVersion,:priority,
                   'PENDING',0,0,0,NULL,NULL,:now,:now,:scanId
-           FROM media_items WHERE isTrashed = 0 AND mediaType IN ('IMAGE','VIDEO')""",
+           FROM media_items WHERE isTrashed = 0 AND isOnline = 1 AND mediaType IN ('IMAGE','VIDEO')""",
     )
     protected abstract suspend fun insertAllCurrentGrid(scanId: String, priority: Int, formatVersion: Int, now: Long)
 
@@ -435,7 +436,7 @@ abstract class ThumbnailTaskDao {
            WHERE sizeClass = 'grid' AND formatVersion = :formatVersion
              AND status IN ('PENDING','SUPERSEDED') AND EXISTS(
                SELECT 1 FROM media_items media WHERE media.filePath = thumbnail_tasks.filePath
-                 AND media.isTrashed = 0 AND media.mediaType = thumbnail_tasks.mediaType
+                 AND media.isTrashed = 0 AND media.isOnline = 1 AND media.mediaType = thumbnail_tasks.mediaType
                  AND ('sv1|m=' || media.modifiedAtMs || '|s=' || media.fileSize || '|f=' ||
                       COALESCE(LOWER(media.fingerprintHead),'-')) = thumbnail_tasks.sourceVersion)""",
     )
@@ -456,6 +457,7 @@ abstract class ThumbnailTaskDao {
                WHERE media.filePath = thumbnail_tasks.filePath
                  AND media.mediaType = thumbnail_tasks.mediaType
                  AND media.isTrashed = 0
+                 AND media.isOnline = 1
                  AND media.mediaType IN ('IMAGE','VIDEO')
                  AND ('sv1|m=' || media.modifiedAtMs || '|s=' || media.fileSize || '|f=' ||
                       COALESCE(LOWER(media.fingerprintHead),'-')) = thumbnail_tasks.sourceVersion
@@ -471,6 +473,7 @@ abstract class ThumbnailTaskDao {
                  AND cache.formatVersion = thumbnail_tasks.formatVersion
                  AND cache.state = 'READY'
                  AND media.isTrashed = 0
+                 AND media.isOnline = 1
                  AND ('sv1|m=' || media.modifiedAtMs || '|s=' || media.fileSize || '|f=' ||
                       COALESCE(LOWER(media.fingerprintHead),'-')) = thumbnail_tasks.sourceVersion
                  AND cache.path = media.thumbnailPath
@@ -512,7 +515,7 @@ abstract class ThumbnailTaskDao {
            SELECT DISTINCT outbox.filePath,'grid',outbox.sourceVersion,outbox.mediaType,
              :formatVersion,:priority,'PENDING',0,0,0,NULL,NULL,:now,:now,:scanId
            FROM enhancement_outbox outbox JOIN media_items media ON media.filePath = outbox.filePath
-            AND media.mediaType = outbox.mediaType AND media.isTrashed = 0
+            AND media.mediaType = outbox.mediaType AND media.isTrashed = 0 AND media.isOnline = 1
             AND ('sv1|m=' || media.modifiedAtMs || '|s=' || media.fileSize || '|f=' ||
                  COALESCE(LOWER(media.fingerprintHead),'-')) = outbox.sourceVersion
            WHERE outbox.scanId = :scanId AND outbox.enqueueThumbnail = 1
@@ -536,7 +539,7 @@ abstract class ThumbnailTaskDao {
              AND status IN ('PENDING','SUPERSEDED') AND EXISTS(
                SELECT 1 FROM enhancement_outbox outbox JOIN media_items media
                  ON media.filePath = outbox.filePath AND media.mediaType = outbox.mediaType
-                AND media.isTrashed = 0
+                AND media.isTrashed = 0 AND media.isOnline = 1
                 AND ('sv1|m=' || media.modifiedAtMs || '|s=' || media.fileSize || '|f=' ||
                      COALESCE(LOWER(media.fingerprintHead),'-')) = outbox.sourceVersion
                WHERE outbox.scanId = :scanId AND outbox.enqueueThumbnail = 1
@@ -569,14 +572,14 @@ abstract class ThumbnailTaskDao {
              SELECT media.filePath,media.mediaType,
                'sv1|m=' || media.modifiedAtMs || '|s=' || media.fileSize || '|f=' ||
                COALESCE(LOWER(media.fingerprintHead),'-') AS sourceVersion
-             FROM scan_runs run JOIN media_items media ON media.isTrashed = 0
+             FROM scan_runs run JOIN media_items media ON media.isTrashed = 0 AND media.isOnline = 1
              WHERE run.scanId = :scanId AND run.scanType IN ('FULL','RECONCILIATION','THUMBNAIL_REPAIR')
                AND media.mediaType IN ('IMAGE','VIDEO')
              UNION
              SELECT outbox.filePath,outbox.mediaType,outbox.sourceVersion
              FROM scan_runs run JOIN enhancement_outbox outbox ON outbox.scanId = run.scanId
              JOIN media_items media ON media.filePath = outbox.filePath
-               AND media.mediaType = outbox.mediaType AND media.isTrashed = 0
+               AND media.mediaType = outbox.mediaType AND media.isTrashed = 0 AND media.isOnline = 1
                AND ('sv1|m=' || media.modifiedAtMs || '|s=' || media.fileSize || '|f=' ||
                     COALESCE(LOWER(media.fingerprintHead),'-')) = outbox.sourceVersion
              WHERE run.scanId = :scanId AND run.scanType = 'INCREMENTAL'
@@ -593,6 +596,7 @@ abstract class ThumbnailTaskDao {
     @Query(
         """SELECT task.taskId FROM thumbnail_tasks task
            WHERE task.status = 'PENDING' AND task.nextRetryAt <= :now
+             AND NOT EXISTS (SELECT 1 FROM media_items media WHERE media.filePath = task.filePath AND media.isOnline = 0)
              AND (
                (:laneId = 'interactive' AND task.scanId IS NULL) OR
                (:laneId = 'automatic' AND task.scanId IS NOT NULL AND task.scanId IN (
@@ -640,6 +644,7 @@ abstract class ThumbnailTaskDao {
         """SELECT task.taskId FROM thumbnail_tasks task
            WHERE task.status = 'PENDING' AND task.nextRetryAt <= :now
              AND task.scanId = :scanId
+             AND NOT EXISTS (SELECT 1 FROM media_items media WHERE media.filePath = task.filePath AND media.isOnline = 0)
              AND EXISTS(
                SELECT 1 FROM library_pipeline pipeline
                WHERE pipeline.pipelineId = 'default'
@@ -716,15 +721,16 @@ abstract class ThumbnailTaskDao {
     @Query("DELETE FROM thumbnail_tasks WHERE filePath IN (:paths)")
     abstract suspend fun deleteByPaths(paths: List<String>)
 
-    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE status IN ('PENDING','RUNNING') AND scanId IS NULL")
+    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE status IN ('PENDING','RUNNING') AND scanId IS NULL AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = thumbnail_tasks.filePath AND m.isOnline = 0)")
     abstract suspend fun countInteractiveActive(): Int
 
-    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE status='PENDING' AND nextRetryAt<=:now AND scanId IS NULL")
+    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE status='PENDING' AND nextRetryAt<=:now AND scanId IS NULL AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = thumbnail_tasks.filePath AND m.isOnline = 0)")
     abstract suspend fun countInteractiveClaimable(now: Long): Int
 
     @Query(
         """SELECT COUNT(*) FROM thumbnail_tasks task
            WHERE task.status IN ('PENDING','RUNNING') AND task.scanId IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = task.filePath AND m.isOnline = 0)
              AND task.scanId IN (
                SELECT pipeline.activeRunId FROM library_pipeline pipeline
                WHERE pipeline.pipelineId = 'default'
@@ -733,31 +739,39 @@ abstract class ThumbnailTaskDao {
     )
     abstract suspend fun countAutomaticRunnable(): Int
 
-    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE status IN ('PENDING','RUNNING')")
+    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE status IN ('PENDING','RUNNING') AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = thumbnail_tasks.filePath AND m.isOnline = 0)")
     abstract suspend fun countActive(): Int
 
-    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE status IN ('PENDING','RUNNING')")
+    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE status IN ('PENDING','RUNNING') AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = thumbnail_tasks.filePath AND m.isOnline = 0)")
     abstract suspend fun countRunnable(): Int
 
-    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE scanId=:scanId AND status IN ('PENDING','RUNNING')")
+    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE scanId=:scanId AND status IN ('PENDING','RUNNING') AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = thumbnail_tasks.filePath AND m.isOnline = 0)")
     abstract suspend fun countActiveForScan(scanId: String): Int
 
-    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE scanId=:scanId AND status='PENDING' AND nextRetryAt<=:now")
+    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE scanId=:scanId AND status='PENDING' AND nextRetryAt<=:now AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = thumbnail_tasks.filePath AND m.isOnline = 0)")
     abstract suspend fun countClaimableForScan(scanId: String, now: Long): Int
 
-    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE scanId=:scanId")
+    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE scanId=:scanId AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = thumbnail_tasks.filePath AND m.isOnline = 0)")
     abstract suspend fun countTotalForScan(scanId: String): Int
 
-    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE scanId=:scanId AND status IN ('DONE','FAILED','SUPERSEDED')")
+    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE scanId=:scanId AND status IN ('DONE','FAILED','SUPERSEDED') AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = thumbnail_tasks.filePath AND m.isOnline = 0)")
     abstract suspend fun countTerminalForScan(scanId: String): Int
 
-    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE scanId=:scanId AND status='FAILED'")
+    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE scanId=:scanId AND status='FAILED' AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = thumbnail_tasks.filePath AND m.isOnline = 0)")
     abstract suspend fun countFailedForScan(scanId: String): Int
 
-    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE status='FAILED'")
+    @Query(
+        """SELECT COUNT(*) FROM thumbnail_tasks
+           WHERE status = 'FAILED'
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = thumbnail_tasks.filePath AND (m.isOnline = 0 OR m.isTrashed = 1 OR m.isCorrupted = 1))""",
+    )
     abstract suspend fun countFailed(): Int
 
-    @Query("SELECT COUNT(*) FROM thumbnail_tasks WHERE status='FAILED'")
+    @Query(
+        """SELECT COUNT(*) FROM thumbnail_tasks
+           WHERE status = 'FAILED'
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = thumbnail_tasks.filePath AND (m.isOnline = 0 OR m.isTrashed = 1 OR m.isCorrupted = 1))""",
+    )
     abstract fun observeFailedCount(): Flow<Int>
 
     /**
@@ -769,7 +783,7 @@ abstract class ThumbnailTaskDao {
                   t.mediaType AS mediaType, t.sizeClass AS sizeClass,
                   t.attemptCount AS attemptCount, t.lastError AS lastError, t.updatedAt AS updatedAt
            FROM thumbnail_tasks t INNER JOIN media_items m ON t.filePath = m.filePath
-           WHERE t.status = 'FAILED' AND m.isTrashed = 0 AND m.isCorrupted = 0
+           WHERE t.status = 'FAILED' AND m.isTrashed = 0 AND m.isCorrupted = 0 AND m.isOnline = 1
            ORDER BY t.updatedAt DESC LIMIT :limit""",
     )
     abstract fun observeVisibleFailures(limit: Int): Flow<List<ThumbnailFailureRow>>
@@ -789,7 +803,7 @@ abstract class ThumbnailTaskDao {
            WHERE filePath=:filePath AND mediaType=:mediaType AND sourceVersion=:sourceVersion
              AND sizeClass=:sizeClass AND formatVersion=:formatVersion AND status='DONE'
              AND EXISTS(SELECT 1 FROM media_items media WHERE media.filePath=:filePath
-               AND media.mediaType=:mediaType AND media.isTrashed=0
+               AND media.mediaType=:mediaType AND media.isTrashed=0 AND media.isOnline=1
                AND ('sv1|m=' || media.modifiedAtMs || '|s=' || media.fileSize || '|f=' ||
                     COALESCE(LOWER(media.fingerprintHead),'-'))=:sourceVersion)
              AND (NOT EXISTS(SELECT 1 FROM thumbnail_cache_entries cache
@@ -848,7 +862,8 @@ abstract class ThumbnailTaskDao {
     @Query(
         """UPDATE thumbnail_tasks SET status='PENDING',attemptCount=0,nextRetryAt=0,
              leaseUntil=0,leaseToken=NULL,lastError=NULL,priority=:priority,scanId=NULL,updatedAt=:now
-           WHERE status='FAILED'""",
+           WHERE status='FAILED'
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = thumbnail_tasks.filePath AND (m.isOnline = 0 OR m.isTrashed = 1 OR m.isCorrupted = 1))""",
     )
     protected abstract suspend fun retryAllFailedAsInteractive(priority: Int, now: Long): Int
 
@@ -861,7 +876,7 @@ abstract class ThumbnailTaskDao {
 
     @Query(
         """UPDATE media_items SET thumbnailPath=:path WHERE filePath=:filePath
-           AND mediaType=:mediaType AND isTrashed=0
+           AND mediaType=:mediaType AND isTrashed=0 AND isOnline=1
            AND ('sv1|m=' || modifiedAtMs || '|s=' || fileSize || '|f=' ||
                 COALESCE(LOWER(fingerprintHead),'-'))=:sourceVersion""",
     )

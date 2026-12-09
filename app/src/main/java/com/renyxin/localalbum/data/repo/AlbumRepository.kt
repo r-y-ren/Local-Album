@@ -68,6 +68,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
@@ -132,6 +133,8 @@ data class FaceCluster(
     val faceCount: Int,
     val representativeThumb: String?,
     val filePaths: List<String>,
+    val identityTags: List<String> = emptyList(),
+    val clusterUuid: String? = null,
 )
 
 /**
@@ -142,7 +145,14 @@ data class FaceCluster(
 data class SemanticSearchResult(
     val mediaItem: MediaItem,
     val similarity: Float,
+    val initialSeekMs: Long? = null,
 )
+
+enum class MediaSourceScope {
+    ALL,
+    LOCAL_ONLY,
+    EXTERNAL_ONLY,
+}
 
 /** 数据库分页搜索与时间线筛选上下文；所有筛选条件都参与 PagingSource 身份。 */
 data class MediaSearchQuery(
@@ -158,6 +168,7 @@ data class MediaSearchQuery(
     val excludeScreenshotsAndDocs: Boolean = false,
     val tagIds: List<Long> = emptyList(),
     val tagMatchAll: Boolean = true,
+    val sourceScope: MediaSourceScope = MediaSourceScope.ALL,
 ) {
     val hasActiveFilters: Boolean
         get() = mediaType != null ||
@@ -169,7 +180,8 @@ data class MediaSearchQuery(
             onlyAigc ||
             onlyFavorite ||
             excludeScreenshotsAndDocs ||
-            tagIds.isNotEmpty()
+            tagIds.isNotEmpty() ||
+            sourceScope != MediaSourceScope.ALL
 }
 
 /**
@@ -277,6 +289,21 @@ class AlbumRepository(
     context: android.content.Context? = null,
     private val customAlbumDao: com.renyxin.localalbum.data.db.dao.CustomAlbumDao? = database?.customAlbumDao(),
     private val userTagDao: com.renyxin.localalbum.data.db.dao.UserTagDao? = database?.userTagDao(),
+    private val textCompanionLookup: com.renyxin.localalbum.core.plugin.modelimport.TextCompanionLookup? = null,
+    private val videoSegmentEmbeddingDao: com.renyxin.localalbum.data.db.dao.VideoSegmentEmbeddingDao? = database?.videoSegmentEmbeddingDao(),
+    private val externalShareCache: com.renyxin.localalbum.core.storage.ExternalShareCache? = null,
+    private val externalTrashPurgePort: com.renyxin.localalbum.core.portable.ExternalTrashPurgePort? = null,
+    private val smbCredentialStore: com.renyxin.localalbum.core.storage.SmbCredentialStore? = null,
+    private val onVolumeRemoved: (suspend (String) -> Unit)? = null,
+    private val onPortableDeltasEnqueued: (suspend (Set<String>) -> Unit)? = null,
+    private val storageBackendRegistry: com.renyxin.localalbum.core.storage.StorageBackendRegistry? = null,
+    private val portableLibraryProbe: com.renyxin.localalbum.core.portable.PortableLibraryProbe? = null,
+    private val portableMobileFallbackRunner: com.renyxin.localalbum.core.portable.PortableMobileFallbackRunner? = null,
+    private val coldArchiveMigrator: com.renyxin.localalbum.core.portable.ColdArchiveMigrator? = null,
+    private val portableArchiveExporter: com.renyxin.localalbum.data.backup.PortableArchiveExporter? = null,
+    private val portableArchiveImporter: com.renyxin.localalbum.data.backup.PortableArchiveImporter? = null,
+    private val onSyncVolumeNow: (suspend (String) -> Unit)? = null,
+    private val smbConnectionPool: com.renyxin.localalbum.core.storage.SmbConnectionPool? = null,
 ) {
     companion object {
         private const val TAG = "AlbumRepository"
@@ -314,6 +341,75 @@ class AlbumRepository(
     /** 应用上下文（用于构造分析管道） */
     private val appContext: android.content.Context? = context
 
+    private val portableMutationClock = java.util.concurrent.atomic.AtomicLong(0L)
+
+    private fun nextPortableMutationTimestamp(minExistingMs: Long = 0L): Long {
+        val now = System.currentTimeMillis()
+        return portableMutationClock.updateAndGet { prev ->
+            maxOf(now, prev + 1L, minExistingMs + 1L)
+        }
+    }
+
+    private suspend fun registeredLibraryIds(): List<String> =
+        database?.libraryVolumeDao()?.getAll()?.map { it.libraryId }.orEmpty()
+
+    private fun resolveExternalLibraryId(path: String, entityLibraryId: String? = null): String? =
+        com.renyxin.localalbum.core.storage.MediaLocator.parseExternalPath(path)?.libraryId
+            ?: entityLibraryId?.takeIf { it.isNotBlank() }
+
+    private suspend fun loadMediaEntitiesByPath(paths: List<String>): Map<String, MediaEntity> {
+        if (paths.isEmpty() || database == null) return emptyMap()
+        return paths.distinct().chunked(SNAPSHOT_PATH_QUERY_BATCH).flatMap { chunk ->
+            mediaDao.getByFilePathsLight(chunk)
+        }.associateBy { it.filePath }
+    }
+
+    private suspend fun enqueuePendingDeltaOps(
+        opsByLibrary: List<Pair<String, com.renyxin.localalbum.core.portable.PortableDeltaCodec.DeltaOp>>,
+    ): Set<String> {
+        if (opsByLibrary.isEmpty()) return emptySet()
+        val db = database ?: return emptySet()
+        val entities = opsByLibrary.map { (libId, op) ->
+            com.renyxin.localalbum.data.db.entity.PendingPortableDeltaEntity(
+                libraryId = libId,
+                opId = op.opId,
+                opType = op.opType,
+                payloadJson = op.payloadJson,
+                createdAtMs = op.timestampMs,
+            )
+        }
+        db.pendingPortableDeltaDao().insertAll(entities)
+        return opsByLibrary.mapTo(LinkedHashSet()) { it.first }
+    }
+
+    private suspend fun flushEnqueuedDeltas(libraryIds: Set<String>) {
+        if (libraryIds.isNotEmpty()) {
+            runCatching { onPortableDeltasEnqueued?.invoke(libraryIds) }
+        }
+    }
+
+    private suspend fun ensureCustomAlbumUuid(
+        dao: com.renyxin.localalbum.data.db.dao.CustomAlbumDao,
+        album: com.renyxin.localalbum.data.db.entity.CustomAlbumEntity,
+        now: Long,
+    ): String {
+        if (album.albumUuid.isNotBlank()) return album.albumUuid
+        val backfilled = "alb-${album.albumId}"
+        dao.updateAlbumUuid(album.albumId, backfilled, now)
+        return backfilled
+    }
+
+    private suspend fun ensureUserTagUuid(
+        dao: com.renyxin.localalbum.data.db.dao.UserTagDao,
+        tag: com.renyxin.localalbum.data.db.entity.UserTagEntity,
+        now: Long,
+    ): String {
+        if (tag.tagUuid.isNotBlank()) return tag.tagUuid
+        val backfilled = "tag-${tag.tagId}"
+        dao.updateTagUuid(tag.tagId, backfilled, now)
+        return backfilled
+    }
+
     /**
      * 构建语义搜索引擎。每次搜索时从 [semanticProviderFactory] 取当前激活的 Provider，
      * 保证搜索侧与索引侧使用同一向量空间（支持运行时切换 Provider）。
@@ -334,7 +430,13 @@ class AlbumRepository(
             return null
         }
         Log.i(TAG, "buildSemanticSearcher: 成功, provider=${provider.providerId}, dim=${provider.embeddingDim}")
-        return SemanticSearcher(provider, dao, database?.semanticDao())
+        return SemanticSearcher(
+            provider = provider,
+            embeddingDao = dao,
+            semanticDao = database?.semanticDao(),
+            videoSegmentEmbeddingDao = videoSegmentEmbeddingDao,
+            textCompanionLookup = textCompanionLookup,
+        )
     }
 
     private val _albumTree = MutableStateFlow<List<Album>>(emptyList())
@@ -585,6 +687,7 @@ class AlbumRepository(
                 tagIds = sqlTagIds,
                 requiredTagCount = requiredTagCount,
                 tagKeyword = escapedTagKeyword,
+                sourceScope = query.sourceScope.name,
             )
         } else {
             mediaDao.filteredSearchPagingSource(
@@ -601,6 +704,7 @@ class AlbumRepository(
                 tagIds = sqlTagIds,
                 requiredTagCount = requiredTagCount,
                 tagKeyword = escapedTagKeyword,
+                sourceScope = query.sourceScope.name,
             )
         }
     }
@@ -635,6 +739,7 @@ class AlbumRepository(
         excludeScreenshotsAndDocs: Boolean = false,
         tagIds: List<Long> = emptyList(),
         tagMatchAll: Boolean = true,
+        sourceScope: MediaSourceScope = MediaSourceScope.ALL,
     ): List<MediaDao.MonthBucket> = withContext(Dispatchers.IO) {
         val cleanTagIds = tagIds.distinct()
         val hasTags = cleanTagIds.isNotEmpty()
@@ -646,6 +751,7 @@ class AlbumRepository(
             hasTags = hasTags,
             tagIds = if (hasTags) cleanTagIds else listOf(-1L),
             requiredTagCount = if (tagMatchAll) cleanTagIds.size.coerceAtLeast(1) else 1,
+            sourceScope = sourceScope.name,
         )
     }
 
@@ -714,6 +820,7 @@ class AlbumRepository(
                             tagIds = sqlTagIds,
                             requiredTagCount = requiredTagCount,
                             tagKeyword = escapedTagKeyword,
+                            sourceScope = sourceScope.name,
                         )
                     } else {
                         mediaDao.filteredSearchOffset(
@@ -732,6 +839,7 @@ class AlbumRepository(
                             tagIds = sqlTagIds,
                             requiredTagCount = requiredTagCount,
                             tagKeyword = escapedTagKeyword,
+                            sourceScope = sourceScope.name,
                         )
                     }
                 }
@@ -788,6 +896,7 @@ class AlbumRepository(
                                 tagIds = sqlTagIds,
                                 requiredTagCount = requiredTagCount,
                                 tagKeyword = escapedTagKeyword,
+                                sourceScope = sourceScope.name,
                             )
                         } else {
                             mediaDao.filteredSearchPagingSource(
@@ -804,6 +913,7 @@ class AlbumRepository(
                                 tagIds = sqlTagIds,
                                 requiredTagCount = requiredTagCount,
                                 tagKeyword = escapedTagKeyword,
+                                sourceScope = sourceScope.name,
                             )
                         }
                     }
@@ -1280,20 +1390,39 @@ class AlbumRepository(
     suspend fun deleteMediaItems(paths: List<String>) = withContext(Dispatchers.IO) {
         val distinct = paths.distinct()
         if (distinct.isEmpty()) return@withContext
-        val deletedAt = System.currentTimeMillis()
-        if (database != null) {
+        val deletedAt = nextPortableMutationTimestamp()
+        val enqueuedLibs = if (database != null) {
             database.withTransaction {
+                val mediaByPath = loadMediaEntitiesByPath(distinct)
                 distinct.chunked(MediaDeletionCoordinator.CHUNK_SIZE).forEach { chunk ->
                     mediaDao.moveToTrash(chunk, deletedAt)
                     database.homeMediaSnapshotDao().deleteByPaths(chunk)
                 }
+                val ops = distinct.mapNotNull { path ->
+                    val entity = mediaByPath[path]
+                    val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@mapNotNull null
+                    val op = com.renyxin.localalbum.core.portable.PortableDeltaCodec.trashOp(
+                        opId = java.util.UUID.randomUUID().toString(),
+                        deviceId = "local",
+                        timestampMs = deletedAt,
+                        filePath = path,
+                        mediaKey = entity?.mediaKey,
+                        isTrashed = true,
+                        deletedAtMs = deletedAt,
+                    )
+                    libId to op
+                }
+                enqueuePendingDeltaOps(ops)
             }
         } else {
             mediaDao.moveToTrash(distinct, deletedAt)
+            emptySet()
         }
+        flushEnqueuedDeltas(enqueuedLibs)
         val removedSet = distinct.toSet()
         removeFromMemoryTree(removedSet)
         pruneSemanticSearchResults(removedSet)
+        com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
         refreshStats()
     }
 
@@ -1348,10 +1477,11 @@ class AlbumRepository(
     suspend fun deleteFailedTaskFiles(paths: List<String>) = withContext(Dispatchers.IO) {
         val distinct = paths.distinct()
         if (distinct.isEmpty()) return@withContext
-        val now = System.currentTimeMillis()
-        val deletedAt = System.currentTimeMillis()
-        if (database != null) {
+        val deletedAt = nextPortableMutationTimestamp()
+        val now = deletedAt
+        val enqueuedLibs = if (database != null) {
             database.withTransaction {
+                val mediaByPath = loadMediaEntitiesByPath(distinct)
                 distinct.chunked(MediaDeletionCoordinator.CHUNK_SIZE).forEach { chunk ->
                     mediaDao.moveToTrash(chunk, deletedAt)
                     database.homeMediaSnapshotDao().deleteByPaths(chunk)
@@ -1359,15 +1489,33 @@ class AlbumRepository(
                     database.thumbnailTaskDao().supersedeByPaths(chunk, now)
                     database.enhancementOutboxDao().supersedeByPaths(chunk, now)
                 }
+                val ops = distinct.mapNotNull { path ->
+                    val entity = mediaByPath[path]
+                    val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@mapNotNull null
+                    val op = com.renyxin.localalbum.core.portable.PortableDeltaCodec.trashOp(
+                        opId = java.util.UUID.randomUUID().toString(),
+                        deviceId = "local",
+                        timestampMs = deletedAt,
+                        filePath = path,
+                        mediaKey = entity?.mediaKey,
+                        isTrashed = true,
+                        deletedAtMs = deletedAt,
+                    )
+                    libId to op
+                }
+                enqueuePendingDeltaOps(ops)
             }
         } else {
             distinct.chunked(MediaDeletionCoordinator.CHUNK_SIZE).forEach { chunk ->
                 mediaDao.moveToTrash(chunk, deletedAt)
             }
+            emptySet()
         }
+        flushEnqueuedDeltas(enqueuedLibs)
         val removedSet = distinct.toSet()
         removeFromMemoryTree(removedSet)
         pruneSemanticSearchResults(removedSet)
+        com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
         refreshStats()
     }
 
@@ -1382,38 +1530,78 @@ class AlbumRepository(
      * 彻底删除物理文件，并且只清理删除成功或原本已不存在路径的数据库记录。
      *
      * 删除失败项保留原数据库/回收站状态，避免无权限删除时记录先消失、随后又被扫描复活。
+     * `ext://` 路径通过 [externalTrashPurgePort] 路由，未接线或只读挂载时 fail-closed 保留。
      */
     suspend fun permanentlyDelete(paths: List<String>): TrashOperationResult = withContext(Dispatchers.IO) {
         val distinct = paths.distinct()
         if (distinct.isEmpty()) return@withContext TrashOperationResult(0, 0)
-        val service = requireNotNull(deletionService) { "PersistentDeletionService 未注入" }
-        val physicallyDeleted = service.delete(
-            distinct,
-            com.renyxin.localalbum.data.db.entity.DeletionTombstoneEntity.OP_USER_PERMANENT,
-        )
+        val (extPaths, localPaths) = distinct.partition {
+            com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(it)
+        }
+        val localDeleted = if (localPaths.isNotEmpty()) {
+            val service = requireNotNull(deletionService) { "PersistentDeletionService 未注入" }
+            service.delete(
+                localPaths,
+                com.renyxin.localalbum.data.db.entity.DeletionTombstoneEntity.OP_USER_PERMANENT,
+            )
+        } else {
+            emptyList()
+        }
+        val extDeleted = purgeExternalTrash(extPaths)
+        val physicallyDeleted = (localDeleted + extDeleted).distinct()
         if (physicallyDeleted.isNotEmpty()) {
             val removedSet = physicallyDeleted.toSet()
             removeFromMemoryTree(removedSet)
             pruneSemanticSearchResults(removedSet)
             refreshStats()
         }
-        appContext?.let { com.renyxin.localalbum.data.worker.DeletionRetryWorker.enqueue(it) }
+        if (localPaths.isNotEmpty()) {
+            appContext?.let { com.renyxin.localalbum.data.worker.DeletionRetryWorker.enqueue(it) }
+        }
         TrashOperationResult(distinct.size, physicallyDeleted.size)
+    }
+
+    private suspend fun purgeExternalTrash(extPaths: List<String>): List<String> {
+        if (extPaths.isEmpty()) return emptyList()
+        val port = externalTrashPurgePort ?: return emptyList()
+        return when (val outcome = port.purgeExternalTrashItems(extPaths)) {
+            is com.renyxin.localalbum.core.portable.ExternalTrashPurgePort.PurgeOutcome.Completed ->
+                outcome.purgedPaths
+            is com.renyxin.localalbum.core.portable.ExternalTrashPurgePort.PurgeOutcome.ReadOnlyDenied ->
+                emptyList()
+        }
     }
 
     suspend fun restoreFromTrash(paths: List<String>) = withContext(Dispatchers.IO) {
         val distinct = paths.distinct()
         if (distinct.isEmpty()) return@withContext
+        val restoredAt = nextPortableMutationTimestamp()
         // 显式 restore 是唯一清除删除意图的操作；canonical、删除意图、FTS 索引与已发布主页
         // 在同一 Room 事务提交，并补齐回收站期间跳过 FTS v2 回填的条目。初始主页门禁尚未开放时，DAO 不会提前插入快照。
-        if (database != null) {
+        val enqueuedLibs = if (database != null) {
             database.withTransaction {
+                val mediaByPath = loadMediaEntitiesByPath(distinct)
                 distinct.chunked(MediaDeletionCoordinator.CHUNK_SIZE).forEach { chunk ->
                     deletionService?.restore(chunk)
                     mediaDao.restoreFromTrash(chunk)
                     mediaDao.syncFtsRowsFromMainTable(chunk)
                     database.homeMediaSnapshotDao().restoreFromCanonical(chunk)
                 }
+                val ops = distinct.mapNotNull { path ->
+                    val entity = mediaByPath[path]
+                    val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@mapNotNull null
+                    val op = com.renyxin.localalbum.core.portable.PortableDeltaCodec.trashOp(
+                        opId = java.util.UUID.randomUUID().toString(),
+                        deviceId = "local",
+                        timestampMs = restoredAt,
+                        filePath = path,
+                        mediaKey = entity?.mediaKey,
+                        isTrashed = false,
+                        deletedAtMs = null,
+                    )
+                    libId to op
+                }
+                enqueuePendingDeltaOps(ops)
             }
         } else {
             deletionService?.restore(distinct)
@@ -1421,8 +1609,11 @@ class AlbumRepository(
             distinct.chunked(MediaDeletionCoordinator.CHUNK_SIZE).forEach { chunk ->
                 mediaDao.syncFtsRowsFromMainTable(chunk)
             }
+            emptySet()
         }
+        flushEnqueuedDeltas(enqueuedLibs)
         loadFromDb()
+        com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
     }
 
     /** 为 Android 11+ 系统删除授权按稳定路径分页收集回收站路径。 */
@@ -1449,23 +1640,35 @@ class AlbumRepository(
         var afterPath = ""
         var requested = 0
         var completed = 0
+        var hadLocalPaths = false
         while (true) {
             val paths = mediaDao.getTrashedPathsAfter(afterPath, TRASH_PURGE_BATCH_SIZE)
             if (paths.isEmpty()) break
             afterPath = paths.last()
             requested += paths.size
-            val physicallyDeleted = requireNotNull(deletionService) { "PersistentDeletionService 未注入" }.delete(
-                paths,
-                com.renyxin.localalbum.data.db.entity.DeletionTombstoneEntity.OP_CLEAR_TRASH,
-            )
-            completed += physicallyDeleted.size
+            val (extPaths, localPaths) = paths.partition {
+                com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(it)
+            }
+            val localDeleted = if (localPaths.isNotEmpty()) {
+                hadLocalPaths = true
+                requireNotNull(deletionService) { "PersistentDeletionService 未注入" }.delete(
+                    localPaths,
+                    com.renyxin.localalbum.data.db.entity.DeletionTombstoneEntity.OP_CLEAR_TRASH,
+                )
+            } else {
+                emptyList()
+            }
+            val extDeleted = purgeExternalTrash(extPaths)
+            completed += (localDeleted + extDeleted).distinct().size
             if (paths.size < TRASH_PURGE_BATCH_SIZE) break
         }
         if (completed > 0) {
             rebuildTreeFromDirectorySummaries()
             refreshStats()
         }
-        appContext?.let { com.renyxin.localalbum.data.worker.DeletionRetryWorker.enqueue(it) }
+        if (hadLocalPaths) {
+            appContext?.let { com.renyxin.localalbum.data.worker.DeletionRetryWorker.enqueue(it) }
+        }
         TrashOperationResult(requested, completed)
     }
 
@@ -1533,17 +1736,18 @@ class AlbumRepository(
             emptyList()
         }
 
-        // 2. CLIP 视觉语义召回（内部经 BilingualQueryBridge 自动桥接中/英文）
+        // 2. 多空间视觉语义召回（主空间 + 伴侣空间各自独立编码与检索）
         val searcher = buildSemanticSearcher()
-        val diagnostics = searcher?.searchDetailed(
+        val multi = searcher?.searchMultiSpaceDetailed(
             query = trimmed,
             topK = fetchTopK,
             minSimilarity = searchPreferences.semanticSearchStrictness.minSimilarity,
         )
+        val diagnostics = multi?.primaryDiagnostics
 
-        // 3. 倒数排名融合（RRF）：双路同时命中自动置顶；单路命中亦可平滑返回
-        val fused = com.renyxin.localalbum.core.search.HybridSearchRanker.fuse(
-            semanticHits = diagnostics?.results?.map { it.filePath to it.similarity }.orEmpty(),
+        // 3. 倒数排名融合（RRF）：多空间 + FTS4 统一按排名融合
+        val fused = com.renyxin.localalbum.core.search.HybridSearchRanker.fuseMultiSpaceResults(
+            semanticLists = multi?.resultsBySpace?.values?.toList().orEmpty(),
             keywordPaths = keywordPaths,
             limit = fetchTopK,
         )
@@ -1552,11 +1756,12 @@ class AlbumRepository(
             _lastSemanticQuery.value = trimmed
             _semanticSearchResults.value = emptyList()
             _semanticSearchState.value = when {
-                searcher == null || (diagnostics != null && !diagnostics.queryEncoded) ->
+                searcher == null || (diagnostics != null && !diagnostics.queryEncoded && multi?.anySpaceSucceeded != true) ->
                     SemanticSearchState.MODEL_NOT_READY
-                diagnostics?.indexState == com.renyxin.localalbum.core.search.SemanticSearcher.IndexState.SPACE_MISMATCH ->
+                diagnostics?.indexState == com.renyxin.localalbum.core.search.SemanticSearcher.IndexState.SPACE_MISMATCH &&
+                    multi?.anySpaceSucceeded != true ->
                     SemanticSearchState.SPACE_MISMATCH
-                diagnostics != null && diagnostics.indexSize == 0 ->
+                diagnostics != null && diagnostics.indexSize == 0 && multi?.anySpaceSucceeded != true ->
                     SemanticSearchState.NO_INDEX
                 else ->
                     SemanticSearchState.NO_RESULTS
@@ -1568,7 +1773,7 @@ class AlbumRepository(
         val entityMap = HashMap<String, MediaEntity>(fused.size)
         fused.map { it.filePath }.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
             mediaDao.getEntitiesByPaths(chunk).forEach { entity ->
-                if (!entity.isTrashed) entityMap[entity.filePath] = entity
+                if (!entity.isTrashed && entity.isOnline) entityMap[entity.filePath] = entity
             }
         }
 
@@ -1577,6 +1782,7 @@ class AlbumRepository(
             SemanticSearchResult(
                 mediaItem = entity.toMediaItem(),
                 similarity = hit.displayScore,
+                initialSeekMs = hit.bestTimestampMs,
             )
         }.take(requestedLimit)
         _lastSemanticQuery.value = trimmed
@@ -1606,7 +1812,7 @@ class AlbumRepository(
         val entityMap = HashMap<String, MediaEntity>(hits.size)
         hits.map { it.filePath }.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
             mediaDao.getEntitiesByPaths(chunk).forEach { entity ->
-                if (!entity.isTrashed) entityMap[entity.filePath] = entity
+                if (!entity.isTrashed && entity.isOnline) entityMap[entity.filePath] = entity
             }
         }
         hits.mapNotNull { entityMap[it.filePath]?.toMediaItem() }.take(requestedLimit)
@@ -1644,7 +1850,7 @@ class AlbumRepository(
         val entityMap = HashMap<String, MediaEntity>(vectors.size)
         vectors.map { it.first }.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
             mediaDao.getEntitiesByPaths(chunk).forEach { entity ->
-                if (!entity.isTrashed) entityMap[entity.filePath] = entity
+                if (!entity.isTrashed && entity.isOnline) entityMap[entity.filePath] = entity
             }
         }
 
@@ -1675,8 +1881,11 @@ class AlbumRepository(
             ?.takeIf { it.isNotBlank() && !isOcrErrorSentinel(it) }
         if (existing != null) return@withContext existing
         val provider = ocrProviderFactory?.invoke() ?: return@withContext null
-        val file = java.io.File(filePath)
-        if (!file.isFile) return@withContext null
+        val file = if (com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(filePath)) {
+            externalShareCache?.getOrFetch(filePath)
+        } else {
+            java.io.File(filePath).takeIf { it.isFile }
+        } ?: return@withContext null
         val text = try {
             com.renyxin.localalbum.core.concurrent.EnhancementResourceGate.withInteractiveAi {
                 runCatching { provider.recognize(file) }
@@ -1772,6 +1981,7 @@ class AlbumRepository(
                 r
             }
             if (result.success) {
+                com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
                 // 导入覆盖了整个图库，旧推荐池全部路径失效：先清池再从新库全量重建并
                 // 持久化，避免精选页继续展示旧库照片（点击进入空白，审计 F-P1-6）。
                 resetRecommendationsAfterImport()
@@ -1812,11 +2022,26 @@ class AlbumRepository(
     // ---- 收藏 ----
     suspend fun toggleFavorite(path: String) = withContext(Dispatchers.IO) {
         // canonical 与主页 read model 原子更新；AI/缩略图写回仍不会触发主页失效。
+        val ts = nextPortableMutationTimestamp()
+        var enqueuedLibs: Set<String> = emptySet()
         val favorite = if (database != null) {
             database.withTransaction {
-                val next = !(mediaDao.getFavoriteByPath(path) ?: false)
+                val entity = mediaDao.getByFilePathLight(path)
+                val next = !(entity?.isFavorite ?: mediaDao.getFavoriteByPath(path) ?: false)
                 mediaDao.setFavorite(path, next)
                 database.homeMediaSnapshotDao().setFavorite(path, next)
+                val libId = resolveExternalLibraryId(path, entity?.libraryId)
+                if (libId != null) {
+                    val op = com.renyxin.localalbum.core.portable.PortableDeltaCodec.favoriteOp(
+                        opId = java.util.UUID.randomUUID().toString(),
+                        deviceId = "local",
+                        timestampMs = ts,
+                        filePath = path,
+                        mediaKey = entity?.mediaKey,
+                        isFavorite = next,
+                    )
+                    enqueuedLibs = enqueuePendingDeltaOps(listOf(libId to op))
+                }
                 next
             }
         } else {
@@ -1824,22 +2049,41 @@ class AlbumRepository(
             mediaDao.setFavorite(path, next)
             next
         }
+        flushEnqueuedDeltas(enqueuedLibs)
         updateFavoriteInMemory(path, favorite)
     }
 
     suspend fun batchSetFavorite(paths: List<String>, favorite: Boolean) = withContext(Dispatchers.IO) {
         val distinct = paths.distinct()
         if (distinct.isEmpty()) return@withContext
-        if (database != null) {
+        val ts = nextPortableMutationTimestamp()
+        val enqueuedLibs = if (database != null) {
             database.withTransaction {
+                val mediaByPath = loadMediaEntitiesByPath(distinct)
                 distinct.chunked(MediaDeletionCoordinator.CHUNK_SIZE).forEach { chunk ->
                     mediaDao.batchSetFavorite(chunk, favorite)
                     database.homeMediaSnapshotDao().setFavoriteByPaths(chunk, favorite)
                 }
+                val ops = distinct.mapNotNull { path ->
+                    val entity = mediaByPath[path]
+                    val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@mapNotNull null
+                    val op = com.renyxin.localalbum.core.portable.PortableDeltaCodec.favoriteOp(
+                        opId = java.util.UUID.randomUUID().toString(),
+                        deviceId = "local",
+                        timestampMs = ts,
+                        filePath = path,
+                        mediaKey = entity?.mediaKey,
+                        isFavorite = favorite,
+                    )
+                    libId to op
+                }
+                enqueuePendingDeltaOps(ops)
             }
         } else {
             mediaDao.batchSetFavorite(distinct, favorite)
+            emptySet()
         }
+        flushEnqueuedDeltas(enqueuedLibs)
         distinct.forEach { updateFavoriteInMemory(it, favorite) }
     }
 
@@ -1895,44 +2139,86 @@ class AlbumRepository(
             if (dao.invalidateGroup(run.generation, groupId) != 1) return@withContext emptyList()
 
             val removed = mutableListOf<String>()
+            val enqueuedLibs = LinkedHashSet<String>()
             var cursor = ""
             while (true) {
                 val batch = dao.getDeletionPathsAfter(run.generation, groupId, keep, cursor, 200)
                 if (batch.isEmpty()) break
+                val deletedAt = nextPortableMutationTimestamp()
                 db.withTransaction {
-                    mediaDao.moveToTrash(batch, System.currentTimeMillis())
+                    val mediaByPath = loadMediaEntitiesByPath(batch)
+                    mediaDao.moveToTrash(batch, deletedAt)
                     db.homeMediaSnapshotDao().deleteByPaths(batch)
                     dao.deleteMembers(run.generation, groupId, batch)
+                    val ops = batch.mapNotNull { path ->
+                        val entity = mediaByPath[path]
+                        val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@mapNotNull null
+                        val op = com.renyxin.localalbum.core.portable.PortableDeltaCodec.trashOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = deletedAt,
+                            filePath = path,
+                            mediaKey = entity?.mediaKey,
+                            isTrashed = true,
+                            deletedAtMs = deletedAt,
+                        )
+                        libId to op
+                    }
+                    enqueuedLibs += enqueuePendingDeltaOps(ops)
                 }
                 removeFromMemoryTree(batch.toSet())
                 removed += batch
                 cursor = batch.last()
             }
-            if (removed.isNotEmpty()) refreshStats()
+            flushEnqueuedDeltas(enqueuedLibs)
+            if (removed.isNotEmpty()) {
+                com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
+                refreshStats()
+            }
             removed
         }
 
     // ---- 人脸聚类管理 (Phase 3.3) ----
 
-    private fun FaceClusterSummary.toFaceCluster() = FaceCluster(
-        clusterId = clusterId,
-        personName = personName,
-        faceCount = faceCount,
-        representativeThumb = representativeThumb,
-        // 摘要只保留一个回退封面路径，人物详情通过 PagingSource 查询。
-        filePaths = listOfNotNull(representativeFilePath),
-    )
+    private fun FaceClusterSummary.toFaceCluster(
+        tagsByUuid: Map<String, List<String>> = emptyMap(),
+    ): FaceCluster {
+        val resolvedUuid = clusterUuid?.takeIf { it.isNotBlank() }
+            ?: com.renyxin.localalbum.data.db.dao.FaceClusterDao.defaultClusterUuid(clusterId)
+        return FaceCluster(
+            clusterId = clusterId,
+            personName = personName,
+            faceCount = faceCount,
+            representativeThumb = representativeThumb,
+            // 摘要只保留一个回退封面路径，人物详情通过 PagingSource 查询。
+            filePaths = listOfNotNull(representativeFilePath),
+            identityTags = tagsByUuid[resolvedUuid].orEmpty(),
+            clusterUuid = resolvedUuid,
+        )
+    }
+
+    private val activeFaceClusterTagsByUuid: Flow<Map<String, List<String>>> =
+        database?.faceClusterTagDao()?.observeAllActive()
+            ?.map { rows ->
+                rows.groupBy { it.clusterUuid }
+                    .mapValues { (_, list) -> list.map { it.tagName }.distinct() }
+            }
+            ?: flowOf(emptyMap())
 
     /**
      * Room 是人物页的权威来源；每个人脸阶段批次提交后自动发射，不依赖 UI 轮询。
      */
     val faceClusters: Flow<List<FaceCluster>> = faceDao?.getClusterSummariesFlow()
-        ?.map { summaries -> summaries.map { it.toFaceCluster() } }
+        ?.combine(activeFaceClusterTagsByUuid) { summaries, tagsByUuid ->
+            summaries.map { it.toFaceCluster(tagsByUuid) }
+        }
         ?: flowOf(emptyList())
 
     /** 已隐藏人物聚类列表（供用户在人物页恢复显示）。 */
     val hiddenFaceClusters: Flow<List<FaceCluster>> = faceDao?.getHiddenClusterSummariesFlow()
-        ?.map { summaries -> summaries.map { it.toFaceCluster() } }
+        ?.combine(activeFaceClusterTagsByUuid) { summaries, tagsByUuid ->
+            summaries.map { it.toFaceCluster(tagsByUuid) }
+        }
         ?: flowOf(emptyList())
 
     /** 人物统计与摘要观察同一张 faces 表，保证卡片和计数同步失效。 */
@@ -1949,13 +2235,143 @@ class AlbumRepository(
     /** 为聚类命名；metadata 为权威映射，同时保留 faces.personName 兼容双写并同步 FTS 索引。 */
     suspend fun setPersonName(clusterId: String, name: String?) = withContext(Dispatchers.IO) {
         val normalized = name?.trim()?.ifBlank { null }
-        database?.faceClusterDao()?.setPersonName(clusterId, normalized)
-            ?: faceDao?.setPersonName(clusterId, normalized)
+        val ts = nextPortableMutationTimestamp()
+        val db = database
+        val enqueuedLibs = if (db != null) {
+            db.withTransaction {
+                val fcDao = db.faceClusterDao()
+                val clusterUuid = fcDao.ensureClusterUuid(clusterId, ts)
+                fcDao.setPersonName(clusterId, normalized, ts)
+                val libs = registeredLibraryIds()
+                if (libs.isNotEmpty()) {
+                    val ops = libs.map { libId ->
+                        libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.personNameSetOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = ts,
+                            clusterUuid = clusterUuid,
+                            personName = normalized,
+                        )
+                    }
+                    enqueuePendingDeltaOps(ops)
+                } else {
+                    emptySet()
+                }
+            }
+        } else {
+            faceDao?.setPersonName(clusterId, normalized)
+            emptySet()
+        }
+        flushEnqueuedDeltas(enqueuedLibs)
         val affectedPaths = faceDao?.getFilePathsForCluster(clusterId).orEmpty()
         affectedPaths.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
             mediaDao.syncFtsRowsFromMainTable(chunk)
         }
     }
+
+    /** 为聚类添加多身份标签/别名（如“家人”“同事”），同步 FTS 与便携库 delta。 */
+    suspend fun addPersonIdentityTag(clusterId: String, tagName: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val dispTag = com.renyxin.localalbum.data.db.entity.UserTagEntity.displayName(tagName)
+            val normTag = com.renyxin.localalbum.data.db.entity.UserTagEntity.normalizeName(tagName)
+            if (normTag.isBlank() || dispTag.isBlank()) return@withContext false
+            val db = database ?: return@withContext false
+            val ts = nextPortableMutationTimestamp()
+            val enqueuedLibs = db.withTransaction {
+                val fcDao = db.faceClusterDao()
+                val tagDao = db.faceClusterTagDao()
+                val clusterUuid = fcDao.ensureClusterUuid(clusterId, ts)
+                val existing = tagDao.getActiveForCluster(clusterUuid)
+                    .firstOrNull { it.normalizedTag == normTag }
+                tagDao.upsert(
+                    com.renyxin.localalbum.data.db.entity.FaceClusterTagEntity(
+                        clusterUuid = clusterUuid,
+                        normalizedTag = normTag,
+                        tagName = dispTag,
+                        createdAtMs = existing?.createdAtMs ?: ts,
+                        updatedAtMs = ts,
+                        isDeleted = false,
+                    ),
+                )
+                val libs = registeredLibraryIds()
+                if (libs.isNotEmpty()) {
+                    val ops = libs.map { libId ->
+                        libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.personTagAddOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = ts,
+                            clusterUuid = clusterUuid,
+                            tagName = dispTag,
+                            normalizedTag = normTag,
+                        )
+                    }
+                    enqueuePendingDeltaOps(ops)
+                } else {
+                    emptySet()
+                }
+            }
+            flushEnqueuedDeltas(enqueuedLibs)
+            val affectedPaths = faceDao?.getFilePathsForCluster(clusterId).orEmpty()
+            affectedPaths.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
+                mediaDao.syncFtsRowsFromMainTable(chunk)
+            }
+            true
+        }
+
+    /** 从聚类移除指定身份标签/别名（写入 tombstone），同步 FTS 与便携库 delta。 */
+    suspend fun removePersonIdentityTag(clusterId: String, tagName: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val dispTag = com.renyxin.localalbum.data.db.entity.UserTagEntity.displayName(tagName)
+            val normTag = com.renyxin.localalbum.data.db.entity.UserTagEntity.normalizeName(tagName)
+            if (normTag.isBlank()) return@withContext false
+            val db = database ?: return@withContext false
+            val ts = nextPortableMutationTimestamp()
+            var removed = false
+            val enqueuedLibs = db.withTransaction {
+                val fcDao = db.faceClusterDao()
+                val tagDao = db.faceClusterTagDao()
+                val clusterUuid = fcDao.ensureClusterUuid(clusterId, ts)
+                val existing = tagDao.getActiveForCluster(clusterUuid)
+                    .firstOrNull { it.normalizedTag == normTag }
+                val updated = tagDao.markDeleted(clusterUuid, normTag, ts)
+                removed = updated > 0
+                if (removed) {
+                    val libs = registeredLibraryIds()
+                    if (libs.isNotEmpty()) {
+                        val effectiveName = existing?.tagName ?: dispTag.ifBlank { normTag }
+                        val ops = libs.map { libId ->
+                            libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.personTagRemoveOp(
+                                opId = java.util.UUID.randomUUID().toString(),
+                                deviceId = "local",
+                                timestampMs = ts,
+                                clusterUuid = clusterUuid,
+                                tagName = effectiveName,
+                                normalizedTag = normTag,
+                            )
+                        }
+                        enqueuePendingDeltaOps(ops)
+                    } else {
+                        emptySet()
+                    }
+                } else {
+                    emptySet()
+                }
+            }
+            if (removed) {
+                flushEnqueuedDeltas(enqueuedLibs)
+                val affectedPaths = faceDao?.getFilePathsForCluster(clusterId).orEmpty()
+                affectedPaths.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
+                    mediaDao.syncFtsRowsFromMainTable(chunk)
+                }
+            }
+            removed
+        }
+
+    /** 读取指定文件在 `feature_store` 中某插件的原始 JSON 载荷（如 `video:timeline_markers`）。 */
+    suspend fun getFeatureStoreDataJson(filePath: String, pluginId: String): String? =
+        withContext(Dispatchers.IO) {
+            database?.featureStoreDao()?.getByFilePathAndPlugin(filePath, pluginId)?.dataJson
+        }
 
     /** 隐藏或取消隐藏指定人物聚类（保留数据不删除，支持随时恢复），并同步 FTS 索引避免隐藏人物残留检索命中。 */
     suspend fun setFaceClusterHidden(clusterId: String, hidden: Boolean) = withContext(Dispatchers.IO) {
@@ -1964,7 +2380,33 @@ class AlbumRepository(
         } else {
             com.renyxin.localalbum.data.db.entity.FaceClusterMetaEntity.STATUS_ACTIVE
         }
-        database?.faceClusterDao()?.setClusterStatus(clusterId, status)
+        val ts = nextPortableMutationTimestamp()
+        val db = database
+        val enqueuedLibs = if (db != null) {
+            db.withTransaction {
+                val fcDao = db.faceClusterDao()
+                val clusterUuid = fcDao.ensureClusterUuid(clusterId, ts)
+                fcDao.setClusterStatus(clusterId, status, ts)
+                val libs = registeredLibraryIds()
+                if (libs.isNotEmpty()) {
+                    val ops = libs.map { libId ->
+                        libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.personHideOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = ts,
+                            clusterUuid = clusterUuid,
+                            hidden = hidden,
+                        )
+                    }
+                    enqueuePendingDeltaOps(ops)
+                } else {
+                    emptySet()
+                }
+            }
+        } else {
+            emptySet()
+        }
+        flushEnqueuedDeltas(enqueuedLibs)
         val affectedPaths = faceDao?.getFilePathsForCluster(clusterId).orEmpty()
         affectedPaths.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
             mediaDao.syncFtsRowsFromMainTable(chunk)
@@ -1991,21 +2433,41 @@ class AlbumRepository(
             val targetName = fcDao.latestPersonName(targetClusterId)?.takeIf { it.isNotBlank() }
                 ?: fDao.getPersonNameForCluster(targetClusterId)?.takeIf { it.isNotBlank() }
             val willInheritSourceName = targetName == null && sourceName != null
-            val targetPathsBeforeMerge = if (willInheritSourceName) {
-                fDao.getFilePathsForCluster(targetClusterId)
-            } else {
-                emptyList()
-            }
+            val targetPathsBeforeMerge = fDao.getFilePathsForCluster(targetClusterId)
+            val ts = nextPortableMutationTimestamp()
 
-            db.withTransaction {
+            var migratedSourceTags = false
+            val enqueuedLibs = db.withTransaction {
+                val sourceUuid = fcDao.ensureClusterUuid(sourceClusterId, ts)
+                val targetUuid = fcDao.ensureClusterUuid(targetClusterId, ts)
                 fDao.reassignCluster(sourceClusterId, targetClusterId)
+                db.openHelper.writableDatabase.execSQL(
+                    "UPDATE faces SET clusterUuid = ? WHERE clusterId = ?",
+                    arrayOf(targetUuid, targetClusterId),
+                )
                 affectedPaths.chunked(SNAPSHOT_PATH_QUERY_BATCH).forEach { chunk ->
                     mediaDao.updateFaceClusterIdWhereMatches(chunk, sourceClusterId, targetClusterId)
                 }
                 if (willInheritSourceName) {
-                    fcDao.setPersonName(targetClusterId, sourceName)
+                    fcDao.setPersonName(targetClusterId, sourceName, ts)
                 } else if (targetName != null) {
                     fDao.setPersonName(targetClusterId, targetName)
+                }
+                val tagDao = db.faceClusterTagDao()
+                val sourceTags = tagDao.getActiveForCluster(sourceUuid)
+                if (sourceTags.isNotEmpty()) {
+                    val existingTargetTags = tagDao.getActiveForCluster(targetUuid)
+                        .associateBy { it.normalizedTag }
+                    val migrated = sourceTags.filter { it.normalizedTag !in existingTargetTags }.map {
+                        it.copy(clusterUuid = targetUuid, updatedAtMs = ts)
+                    }
+                    if (migrated.isNotEmpty()) {
+                        tagDao.upsertAll(migrated)
+                        migratedSourceTags = true
+                    }
+                    sourceTags.forEach { st ->
+                        tagDao.markDeleted(sourceUuid, st.normalizedTag, ts)
+                    }
                 }
                 val activeGen = fcDao.activeRun()?.generation
                 if (activeGen != null) {
@@ -2029,8 +2491,25 @@ class AlbumRepository(
                 }
                 fcDao.deletePrototypesForCluster(sourceClusterId)
                 fcDao.deleteMetaForCluster(sourceClusterId)
+
+                val libs = registeredLibraryIds()
+                if (libs.isNotEmpty()) {
+                    val ops = libs.map { libId ->
+                        libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.faceMergeOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = ts,
+                            sourceClusterUuid = sourceUuid,
+                            targetClusterUuid = targetUuid,
+                        )
+                    }
+                    enqueuePendingDeltaOps(ops)
+                } else {
+                    emptySet()
+                }
             }
-            val pathsToSync = if (willInheritSourceName) {
+            flushEnqueuedDeltas(enqueuedLibs)
+            val pathsToSync = if (willInheritSourceName || migratedSourceTags) {
                 (affectedPaths + targetPathsBeforeMerge).distinct()
             } else {
                 affectedPaths
@@ -2048,7 +2527,10 @@ class AlbumRepository(
         withContext(Dispatchers.IO) {
             val fDao = faceDao ?: return@withContext
             val db = database
-            val block: suspend () -> Unit = {
+            val ts = nextPortableMutationTimestamp()
+            val work: suspend () -> Set<String> = {
+                val facesToRemove = fDao.getByFilePath(filePath).filter { it.clusterId == clusterId }
+                val entity = if (db != null) mediaDao.getByFilePathLight(filePath) else null
                 fDao.removePhotoFromCluster(clusterId, filePath)
                 val remaining = fDao.getRemainingClusterIdForPhoto(filePath)
                 if (remaining != null) {
@@ -2056,8 +2538,33 @@ class AlbumRepository(
                 } else {
                     mediaDao.clearFaceClusterId(listOf(filePath))
                 }
+                val libId = resolveExternalLibraryId(filePath, entity?.libraryId)
+                if (libId != null && db != null) {
+                    val ops = facesToRemove.mapNotNull { face ->
+                        val fk = face.faceKey?.takeIf { it.isNotBlank() }
+                            ?: entity?.mediaKey?.takeIf { it.isNotBlank() }?.let { mk ->
+                                com.renyxin.localalbum.core.storage.MediaLocator.computeFaceKey(
+                                    mk, face.boxLeft, face.boxTop, face.boxRight, face.boxBottom,
+                                )
+                            }
+                        if (fk.isNullOrBlank()) return@mapNotNull null
+                        libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.faceRemoveOrReassignOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = ts,
+                            faceKey = fk,
+                            action = "REMOVE",
+                            filePath = filePath,
+                            mediaKey = entity?.mediaKey,
+                        )
+                    }
+                    enqueuePendingDeltaOps(ops)
+                } else {
+                    emptySet()
+                }
             }
-            if (db != null) db.withTransaction { block() } else block()
+            val enqueuedLibs = if (db != null) db.withTransaction { work() } else work()
+            flushEnqueuedDeltas(enqueuedLibs)
             mediaDao.syncFtsRowsFromMainTable(listOf(filePath))
         }
 
@@ -2176,10 +2683,27 @@ class AlbumRepository(
         }
     }
 
+    private val fallbackSmbConnectionPoolRef = java.util.concurrent.atomic.AtomicReference<com.renyxin.localalbum.core.storage.SmbConnectionPool?>(null)
+
+    private fun resolveSmbConnectionPool(): com.renyxin.localalbum.core.storage.SmbConnectionPool {
+        smbConnectionPool?.let { return it }
+        fallbackSmbConnectionPoolRef.get()?.let { return it }
+        val created = com.renyxin.localalbum.core.storage.SmbConnectionPool(credentialStore = smbCredentialStore)
+        return if (fallbackSmbConnectionPoolRef.compareAndSet(null, created)) {
+            created
+        } else {
+            created.close()
+            fallbackSmbConnectionPoolRef.get()!!
+        }
+    }
+
     /** 关闭 Repository 时释放协程作用域（由 AppContainer 管理生命周期时调用） */
     fun dispose() {
         // P1-1: 取消协程作用域，释放 stateIn 订阅和挂起任务
         scope.cancel()
+        fallbackSmbConnectionPoolRef.getAndSet(null)?.let { pool ->
+            runCatching { pool.close() }
+        }
     }
 
     // ---- 内部方法 ----
@@ -2202,10 +2726,14 @@ class AlbumRepository(
             return@withContext
         }
         val settings = withTimeoutOrNull(5000L) { settingsRepository.state.first() }
+        val volumeAliases = database?.libraryVolumeDao()?.getAll()
+            ?.associate { it.libraryId to it.alias }
+            .orEmpty()
         val (tree, leaves) = albumBuilder.buildFromDirectorySummaries(
             summaries = directorySummaries,
             roots = settings?.scanRoots ?: emptyList(),
             sortMode = settings?.albumSortMode ?: 0,
+            volumeAliases = volumeAliases,
         )
         _albumTree.value = tree
         _leafAlbums.value = leaves
@@ -2248,12 +2776,560 @@ class AlbumRepository(
         rebuildTreeFromDirectorySummaries(summaries, rebuildRecommendations = false)
     }
 
-    /** 缩略图发布阶段刷新相册快照后，重载内存相册树使封面立即可见。 */
+    /** 缩略图发布阶段刷新相册快照后，重载内存相册树使封面立即可见（空摘要时清空内存树）。 */
     suspend fun reloadAlbumTreeFromSnapshot() {
         val summaries = database?.albumSnapshotDao()?.getDirectories()?.map { it.toDirectorySummary() }
             ?: return
-        if (summaries.isNotEmpty()) {
-            rebuildTreeFromDirectorySummaries(summaries, rebuildRecommendations = false)
+        rebuildTreeFromDirectorySummaries(summaries, rebuildRecommendations = false)
+    }
+
+    // ---- 外置卷挂载生命周期与清理隔离 (M5A Task 16) ----
+
+    val libraryVolumes: Flow<List<com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity>> =
+        database?.libraryVolumeDao()?.observeAll() ?: flowOf(emptyList())
+
+    val hasOnlineExternalMedia: Flow<Boolean> = mediaDao.hasOnlineExternalMediaFlow()
+
+    private val _activePortableLeases =
+        MutableStateFlow<Map<String, com.renyxin.localalbum.core.portable.PortableLeaseStatus>>(emptyMap())
+    val activePortableLeases: StateFlow<List<com.renyxin.localalbum.core.portable.PortableLeaseStatus>> =
+        _activePortableLeases
+            .map { it.values.sortedBy { lease -> lease.alias } }
+            .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    fun updatePortableLease(
+        libraryId: String,
+        lease: com.renyxin.localalbum.core.portable.PortableLeaseStatus?,
+    ) {
+        val current = _activePortableLeases.value.toMutableMap()
+        if (lease == null || !isLeaseStillActive(lease)) {
+            current.remove(libraryId)
+        } else {
+            current[libraryId] = lease
+        }
+        _activePortableLeases.value = current
+    }
+
+    private fun isLeaseStillActive(lease: com.renyxin.localalbum.core.portable.PortableLeaseStatus): Boolean =
+        lease.leaseExpiresAtMs > 0L && System.currentTimeMillis() <= lease.leaseExpiresAtMs
+
+    suspend fun findDualBackedUpPaths(paths: List<String>): Set<String> = withContext(Dispatchers.IO) {
+        val distinct = paths.distinct().filter { it.isNotBlank() }
+        if (distinct.isEmpty()) return@withContext emptySet()
+        val result = LinkedHashSet<String>()
+        distinct.chunked(250).forEach { chunk ->
+            result += mediaDao.findDualBackedUpPaths(chunk)
+        }
+        result
+    }
+
+    fun isVolumeChannelWritable(libraryId: String): Boolean {
+        val backend = storageBackendRegistry?.getBackend(libraryId)
+        return backend?.isWritable == true
+    }
+
+    suspend fun probePortableCandidate(
+        candidate: com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate,
+        timeoutMs: Long = com.renyxin.localalbum.core.portable.PortableLibraryProbe.DEFAULT_PROBE_TIMEOUT_MS,
+    ): Pair<com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeResult, com.renyxin.localalbum.core.storage.StorageBackend?> =
+        withContext(Dispatchers.IO) {
+            val probe = portableLibraryProbe
+                ?: return@withContext com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeResult.Unreachable(
+                    "便携库探测器未初始化",
+                ) to null
+            val ephemeralCredKey = if (
+                candidate is com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate.Smb &&
+                !candidate.password.isNullOrEmpty() &&
+                smbCredentialStore != null
+            ) {
+                val key = "probe_cred_${java.util.UUID.randomUUID().toString().replace("-", "").take(16)}"
+                val chars = candidate.password.toCharArray()
+                try {
+                    smbCredentialStore.putSecret(key, chars)
+                } finally {
+                    java.util.Arrays.fill(chars, '\u0000')
+                }
+                key
+            } else {
+                null
+            }
+            var tempBackend: com.renyxin.localalbum.core.storage.StorageBackend? = null
+            try {
+                val effectiveTimeout = timeoutMs.coerceAtLeast(100L)
+                val outcome = kotlinx.coroutines.withTimeoutOrNull(effectiveTimeout) {
+                    val backend = buildTemporaryProbeBackend(candidate, ephemeralCredKey) { created ->
+                        tempBackend = created
+                    }
+                        ?: return@withTimeoutOrNull com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeResult.Unreachable(
+                            "无法构造该通道的存储后端",
+                        ) to null
+                    tempBackend = backend
+                    val result = probe.probe(backend, candidate, effectiveTimeout)
+                    result to backend
+                }
+                outcome ?: (com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeResult.Timeout(effectiveTimeout) to null)
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeResult.Unreachable(
+                    t.message ?: t::class.java.simpleName,
+                ) to null
+            } finally {
+                if (ephemeralCredKey != null) {
+                    runCatching { smbCredentialStore?.deleteSecret(ephemeralCredKey) }
+                }
+                (tempBackend as? com.renyxin.localalbum.core.storage.SmbStorageBackend)?.let { smb ->
+                    smb.clearTransientPassword()
+                    smbConnectionPool?.evictShare(smb.endpoint)
+                    fallbackSmbConnectionPoolRef.get()?.evictShare(smb.endpoint)
+                }
+            }
+        }
+
+    suspend fun claimOrMergePortableCandidate(
+        candidate: com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate,
+        backend: com.renyxin.localalbum.core.storage.StorageBackend,
+        metadata: com.renyxin.localalbum.core.portable.PortableLibraryProbe.LibraryMetadata? = null,
+        initializeIfMissing: Boolean = false,
+        aliasOverride: String? = null,
+    ): com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity = withContext(Dispatchers.IO) {
+        val probe = requireNotNull(portableLibraryProbe) { "PortableLibraryProbe 未初始化" }
+        var credKey: String? = null
+        if (candidate is com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate.Smb &&
+            !candidate.password.isNullOrEmpty()
+        ) {
+            val store = smbCredentialStore
+            if (store != null) {
+                credKey = "smb_${java.util.UUID.randomUUID().toString().replace("-", "").take(16)}"
+                val chars = candidate.password.toCharArray()
+                try {
+                    store.putSecret(credKey, chars)
+                } finally {
+                    java.util.Arrays.fill(chars, '\u0000')
+                }
+            }
+        }
+        var claimBackend: com.renyxin.localalbum.core.storage.StorageBackend? = null
+        var persisted = false
+        try {
+            // If the passed-in backend was an ephemeral SMB probe backend whose temporary secret was cleaned up,
+            // construct a working SMB backend backed by the persisted credKey (or transient password) for claim I/O.
+            val activeClaimBackend: com.renyxin.localalbum.core.storage.StorageBackend =
+                if (candidate is com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate.Smb &&
+                    backend is com.renyxin.localalbum.core.storage.SmbStorageBackend &&
+                    backend.libraryId.startsWith("probe-")
+                ) {
+                    val claimVolume = backend.volume.copy(
+                        smbCredentialKey = credKey ?: backend.volume.smbCredentialKey,
+                        smbReadOnly = !backend.isWritable,
+                    )
+                    val transientChars = if (credKey == null && !candidate.password.isNullOrEmpty()) {
+                        candidate.password.toCharArray()
+                    } else {
+                        null
+                    }
+                    try {
+                        com.renyxin.localalbum.core.storage.SmbStorageBackend(
+                            volume = claimVolume,
+                            pool = resolveSmbConnectionPool(),
+                            transientPassword = transientChars,
+                        )
+                    } finally {
+                        if (transientChars != null) {
+                            java.util.Arrays.fill(transientChars, '\u0000')
+                        }
+                    }
+                } else {
+                    backend
+                }
+            claimBackend = activeClaimBackend
+
+            val volume = probe.claimOrMergeVolume(
+                backend = activeClaimBackend,
+                candidate = candidate,
+                metadata = metadata,
+                initializeIfMissing = initializeIfMissing,
+                aliasOverride = aliasOverride,
+                smbCredentialKey = credKey,
+            )
+            persisted = true
+            // Never leak temporary probe-<uuid> registrations in StorageBackendRegistry
+            if (backend.libraryId != volume.libraryId) {
+                storageBackendRegistry?.unregister(backend.libraryId)
+            }
+            if (activeClaimBackend.libraryId != volume.libraryId) {
+                storageBackendRegistry?.unregister(activeClaimBackend.libraryId)
+            }
+            // Register real backend under final volume.libraryId
+            if (backend.libraryId != volume.libraryId ||
+                candidate is com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate.Smb
+            ) {
+                buildConfiguredBackendForVolume(volume, candidate, probeChannelWritable = false)?.let { realBackend ->
+                    storageBackendRegistry?.register(realBackend)
+                }
+            }
+            onSyncVolumeNow?.invoke(volume.libraryId)
+            volume
+        } finally {
+            if (!persisted && credKey != null) {
+                runCatching { smbCredentialStore?.deleteSecret(credKey) }
+            }
+            val cb = claimBackend
+            if (cb != null && cb !== backend && cb is com.renyxin.localalbum.core.storage.SmbStorageBackend) {
+                cb.clearTransientPassword()
+                smbConnectionPool?.evictShare(cb.endpoint)
+                fallbackSmbConnectionPoolRef.get()?.evictShare(cb.endpoint)
+            }
+        }
+    }
+
+    suspend fun triggerVolumeSyncNow(libraryId: String) = withContext(Dispatchers.IO) {
+        onSyncVolumeNow?.invoke(libraryId)
+    }
+
+    suspend fun runPortableMobileFallback(
+        libraryId: String,
+    ): com.renyxin.localalbum.core.portable.MobileFallbackOutcome = withContext(Dispatchers.IO) {
+        val runner = portableMobileFallbackRunner
+            ?: return@withContext com.renyxin.localalbum.core.portable.MobileFallbackOutcome(
+                success = false,
+                errorMessage = "当前版本不支持本机兜底识别",
+            )
+        runner.runManualFallback(libraryId)
+    }
+
+    suspend fun exportDatabaseToStream(
+        outputStream: java.io.OutputStream,
+        scratchParentDir: java.io.File? = null,
+        deviceModel: String = android.os.Build.MODEL,
+    ): DatabaseExporter.ExportResult = withContext(Dispatchers.IO) {
+        val exporter = databaseExporter
+            ?: return@withContext DatabaseExporter.ExportResult(
+                success = false,
+                errorMessage = "DatabaseExporter 未初始化",
+            )
+        withExclusiveBackupMaintenance {
+            exporter.exportToStream(
+                outputStream = outputStream,
+                scratchParentDir = scratchParentDir,
+                deviceModel = deviceModel,
+            )
+        }
+    }
+
+    suspend fun exportPortableArchiveStreaming(
+        outputStream: java.io.OutputStream,
+        scope: com.renyxin.localalbum.data.backup.PortableArchiveExporter.ExportScope =
+            com.renyxin.localalbum.data.backup.PortableArchiveExporter.ExportScope.All,
+        includeOriginals: Boolean = false,
+    ): com.renyxin.localalbum.data.backup.PortableArchiveExporter.PortableExportResult =
+        withContext(Dispatchers.IO) {
+            val exporter = portableArchiveExporter
+                ?: return@withContext com.renyxin.localalbum.data.backup.PortableArchiveExporter.PortableExportResult(
+                    success = false,
+                    errorMessage = "PortableArchiveExporter 未初始化",
+                )
+            withExclusiveBackupMaintenance {
+                exporter.exportStreaming(
+                    outputStream = outputStream,
+                    scope = scope,
+                    includeOriginals = includeOriginals,
+                    storageBackendRegistry = storageBackendRegistry,
+                )
+            }
+        }
+
+    suspend fun mergePortableArchiveFromStream(
+        inputStream: java.io.InputStream,
+        rootMapping: Map<String, String> = emptyMap(),
+    ): com.renyxin.localalbum.data.backup.PortableArchiveImporter.PortableMergeResult =
+        withContext(Dispatchers.IO) {
+            val importer = portableArchiveImporter
+                ?: return@withContext com.renyxin.localalbum.data.backup.PortableArchiveImporter.PortableMergeResult(
+                    success = false,
+                    errorMessage = "PortableArchiveImporter 未初始化",
+                )
+            val result = withExclusiveBackupMaintenance {
+                importer.mergeFromStream(inputStream = inputStream, rootMapping = rootMapping)
+            }
+            if (result.success) {
+                reloadAlbumTreeFromSnapshot()
+                refreshStats()
+            }
+            result
+        }
+
+    suspend fun coldArchiveToVolume(
+        localPaths: List<String>,
+        targetLibraryId: String,
+        targetSubdir: String,
+        cleanupPolicy: com.renyxin.localalbum.core.portable.ColdArchiveMigrator.LocalCleanupPolicy,
+    ): com.renyxin.localalbum.core.portable.ColdArchiveMigrator.ColdArchiveResult =
+        withContext(Dispatchers.IO) {
+            val migrator = coldArchiveMigrator
+                ?: return@withContext com.renyxin.localalbum.core.portable.ColdArchiveMigrator.ColdArchiveResult(
+                    success = false,
+                    failedPaths = localPaths,
+                    errorMessage = "ColdArchiveMigrator 未初始化",
+                )
+            val volume = database?.libraryVolumeDao()?.getById(targetLibraryId)
+                ?: return@withContext com.renyxin.localalbum.core.portable.ColdArchiveMigrator.ColdArchiveResult(
+                    success = false,
+                    failedPaths = localPaths,
+                    errorMessage = "未找到目标外置卷",
+                )
+            val backend = storageBackendRegistry?.getBackend(targetLibraryId)
+                ?: return@withContext com.renyxin.localalbum.core.portable.ColdArchiveMigrator.ColdArchiveResult(
+                    success = false,
+                    failedPaths = localPaths,
+                    deniedReadOnly = true,
+                    errorMessage = "目标外置卷未挂载",
+                )
+            val result = migrator.migrateToVolume(
+                localPaths = localPaths,
+                targetVolume = volume,
+                targetBackend = backend,
+                targetSubdir = targetSubdir,
+                cleanupPolicy = cleanupPolicy,
+            )
+            if (result.migratedCount > 0) {
+                reloadAlbumTreeFromSnapshot()
+                refreshStats()
+            }
+            result
+        }
+
+    private suspend fun buildTemporaryProbeBackend(
+        candidate: com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate,
+        ephemeralSmbCredKey: String? = null,
+        onBackendCreated: ((com.renyxin.localalbum.core.storage.StorageBackend) -> Unit)? = null,
+    ): com.renyxin.localalbum.core.storage.StorageBackend? {
+        val tempLibId = "probe-${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}"
+        return buildConfiguredBackendForVolume(
+            volume = when (candidate) {
+                is com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate.Local ->
+                    com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity(
+                        libraryId = tempLibId,
+                        alias = candidate.alias ?: "probe",
+                        transportKind = com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity.TRANSPORT_LOCAL,
+                        localRootPath = candidate.rootPath,
+                    )
+                is com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate.Saf ->
+                    com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity(
+                        libraryId = tempLibId,
+                        alias = candidate.displayName ?: "probe",
+                        transportKind = com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity.TRANSPORT_SAF,
+                        safTreeUri = candidate.treeUri,
+                    )
+                is com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate.Smb ->
+                    com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity(
+                        libraryId = tempLibId,
+                        alias = candidate.alias ?: candidate.share,
+                        transportKind = com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity.TRANSPORT_SMB,
+                        smbHost = candidate.host,
+                        smbPort = candidate.port,
+                        smbShare = candidate.share,
+                        smbSubdir = candidate.subdir.ifBlank { null },
+                        smbUsername = candidate.username,
+                        smbCredentialKey = ephemeralSmbCredKey,
+                    )
+            },
+            candidate = candidate,
+            probeChannelWritable = true,
+            onBackendCreated = onBackendCreated,
+        )
+    }
+
+    private suspend fun buildConfiguredBackendForVolume(
+        volume: com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity,
+        candidate: com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate,
+        probeChannelWritable: Boolean = true,
+        onBackendCreated: ((com.renyxin.localalbum.core.storage.StorageBackend) -> Unit)? = null,
+    ): com.renyxin.localalbum.core.storage.StorageBackend? {
+        return when (candidate) {
+            is com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate.Local -> {
+                val root = java.io.File(candidate.rootPath)
+                if (!root.isDirectory) return null
+                val b = com.renyxin.localalbum.core.storage.LocalStorageBackend(
+                    libraryId = volume.libraryId,
+                    rootDir = root,
+                    initialWritable = !volume.localReadOnly,
+                )
+                onBackendCreated?.invoke(b)
+                if (probeChannelWritable) b.probeWritable()
+                b
+            }
+            is com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate.Saf -> {
+                val ctx = appContext ?: return null
+                val uri = runCatching { android.net.Uri.parse(candidate.treeUri) }.getOrNull() ?: return null
+                val b = com.renyxin.localalbum.core.storage.SafStorageBackend(
+                    context = ctx,
+                    libraryId = volume.libraryId,
+                    treeUri = uri,
+                    initialWritable = !volume.safReadOnly,
+                )
+                onBackendCreated?.invoke(b)
+                if (probeChannelWritable) b.probeWritable()
+                b
+            }
+            is com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate.Smb -> {
+                val pool = resolveSmbConnectionPool()
+                val transientChars = if (
+                    volume.smbCredentialKey == null &&
+                    !candidate.password.isNullOrEmpty()
+                ) {
+                    candidate.password.toCharArray()
+                } else {
+                    null
+                }
+                val b = com.renyxin.localalbum.core.storage.SmbStorageBackend(
+                    volume = volume,
+                    pool = pool,
+                    transientPassword = transientChars,
+                )
+                if (transientChars != null) {
+                    java.util.Arrays.fill(transientChars, '\u0000')
+                }
+                onBackendCreated?.invoke(b)
+                try {
+                    if (probeChannelWritable) b.probeWritable()
+                } catch (t: Throwable) {
+                    b.clearTransientPassword()
+                    smbConnectionPool?.evictShare(b.endpoint)
+                    fallbackSmbConnectionPoolRef.get()?.evictShare(b.endpoint)
+                    throw t
+                }
+                b
+            }
+        }
+    }
+
+    suspend fun setVolumeClearThumbsOnDisconnect(libraryId: String, enabled: Boolean) =
+        withContext(Dispatchers.IO) {
+            database?.libraryVolumeDao()?.setClearThumbsOnDisconnect(libraryId, enabled)
+        }
+
+    suspend fun onExternalVolumeMounted(libraryId: String) = withContext(Dispatchers.IO) {
+        com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
+        reloadAlbumTreeFromSnapshot()
+        refreshStats()
+    }
+
+    suspend fun onExternalVolumeDisconnected(
+        libraryId: String,
+        clearExternalThumbs: Boolean,
+    ) = withContext(Dispatchers.IO) {
+        updatePortableLease(libraryId, null)
+        com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
+        pruneSemanticSearchResultsForLibrary(libraryId)
+        reloadAlbumTreeFromSnapshot()
+        refreshStats()
+        if (clearExternalThumbs) {
+            clearExternalThumbCache(libraryId)
+        }
+    }
+
+    suspend fun disconnectVolume(
+        libraryId: String,
+        clearExternalThumbs: Boolean,
+    ) = withContext(Dispatchers.IO) {
+        val db = database
+        if (db != null) {
+            db.withTransaction {
+                db.libraryVolumeDao().setOnlineState(libraryId, false)
+                mediaDao.setVolumeOnlineState(libraryId, false)
+            }
+        } else {
+            mediaDao.setVolumeOnlineState(libraryId, false)
+        }
+        onExternalVolumeDisconnected(libraryId, clearExternalThumbs)
+    }
+
+    suspend fun clearExternalThumbCache(libraryId: String? = null) = withContext(Dispatchers.IO) {
+        val db = database
+        if (libraryId != null) {
+            if (db != null) {
+                clearCachedThumbsForLibrary(db, libraryId)
+            }
+            externalShareCache?.evictByPrefix(libraryId)
+        } else {
+            if (db != null) {
+                db.libraryVolumeDao().getAll().forEach { vol ->
+                    clearCachedThumbsForLibrary(db, vol.libraryId)
+                }
+            }
+            externalShareCache?.evictAll()
+        }
+        appContext?.let { ctx ->
+            runCatching { coil.Coil.imageLoader(ctx).memoryCache?.clear() }
+        }
+    }
+
+    suspend fun removeVolumeCompletely(libraryId: String) = withContext(Dispatchers.IO) {
+        val db = database
+        val volume = db?.libraryVolumeDao()?.getById(libraryId)
+        clearExternalThumbCache(libraryId)
+
+        var afterPath = ""
+        while (true) {
+            val chunk = mediaDao.getPathsByLibraryIdAfter(
+                libraryId = libraryId,
+                afterPath = afterPath,
+                limit = MediaDeletionCoordinator.CHUNK_SIZE,
+            )
+            if (chunk.isEmpty()) break
+            afterPath = chunk.last()
+            mediaDeletionCoordinator?.purge(chunk, removeFromHomeSnapshot = true)
+            if (chunk.size < MediaDeletionCoordinator.CHUNK_SIZE) break
+        }
+
+        onVolumeRemoved?.invoke(libraryId)
+
+        if (db != null) {
+            db.withTransaction {
+                db.libraryVolumeDao().deleteById(libraryId)
+                db.syncDeviceCursorDao().deleteByLibrary(libraryId)
+                db.pendingPortableDeltaDao().deleteByLibrary(libraryId)
+            }
+        }
+
+        volume?.smbCredentialKey
+            ?.takeIf { it.isNotBlank() }
+            ?.let { key -> smbCredentialStore?.deleteSecret(key) }
+
+        pruneSemanticSearchResultsForLibrary(libraryId)
+        com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
+        reloadAlbumTreeFromSnapshot()
+        refreshStats()
+    }
+
+    private suspend fun clearCachedThumbsForLibrary(db: AppDatabase, libraryId: String) {
+        val cacheDao = db.thumbnailCacheDao()
+        var afterPath = ""
+        while (true) {
+            val chunk = mediaDao.getPathsByLibraryIdAfter(
+                libraryId = libraryId,
+                afterPath = afterPath,
+                limit = DATABASE_DELETE_BATCH_SIZE,
+            )
+            if (chunk.isEmpty()) break
+            afterPath = chunk.last()
+            val entries = cacheDao.getByPaths(chunk)
+            entries.forEach { entry ->
+                runCatching { java.io.File(entry.path).delete() }
+            }
+            cacheDao.deleteByPaths(chunk)
+            if (chunk.size < DATABASE_DELETE_BATCH_SIZE) break
+        }
+    }
+
+    private fun pruneSemanticSearchResultsForLibrary(libraryId: String) {
+        val prefix = "${com.renyxin.localalbum.core.storage.MediaLocator.EXT_SCHEME}$libraryId/"
+        val current = _semanticSearchResults.value
+        if (current.isEmpty()) return
+        val filtered = current.filterNot { it.mediaItem.filePath.startsWith(prefix) }
+        if (filtered.size != current.size) {
+            _semanticSearchResults.value = filtered
         }
     }
 
@@ -2509,7 +3585,7 @@ class AlbumRepository(
             flowOf(emptyList())
         } else {
             @Suppress("USELESS_ELVIS")
-            val albumsFlow = dao.observeAllAlbums() ?: flowOf(emptyList())
+            val albumsFlow = dao.observeVisibleAlbums() ?: flowOf(emptyList())
             @Suppress("USELESS_ELVIS")
             val statsFlow = dao.observeDirectStats() ?: flowOf(emptyList())
             @Suppress("USELESS_ELVIS")
@@ -2554,7 +3630,7 @@ class AlbumRepository(
                 pagingSourceFactory = { dao.mediaPagingSourceForAlbums(listOf(albumId), mediaType?.name) },
             ).flow.map { pagingData -> pagingData.map { it.toMediaItem() } }
         }
-        return dao.observeAllAlbums()
+        return dao.observeVisibleAlbums()
             .map { allAlbums ->
                 com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder.collectSubtreeIds(albumId, allAlbums)
                     .ifEmpty { listOf(albumId) }
@@ -2574,71 +3650,179 @@ class AlbumRepository(
         val dao = customAlbumDao ?: return@withContext null
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return@withContext null
-        val now = System.currentTimeMillis()
+        val now = nextPortableMutationTimestamp()
+        val albumUuid = java.util.UUID.randomUUID().toString()
+        var enqueuedLibs: Set<String> = emptySet()
         val work: suspend () -> Long = {
-            val safeParentId = parentId?.takeIf { dao.getAlbumById(it) != null }
-            dao.insertAlbum(
+            val parent = parentId?.let { dao.getAlbumById(it) }
+            val safeParentId = parent?.albumId
+            val parentUuid = parent?.let { ensureCustomAlbumUuid(dao, it, now) }
+            val insertedId = dao.insertAlbum(
                 com.renyxin.localalbum.data.db.entity.CustomAlbumEntity(
                     parentId = safeParentId,
                     name = trimmed,
                     createdAtMs = now,
                     updatedAtMs = now,
+                    albumUuid = albumUuid,
+                    isDeleted = false,
                 ),
             )
+            val libs = registeredLibraryIds()
+            if (libs.isNotEmpty()) {
+                enqueuedLibs = enqueuePendingDeltaOps(
+                    libs.map { libId ->
+                        libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.albumUpsertOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = now,
+                            albumUuid = albumUuid,
+                            name = trimmed,
+                            parentUuid = parentUuid,
+                            sortOrder = 0,
+                            coverPath = null,
+                            createdAtMs = now,
+                        )
+                    },
+                )
+            }
+            insertedId
         }
-        if (database != null) database.withTransaction { work() } else work()
+        val resultId = if (database != null) database.withTransaction { work() } else work()
+        flushEnqueuedDeltas(enqueuedLibs)
+        resultId
     }
 
     suspend fun renameCustomAlbum(albumId: Long, newName: String): Boolean = withContext(Dispatchers.IO) {
         val dao = customAlbumDao ?: return@withContext false
         val trimmed = newName.trim()
         if (trimmed.isEmpty()) return@withContext false
-        dao.renameAlbum(albumId, trimmed, System.currentTimeMillis())
-        true
+        var enqueuedLibs: Set<String> = emptySet()
+        val work: suspend () -> Boolean = {
+            val existing = dao.getAlbumById(albumId)
+            val ts = nextPortableMutationTimestamp(existing?.updatedAtMs ?: 0L)
+            dao.renameAlbum(albumId, trimmed, ts)
+            if (existing != null && database != null) {
+                val uuid = ensureCustomAlbumUuid(dao, existing, ts)
+                val parentUuid = existing.parentId?.let { pid ->
+                    dao.getAlbumById(pid)?.let { ensureCustomAlbumUuid(dao, it, ts) }
+                }
+                val libs = registeredLibraryIds()
+                if (libs.isNotEmpty()) {
+                    enqueuedLibs = enqueuePendingDeltaOps(
+                        libs.map { libId ->
+                            libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.albumUpsertOp(
+                                opId = java.util.UUID.randomUUID().toString(),
+                                deviceId = "local",
+                                timestampMs = ts,
+                                albumUuid = uuid,
+                                name = trimmed,
+                                parentUuid = parentUuid,
+                                sortOrder = existing.sortOrder,
+                                coverPath = existing.coverPath,
+                                createdAtMs = existing.createdAtMs,
+                            )
+                        },
+                    )
+                }
+            }
+            true
+        }
+        val ok = if (database != null) database.withTransaction { work() } else work()
+        flushEnqueuedDeltas(enqueuedLibs)
+        ok
     }
 
     /** 调整自定义分类的父级（事务内原子防环校验，绝不移动任何磁盘原文件）。 */
     suspend fun moveCustomAlbum(albumId: Long, newParentId: Long?): Boolean = withContext(Dispatchers.IO) {
         val dao = customAlbumDao ?: return@withContext false
+        var enqueuedLibs: Set<String> = emptySet()
         val work: suspend () -> Boolean = {
             val allAlbums = dao.getAllAlbums()
+            val moved = allAlbums.firstOrNull { it.albumId == albumId }
+            val newParent = newParentId?.let { pid -> allAlbums.firstOrNull { it.albumId == pid } }
             when {
-                allAlbums.none { it.albumId == albumId } -> false
-                newParentId != null && allAlbums.none { it.albumId == newParentId } -> false
+                moved == null -> false
+                newParentId != null && newParent == null -> false
                 com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder.wouldCreateCycle(
                     allAlbums,
                     albumId,
                     newParentId,
                 ) -> false
                 else -> {
-                    dao.updateParent(albumId, newParentId, System.currentTimeMillis())
+                    val ts = nextPortableMutationTimestamp(moved.updatedAtMs)
+                    dao.updateParent(albumId, newParentId, ts)
+                    if (database != null) {
+                        val movedUuid = ensureCustomAlbumUuid(dao, moved, ts)
+                        val parentUuid = newParent?.let { ensureCustomAlbumUuid(dao, it, ts) }
+                        val libs = registeredLibraryIds()
+                        if (libs.isNotEmpty()) {
+                            enqueuedLibs = enqueuePendingDeltaOps(
+                                libs.map { libId ->
+                                    libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.albumMoveOp(
+                                        opId = java.util.UUID.randomUUID().toString(),
+                                        deviceId = "local",
+                                        timestampMs = ts,
+                                        albumUuid = movedUuid,
+                                        parentUuid = parentUuid,
+                                    )
+                                },
+                            )
+                        }
+                    }
                     true
                 }
             }
         }
-        if (database != null) database.withTransaction { work() } else work()
+        val ok = if (database != null) database.withTransaction { work() } else work()
+        flushEnqueuedDeltas(enqueuedLibs)
+        ok
     }
 
-    /** 删除自定义分类及其子分类节点（事务内原子收集并删虚拟分类索引，绝不删除磁盘原始照片或视频）。 */
+    /** 删除自定义分类及其子分类节点（事务内原子收集并软删虚拟分类索引，绝不删除磁盘原始照片或视频）。 */
     suspend fun deleteCustomAlbum(albumId: Long) = withContext(Dispatchers.IO) {
         val dao = customAlbumDao ?: return@withContext
+        var enqueuedLibs: Set<String> = emptySet()
         val work: suspend () -> Unit = {
             val allAlbums = dao.getAllAlbums()
+            val byId = allAlbums.associateBy { it.albumId }
             val toDelete = com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder.collectSubtreeIds(albumId, allAlbums)
+            val ts = nextPortableMutationTimestamp()
+            val deletedUuids = toDelete.map { id ->
+                byId[id]?.albumUuid?.takeIf { it.isNotBlank() } ?: "alb-$id"
+            }
             toDelete.chunked(DATABASE_DELETE_BATCH_SIZE).forEach { chunk ->
                 dao.deleteMembersByAlbumIds(chunk)
-                dao.deleteAlbumsByIds(chunk)
+                dao.softDeleteAlbumsByIds(chunk, ts)
+            }
+            if (database != null && deletedUuids.isNotEmpty()) {
+                val libs = registeredLibraryIds()
+                if (libs.isNotEmpty()) {
+                    val ops = libs.flatMap { libId ->
+                        deletedUuids.map { uuid ->
+                            libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.albumDeleteOp(
+                                opId = java.util.UUID.randomUUID().toString(),
+                                deviceId = "local",
+                                timestampMs = ts,
+                                albumUuid = uuid,
+                            )
+                        }
+                    }
+                    enqueuedLibs = enqueuePendingDeltaOps(ops)
+                }
             }
         }
         if (database != null) database.withTransaction { work() } else work()
+        flushEnqueuedDeltas(enqueuedLibs)
     }
 
     suspend fun addMediaToCustomAlbum(albumId: Long, filePaths: List<String>) = withContext(Dispatchers.IO) {
         val dao = customAlbumDao ?: return@withContext
         val distinct = filePaths.distinct().filter { it.isNotBlank() }
         if (distinct.isEmpty()) return@withContext
-        val now = System.currentTimeMillis()
+        val now = nextPortableMutationTimestamp()
+        var enqueuedLibs: Set<String> = emptySet()
         val work: suspend () -> Unit = {
+            val mediaByPath = loadMediaEntitiesByPath(distinct)
             distinct.chunked(DATABASE_DELETE_BATCH_SIZE).forEach { chunk ->
                 dao.insertMembers(
                     chunk.map { path ->
@@ -2650,8 +3834,26 @@ class AlbumRepository(
                     },
                 )
             }
+            if (database != null) {
+                val albumUuid = dao.getAlbumById(albumId)?.let { ensureCustomAlbumUuid(dao, it, now) } ?: "alb-$albumId"
+                val ops = distinct.mapNotNull { path ->
+                    val entity = mediaByPath[path]
+                    val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@mapNotNull null
+                    libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.albumMemberAddOp(
+                        opId = java.util.UUID.randomUUID().toString(),
+                        deviceId = "local",
+                        timestampMs = now,
+                        albumUuid = albumUuid,
+                        filePath = path,
+                        mediaKey = entity?.mediaKey,
+                        addedAtMs = now,
+                    )
+                }
+                enqueuedLibs = enqueuePendingDeltaOps(ops)
+            }
         }
         if (database != null) database.withTransaction { work() } else work()
+        flushEnqueuedDeltas(enqueuedLibs)
     }
 
     suspend fun removeMediaFromCustomAlbum(
@@ -2663,14 +3865,37 @@ class AlbumRepository(
         val distinct = filePaths.distinct().filter { it.isNotBlank() }
         if (distinct.isEmpty()) return@withContext
         val scopeIds = resolveCustomAlbumScopeIds(albumId, includeSubAlbums)
+        val now = nextPortableMutationTimestamp()
+        var enqueuedLibs: Set<String> = emptySet()
         val work: suspend () -> Unit = {
+            val mediaByPath = loadMediaEntitiesByPath(distinct)
             scopeIds.forEach { targetId ->
                 distinct.chunked(DATABASE_DELETE_BATCH_SIZE).forEach { chunk ->
                     dao.removeMembers(targetId, chunk)
                 }
             }
+            if (database != null) {
+                val ops = mutableListOf<Pair<String, com.renyxin.localalbum.core.portable.PortableDeltaCodec.DeltaOp>>()
+                scopeIds.forEach { targetId ->
+                    val albumUuid = dao.getAlbumById(targetId)?.let { ensureCustomAlbumUuid(dao, it, now) } ?: "alb-$targetId"
+                    distinct.forEach { path ->
+                        val entity = mediaByPath[path]
+                        val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@forEach
+                        ops += libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.albumMemberRemoveOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = now,
+                            albumUuid = albumUuid,
+                            filePath = path,
+                            mediaKey = entity?.mediaKey,
+                        )
+                    }
+                }
+                enqueuedLibs = enqueuePendingDeltaOps(ops)
+            }
         }
         if (database != null) database.withTransaction { work() } else work()
+        flushEnqueuedDeltas(enqueuedLibs)
     }
 
     /** 虚拟移动：在同一事务中将选中媒体从原自定义分类（或含子分类视图的整棵子树）移至目标自定义分类（零文件 IO）。 */
@@ -2684,8 +3909,10 @@ class AlbumRepository(
         val dao = customAlbumDao ?: return@withContext
         val distinct = filePaths.distinct().filter { it.isNotBlank() }
         if (distinct.isEmpty()) return@withContext
-        val now = System.currentTimeMillis()
+        val now = nextPortableMutationTimestamp()
+        var enqueuedLibs: Set<String> = emptySet()
         val work: suspend () -> Unit = {
+            val mediaByPath = loadMediaEntitiesByPath(distinct)
             val removeFromIds = resolveCustomAlbumScopeIds(fromAlbumId, includeSubAlbums)
                 .filter { it != toAlbumId }
             distinct.chunked(DATABASE_DELETE_BATCH_SIZE).forEach { chunk ->
@@ -2704,8 +3931,42 @@ class AlbumRepository(
                     dao.removeMembers(sourceId, chunk)
                 }
             }
+            if (database != null) {
+                val ops = mutableListOf<Pair<String, com.renyxin.localalbum.core.portable.PortableDeltaCodec.DeltaOp>>()
+                val toUuid = dao.getAlbumById(toAlbumId)?.let { ensureCustomAlbumUuid(dao, it, now) } ?: "alb-$toAlbumId"
+                distinct.forEach { path ->
+                    val entity = mediaByPath[path]
+                    val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@forEach
+                    ops += libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.albumMemberAddOp(
+                        opId = java.util.UUID.randomUUID().toString(),
+                        deviceId = "local",
+                        timestampMs = now,
+                        albumUuid = toUuid,
+                        filePath = path,
+                        mediaKey = entity?.mediaKey,
+                        addedAtMs = now,
+                    )
+                }
+                removeFromIds.forEach { sourceId ->
+                    val srcUuid = dao.getAlbumById(sourceId)?.let { ensureCustomAlbumUuid(dao, it, now) } ?: "alb-$sourceId"
+                    distinct.forEach { path ->
+                        val entity = mediaByPath[path]
+                        val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@forEach
+                        ops += libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.albumMemberRemoveOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = now,
+                            albumUuid = srcUuid,
+                            filePath = path,
+                            mediaKey = entity?.mediaKey,
+                        )
+                    }
+                }
+                enqueuedLibs = enqueuePendingDeltaOps(ops)
+            }
         }
         if (database != null) database.withTransaction { work() } else work()
+        flushEnqueuedDeltas(enqueuedLibs)
     }
 
     suspend fun getBatchCustomAlbumStates(
@@ -2738,8 +3999,10 @@ class AlbumRepository(
         val dao = customAlbumDao ?: return@withContext
         val distinct = filePaths.distinct().filter { it.isNotBlank() }
         if (distinct.isEmpty() || (addedAlbumIds.isEmpty() && removedAlbumIds.isEmpty())) return@withContext
-        val now = System.currentTimeMillis()
+        val now = nextPortableMutationTimestamp()
+        var enqueuedLibs: Set<String> = emptySet()
         val work: suspend () -> Unit = {
+            val mediaByPath = loadMediaEntitiesByPath(distinct)
             addedAlbumIds.forEach { albumId ->
                 distinct.chunked(DATABASE_DELETE_BATCH_SIZE).forEach { chunk ->
                     dao.insertMembers(
@@ -2758,8 +4021,44 @@ class AlbumRepository(
                     dao.removeMembers(albumId, chunk)
                 }
             }
+            if (database != null) {
+                val ops = mutableListOf<Pair<String, com.renyxin.localalbum.core.portable.PortableDeltaCodec.DeltaOp>>()
+                addedAlbumIds.forEach { albumId ->
+                    val uuid = dao.getAlbumById(albumId)?.let { ensureCustomAlbumUuid(dao, it, now) } ?: "alb-$albumId"
+                    distinct.forEach { path ->
+                        val entity = mediaByPath[path]
+                        val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@forEach
+                        ops += libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.albumMemberAddOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = now,
+                            albumUuid = uuid,
+                            filePath = path,
+                            mediaKey = entity?.mediaKey,
+                            addedAtMs = now,
+                        )
+                    }
+                }
+                removedAlbumIds.forEach { albumId ->
+                    val uuid = dao.getAlbumById(albumId)?.let { ensureCustomAlbumUuid(dao, it, now) } ?: "alb-$albumId"
+                    distinct.forEach { path ->
+                        val entity = mediaByPath[path]
+                        val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@forEach
+                        ops += libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.albumMemberRemoveOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = now,
+                            albumUuid = uuid,
+                            filePath = path,
+                            mediaKey = entity?.mediaKey,
+                        )
+                    }
+                }
+                enqueuedLibs = enqueuePendingDeltaOps(ops)
+            }
         }
         if (database != null) database.withTransaction { work() } else work()
+        flushEnqueuedDeltas(enqueuedLibs)
     }
 
     // ---- 用户自定义标签管理与打标（Full / Lite 通用 + FTS 同步） ----
@@ -2781,23 +4080,126 @@ class AlbumRepository(
         val display = com.renyxin.localalbum.data.db.entity.UserTagEntity.displayName(rawName)
         val normalized = com.renyxin.localalbum.data.db.entity.UserTagEntity.normalizeName(rawName)
         if (display.isEmpty() || normalized.isEmpty()) return@withContext null
-        dao.getByNormalizedName(normalized)?.let { return@withContext it }
-        val now = System.currentTimeMillis()
-        val insertedId = dao.insertTag(
-            com.renyxin.localalbum.data.db.entity.UserTagEntity(
-                name = display,
-                normalizedName = normalized,
-                colorHex = colorHex,
-                pinned = pinned,
-                createdAtMs = now,
-                updatedAtMs = now,
-            ),
-        )
-        if (insertedId > 0L) {
-            dao.getById(insertedId)
-        } else {
-            dao.getByNormalizedName(normalized)
+
+        var enqueuedLibs: Set<String> = emptySet()
+        val work: suspend () -> com.renyxin.localalbum.data.db.entity.UserTagEntity? = {
+            val existing = dao.getByNormalizedNameAnyState(normalized) ?: dao.getByNormalizedName(normalized)
+            if (existing != null) {
+                if (!existing.isDeleted) {
+                    if (existing.tagUuid.isBlank()) {
+                        val ts = nextPortableMutationTimestamp(existing.updatedAtMs)
+                        val uuid = ensureUserTagUuid(dao, existing, ts)
+                        val updated = existing.copy(tagUuid = uuid, updatedAtMs = ts)
+                        val libs = registeredLibraryIds()
+                        if (libs.isNotEmpty()) {
+                            enqueuedLibs = enqueuePendingDeltaOps(
+                                libs.map { libId ->
+                                    libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.tagUpsertOp(
+                                        opId = java.util.UUID.randomUUID().toString(),
+                                        deviceId = "local",
+                                        timestampMs = ts,
+                                        tagUuid = uuid,
+                                        name = updated.name,
+                                        normalizedName = updated.normalizedName,
+                                        colorHex = updated.colorHex,
+                                        pinned = updated.pinned,
+                                        createdAtMs = updated.createdAtMs,
+                                    )
+                                },
+                            )
+                        }
+                        updated
+                    } else {
+                        existing
+                    }
+                } else {
+                    val ts = nextPortableMutationTimestamp(existing.updatedAtMs)
+                    val uuid = existing.tagUuid.ifBlank { "tag-${existing.tagId}" }
+                    dao.resurrectTag(
+                        tagId = existing.tagId,
+                        name = display,
+                        normalizedName = normalized,
+                        colorHex = colorHex,
+                        pinned = pinned,
+                        tagUuid = uuid,
+                        updatedAtMs = ts,
+                    )
+                    val resurrected = dao.getById(existing.tagId) ?: existing.copy(
+                        name = display,
+                        normalizedName = normalized,
+                        colorHex = colorHex,
+                        pinned = pinned,
+                        tagUuid = uuid,
+                        isDeleted = false,
+                        updatedAtMs = ts,
+                    )
+                    val libs = registeredLibraryIds()
+                    if (libs.isNotEmpty()) {
+                        enqueuedLibs = enqueuePendingDeltaOps(
+                            libs.map { libId ->
+                                libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.tagUpsertOp(
+                                    opId = java.util.UUID.randomUUID().toString(),
+                                    deviceId = "local",
+                                    timestampMs = ts,
+                                    tagUuid = uuid,
+                                    name = resurrected.name,
+                                    normalizedName = resurrected.normalizedName,
+                                    colorHex = resurrected.colorHex,
+                                    pinned = resurrected.pinned,
+                                    createdAtMs = resurrected.createdAtMs,
+                                )
+                            },
+                        )
+                    }
+                    resurrected
+                }
+            } else {
+                val ts = nextPortableMutationTimestamp()
+                val tagUuid = java.util.UUID.randomUUID().toString()
+                val insertedId = dao.insertTag(
+                    com.renyxin.localalbum.data.db.entity.UserTagEntity(
+                        name = display,
+                        normalizedName = normalized,
+                        colorHex = colorHex,
+                        pinned = pinned,
+                        createdAtMs = ts,
+                        updatedAtMs = ts,
+                        tagUuid = tagUuid,
+                        isDeleted = false,
+                    ),
+                )
+                val created = if (insertedId > 0L) {
+                    dao.getById(insertedId)
+                } else {
+                    dao.getByNormalizedNameAnyState(normalized) ?: dao.getByNormalizedName(normalized)
+                }
+                if (created != null && database != null) {
+                    val libs = registeredLibraryIds()
+                    if (libs.isNotEmpty()) {
+                        val uuid = ensureUserTagUuid(dao, created, ts)
+                        enqueuedLibs = enqueuePendingDeltaOps(
+                            libs.map { libId ->
+                                libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.tagUpsertOp(
+                                    opId = java.util.UUID.randomUUID().toString(),
+                                    deviceId = "local",
+                                    timestampMs = ts,
+                                    tagUuid = uuid,
+                                    name = created.name,
+                                    normalizedName = created.normalizedName,
+                                    colorHex = created.colorHex,
+                                    pinned = created.pinned,
+                                    createdAtMs = created.createdAtMs,
+                                )
+                            },
+                        )
+                    }
+                }
+                created
+            }
         }
+        val tag = if (database != null) database.withTransaction { work() } else work()
+        flushEnqueuedDeltas(enqueuedLibs)
+        tag
     }
 
     suspend fun updateUserTag(
@@ -2810,18 +4212,87 @@ class AlbumRepository(
         val display = com.renyxin.localalbum.data.db.entity.UserTagEntity.displayName(newName)
         val normalized = com.renyxin.localalbum.data.db.entity.UserTagEntity.normalizeName(newName)
         if (display.isEmpty() || normalized.isEmpty()) return@withContext false
-        val conflict = dao.getByNormalizedName(normalized)
-        if (conflict != null && conflict.tagId != tagId) return@withContext false
-        dao.updateTag(tagId, display, normalized, colorHex, pinned, System.currentTimeMillis())
+        var enqueuedLibs: Set<String> = emptySet()
+        val work: suspend () -> Boolean = {
+            val conflict = dao.getByNormalizedNameAnyState(normalized) ?: dao.getByNormalizedName(normalized)
+            if (conflict != null && conflict.tagId != tagId && !conflict.isDeleted) {
+                false
+            } else {
+                val current = dao.getById(tagId)
+                val ts = nextPortableMutationTimestamp(current?.updatedAtMs ?: 0L)
+                if (conflict != null && conflict.tagId != tagId && conflict.isDeleted) {
+                    dao.retireTombstonedNormalizedName(conflict.tagId, "__deleted_${conflict.tagId}_$normalized", ts)
+                }
+                val resolvedUuid = current?.tagUuid?.takeIf { it.isNotBlank() } ?: "tag-$tagId"
+                if (current?.isDeleted == true || (current != null && current.tagUuid.isBlank())) {
+                    dao.resurrectTag(tagId, display, normalized, colorHex, pinned, resolvedUuid, ts)
+                } else {
+                    dao.updateTag(tagId, display, normalized, colorHex, pinned, ts)
+                }
+                if (database != null) {
+                    val libs = registeredLibraryIds()
+                    if (libs.isNotEmpty()) {
+                        enqueuedLibs = enqueuePendingDeltaOps(
+                            libs.map { libId ->
+                                libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.tagUpsertOp(
+                                    opId = java.util.UUID.randomUUID().toString(),
+                                    deviceId = "local",
+                                    timestampMs = ts,
+                                    tagUuid = resolvedUuid,
+                                    name = display,
+                                    normalizedName = normalized,
+                                    colorHex = colorHex,
+                                    pinned = pinned,
+                                    createdAtMs = current?.createdAtMs ?: ts,
+                                )
+                            },
+                        )
+                    }
+                }
+                true
+            }
+        }
+        val updated = if (database != null) database.withTransaction { work() } else work()
+        if (!updated) return@withContext false
+        flushEnqueuedDeltas(enqueuedLibs)
         syncFtsForTagId(tagId)
         true
     }
 
     suspend fun setUserTagPinned(tagId: Long, pinned: Boolean) = withContext(Dispatchers.IO) {
-        userTagDao?.setPinned(tagId, pinned, System.currentTimeMillis())
+        val dao = userTagDao ?: return@withContext
+        var enqueuedLibs: Set<String> = emptySet()
+        val work: suspend () -> Unit = {
+            val current = dao.getById(tagId)
+            val ts = nextPortableMutationTimestamp(current?.updatedAtMs ?: 0L)
+            dao.setPinned(tagId, pinned, ts)
+            if (current != null && database != null) {
+                val uuid = ensureUserTagUuid(dao, current, ts)
+                val libs = registeredLibraryIds()
+                if (libs.isNotEmpty()) {
+                    enqueuedLibs = enqueuePendingDeltaOps(
+                        libs.map { libId ->
+                            libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.tagUpsertOp(
+                                opId = java.util.UUID.randomUUID().toString(),
+                                deviceId = "local",
+                                timestampMs = ts,
+                                tagUuid = uuid,
+                                name = current.name,
+                                normalizedName = current.normalizedName,
+                                colorHex = current.colorHex,
+                                pinned = pinned,
+                                createdAtMs = current.createdAtMs,
+                            )
+                        },
+                    )
+                }
+            }
+        }
+        if (database != null) database.withTransaction { work() } else work()
+        flushEnqueuedDeltas(enqueuedLibs)
     }
 
-    /** 删除用户标签及其关联（仅删标签索引，不动磁盘原文件，并有界分批刷新受影响条目的 FTS）。 */
+    /** 删除用户标签及其关联（软删标签索引并保留 tombstone，不动磁盘原文件，并有界分批刷新受影响条目的 FTS）。 */
     suspend fun deleteUserTag(tagId: Long) = withContext(Dispatchers.IO) {
         val dao = userTagDao ?: return@withContext
         val affectedPages = mutableListOf<List<String>>()
@@ -2833,11 +4304,31 @@ class AlbumRepository(
             afterPath = page.last()
             if (page.size < DATABASE_DELETE_BATCH_SIZE) break
         }
+        var enqueuedLibs: Set<String> = emptySet()
         val work: suspend () -> Unit = {
+            val current = dao.getById(tagId)
+            val ts = nextPortableMutationTimestamp(current?.updatedAtMs ?: 0L)
+            val tagUuid = current?.let { ensureUserTagUuid(dao, it, ts) } ?: "tag-$tagId"
             dao.deleteRefsByTagId(tagId)
-            dao.deleteTagById(tagId)
+            dao.softDeleteTagById(tagId, ts)
+            if (database != null) {
+                val libs = registeredLibraryIds()
+                if (libs.isNotEmpty()) {
+                    enqueuedLibs = enqueuePendingDeltaOps(
+                        libs.map { libId ->
+                            libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.tagDeleteOp(
+                                opId = java.util.UUID.randomUUID().toString(),
+                                deviceId = "local",
+                                timestampMs = ts,
+                                tagUuid = tagUuid,
+                            )
+                        },
+                    )
+                }
+            }
         }
         if (database != null) database.withTransaction { work() } else work()
+        flushEnqueuedDeltas(enqueuedLibs)
         affectedPages.forEach { batch -> mediaDao.syncFtsRowsFromMainTable(batch) }
     }
 
@@ -2876,8 +4367,10 @@ class AlbumRepository(
         val dao = userTagDao ?: return@withContext
         val distinct = filePaths.distinct().filter { it.isNotBlank() }
         if (distinct.isEmpty() || (addedTagIds.isEmpty() && removedTagIds.isEmpty())) return@withContext
-        val now = System.currentTimeMillis()
+        val now = nextPortableMutationTimestamp()
+        var enqueuedLibs: Set<String> = emptySet()
         val work: suspend () -> Unit = {
+            val mediaByPath = loadMediaEntitiesByPath(distinct)
             addedTagIds.forEach { tagId ->
                 distinct.chunked(DATABASE_DELETE_BATCH_SIZE).forEach { chunk ->
                     dao.insertRefs(
@@ -2899,8 +4392,44 @@ class AlbumRepository(
             distinct.chunked(DATABASE_DELETE_BATCH_SIZE).forEach { chunk ->
                 mediaDao.syncFtsRowsFromMainTable(chunk)
             }
+            if (database != null) {
+                val ops = mutableListOf<Pair<String, com.renyxin.localalbum.core.portable.PortableDeltaCodec.DeltaOp>>()
+                addedTagIds.forEach { tagId ->
+                    val tagUuid = dao.getById(tagId)?.let { ensureUserTagUuid(dao, it, now) } ?: "tag-$tagId"
+                    distinct.forEach { path ->
+                        val entity = mediaByPath[path]
+                        val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@forEach
+                        ops += libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.tagRefAddOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = now,
+                            tagUuid = tagUuid,
+                            filePath = path,
+                            mediaKey = entity?.mediaKey,
+                            createdAtMs = now,
+                        )
+                    }
+                }
+                removedTagIds.forEach { tagId ->
+                    val tagUuid = dao.getById(tagId)?.let { ensureUserTagUuid(dao, it, now) } ?: "tag-$tagId"
+                    distinct.forEach { path ->
+                        val entity = mediaByPath[path]
+                        val libId = resolveExternalLibraryId(path, entity?.libraryId) ?: return@forEach
+                        ops += libId to com.renyxin.localalbum.core.portable.PortableDeltaCodec.tagRefRemoveOp(
+                            opId = java.util.UUID.randomUUID().toString(),
+                            deviceId = "local",
+                            timestampMs = now,
+                            tagUuid = tagUuid,
+                            filePath = path,
+                            mediaKey = entity?.mediaKey,
+                        )
+                    }
+                }
+                enqueuedLibs = enqueuePendingDeltaOps(ops)
+            }
         }
         if (database != null) database.withTransaction { work() } else work()
+        flushEnqueuedDeltas(enqueuedLibs)
     }
 
     private suspend fun syncFtsForTagId(tagId: Long) {
@@ -3011,6 +4540,7 @@ class AlbumRepository(
         ocrText = ocrText,
         aigcPrompt = aigcPrompt,
         aigcModel = aigcModel,
+        libraryId = libraryId,
     )
 
     /** Home projection intentionally excludes AI fields so AI writes never invalidate timeline Paging. */
@@ -3038,6 +4568,7 @@ class AlbumRepository(
         orientation = orientation,
         thumbnailPath = thumbnailPath,
         isCorrupted = isCorrupted,
+        libraryId = libraryId,
     )
 }
 

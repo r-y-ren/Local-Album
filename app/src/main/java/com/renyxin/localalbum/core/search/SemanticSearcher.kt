@@ -1,31 +1,17 @@
 package com.renyxin.localalbum.core.search
 
 import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
+import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionLookup
 import com.renyxin.localalbum.data.db.dao.EmbeddingDao
 import com.renyxin.localalbum.data.db.dao.SemanticDao
+import com.renyxin.localalbum.data.db.dao.VideoSegmentEmbeddingDao
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.sqrt
 
 /**
- * 语义搜索引擎（Phase 4.1 语义搜索 / 重构为 Provider 驱动）。
- *
- * 工作流：
- * 1. 将用户文本查询通过 [provider.embedText] 编码为语义向量
- * 2. 从 [EmbeddingDao] 全量加载已索引的媒体嵌入向量
- * 3. 计算查询向量与每条媒体向量的余弦相似度
- * 4. 按相似度降序排序，返回 Top-K 结果
- *
- * 重构说明：原实现硬编码 [com.renyxin.localalbum.core.analysis.SemanticEmbedder]（概念向量），
- * 现改为注入任意 [SemanticEmbedProvider]（概念向量 / CLIP / SigLIP…），
- * 使搜索侧与索引侧使用同一 Provider，保证向量空间一致。
- *
- * 向量序列化格式为逗号分隔的 Float 字符串，与 Provider 无关，由本类的 [serialize]/[deserialize] 统一处理。
- *
- * @param provider 当前激活的语义嵌入 Provider
- * @param embeddingDao 嵌入向量 DAO
- * @param modelVersion 当前模型版本号（用于统计）
+ * 语义搜索引擎（Phase 4.1 语义搜索 / 重构为 Provider 驱动，支持多空间与视频分段 Max-Pooling）。
  */
 class SemanticSearcher(
     private val provider: SemanticEmbedProvider,
@@ -34,6 +20,8 @@ class SemanticSearcher(
     private val requestedSpace: SemanticVectorSpace = SemanticVectorSpace.from(provider),
     private val modelVersion: Int = provider.modelVersion,
     private val embeddingDim: Int = provider.embeddingDim,
+    private val videoSegmentEmbeddingDao: VideoSegmentEmbeddingDao? = null,
+    private val textCompanionLookup: TextCompanionLookup? = null,
 ) {
     companion object {
         private const val TAG = "SemanticSearcher"
@@ -85,6 +73,13 @@ class SemanticSearcher(
     data class SearchResult(
         val filePath: String,
         val similarity: Float,
+        val matchedTimestampMs: Long? = null,
+    )
+
+    data class MultiSpaceSearchResult(
+        val resultsBySpace: Map<String, List<SearchResult>>,
+        val primaryDiagnostics: SearchDiagnostics,
+        val anySpaceSucceeded: Boolean,
     )
 
     /**
@@ -136,7 +131,7 @@ class SemanticSearcher(
 
         safeLog("i", "语义搜索 \"$query\": ${scan.scannedCount} 条嵌入, 命中 ${scan.results.size} 条, " +
                 "最高相似度 ${scan.results.firstOrNull()?.similarity ?: 0f}")
-        scan.results.map { SearchResult(it.filePath, it.similarity) }
+        scan.results.map { SearchResult(it.filePath, it.similarity, it.bestSegmentStartMs) }
     }
 
     /**
@@ -165,8 +160,11 @@ class SemanticSearcher(
 
         val active = semanticDao?.getActiveIndexMeta()
         val requestedCount = embeddingDao.getCountInSpace(requestedSpace.spaceId)
-        if (requestedCount == 0) {
-            val state = if (embeddingDao.getCount() > 0 || (active != null && active.spaceId != requestedSpace.spaceId)) {
+        val hasVideoSegmentsInRequested = videoSegmentEmbeddingDao != null &&
+            requestedSpace.spaceId in videoSegmentEmbeddingDao.getDistinctSpaces()
+        if (requestedCount == 0 && !hasVideoSegmentsInRequested) {
+            val anyVideoSpaces = videoSegmentEmbeddingDao?.getDistinctSpaces()?.isNotEmpty() == true
+            val state = if (embeddingDao.getCount() > 0 || anyVideoSpaces || (active != null && active.spaceId != requestedSpace.spaceId)) {
                 IndexState.SPACE_MISMATCH
             } else IndexState.NOT_BUILT
             safeLog("i", "语义空间不可查询: $state, requested=${requestedSpace.spaceId}")
@@ -177,11 +175,109 @@ class SemanticSearcher(
         safeLog("i", "语义搜索 \"$query\": ${scan.scannedCount} 条嵌入, 命中 ${scan.results.size} 条, " +
                 "最高相似度 ${scan.results.firstOrNull()?.similarity ?: 0f}")
         SearchDiagnostics(
-            results = scan.results.map { SearchResult(it.filePath, it.similarity) },
+            results = scan.results.map { SearchResult(it.filePath, it.similarity, it.bestSegmentStartMs) },
             queryEncoded = true,
             indexSize = scan.scannedCount,
             indexState = IndexState.READY,
             spaceId = requestedSpace.spaceId,
+        )
+    }
+
+    /**
+     * 多空间语义检索（Strategy A）：
+     * 对每个活跃空间独立编码（遵循各自 `skipEnglishTranslation` 配置）并在独立向量空间检索 Top-K，
+     * 严禁跨空间直接比较原始余弦相似度。
+     */
+    suspend fun searchMultiSpace(
+        query: String,
+        activeSpaces: List<String>? = null,
+        topK: Int = DEFAULT_TOP_K,
+        minSimilarity: Float = MIN_SIMILARITY,
+    ): Map<String, List<SearchResult>> = searchMultiSpaceDetailed(
+        query = query,
+        activeSpaces = activeSpaces,
+        topK = topK,
+        minSimilarity = minSimilarity,
+    ).resultsBySpace
+
+    suspend fun searchMultiSpaceDetailed(
+        query: String,
+        activeSpaces: List<String>? = null,
+        topK: Int = DEFAULT_TOP_K,
+        minSimilarity: Float = MIN_SIMILARITY,
+    ): MultiSpaceSearchResult = withContext(Dispatchers.IO) {
+        if (query.isBlank()) {
+            return@withContext MultiSpaceSearchResult(
+                resultsBySpace = emptyMap(),
+                primaryDiagnostics = SearchDiagnostics(
+                    results = emptyList(),
+                    queryEncoded = false,
+                    indexSize = 0,
+                    indexState = IndexState.NOT_BUILT,
+                    spaceId = requestedSpace.spaceId,
+                ),
+                anySpaceSucceeded = false,
+            )
+        }
+
+        val companionBySpace = textCompanionLookup?.activeCompanionSpaces()
+            .orEmpty()
+            .associateBy { it.spaceId }
+
+        val targetSpaces = if (activeSpaces != null) {
+            activeSpaces.distinct().filter {
+                it.isNotBlank() && it != SemanticVectorSpace.LEGACY_SPACE_ID
+            }
+        } else {
+            val dbSpaces = (embeddingDao.getDistinctSpaces() +
+                videoSegmentEmbeddingDao?.getDistinctSpaces().orEmpty()).toSet()
+            buildList {
+                add(requestedSpace.spaceId)
+                for (companionSpaceId in companionBySpace.keys) {
+                    if (companionSpaceId != requestedSpace.spaceId && companionSpaceId in dbSpaces) {
+                        add(companionSpaceId)
+                    }
+                }
+            }
+        }
+
+        val resultsBySpace = LinkedHashMap<String, List<SearchResult>>(targetSpaces.size)
+        var primaryDiag: SearchDiagnostics? = null
+        var anySpaceSucceeded = false
+
+        if (requestedSpace.spaceId in targetSpaces) {
+            val diag = searchDetailed(query, topK, minSimilarity)
+            primaryDiag = diag
+            if (diag.queryEncoded && diag.indexState == IndexState.READY) {
+                anySpaceSucceeded = true
+                resultsBySpace[requestedSpace.spaceId] = diag.results
+            }
+        }
+
+        for (spaceId in targetSpaces) {
+            if (spaceId == requestedSpace.spaceId) continue
+            val info = companionBySpace[spaceId] ?: continue
+            val effectiveQuery = if (info.skipEnglishTranslation) {
+                query.trim()
+            } else {
+                BilingualQueryBridge.toClipPrompt(query)
+            }
+            val queryVec = textCompanionLookup?.embedQuery(spaceId, effectiveQuery) ?: continue
+            if (queryVec.all { it == 0f }) continue
+            val scan = vectorIndex.search(spaceId, queryVec, topK, minSimilarity)
+            if (scan.scannedCount > 0) {
+                anySpaceSucceeded = true
+            }
+            resultsBySpace[spaceId] = scan.results.map {
+                SearchResult(it.filePath, it.similarity, it.bestSegmentStartMs)
+            }
+        }
+
+        val finalPrimaryDiag = primaryDiag ?: searchDetailed(query, topK, minSimilarity)
+        MultiSpaceSearchResult(
+            resultsBySpace = resultsBySpace,
+            primaryDiagnostics = finalPrimaryDiag,
+            anySpaceSucceeded = anySpaceSucceeded,
         )
     }
 
@@ -206,7 +302,7 @@ class SemanticSearcher(
             topK = topK,
             minSimilarity = MIN_SIMILARITY,
             excludedPath = if (excludeSelf) filePath else null,
-        ).results.map { SearchResult(it.filePath, it.similarity) }
+        ).results.map { SearchResult(it.filePath, it.similarity, it.bestSegmentStartMs) }
     }
 
     /**
@@ -229,6 +325,7 @@ class SemanticSearcher(
         onInvalidEmbedding = { path, error ->
             safeLog("w", "嵌入不可用: $path", error)
         },
+        videoSegmentEmbeddingDao = videoSegmentEmbeddingDao,
     )
 
     private val vectorIndex: VectorIndex = CompactQuantizedVectorIndex(
@@ -238,6 +335,7 @@ class SemanticSearcher(
         onInvalidEmbedding = { path, error ->
             safeLog("w", "嵌入不可用: $path", error)
         },
+        videoSegmentEmbeddingDao = videoSegmentEmbeddingDao,
     )
 
     /** 运行时只读取已物化 BLOB；legacy CSV 仅由维护 Worker 解码，避免静默混扫。 */

@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LocalAlbum PC Companion · 电脑伴侣控制台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="sidebar-top">
+        <div class="brand">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 512 512" width="38" height="38" xmlns="http://www.w3.org/2000/svg">
+              <rect x="0" y="0" width="512" height="512" rx="132" fill="#9BB8F4"/>
+              <g transform="translate(10, 20)">
+                <g transform="rotate(12, 285, 255)">
+                  <rect x="175" y="155" width="220" height="195" rx="36" fill="#B3CBFA" stroke="#2A5A9A" stroke-width="14" stroke-linejoin="round"/>
+                </g>
+                <g transform="translate(110, 140)">
+                  <rect x="0" y="0" width="230" height="200" rx="36" fill="#E2ECFF"/>
+                  <circle cx="165" cy="58" r="20" fill="#3468A8"/>
+                  <path d="M 28 152 L 85 88 C 88 85, 93 85, 96 88 L 128 124 L 152 96 C 155 93, 160 93, 163 96 L 202 152 Z" fill="#3468A8"/>
+                  <rect x="0" y="0" width="230" height="200" rx="36" fill="none" stroke="#2A5A9A" stroke-width="14" stroke-linejoin="round"/>
+                </g>
+              </g>
+              <g transform="translate(345, 76)">
+                <line x1="28" y1="6" x2="82" y2="-22" stroke="#1E4273" stroke-width="8" stroke-linecap="round"/>
+                <line x1="28" y1="6" x2="82" y2="30" stroke="#1E4273" stroke-width="8" stroke-linecap="round"/>
+                <line x1="28" y1="54" x2="82" y2="30" stroke="#1E4273" stroke-width="8" stroke-linecap="round"/>
+                <line x1="28" y1="54" x2="82" y2="82" stroke="#1E4273" stroke-width="8" stroke-linecap="round"/>
+                <line x1="82" y1="-22" x2="134" y2="8" stroke="#1E4273" stroke-width="8" stroke-linecap="round"/>
+                <line x1="82" y1="30" x2="134" y2="8" stroke="#1E4273" stroke-width="8" stroke-linecap="round"/>
+                <line x1="82" y1="30" x2="134" y2="54" stroke="#1E4273" stroke-width="8" stroke-linecap="round"/>
+                <line x1="82" y1="82" x2="134" y2="54" stroke="#1E4273" stroke-width="8" stroke-linecap="round"/>
+                <circle cx="28" cy="6" r="12" fill="#1E4273"/>
+                <circle cx="28" cy="54" r="12" fill="#1E4273"/>
+                <circle cx="82" cy="-22" r="12" fill="#1E4273"/>
+                <circle cx="82" cy="30" r="12" fill="#1E4273"/>
+                <circle cx="82" cy="82" r="12" fill="#1E4273"/>
+                <circle cx="134" cy="8" r="12" fill="#1E4273"/>
+                <circle cx="134" cy="54" r="12" fill="#1E4273"/>
+              </g>
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <div class="brand-name">LocalAlbum</div>
+            <div class="brand-sub">电脑伴侣 · 纯离线</div>
+          </div>
+        </div>
+        <button id="theme-toggle-btn" type="button" class="icon-btn" title="切换浅色 / 深色主题" aria-label="切换主题">
+          <svg id="theme-icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" hidden>
+            <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <svg id="theme-icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+        </button>
+      </div>
+
+      <nav class="nav-list">
+        <button type="button" class="nav-item is-active" data-nav="dashboard">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/>
+          </svg>
+          <span>概览与进度</span>
+          <span id="nav-badge-progress" class="nav-pill" hidden>0%</span>
+        </button>
+        <button type="button" class="nav-item" data-nav="libraries">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+          </svg>
+          <span>便携库目录</span>
+          <span id="nav-badge-libs" class="nav-pill">0</span>
+        </button>
+        <button type="button" class="nav-item" data-nav="models">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/>
+          </svg>
+          <span>离线 AI 模型</span>
+          <span id="nav-badge-models" class="nav-pill">0</span>
+        </button>
+        <button type="button" class="nav-item" data-nav="ignore">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>
+          </svg>
+          <span>忽略规则</span>
+          <span id="nav-badge-ignore" class="nav-pill is-accent">手机</span>
+        </button>
+        <button type="button" class="nav-item" data-nav="connect">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>
+          </svg>
+          <span>手机连接</span>
+          <span id="nav-badge-usb" class="nav-pill" hidden>USB</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="mini-progress-pill" type="button" class="mini-progress-card" hidden>
+          <div class="mini-progress-head">
+            <span class="pulse-dot"></span>
+            <span id="mini-progress-title" class="mini-progress-title">正在处理…</span>
+            <span id="mini-progress-pct" class="mono-num">0%</span>
+          </div>
+          <div class="progress-track is-thin">
+            <div id="mini-progress-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </button>
+
+        <div class="privacy-card">
+          <div class="privacy-row">
+            <span id="sse-indicator" class="status-dot">连接检测中…</span>
+            <span id="sidebar-device-chip" class="tiny-chip">CPU</span>
+          </div>
+          <div class="privacy-note">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            </svg>
+            <span>100% 本地 ONNX · 零云端 · 零留存</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="page-header">
+        <div>
+          <h1 id="page-title">概览与进度</h1>
+          <p id="page-subtitle" class="page-subtitle">实时查看便携库扫描与手机局域网 / USB 离线 AI 升级进度</p>
+        </div>
+        <div class="header-actions">
+          <div class="quick-url-chip" title="手机端局域网服务地址">
+            <span class="quick-url-label">LAN</span>
+            <select id="lan-url-select" class="quick-url-select" aria-label="局域网服务地址"></select>
+            <button id="copy-lan-url-btn" type="button" class="btn-chip">复制</button>
+          </div>
+          <div id="status-badge" class="badge badge-idle">空闲</div>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- VIEW 1: 概览与进度 -->
+        <section id="view-dashboard" class="view-panel is-active">
+          <div class="kpi-grid">
+            <article class="kpi-card" data-jump="models" role="button" tabindex="0">
+              <div class="kpi-label">离线 ONNX 模型</div>
+              <div class="kpi-value-row">
+                <span id="kpi-models-val" class="kpi-value mono-num">--</span>
+                <span id="kpi-models-tag" class="kpi-tag">CPU</span>
+              </div>
+              <div id="kpi-models-sub" class="kpi-sub">正在检测已加载槽位…</div>
+            </article>
+            <article class="kpi-card" data-jump="libraries" role="button" tabindex="0">
+              <div class="kpi-label">便携库目录</div>
+              <div class="kpi-value-row">
+                <span id="kpi-libs-val" class="kpi-value mono-num">0</span>
+                <span id="kpi-libs-tag" class="kpi-tag">USB / SMB</span>
+              </div>
+              <div id="kpi-libs-sub" class="kpi-sub">点击添加外置硬盘或 NAS 目录</div>
+            </article>
+            <article class="kpi-card" data-jump="ignore" role="button" tabindex="0">
+              <div class="kpi-label">忽略规则</div>
+              <div class="kpi-value-row">
+                <span id="kpi-ignore-val" class="kpi-value">手机默认</span>
+                <span id="kpi-ignore-tag" class="kpi-tag is-ok">.nomedia</span>
+              </div>
+              <div id="kpi-ignore-sub" class="kpi-sub">自动与手机端规则保持一致</div>
+            </article>
+            <article class="kpi-card" data-jump="connect" role="button" tabindex="0">
+              <div class="kpi-label">手机 AI 升级（本次会话）</div>
+              <div class="kpi-value-row">
+                <span id="kpi-lan-val" class="kpi-value mono-num">0</span>
+                <span id="kpi-lan-tag" class="kpi-tag">待机</span>
+              </div>
+              <div id="kpi-lan-sub" class="kpi-sub">临时上传会话 0 · 阅后即焚</div>
+            </article>
+          </div>
+
+          <!-- 便携库扫描 & 手机实时 AI 识别统一详细进度 -->
+          <section class="card card-elevated">
+            <div class="card-head">
+              <div>
+                <div class="card-title-row">
+                  <h2 id="hero-progress-title">便携库扫描与快照进度</h2>
+                  <span id="scan-state-pill" class="pill pill-muted">空闲</span>
+                </div>
+                <p id="scan-lib-hint" class="card-desc">选择目标库并启动扫描，或直接从手机发起远程 AI 升级，实时展示每个阶段完成度、速率与 ETA。</p>
+              </div>
+              <div class="head-right-actions">
+                <div class="progress-source-switch" role="group" aria-label="进度数据源">
+                  <button type="button" class="source-pill is-active" data-progress-source="auto">自动</button>
+                  <button type="button" class="source-pill" data-progress-source="scan">便携库</button>
+                  <button type="button" class="source-pill" data-progress-source="lan">手机远程</button>
+                </div>
+                <div class="big-pct mono-num" id="progress-pct">0%</div>
+              </div>
+            </div>
+
+            <div class="scan-toolbar">
+              <select id="scan-target-library" class="target-select" aria-label="选择扫描目标库">
+                <option value="">全部已添加便携库</option>
+              </select>
+              <div class="button-group">
+                <button data-scan-mode="incremental" class="scan-btn btn btn-primary">增量扫描</button>
+                <button data-scan-mode="full" class="scan-btn btn btn-tonal">全量扫描</button>
+                <button data-scan-mode="stage-upgrade" class="scan-btn btn btn-tonal">阶段升级</button>
+                <button data-scan-mode="compact" class="scan-btn btn btn-outline">压缩快照</button>
+              </div>
+            </div>
+
+            <div id="scan-error" class="alert alert-danger" hidden></div>
+
+            <div class="progress-hero">
+              <div class="progress-track">
+                <div id="progress-bar-fill" class="progress-fill" style="width: 0%"></div>
+              </div>
+              <div class="progress-summary-row">
+                <span id="progress-phase" class="phase-text">当前无运行中的扫描任务</span>
+                <span id="progress-timing" class="timing-text mono-num">等待开始</span>
+              </div>
+            </div>
+
+            <div class="metrics-strip">
+              <div class="metric-box">
+                <span class="metric-label">总进度</span>
+                <span id="m-total" class="metric-val mono-num">0 / 0</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">图片</span>
+                <span id="m-images" class="metric-val mono-num">0 / 0</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">视频</span>
+                <span id="m-videos" class="metric-val mono-num">0 / 0</span>
+              </div>
+              <div class="metric-box">
+                <span id="m-extra1-label" class="metric-label">按规则忽略</span>
+                <span id="m-ignored" class="metric-val mono-num">0</span>
+              </div>
+              <div class="metric-box">
+                <span id="m-extra2-label" class="metric-label">批次 / 缩略图</span>
+                <span id="m-batch" class="metric-val mono-num">-</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">速率 / 预计剩余</span>
+                <span id="m-speed" class="metric-val mono-num">-</span>
+              </div>
+            </div>
+
+            <div class="section-subhead">
+              <span>流水线阶段明细</span>
+              <span id="stage-summary-note" class="muted-note">按手机端多阶段流水线实时推进</span>
+            </div>
+            <div id="stage-grid" class="stage-grid"></div>
+
+            <details id="scan-log-details" class="log-drawer">
+              <summary>
+                <span>阶段事件记录（已脱敏，不含个人文件名）</span>
+                <span id="scan-log-count" class="tiny-chip mono-num">0</span>
+              </summary>
+              <ul id="scan-log-list" class="event-list"></ul>
+            </details>
+          </section>
+
+          <!-- 手机局域网 / USB 实时 AI 升级监控 -->
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title-row">
+                  <h2>手机实时 AI 升级监控（Wi-Fi / USB）</h2>
+                  <span id="lan-live-pill" class="pill pill-muted">待机</span>
+                </div>
+                <p id="lan-meta" class="card-desc">正在读取本机服务能力…</p>
+              </div>
+              <div class="head-right-actions">
+                <span id="lan-tmp-badge" class="pill pill-ok mono-num">临时会话 0</span>
+                <button id="reset-lan-stats-btn" type="button" class="btn btn-ghost btn-sm">清空统计</button>
+              </div>
+            </div>
+
+            <div class="metrics-strip is-compact">
+              <div class="metric-box">
+                <span class="metric-label">已识别图片</span>
+                <span id="lan-img-done" class="metric-val mono-num">0</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">已分析视频</span>
+                <span id="lan-vid-done" class="metric-val mono-num">0</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">检出人脸</span>
+                <span id="lan-faces" class="metric-val mono-num">0</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">含文字 OCR</span>
+                <span id="lan-ocr" class="metric-val mono-num">0</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">平均耗时 / 速率</span>
+                <span id="lan-avg-ms" class="metric-val mono-num">-</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">失败 / 伴侣包</span>
+                <span id="lan-fail-pkg" class="metric-val mono-num">0 / 0</span>
+              </div>
+            </div>
+
+            <div id="lan-stage-bars" class="latency-bars"></div>
+
+            <details class="log-drawer">
+              <summary>
+                <span>手机升级实时事件（仅哈希与耗时，零媒体留存）</span>
+                <span id="lan-log-count" class="tiny-chip mono-num">0</span>
+              </summary>
+              <ul id="lan-log-list" class="event-list"></ul>
+            </details>
+          </section>
+        </section>
+
+        <!-- VIEW 2: 便携库目录 -->
+        <section id="view-libraries" class="view-panel">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>添加便携库目录</h2>
+                <p class="card-desc">选择 USB 移动硬盘或 SMB 挂载的媒体库根目录（自动拒绝父子嵌套与重叠路径，绝不在电脑保存图库副本）。</p>
+              </div>
+              <span id="library-count" class="pill pill-accent mono-num">0 个库</span>
+            </div>
+            <form id="library-form" class="add-lib-form">
+              <div class="path-input-group grow-2">
+                <input id="lib-path" type="text" placeholder="点击右侧「浏览」选择目录，例如 /mnt/t7/Media 或 E:\Media" required />
+                <button type="button" class="btn btn-tonal browse-trigger" data-browse-target="lib-path" data-browse-mode="dir">浏览…</button>
+              </div>
+              <input id="lib-alias" class="grow-1" type="text" placeholder="显示别名（可选，如 Samsung T7）" />
+              <button type="submit" class="btn btn-primary">添加库</button>
+            </form>
+            <div id="lib-error" class="alert alert-danger" hidden></div>
+            <div id="library-empty" class="empty-state">
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+              </svg>
+              <div>尚未添加便携库目录</div>
+              <p>如果只给手机本机照片做 AI 升级，无需添加便携库，直接前往「手机连接」即可。</p>
+            </div>
+            <ul id="library-list" class="lib-card-list"></ul>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>自动挂载监听</h2>
+                <p class="card-desc">插上移动硬盘或挂载局域网 SMB 共享后按设定间隔检测变更。</p>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-copy">
+                <div class="setting-title">自动监听已注册的 USB / SMB 库</div>
+                <div class="setting-desc">开启后后台定期检查目录在线状态与增量文件。</div>
+              </div>
+              <label class="toggle">
+                <input id="watch-enabled" type="checkbox" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+            <div class="setting-row">
+              <div class="setting-copy">
+                <div class="setting-title">轮询间隔（秒）</div>
+                <div class="setting-desc">建议 10～60 秒，过低会增加硬盘唤醒频率。</div>
+              </div>
+              <div class="inline-controls">
+                <input id="watch-interval" class="num-input mono-num" type="number" min="1" max="3600" value="15" />
+                <button id="save-watch-btn" type="button" class="btn btn-tonal">保存监听设置</button>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <!-- VIEW 3: 纯离线本地 ONNX 模型 -->
+        <section id="view-models" class="view-panel">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title-row">
+                  <h2>纯离线本地 ONNX 模型</h2>
+                  <span id="models-loaded-badge" class="pill pill-ok">纯离线 · 零云端</span>
+                </div>
+                <p class="card-desc">仅从本地目录加载自包含 ONNX 模型包（<code>.zip</code> 或含 <code>manifest.json</code> 的目录）；保存后立即热重载，无需重启服务。</p>
+              </div>
+            </div>
+
+            <form id="models-form" class="stack-form">
+              <div class="form-grid-2">
+                <div class="field">
+                  <label class="field-label" for="model-dir">本地模型目录</label>
+                  <div class="path-input-group">
+                    <input id="model-dir" type="text" placeholder="dist/model_packages" />
+                    <button type="button" class="btn btn-tonal browse-trigger" data-browse-target="model-dir" data-browse-mode="dir">浏览…</button>
+                    <button id="scan-models-dir-btn" type="button" class="btn btn-outline">扫描</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="model-device">计算设备</label>
+                  <select id="model-device">
+                    <option value="cpu">CPU（批大小 4）</option>
+                    <option value="cuda">CUDA GPU（批大小 32 · NVIDIA）</option>
+                    <option value="directml">DirectML GPU（批大小 16 · Windows）</option>
+                    <option value="mps">Apple MPS（批大小 16 · macOS）</option>
+                  </select>
+                </div>
+              </div>
+
+              <div id="model-providers-note" class="provider-strip"></div>
+
+              <div class="slot-grid">
+                <div class="slot-card">
+                  <div class="slot-head">
+                    <span class="slot-title">语义向量（图/文搜图）</span>
+                    <code class="code-tag">core:semantic</code>
+                  </div>
+                  <select id="slot-semantic"></select>
+                  <span class="slot-hint">推荐：xlm-roberta-large-vit-h-14（无损词表裁剪，自动生成手机文本伴侣包）</span>
+                </div>
+                <div class="slot-card">
+                  <div class="slot-head">
+                    <span class="slot-title">场景 / 动漫 / 多标签</span>
+                    <code class="code-tag">core:scene</code>
+                  </div>
+                  <select id="slot-scene"></select>
+                  <span class="slot-hint">推荐：wd-eva02-large-tagger-v3（真人/动漫/无审查 Danbooru 标签）</span>
+                </div>
+                <div class="slot-card">
+                  <div class="slot-head">
+                    <span class="slot-title">人脸检测与特征</span>
+                    <code class="code-tag">core:face</code>
+                  </div>
+                  <select id="slot-face"></select>
+                  <span class="slot-hint">推荐：antelopev2 或 insightface-buffalo-l（512d，兼容手机端聚类）</span>
+                </div>
+                <div class="slot-card">
+                  <div class="slot-head">
+                    <span class="slot-title">文字识别 OCR</span>
+                    <code class="code-tag">core:ocr</code>
+                  </div>
+                  <select id="slot-ocr"></select>
+                  <span class="slot-hint">推荐：ppocr-v6det-v5rec（中英截图/文档/字幕）</span>
+                </div>
+                <div class="slot-card">
+                  <div class="slot-head">
+                    <span class="slot-title">视频语音转写 ASR</span>
+                    <code class="code-tag">video:asr</code>
+                  </div>
+                  <select id="slot-asr"></select>
+                  <span class="slot-hint">推荐：SenseVoice-Small + Silero VAD（中英日韩粤时间轴标记）</span>
+                </div>
+                <div class="slot-card">
+                  <div class="slot-head">
+                    <span class="slot-title">标签中英对照 CSV（可选）</span>
+                    <code class="code-tag">en,zh</code>
+                  </div>
+                  <div class="path-input-group">
+                    <input id="tag-translations-csv" type="text" placeholder="可选本地静态 en,zh 词表（用于 WD 标签中文化）" />
+                    <button type="button" class="btn btn-tonal browse-trigger" data-browse-target="tag-translations-csv" data-browse-mode="csv">浏览…</button>
+                  </div>
+                  <span class="slot-hint">纯本地 CSV 文件，自动将英文标签同步写入中文 FTS 搜索索引。</span>
+                </div>
+              </div>
+
+              <div class="section-subhead">
+                <span>当前运行态加载详情</span>
+              </div>
+              <div id="models-runtime-list" class="runtime-list"></div>
+              <div id="models-error" class="alert alert-danger" hidden></div>
+              <div class="card-footer">
+                <span id="models-status" class="status-note"></span>
+                <button id="reload-models-btn" type="submit" class="btn btn-primary">保存并热重载模型</button>
+              </div>
+            </form>
+          </section>
+        </section>
+
+        <!-- VIEW 4: 忽略规则（默认对齐并跟随手机端） -->
+        <section id="view-ignore" class="view-panel">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title-row">
+                  <h2>忽略规则</h2>
+                  <span id="ignore-source-pill" class="pill pill-ok">手机内置默认</span>
+                </div>
+                <p id="ignore-source-desc" class="card-desc">默认完全遵循手机端 LocalAlbum 的忽略规则；手机通过 Wi-Fi 或 USB 发起升级时会自动把最新正则与 <code>.nomedia</code> 偏好同步过来。</p>
+              </div>
+              <button id="reset-ignore-btn" type="button" class="btn btn-outline btn-sm">恢复为手机规则</button>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-copy">
+                <div class="setting-title">自动跟随手机端忽略规则（推荐）</div>
+                <div class="setting-desc">开启后，每次手机连接升级时自动用手机设置覆盖电脑端忽略规则。</div>
+              </div>
+              <label class="toggle">
+                <input id="ignore-follow-phone" type="checkbox" checked />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-copy">
+                <div class="setting-title">跳过含 <code>.nomedia</code> 文件的目录</div>
+                <div class="setting-desc">与手机端「显示 .nomedia 目录 = 关闭」默认策略保持一致，同时自动跳过以 <code>.</code> 开头的隐藏目录。</div>
+              </div>
+              <label class="toggle">
+                <input id="ignore-respect-nomedia" type="checkbox" checked />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <form id="ignore-form" class="stack-form">
+              <div class="field">
+                <label class="field-label" for="ignore-dir-add">忽略目录名（精确匹配，不区分大小写）</label>
+                <div class="path-input-group">
+                  <input id="ignore-dir-add" type="text" placeholder="输入目录名后点击添加，例如 @eaDir 或 .Trash" />
+                  <button id="ignore-dir-add-btn" type="button" class="btn btn-tonal">添加目录</button>
+                </div>
+                <div id="ignore-dirs-chips" class="chip-flow"></div>
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="ignore-pat-add">忽略正则表达式（同手机端，同时匹配目录名与文件名）</label>
+                <div class="path-input-group">
+                  <input id="ignore-pat-add" type="text" placeholder="输入正则规则，例如 ^\.trash 或 \.part$" />
+                  <button id="ignore-pat-add-btn" type="button" class="btn btn-tonal">添加正则</button>
+                </div>
+                <div id="ignore-patterns-chips" class="chip-flow"></div>
+              </div>
+
+              <input id="ignore-dirs" type="hidden" />
+              <textarea id="ignore-patterns" hidden></textarea>
+
+              <div id="ignore-error" class="alert alert-danger" hidden></div>
+              <div class="card-footer">
+                <span id="ignore-status" class="status-note"></span>
+                <button type="submit" class="btn btn-primary">保存忽略规则</button>
+              </div>
+            </form>
+          </section>
+        </section>
+
+        <!-- VIEW 5: 手机连接（Wi-Fi + USB 一键转发） -->
+        <section id="view-connect" class="view-panel">
+          <div class="connect-grid">
+            <section class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title-row">
+                    <h2>Wi-Fi 局域网连接</h2>
+                    <span class="pill pill-accent">无线推荐</span>
+                  </div>
+                  <p class="card-desc">手机与电脑连在同一路由器局域网内即可高速传输，数据绝不经过公网。</p>
+                </div>
+              </div>
+              <div class="url-copy-box">
+                <select id="connect-lan-url-select" class="mono-num" aria-label="局域网地址列表"></select>
+                <button id="connect-copy-lan-btn" type="button" class="btn btn-primary">一键复制</button>
+              </div>
+              <ol class="step-list">
+                <li><strong>手机端设置扫描方式：</strong>在「设置 → 扫描文件夹根目录」中按需开启 <em>仅由电脑执行 AI 识别</em>（手机仅轻量入库与建缩略图）。</li>
+                <li><strong>粘贴电脑地址：</strong>在「设置 → 局域网电脑全量 AI 升级」中粘贴上方地址。</li>
+                <li><strong>开始升级：</strong>点击 <em>LAN 全量升级</em>，手机会自动同步忽略规则并把待识别媒体分批交由电脑处理，进度同步显示在「概览与进度」。</li>
+              </ol>
+            </section>
+
+            <section class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title-row">
+                    <h2>USB 有线直连（ADB 转发）</h2>
+                    <span id="usb-status-pill" class="pill pill-muted">未检测</span>
+                  </div>
+                  <p class="card-desc">无需手动敲命令！数据线插上手机后点一下即可开启高速有线通道，不占 Wi-Fi 带宽。</p>
+                </div>
+                <button id="refresh-adb-btn" type="button" class="btn btn-outline btn-sm">刷新设备</button>
+              </div>
+
+              <div id="usb-phone-url-box" class="url-copy-box is-subtle">
+                <input id="usb-phone-url" class="mono-num" type="text" value="http://127.0.0.1:8765" readonly />
+                <button id="copy-usb-url-btn" type="button" class="btn btn-tonal">复制地址</button>
+              </div>
+
+              <div id="adb-error" class="alert alert-danger" hidden></div>
+              <div id="adb-message" class="muted-banner" hidden></div>
+              <ul id="adb-device-list" class="device-list"></ul>
+              <p class="card-desc is-footnote">提示：首次使用请在手机「开发者选项」中打开 <em>USB 调试</em>，并在弹窗中允许此电脑授权。开启转发后，手机端服务地址填写上方的 <code>http://127.0.0.1:...</code>。</p>
+            </section>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 可视化文件夹 / CSV 路径选择器弹窗（仅列目录与可选 .csv，绝不列出照片/视频） -->
+  <div id="fs-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="fs-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <div>
+          <h3 id="fs-modal-title">选择目录</h3>
+          <p class="modal-sub">为保护隐私，此处仅显示文件夹（及选择词表时的 .csv 文件），不列出任何照片或视频。</p>
+        </div>
+        <button id="fs-close-btn" type="button" class="icon-btn" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-toolbar">
+        <button id="fs-up-btn" type="button" class="btn btn-outline btn-sm">上级目录</button>
+        <input id="fs-path-input" class="mono-num" type="text" placeholder="输入路径后按回车跳转" />
+        <button id="fs-go-btn" type="button" class="btn btn-tonal btn-sm">跳转</button>
+        <label class="checkbox-inline">
+          <input id="fs-show-hidden" type="checkbox" />
+          <span>隐藏目录</span>
+        </label>
+      </div>
+      <div class="modal-body">
+        <div id="fs-roots" class="fs-roots"></div>
+        <div class="fs-list-wrap">
+          <div id="fs-error" class="alert alert-danger" hidden></div>
+          <ul id="fs-entries" class="fs-entries"></ul>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span id="fs-selected-preview" class="fs-preview mono-num"></span>
+        <div class="inline-controls">
+          <button id="fs-cancel-btn" type="button" class="btn btn-ghost">取消</button>
+          <button id="fs-confirm-btn" type="button" class="btn btn-primary">选择当前目录</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

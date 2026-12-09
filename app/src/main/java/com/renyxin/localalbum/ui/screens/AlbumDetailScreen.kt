@@ -655,7 +655,12 @@ private fun SelectableDateGroupMediaRow(
             val thumbPath = item.thumbnailPath ?: item.filePath
             val listThumbRequest = remember(thumbPath) {
                 ImageRequest.Builder(context)
-                    .data(java.io.File(thumbPath))
+                    .data(
+                        com.renyxin.localalbum.core.storage.MediaCoilModel.forPath(
+                            thumbPath,
+                            com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.SIZE_GRID,
+                        ),
+                    )
                     .size(120, 120)
                     .allowRgb565(true)
                     .memoryCacheKey("list:$thumbPath")

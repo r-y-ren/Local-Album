@@ -75,6 +75,7 @@ class DatabaseExporterTest {
             tagIds: List<Long>,
             requiredTagCount: Int,
             tagKeyword: String?,
+            sourceScope: String,
         ): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
         override fun filteredSearchPagingSource(
@@ -91,6 +92,7 @@ class DatabaseExporterTest {
             tagIds: List<Long>,
             requiredTagCount: Int,
             tagKeyword: String?,
+            sourceScope: String,
         ): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
         override suspend fun searchTopPathsByFts(ftsQuery: String, limit: Int): List<String> = emptyList()
@@ -119,6 +121,7 @@ class DatabaseExporterTest {
             tagIds: List<Long>,
             requiredTagCount: Int,
             tagKeyword: String?,
+            sourceScope: String,
         ): Int = 0
         override suspend fun filteredSearchOffset(
             mediaType: String?,
@@ -136,6 +139,7 @@ class DatabaseExporterTest {
             tagIds: List<Long>,
             requiredTagCount: Int,
             tagKeyword: String?,
+            sourceScope: String,
         ): Int = 0
         override suspend fun getDistinctModels(): List<String> = emptyList()
         override suspend fun getDistinctAigcModels(): List<String> = emptyList()
@@ -149,7 +153,10 @@ class DatabaseExporterTest {
             hasTags: Boolean,
             tagIds: List<Long>,
             requiredTagCount: Int,
+            sourceScope: String,
         ): List<MediaDao.MonthBucket> = emptyList()
+        override suspend fun findDualBackedUpPaths(paths: List<String>): List<String> = emptyList()
+        override fun hasOnlineExternalMediaFlow(): Flow<Boolean> = flowOf(false)
         override suspend fun getDirectorySummaries(): List<DirectorySummary> = emptyList()
         override suspend fun getDirectorySummariesForPaths(parentPaths: List<String>): List<DirectorySummary> = emptyList()
         override suspend fun getCount(): Int = store.size
@@ -231,6 +238,24 @@ class DatabaseExporterTest {
             emptyList()
         override suspend fun getUserTagNamesByFilePaths(filePaths: List<String>): List<MediaDao.FileUserTagName> =
             emptyList()
+        override suspend fun getFaceClusterTagNamesByFilePaths(filePaths: List<String>): List<MediaDao.FileFaceTagName> =
+            emptyList()
+        override suspend fun setMediaOnlineStateForVolume(libraryId: String, online: Boolean): Int {
+            var count = 0
+            store.entries.toList().forEach { (path, item) ->
+                if (item.libraryId == libraryId) {
+                    store[path] = item.copy(isOnline = online)
+                    count++
+                }
+            }
+            return count
+        }
+        override suspend fun setSnapshotOnlineStateForVolume(libraryId: String, online: Boolean): Int = 0
+        override suspend fun getPathsByLibraryIdAfter(libraryId: String, afterPath: String, limit: Int): List<String> =
+            store.toSortedMap().values
+                .filter { it.libraryId == libraryId && it.filePath > afterPath }
+                .take(limit)
+                .map { it.filePath }
         override suspend fun updateQualityScore(path: String, score: Float) {}
         override suspend fun setQualityScore(path: String, score: Float) {}
         override suspend fun updatePerceptualHash(path: String, hash: Long) {}
@@ -288,6 +313,16 @@ class DatabaseExporterTest {
             paths.mapNotNull { store[it] }
         override fun observeNonTrashedByFilePaths(paths: List<String>): Flow<List<MediaEntity>> =
             flowOf(store.values.filter { !it.isTrashed && it.filePath in paths })
+        override suspend fun getLocalMediaPendingLanUpgradeAfter(afterPath: String?, limit: Int): List<MediaEntity> =
+            store.toSortedMap().values
+                .filter { it.libraryId == null && !it.isTrashed && it.isOnline && it.syncTier != "PC_HIGH" && (afterPath == null || it.filePath > afterPath) }
+                .take(limit)
+        override suspend fun countLocalMediaPendingLanUpgrade(): Int =
+            store.values.count { it.libraryId == null && !it.isTrashed && it.isOnline && it.syncTier != "PC_HIGH" }
+        override suspend fun countLocalMediaPendingLanUpgradeByType(mediaType: String): Int =
+            store.values.count {
+                it.libraryId == null && !it.isTrashed && it.isOnline && it.syncTier != "PC_HIGH" && it.mediaType.name == mediaType
+            }
         override suspend fun setFaceClusterId(path: String, clusterId: String) {}
         override suspend fun updateFaceClusterId(paths: List<String>, clusterId: String) {}
         override suspend fun updateFaceClusterIdWhereMatches(
@@ -360,35 +395,61 @@ class DatabaseExporterTest {
     }
 
     private class FakeEmbeddingDao : EmbeddingDao {
-        private val store = mutableMapOf<String, MediaEmbedding>()
-        override suspend fun insertEmbedding(embedding: MediaEmbedding) { store[embedding.filePath] = embedding }
-        override suspend fun insertEmbeddings(embeddings: List<MediaEmbedding>) {
-            for (e in embeddings) store[e.filePath] = e
+        private val store = mutableMapOf<Pair<String, String>, MediaEmbedding>()
+        override suspend fun insertEmbedding(embedding: MediaEmbedding) {
+            store[embedding.filePath to embedding.spaceId] = embedding
         }
-        override suspend fun getByFilePath(filePath: String): MediaEmbedding? = store[filePath]
-        override suspend fun getByFilePathInSpace(filePath: String, spaceId: String) = store[filePath]?.takeIf { it.spaceId == spaceId }
+        override suspend fun insertEmbeddings(embeddings: List<MediaEmbedding>) {
+            for (e in embeddings) store[e.filePath to e.spaceId] = e
+        }
+        override suspend fun getByFilePath(filePath: String): MediaEmbedding? =
+            store.values.firstOrNull { it.filePath == filePath }
+        override suspend fun getByFilePathInSpace(filePath: String, spaceId: String) =
+            store[filePath to spaceId]
         override suspend fun getByFilePathsInSpace(filePaths: List<String>, spaceId: String) =
-            filePaths.mapNotNull { path -> store[path]?.takeIf { it.spaceId == spaceId } }
+            filePaths.mapNotNull { path -> store[path to spaceId] }
         @Suppress("OVERRIDE_DEPRECATION")
         override suspend fun getAllForLegacyExport(): List<MediaEmbedding> = store.values.toList()
         override suspend fun getPaged(limit: Int, offset: Int): List<MediaEmbedding> =
             store.values.toList().drop(offset).take(limit)
         override suspend fun getPagedAfter(afterPath: String?, limit: Int): List<MediaEmbedding> =
-            store.toSortedMap().values.filter { afterPath == null || it.filePath > afterPath }.take(limit)
-        override suspend fun getPagedAfterInSpace(spaceId: String, afterPath: String?, limit: Int) = store.toSortedMap().values.filter { it.spaceId == spaceId && (afterPath == null || it.filePath > afterPath) }.take(limit)
-        override suspend fun getLegacyBackfillPage(legacySpaceId: String, afterPath: String?, limit: Int) = getPagedAfterInSpace(legacySpaceId, afterPath, limit)
+            store.values.sortedBy { it.filePath }.filter { afterPath == null || it.filePath > afterPath }.take(limit)
+        override suspend fun getPagedAfterComposite(afterPath: String?, afterSpaceId: String?, limit: Int): List<MediaEmbedding> =
+            store.values
+                .sortedWith(compareBy<MediaEmbedding> { it.filePath }.thenBy { it.spaceId })
+                .filter {
+                    afterPath == null ||
+                        it.filePath > afterPath ||
+                        (it.filePath == afterPath && (afterSpaceId == null || it.spaceId > afterSpaceId))
+                }
+                .take(limit)
+        override suspend fun getPagedAfterInSpace(spaceId: String, afterPath: String?, limit: Int) =
+            store.values.filter { it.spaceId == spaceId && (afterPath == null || it.filePath > afterPath) }
+                .sortedBy { it.filePath }
+                .take(limit)
+        override suspend fun getLegacyBackfillPage(legacySpaceId: String, afterPath: String?, limit: Int) =
+            getPagedAfterInSpace(legacySpaceId, afterPath, limit)
         override suspend fun updateLegacyPayloadMetadata(filePath: String, legacySpaceId: String, blob: ByteArray, providerId: String, modelId: String, dimension: Int, generation: Long, codecId: String, formatVersion: Int) = 0
-        override suspend fun getAllFilePaths(): List<String> = store.keys.toList()
+        override suspend fun getAllFilePaths(): List<String> = store.keys.map { it.first }.distinct()
         override suspend fun getCount(): Int = store.size
         override suspend fun getCountInSpace(spaceId: String) = store.values.count { it.spaceId == spaceId }
         override suspend fun getCountByModelVersion(modelVersion: Int): Int =
             store.values.count { it.modelVersion == modelVersion }
-        override suspend fun deleteByFilePath(filePath: String) { store.remove(filePath) }
+        override suspend fun deleteByFilePath(filePath: String) {
+            store.keys.removeAll { it.first == filePath }
+        }
         override suspend fun deleteByFilePaths(filePaths: List<String>) {
-            for (p in filePaths) store.remove(p)
+            val wanted = filePaths.toHashSet()
+            store.keys.removeAll { it.first in wanted }
+        }
+        override suspend fun deleteByFilePathsInSpace(filePaths: List<String>, spaceId: String) {
+            for (p in filePaths) store.remove(p to spaceId)
         }
         override suspend fun clearAll() { store.clear() }
         override suspend fun getMissingEmbeddings(limit: Int): List<String> = emptyList()
+        override suspend fun getMissingEmbeddingsInSpace(spaceId: String, limit: Int): List<String> = emptyList()
+        override suspend fun getDistinctSpaces(): List<String> =
+            store.values.map { it.spaceId }.filter { it.isNotEmpty() }.distinct().sorted()
         override suspend fun getStaleEmbeddings(currentVersion: Int): List<String> = emptyList()
     }
 

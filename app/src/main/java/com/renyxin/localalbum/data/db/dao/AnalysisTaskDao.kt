@@ -228,6 +228,7 @@ abstract class AnalysisTaskDao {
     @Query(
         "SELECT taskId FROM analysis_tasks " +
             "WHERE status = 'PENDING' AND nextRetryAt <= :now AND pipelineScope = :scope " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND m.isOnline = 0) " +
             "AND ((:includeUserTasks = 1 AND scanId IS NULL) OR " +
             "(:admitAnyScan = 1 AND scanId IN (SELECT scanId FROM scan_runs " +
             "WHERE coreScanState = 'COMPLETED' AND enhancementState IN ('QUEUED', 'RUNNING'))) OR " +
@@ -294,7 +295,12 @@ abstract class AnalysisTaskDao {
      * task permanently unclaimable because normal consumers only admit QUEUED/RUNNING scan runs.
      * A live RUNNING lease is already satisfying the same user request and must never be stolen.
      */
-    @Query("UPDATE analysis_tasks SET status = 'PENDING', attemptCount = 0, nextRetryAt = 0, leaseUntil = 0, leaseToken = NULL, lastError = NULL, priority = :priority, scanId = NULL, updatedAt = :now WHERE pipelineScope = :scope AND status NOT IN ('SUPERSEDED', 'RUNNING')")
+    @Query(
+        "UPDATE analysis_tasks SET status = 'PENDING', attemptCount = 0, nextRetryAt = 0, " +
+            "leaseUntil = 0, leaseToken = NULL, lastError = NULL, priority = :priority, scanId = NULL, updatedAt = :now " +
+            "WHERE pipelineScope = :scope AND status NOT IN ('SUPERSEDED', 'RUNNING') " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND (m.isOnline = 0 OR m.libraryId IS NOT NULL))",
+    )
     abstract suspend fun resetAll(priority: Int, now: Long, scope: String = AnalysisTaskEntity.DEFAULT_PIPELINE_SCOPE): Int
 
     @Query(
@@ -304,6 +310,7 @@ abstract class AnalysisTaskDao {
             "AND NOT EXISTS (" +
             "SELECT 1 FROM media_items media " +
             "WHERE media.filePath = analysis_tasks.filePath AND media.isTrashed = 0 " +
+            "AND media.isOnline = 1 AND media.libraryId IS NULL " +
             "AND media.mediaType IN (:mediaTypes) " +
             "AND analysis_tasks.sourceVersion = CAST(media.modifiedAtMs AS TEXT) || ':' || " +
             "CAST(media.fileSize AS TEXT))",
@@ -321,6 +328,7 @@ abstract class AnalysisTaskDao {
             "WHERE pipelineScope = :scope AND status != 'RUNNING' AND EXISTS (" +
             "SELECT 1 FROM media_items media " +
             "WHERE media.filePath = analysis_tasks.filePath AND media.isTrashed = 0 " +
+            "AND media.isOnline = 1 AND media.libraryId IS NULL " +
             "AND media.mediaType IN (:mediaTypes) " +
             "AND analysis_tasks.sourceVersion = CAST(media.modifiedAtMs AS TEXT) || ':' || " +
             "CAST(media.fileSize AS TEXT))",
@@ -340,7 +348,7 @@ abstract class AnalysisTaskDao {
             "SELECT media.filePath, CAST(media.modifiedAtMs AS TEXT) || ':' || " +
             "CAST(media.fileSize AS TEXT), :scope, :priority, 'PENDING', 0, 0, 0, NULL, NULL, " +
             ":now, :now, :scanId FROM media_items media " +
-            "WHERE media.isTrashed = 0 AND media.mediaType IN (:mediaTypes)",
+            "WHERE media.isTrashed = 0 AND media.isOnline = 1 AND media.libraryId IS NULL AND media.mediaType IN (:mediaTypes)",
     )
     protected abstract suspend fun seedMissingForFullReanalysis(
         scope: String,
@@ -358,6 +366,7 @@ abstract class AnalysisTaskDao {
             "AND (scanId IS NULL OR scanId != :scanId) AND EXISTS (" +
             "SELECT 1 FROM media_items media " +
             "WHERE media.filePath = analysis_tasks.filePath AND media.isTrashed = 0 " +
+            "AND media.isOnline = 1 AND media.libraryId IS NULL " +
             "AND media.mediaType IN (:mediaTypes) " +
             "AND analysis_tasks.sourceVersion = CAST(media.modifiedAtMs AS TEXT) || ':' || " +
             "CAST(media.fileSize AS TEXT))",
@@ -449,12 +458,17 @@ abstract class AnalysisTaskDao {
     @Query("DELETE FROM analysis_tasks WHERE filePath IN (:paths)")
     abstract suspend fun deleteByPaths(paths: List<String>)
 
-    @Query("SELECT COUNT(*) FROM analysis_tasks WHERE status IN ('PENDING', 'RUNNING') AND pipelineScope = :scope")
+    @Query(
+        "SELECT COUNT(*) FROM analysis_tasks " +
+            "WHERE status IN ('PENDING', 'RUNNING') AND pipelineScope = :scope " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND m.isOnline = 0)",
+    )
     abstract suspend fun countActive(scope: String = AnalysisTaskEntity.DEFAULT_PIPELINE_SCOPE): Int
 
     @Query(
         "SELECT COUNT(*) FROM analysis_tasks " +
             "WHERE status IN ('PENDING', 'RUNNING') AND pipelineScope = :scope " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND m.isOnline = 0) " +
             "AND ((:includeUserTasks = 1 AND scanId IS NULL) OR " +
             "(:admitAnyScan = 1 AND scanId IN (SELECT scanId FROM scan_runs " +
             "WHERE coreScanState = 'COMPLETED' AND enhancementState IN ('QUEUED', 'RUNNING'))) OR " +
@@ -473,6 +487,7 @@ abstract class AnalysisTaskDao {
     @Query(
         "SELECT COUNT(*) FROM analysis_tasks " +
             "WHERE status = 'PENDING' AND nextRetryAt <= :now AND pipelineScope = :scope " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND m.isOnline = 0) " +
             "AND ((:includeUserTasks = 1 AND scanId IS NULL) OR " +
             "(:admitAnyScan = 1 AND scanId IN (SELECT scanId FROM scan_runs " +
             "WHERE coreScanState = 'COMPLETED' AND enhancementState IN ('QUEUED', 'RUNNING'))) OR " +
@@ -489,28 +504,38 @@ abstract class AnalysisTaskDao {
         admitAnyScan: Boolean = true,
     ): Int
 
-    @Query("SELECT COUNT(*) FROM analysis_tasks WHERE scanId = :scanId AND status IN ('PENDING', 'RUNNING')")
+    @Query(
+        "SELECT COUNT(*) FROM analysis_tasks WHERE scanId = :scanId AND status IN ('PENDING', 'RUNNING') " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND m.isOnline = 0)",
+    )
     abstract suspend fun countActiveForScan(scanId: String): Int
 
     @Query(
         "SELECT COUNT(*) FROM analysis_tasks WHERE scanId = :scanId " +
-            "AND status = 'PENDING' AND nextRetryAt <= :now",
+            "AND status = 'PENDING' AND nextRetryAt <= :now " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND m.isOnline = 0)",
     )
     abstract suspend fun countClaimableForScan(scanId: String, now: Long): Int
 
-    @Query("SELECT COUNT(*) FROM analysis_tasks WHERE scanId = :scanId")
+    @Query(
+        "SELECT COUNT(*) FROM analysis_tasks WHERE scanId = :scanId " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND m.isOnline = 0)",
+    )
     abstract suspend fun countTotalForScan(scanId: String): Int
 
     @Query(
         "SELECT COUNT(*) FROM analysis_tasks WHERE scanId = :scanId " +
-            "AND status IN ('DONE', 'FAILED', 'SUPERSEDED')",
+            "AND status IN ('DONE', 'FAILED', 'SUPERSEDED') " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND m.isOnline = 0)",
     )
     abstract suspend fun countTerminalForScan(scanId: String): Int
 
     /** Counts every ownership form accepted by [findClaimableIds], for diagnostics only. */
     @Query(
         "SELECT COUNT(*) FROM analysis_tasks " +
-            "WHERE status IN ('PENDING', 'RUNNING') AND (scanId IS NULL OR scanId IN (" +
+            "WHERE status IN ('PENDING', 'RUNNING') " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND m.isOnline = 0) " +
+            "AND (scanId IS NULL OR scanId IN (" +
             "SELECT scanId FROM scan_runs " +
             "WHERE coreScanState = 'COMPLETED' " +
             "AND enhancementState IN ('QUEUED', 'RUNNING')))"
@@ -520,7 +545,9 @@ abstract class AnalysisTaskDao {
     /** Scan-owned work is resumed from durable scan lifecycle state, independent of user pause. */
     @Query(
         "SELECT COUNT(*) FROM analysis_tasks " +
-            "WHERE status IN ('PENDING', 'RUNNING') AND scanId IN (" +
+            "WHERE status IN ('PENDING', 'RUNNING') " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND m.isOnline = 0) " +
+            "AND scanId IN (" +
             "SELECT scanId FROM scan_runs " +
             "WHERE coreScanState = 'COMPLETED' " +
             "AND enhancementState IN ('QUEUED', 'RUNNING'))"
@@ -528,21 +555,34 @@ abstract class AnalysisTaskDao {
     abstract suspend fun countActiveScanOwnedEnhancementTasks(): Int
 
     /** Null ownership denotes explicit user/import work and obeys AnalysisResumePrefs. */
-    @Query("SELECT COUNT(*) FROM analysis_tasks WHERE status IN ('PENDING', 'RUNNING') AND scanId IS NULL")
+    @Query(
+        "SELECT COUNT(*) FROM analysis_tasks WHERE status IN ('PENDING', 'RUNNING') AND scanId IS NULL " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND m.isOnline = 0)",
+    )
     abstract suspend fun countActiveUserTasks(): Int
 
-    @Query("SELECT COUNT(*) FROM analysis_tasks WHERE scanId = :scanId AND status = 'FAILED'")
+    @Query(
+        "SELECT COUNT(*) FROM analysis_tasks WHERE scanId = :scanId AND status = 'FAILED' " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND m.isOnline = 0)",
+    )
     abstract suspend fun countFailedForScan(scanId: String): Int
 
-    @Query("SELECT COUNT(*) FROM analysis_tasks WHERE status = 'FAILED'")
+    @Query(
+        "SELECT COUNT(*) FROM analysis_tasks WHERE status = 'FAILED' " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND (m.isOnline = 0 OR m.isTrashed = 1 OR m.isCorrupted = 1))",
+    )
     abstract suspend fun countFailed(): Int
 
-    @Query("SELECT COUNT(*) FROM analysis_tasks WHERE status = 'FAILED'")
+    @Query(
+        "SELECT COUNT(*) FROM analysis_tasks WHERE status = 'FAILED' " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND (m.isOnline = 0 OR m.isTrashed = 1 OR m.isCorrupted = 1))",
+    )
     abstract fun observeFailedCount(): Flow<Int>
 
     @Query(
         "SELECT COUNT(*) FROM analysis_tasks " +
-            "WHERE status = 'FAILED' AND pipelineScope IN (:scopes)",
+            "WHERE status = 'FAILED' AND pipelineScope IN (:scopes) " +
+            "AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND (m.isOnline = 0 OR m.isTrashed = 1 OR m.isCorrupted = 1))",
     )
     abstract suspend fun countFailedForScopes(scopes: List<String>): Int
 
@@ -554,7 +594,8 @@ abstract class AnalysisTaskDao {
         """UPDATE analysis_tasks SET status = 'PENDING', attemptCount = 0, nextRetryAt = 0,
                leaseUntil = 0, leaseToken = NULL, lastError = NULL,
                priority = :priority, scanId = NULL, updatedAt = :now
-           WHERE status = 'FAILED' AND pipelineScope IN (:scopes)""",
+           WHERE status = 'FAILED' AND pipelineScope IN (:scopes)
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = analysis_tasks.filePath AND (m.isOnline = 0 OR m.isTrashed = 1 OR m.isCorrupted = 1))""",
     )
     abstract suspend fun retryFailedAsUserForScopes(
         scopes: List<String>,
@@ -571,7 +612,7 @@ abstract class AnalysisTaskDao {
                   m.mediaType AS mediaType, a.pipelineScope AS pipelineScope,
                   a.attemptCount AS attemptCount, a.lastError AS lastError, a.updatedAt AS updatedAt
            FROM analysis_tasks a INNER JOIN media_items m ON a.filePath = m.filePath
-           WHERE a.status = 'FAILED' AND m.isTrashed = 0 AND m.isCorrupted = 0
+           WHERE a.status = 'FAILED' AND m.isTrashed = 0 AND m.isCorrupted = 0 AND m.isOnline = 1
            ORDER BY a.updatedAt DESC LIMIT :limit""",
     )
     abstract fun observeVisibleFailures(limit: Int): kotlinx.coroutines.flow.Flow<List<AnalysisFailureRow>>

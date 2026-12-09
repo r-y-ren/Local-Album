@@ -664,7 +664,12 @@ private fun CustomSubAlbumMiniCard(
                 if (coverPath != null) {
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(File(coverPath))
+                            .data(
+                                com.renyxin.localalbum.core.storage.MediaCoilModel.forPath(
+                                    coverPath,
+                                    com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.SIZE_GRID,
+                                ),
+                            )
                             .size(THUMB_REQUEST_SIZE_COVER)
                             .allowRgb565(true)
                             .crossfade(false)

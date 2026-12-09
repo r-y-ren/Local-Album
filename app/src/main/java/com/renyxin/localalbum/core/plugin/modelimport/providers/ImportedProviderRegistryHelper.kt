@@ -44,6 +44,7 @@ object ImportedProviderRegistryHelper {
     ): Boolean {
         if (!editionFeatures.showPluginManager) return false
         if (!editionFeatures.allowsCapabilitySlot(record.slotId)) return false
+        if (record.manifest.mode == ModelImportSpec.MODE_TEXT_ONLY_COMPANION) return false
         val provider = createProviderForRecord(context, record) ?: return false
         registry.registerProvider(
             slotId = record.slotId,
@@ -60,7 +61,13 @@ object ImportedProviderRegistryHelper {
         context: Context,
         record: ImportedModelRecord,
     ): Any? = when (record.slotId) {
-        ModelImportSpec.SLOT_SEMANTIC -> ImportedClipSemanticProvider(context, record)
+        ModelImportSpec.SLOT_SEMANTIC -> {
+            if (record.manifest.mode == ModelImportSpec.MODE_TEXT_ONLY_COMPANION) {
+                null
+            } else {
+                ImportedClipSemanticProvider(context, record)
+            }
+        }
         ModelImportSpec.SLOT_SCENE -> ImportedImageClassifierSceneProvider(context, record)
         ModelImportSpec.SLOT_FACE -> ImportedScrfdArcFaceProvider(context, record)
         ModelImportSpec.SLOT_OCR -> ImportedPpOcrDbCtcProvider(context, record)

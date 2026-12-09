@@ -121,6 +121,10 @@ class EmbeddingCodecTest {
             map.values.drop(offset).take(limit)
         override suspend fun getPagedAfter(afterPath: String?, limit: Int): List<MediaEmbedding> =
             map.values.sortedBy { it.filePath }.filter { afterPath == null || it.filePath > afterPath }.take(limit)
+        override suspend fun getPagedAfterComposite(afterPath: String?, afterSpaceId: String?, limit: Int): List<MediaEmbedding> =
+            map.values.sortedWith(compareBy<MediaEmbedding> { it.filePath }.thenBy { it.spaceId })
+                .filter { afterPath == null || it.filePath > afterPath || (it.filePath == afterPath && (afterSpaceId == null || it.spaceId > afterSpaceId)) }
+                .take(limit)
         override suspend fun getPagedAfterInSpace(spaceId: String, afterPath: String?, limit: Int): List<MediaEmbedding> =
             map.values.filter { it.spaceId == spaceId }.sortedBy { it.filePath }
                 .filter { afterPath == null || it.filePath > afterPath }.take(limit)
@@ -135,8 +139,13 @@ class EmbeddingCodecTest {
         override suspend fun getCountByModelVersion(modelVersion: Int): Int = map.values.count { it.modelVersion == modelVersion }
         override suspend fun deleteByFilePath(filePath: String) { map.remove(filePath) }
         override suspend fun deleteByFilePaths(filePaths: List<String>) { filePaths.forEach { map.remove(it) } }
+        override suspend fun deleteByFilePathsInSpace(filePaths: List<String>, spaceId: String) {
+            filePaths.forEach { path -> if (map[path]?.spaceId == spaceId) map.remove(path) }
+        }
         override suspend fun clearAll() { map.clear() }
         override suspend fun getMissingEmbeddings(limit: Int): List<String> = emptyList()
+        override suspend fun getMissingEmbeddingsInSpace(spaceId: String, limit: Int): List<String> = emptyList()
+        override suspend fun getDistinctSpaces(): List<String> = map.values.map { it.spaceId }.distinct().sorted()
         override suspend fun getStaleEmbeddings(currentVersion: Int): List<String> = emptyList()
     }
 }

@@ -70,6 +70,39 @@ class AlbumViewModel(
     val favoriteCount: StateFlow<Int> = repository.favoriteCount
     val trashedCount: StateFlow<Int> = repository.trashedCount
     val stats: StateFlow<AlbumStats> = repository.stats
+    val libraryVolumes: StateFlow<List<com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity>> =
+        repository.libraryVolumes
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val hasOnlineExternalMedia: StateFlow<Boolean> = repository.hasOnlineExternalMedia
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    val activePortableLeases: StateFlow<List<com.renyxin.localalbum.core.portable.PortableLeaseStatus>> =
+        repository.activePortableLeases
+
+    private val _dualBackedUpPaths = MutableStateFlow<Set<String>>(emptySet())
+    val dualBackedUpPaths: StateFlow<Set<String>> = _dualBackedUpPaths.asStateFlow()
+
+    sealed interface ProbeUiState {
+        data object Idle : ProbeUiState
+        data object Probing : ProbeUiState
+        data class Result(
+            val candidate: com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate,
+            val probeResult: com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeResult,
+            val backend: com.renyxin.localalbum.core.storage.StorageBackend?,
+        ) : ProbeUiState
+        data class Claimed(val volume: com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity) : ProbeUiState
+        data class Error(val message: String) : ProbeUiState
+    }
+
+    private val _probeUiState = MutableStateFlow<ProbeUiState>(ProbeUiState.Idle)
+    val probeUiState: StateFlow<ProbeUiState> = _probeUiState.asStateFlow()
+
+    private val _mobileFallbackRunning = MutableStateFlow(false)
+    val mobileFallbackRunning: StateFlow<Boolean> = _mobileFallbackRunning.asStateFlow()
+
+    private val _mobileFallbackStatusMessage = MutableStateFlow<String?>(null)
+    val mobileFallbackStatusMessage: StateFlow<String?> = _mobileFallbackStatusMessage.asStateFlow()
 
     /** Paging 3 分页媒体流，供时间线使用。 */
     val pagedMedia: Flow<PagingData<MediaItem>> = repository.pagedMedia.cachedIn(viewModelScope)
@@ -128,6 +161,10 @@ class AlbumViewModel(
                     }
                 },
             )
+            val windowPaths = (visible + prefetch).map { it.filePath }.distinct()
+            if (windowPaths.isNotEmpty()) {
+                _dualBackedUpPaths.value = repository.findDualBackedUpPaths(windowPaths)
+            }
         }
     }
 
@@ -185,6 +222,8 @@ class AlbumViewModel(
         excludeScreenshotsAndDocs: Boolean = false,
         tagIds: List<Long> = emptyList(),
         tagMatchAll: Boolean = true,
+        sourceScope: com.renyxin.localalbum.data.repo.MediaSourceScope =
+            com.renyxin.localalbum.data.repo.MediaSourceScope.ALL,
     ): List<com.renyxin.localalbum.data.db.dao.MediaDao.MonthBucket> =
         repository.getTimelineMonthBuckets(
             mediaType = mediaType,
@@ -193,6 +232,7 @@ class AlbumViewModel(
             excludeScreenshotsAndDocs = excludeScreenshotsAndDocs,
             tagIds = tagIds,
             tagMatchAll = tagMatchAll,
+            sourceScope = sourceScope,
         )
 
     // ---- 任务进度追踪 (Phase 5.4) ----
@@ -666,6 +706,20 @@ class AlbumViewModel(
         viewModelScope.launch { repository.setPersonName(clusterId, name) }
     }
 
+    /** 为人物聚类添加多身份标签/别名（同步 FTS 与便携库 delta）。 */
+    fun addPersonIdentityTag(clusterId: String, tagName: String) {
+        viewModelScope.launch { repository.addPersonIdentityTag(clusterId, tagName) }
+    }
+
+    /** 移除人物聚类的身份标签/别名（写入 tombstone 并同步 FTS 与便携库 delta）。 */
+    fun removePersonIdentityTag(clusterId: String, tagName: String) {
+        viewModelScope.launch { repository.removePersonIdentityTag(clusterId, tagName) }
+    }
+
+    /** 读取指定文件在 `feature_store` 中某插件的 JSON 载荷。 */
+    suspend fun getFeatureStoreDataJson(filePath: String, pluginId: String): String? =
+        repository.getFeatureStoreDataJson(filePath, pluginId)
+
     /** 隐藏/恢复显示人物聚类。 */
     fun setFaceClusterHidden(clusterId: String, hidden: Boolean) {
         viewModelScope.launch { repository.setFaceClusterHidden(clusterId, hidden) }
@@ -777,27 +831,26 @@ class AlbumViewModel(
 
     /**
      * 导出数据库到用户通过 SAF 选择的目标 Uri。
-     * 先导出到缓存临时文件，再复制到目标 Uri，最后清理临时文件。
+     * 直接向目标 OutputStream 流式写出 ZIP，不在 `cacheDir` 落盘整份 `.zip` 副本。
      */
     fun exportDatabaseToUri(context: android.content.Context, uri: android.net.Uri) {
         viewModelScope.launch {
-            _backupState.value = BackupState.InProgress("正在导出数据库…")
-            // 默认使用 ZIP + NDJSON；导出器仅在显式 .json 后缀时生成历史单文件格式。
-            val temp = java.io.File(context.cacheDir, "localalbum_export_tmp.zip")
+            _backupState.value = BackupState.InProgress("正在流式导出数据库…")
             try {
-                val result = repository.exportDatabase(temp)
-                if (!result.success) {
-                    _backupState.value = BackupState.Error(result.errorMessage ?: "导出失败")
+                val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        repository.exportDatabaseToStream(
+                            outputStream = out,
+                            scratchParentDir = context.cacheDir,
+                        )
+                    }
+                }
+                if (result == null) {
+                    _backupState.value = BackupState.Error("无法写入目标位置")
                     return@launch
                 }
-                val copied = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        temp.inputStream().use { it.copyTo(out) }
-                        true
-                    } ?: false
-                }
-                if (!copied) {
-                    _backupState.value = BackupState.Error("无法写入目标位置")
+                if (!result.success) {
+                    _backupState.value = BackupState.Error(result.errorMessage ?: "导出失败")
                     return@launch
                 }
                 _backupState.value = BackupState.Success(
@@ -806,10 +859,143 @@ class AlbumViewModel(
                 )
             } catch (e: Exception) {
                 _backupState.value = BackupState.Error("导出失败: ${e.message}")
-            } finally {
-                temp.delete()
             }
         }
+    }
+
+    fun exportPortableArchiveToUri(
+        context: android.content.Context,
+        uri: android.net.Uri,
+        scope: com.renyxin.localalbum.data.backup.PortableArchiveExporter.ExportScope =
+            com.renyxin.localalbum.data.backup.PortableArchiveExporter.ExportScope.All,
+        includeOriginals: Boolean = false,
+    ) {
+        viewModelScope.launch {
+            _backupState.value = BackupState.InProgress("正在流式导出便携分片归档…")
+            try {
+                val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        repository.exportPortableArchiveStreaming(
+                            outputStream = out,
+                            scope = scope,
+                            includeOriginals = includeOriginals,
+                        )
+                    }
+                }
+                if (result == null) {
+                    _backupState.value = BackupState.Error("无法写入目标位置")
+                } else if (!result.success) {
+                    _backupState.value = BackupState.Error(result.errorMessage ?: "导出便携归档失败")
+                } else {
+                    _backupState.value = BackupState.Success(
+                        "便携归档导出成功：${result.mediaCount} 条媒体, ${result.embeddingCount} 条嵌入, " +
+                            "${result.shardCount} 个分片 (${result.totalBytesWritten / 1024}KB)",
+                    )
+                }
+            } catch (e: Exception) {
+                _backupState.value = BackupState.Error("便携归档导出失败: ${e.message}")
+            }
+        }
+    }
+
+    fun mergePortableArchiveFromUri(
+        context: android.content.Context,
+        uri: android.net.Uri,
+        rootMapping: Map<String, String> = emptyMap(),
+    ) {
+        viewModelScope.launch {
+            _backupState.value = BackupState.InProgress("正在合并便携归档…")
+            try {
+                val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { inp ->
+                        repository.mergePortableArchiveFromStream(
+                            inputStream = inp,
+                            rootMapping = rootMapping,
+                        )
+                    }
+                }
+                if (result == null) {
+                    _backupState.value = BackupState.Error("无法读取所选归档")
+                } else if (!result.success) {
+                    _backupState.value = BackupState.Error(result.errorMessage ?: "合并便携归档失败")
+                } else {
+                    _backupState.value = BackupState.Success(
+                        "非破坏合并成功：${result.mergedMediaCount} 条媒体, " +
+                            "${result.mergedEmbeddingCount} 条嵌入, ${result.mergedAlbumCount} 个相册",
+                    )
+                }
+            } catch (e: Exception) {
+                _backupState.value = BackupState.Error("合并失败: ${e.message}")
+            }
+        }
+    }
+
+    fun coldArchiveLocalPathsToVolume(
+        localPaths: List<String>,
+        targetLibraryId: String,
+        targetSubdir: String,
+        cleanupPolicy: com.renyxin.localalbum.core.portable.ColdArchiveMigrator.LocalCleanupPolicy,
+    ) {
+        viewModelScope.launch {
+            _backupState.value = BackupState.InProgress("正在执行手机→外置卷冷归档迁移…")
+            val result = repository.coldArchiveToVolume(
+                localPaths = localPaths,
+                targetLibraryId = targetLibraryId,
+                targetSubdir = targetSubdir,
+                cleanupPolicy = cleanupPolicy,
+            )
+            _backupState.value = if (result.deniedReadOnly) {
+                BackupState.Error(result.errorMessage ?: "目标外置卷只读，无法冷归档")
+            } else if (!result.success && result.migratedCount == 0) {
+                BackupState.Error(result.errorMessage ?: "冷归档迁移失败")
+            } else {
+                BackupState.Success(
+                    "冷归档完成：已迁移 ${result.migratedCount} 项" +
+                        if (result.failedPaths.isNotEmpty()) "，失败 ${result.failedPaths.size} 项" else "",
+                )
+            }
+        }
+    }
+
+    /**
+     * 统一「导入 / 恢复」入口：按 ZIP 首个关键条目自动判别格式。
+     * - 含 `.localalbum/` 便携索引 → 走流式无损合并（[mergePortableArchiveFromUri]），不覆盖已有数据；
+     * - 否则（整库 ZIP 备份或历史 JSON 备份）→ 走校验 + 覆盖恢复确认（[prepareImportFromUri]）。
+     */
+    fun importOrMergeBackupFromUri(context: android.content.Context, uri: android.net.Uri) {
+        viewModelScope.launch {
+            _backupState.value = BackupState.InProgress("正在识别备份格式…")
+            val isPortable = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { detectPortableArchiveUri(context, uri) }.getOrDefault(false)
+            }
+            if (isPortable) {
+                mergePortableArchiveFromUri(context = context, uri = uri)
+            } else {
+                prepareImportFromUri(context = context, uri = uri)
+            }
+        }
+    }
+
+    private fun detectPortableArchiveUri(context: android.content.Context, uri: android.net.Uri): Boolean {
+        val raw = context.contentResolver.openInputStream(uri) ?: return false
+        java.io.BufferedInputStream(raw).use { bis ->
+            bis.mark(4)
+            val b0 = bis.read()
+            val b1 = bis.read()
+            if (b0 != 0x50 || b1 != 0x4B) return false
+            bis.reset()
+            java.util.zip.ZipInputStream(bis).use { zis ->
+                var inspected = 0
+                while (inspected < 32) {
+                    val entry = zis.nextEntry ?: break
+                    val name = entry.name.trimStart('/')
+                    if (name.startsWith(".localalbum/")) return true
+                    if (name == "manifest.json" || name == "backup_manifest.json") return false
+                    inspected++
+                }
+            }
+        }
+        return false
     }
 
     /**
@@ -1007,6 +1193,99 @@ class AlbumViewModel(
     ) {
         viewModelScope.launch {
             repository.applyBatchTagChanges(filePaths, addedTagIds, removedTagIds)
+        }
+    }
+
+    fun setVolumeClearThumbsOnDisconnect(libraryId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setVolumeClearThumbsOnDisconnect(libraryId, enabled)
+        }
+    }
+
+    fun disconnectVolume(libraryId: String, clearExternalThumbs: Boolean) {
+        viewModelScope.launch {
+            repository.disconnectVolume(libraryId, clearExternalThumbs)
+        }
+    }
+
+    fun removeVolumeCompletely(libraryId: String) {
+        viewModelScope.launch {
+            repository.removeVolumeCompletely(libraryId)
+        }
+    }
+
+    fun clearExternalThumbCache(libraryId: String? = null) {
+        viewModelScope.launch {
+            repository.clearExternalThumbCache(libraryId)
+        }
+    }
+
+    fun isVolumeChannelWritable(libraryId: String): Boolean =
+        repository.isVolumeChannelWritable(libraryId)
+
+    fun probePortableCandidate(
+        candidate: com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate,
+    ) {
+        viewModelScope.launch {
+            _probeUiState.value = ProbeUiState.Probing
+            try {
+                val (result, backend) = repository.probePortableCandidate(candidate)
+                _probeUiState.value = ProbeUiState.Result(candidate, result, backend)
+            } catch (t: Throwable) {
+                _probeUiState.value = ProbeUiState.Error(t.message ?: "探测失败")
+            }
+        }
+    }
+
+    fun claimOrMergePortableCandidate(
+        candidate: com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate,
+        backend: com.renyxin.localalbum.core.storage.StorageBackend,
+        metadata: com.renyxin.localalbum.core.portable.PortableLibraryProbe.LibraryMetadata? = null,
+        initializeIfMissing: Boolean = false,
+        aliasOverride: String? = null,
+    ) {
+        viewModelScope.launch {
+            try {
+                val volume = repository.claimOrMergePortableCandidate(
+                    candidate = candidate,
+                    backend = backend,
+                    metadata = metadata,
+                    initializeIfMissing = initializeIfMissing,
+                    aliasOverride = aliasOverride,
+                )
+                _probeUiState.value = ProbeUiState.Claimed(volume)
+            } catch (t: Throwable) {
+                _probeUiState.value = ProbeUiState.Error(t.message ?: "挂载失败")
+            }
+        }
+    }
+
+    fun clearProbeState() {
+        _probeUiState.value = ProbeUiState.Idle
+    }
+
+    fun triggerVolumeSyncNow(libraryId: String) {
+        viewModelScope.launch {
+            repository.triggerVolumeSyncNow(libraryId)
+        }
+    }
+
+    fun runPortableMobileFallback(libraryId: String) {
+        if (_mobileFallbackRunning.value) return
+        viewModelScope.launch {
+            _mobileFallbackRunning.value = true
+            _mobileFallbackStatusMessage.value = null
+            try {
+                val outcome = repository.runPortableMobileFallback(libraryId)
+                _mobileFallbackStatusMessage.value = when {
+                    outcome.skippedActiveLease -> outcome.errorMessage ?: "电脑端正在索引，已禁用本机兜底识别"
+                    outcome.deniedReadOnly -> outcome.errorMessage ?: "当前挂载为只读，无法写入兜底分析"
+                    !outcome.success -> outcome.errorMessage ?: "本机兜底识别失败"
+                    else -> "本机兜底识别完成：已处理 ${outcome.processedCount} 项"
+                }
+            } finally {
+                _mobileFallbackRunning.value = false
+            }
         }
     }
 }

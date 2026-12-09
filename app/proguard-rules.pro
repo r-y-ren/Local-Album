@@ -125,6 +125,22 @@
     public static final android.os.Parcelable$Creator *;
 }
 
+# ── SMBJ / mbassador / asn-one / SLF4J (Portable NAS SMB2/3) ──
+-dontwarn org.ietf.jgss.**
+-dontwarn javax.security.auth.Subject
+-dontwarn javax.el.**
+-dontwarn org.slf4j.**
+-dontwarn org.bouncycastle.**
+-keep class com.hierynomus.smbj.auth.** { *; }
+-keep class com.hierynomus.security.** { *; }
+-keep class com.hierynomus.protocol.commons.EnumWithValue** { *; }
+-keepclasseswithmembers class com.hierynomus.smbj.** {
+    @net.engio.mbassy.listener.Handler <methods>;
+}
+-keep class net.engio.mbassy.** { *; }
+-keep @com.hierynomus.asn1.annotations.ASN1 class * { *; }
+-keep class com.hierynomus.asn1.** { *; }
+
 # ── Remove logging in release ──
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);

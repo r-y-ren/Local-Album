@@ -29,6 +29,8 @@ import androidx.room.PrimaryKey
         Index(value = ["filePath", "clusterId"]),
         Index(value = ["clusterId"]),
         Index(value = ["personName"]),
+        Index(value = ["faceKey"]),
+        Index(value = ["clusterUuid"]),
     ],
 )
 data class FaceEntity(
@@ -43,4 +45,6 @@ data class FaceEntity(
     val boxBottom: Float,
     val thumbnailPath: String? = null,
     val detectedAtMs: Long = System.currentTimeMillis(),
+    val faceKey: String? = null,
+    val clusterUuid: String? = null,
 )

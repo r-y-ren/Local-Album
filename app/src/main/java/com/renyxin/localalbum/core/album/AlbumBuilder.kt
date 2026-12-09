@@ -2,6 +2,7 @@ package com.renyxin.localalbum.core.album
 
 import com.renyxin.localalbum.core.model.Album
 import com.renyxin.localalbum.core.model.DirectoryNode
+import com.renyxin.localalbum.core.storage.MediaLocator
 import com.renyxin.localalbum.data.db.dao.DirectorySummary
 import java.util.UUID
 
@@ -89,20 +90,28 @@ class AlbumBuilder {
         summaries: List<DirectorySummary>,
         roots: List<String>,
         sortMode: Int = 0,
+        volumeAliases: Map<String, String> = emptyMap(),
     ): Pair<List<Album>, List<Album>> {
         if (summaries.isEmpty()) return emptyList<Album>() to emptyList()
         val nodes = linkedMapOf<String, SummaryNode>()
         summaries.forEach { summary ->
             nodes[summary.parentPath] = SummaryNode(summary = summary)
+            val extRoot = externalLibraryRoot(summary.parentPath)
             var parent = summary.parentPath.substringBeforeLast('/', "")
-            while (parent.isNotEmpty() && roots.any { isUnderRoot(parent, it) }) {
+            while (
+                parent.isNotEmpty() &&
+                (
+                    (extRoot != null && isUnderRoot(parent, extRoot)) ||
+                        (extRoot == null && roots.any { isUnderRoot(parent, it) })
+                    )
+            ) {
                 nodes.putIfAbsent(parent, SummaryNode())
                 parent = parent.substringBeforeLast('/', "")
             }
         }
         nodes.keys.forEach { path ->
             val parent = path.substringBeforeLast('/', "")
-            if (parent in nodes) nodes.getValue(parent).childPaths += path
+            if (parent in nodes && parent != path) nodes.getValue(parent).childPaths += path
         }
 
         fun build(path: String, parentPath: String?, depth: Int): Album {
@@ -118,9 +127,16 @@ class AlbumBuilder {
             } else {
                 emptyMap()
             }
+            val extRoot = externalLibraryRoot(path)
+            val displayName = if (extRoot != null && path.trimEnd('/') == extRoot) {
+                val libId = extRoot.removePrefix(MediaLocator.EXT_SCHEME)
+                volumeAliases[libId]?.takeIf { it.isNotBlank() } ?: libId
+            } else {
+                path.trimEnd('/').substringAfterLast('/').ifEmpty { path }
+            }
             val album = Album(
                 id = albumId(path),
-                name = path.substringAfterLast('/').ifEmpty { path },
+                name = displayName,
                 directoryPath = path,
                 parentPath = parentPath,
                 depth = depth,
@@ -137,7 +153,11 @@ class AlbumBuilder {
 
         val childPaths = nodes.values.flatMap { it.childPaths }.toSet()
         val rootPaths = nodes.keys.filter { path ->
-            path !in childPaths && (roots.isEmpty() || roots.any { isUnderRoot(path, it) })
+            path !in childPaths && (
+                roots.isEmpty() ||
+                    MediaLocator.isExternalPath(path) ||
+                    roots.any { isUnderRoot(path, it) }
+                )
         }
         val tree = rootPaths.map { build(it, null, 0) }.sortedWith(albumComparator(sortMode))
         val leaves = mutableListOf<Album>()
@@ -156,6 +176,15 @@ class AlbumBuilder {
 
     private fun isUnderRoot(path: String, root: String): Boolean =
         path == root || path.startsWith("$root/")
+
+    private fun externalLibraryRoot(path: String): String? {
+        if (!MediaLocator.isExternalPath(path)) return null
+        val libId = path.removePrefix(MediaLocator.EXT_SCHEME)
+            .substringBefore('/')
+            .takeIf { it.isNotEmpty() }
+            ?: return null
+        return MediaLocator.EXT_SCHEME + libId
+    }
 
     private fun albumId(path: String): String =
         UUID.nameUUIDFromBytes(path.toByteArray()).toString()

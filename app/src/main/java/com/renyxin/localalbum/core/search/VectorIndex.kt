@@ -1,6 +1,7 @@
 package com.renyxin.localalbum.core.search
 
 import com.renyxin.localalbum.data.db.dao.EmbeddingDao
+import com.renyxin.localalbum.data.db.dao.VideoSegmentEmbeddingDao
 import com.renyxin.localalbum.data.db.entity.MediaEmbedding
 import kotlinx.coroutines.sync.withLock
 import java.util.PriorityQueue
@@ -15,6 +16,7 @@ interface VectorIndex {
     data class QueryResult(
         val filePath: String,
         val similarity: Float,
+        val bestSegmentStartMs: Long? = null,
     )
 
     data class SearchResult(
@@ -33,6 +35,131 @@ interface VectorIndex {
     ): SearchResult
 }
 
+internal suspend fun searchVideoSegmentMaxPooling(
+    videoSegmentEmbeddingDao: VideoSegmentEmbeddingDao?,
+    spaceId: String,
+    queryVector: FloatArray,
+    topK: Int,
+    minSimilarity: Float,
+    excludedPath: String?,
+    pageSize: Int,
+    cosineSimilarity: (FloatArray, FloatArray) -> Float,
+    onInvalidEmbedding: (String, Throwable?) -> Unit,
+): Pair<List<VectorIndex.QueryResult>, Int> {
+    if (videoSegmentEmbeddingDao == null) return emptyList<VectorIndex.QueryResult>() to 0
+    val safeTopK = topK.coerceAtLeast(1)
+    val heap = PriorityQueue<VectorIndex.QueryResult>(compareBy { it.similarity })
+    var afterPath: String? = null
+    var afterSegment = -1
+    var scannedSegments = 0
+
+    var currentPath: String? = null
+    var currentMaxSim = Float.NEGATIVE_INFINITY
+    var currentBestStartMs: Long? = null
+
+    fun flushCurrentVideo() {
+        val path = currentPath ?: return
+        if (path != excludedPath && currentMaxSim.isFinite() && currentMaxSim >= minSimilarity) {
+            val candidate = VectorIndex.QueryResult(
+                filePath = path,
+                similarity = currentMaxSim,
+                bestSegmentStartMs = currentBestStartMs,
+            )
+            if (heap.size < safeTopK) {
+                heap += candidate
+            } else {
+                val lowest = heap.peek()
+                if (lowest != null && candidate.similarity > lowest.similarity) {
+                    heap.poll()
+                    heap += candidate
+                }
+            }
+        }
+        currentPath = null
+        currentMaxSim = Float.NEGATIVE_INFINITY
+        currentBestStartMs = null
+    }
+
+    while (true) {
+        val page = videoSegmentEmbeddingDao.getPagedAfterInSpace(
+            spaceId = spaceId,
+            afterPath = afterPath,
+            afterSegment = afterSegment,
+            limit = pageSize,
+        )
+        if (page.isEmpty()) break
+        scannedSegments += page.size
+        for (seg in page) {
+            if (seg.filePath != currentPath) {
+                flushCurrentVideo()
+                currentPath = seg.filePath
+            }
+            if (seg.filePath == excludedPath) continue
+            val vec = try {
+                EmbeddingCodec.decode(seg.embeddingBlob)
+            } catch (error: Throwable) {
+                onInvalidEmbedding(seg.filePath, error)
+                continue
+            }
+            if (vec.size != queryVector.size) {
+                onInvalidEmbedding(seg.filePath, null)
+                continue
+            }
+            val sim = cosineSimilarity(queryVector, vec)
+            if (sim.isFinite() && sim > currentMaxSim) {
+                currentMaxSim = sim
+                currentBestStartMs = seg.startMs
+            }
+        }
+        if (page.size < pageSize) break
+        val last = page.last()
+        afterPath = last.filePath
+        afterSegment = last.segmentIndex
+    }
+    flushCurrentVideo()
+
+    return heap.toList().sortedByDescending { it.similarity } to scannedSegments
+}
+
+internal fun mergeImageAndVideoResults(
+    imageResults: List<VectorIndex.QueryResult>,
+    videoResults: List<VectorIndex.QueryResult>,
+    safeTopK: Int,
+): List<VectorIndex.QueryResult> {
+    if (videoResults.isEmpty()) return imageResults.sortedByDescending { it.similarity }.take(safeTopK)
+    if (imageResults.isEmpty()) return videoResults.sortedByDescending { it.similarity }.take(safeTopK)
+    val merged = LinkedHashMap<String, VectorIndex.QueryResult>(imageResults.size + videoResults.size)
+    for (img in imageResults) {
+        val prev = merged[img.filePath]
+        if (prev == null || img.similarity > prev.similarity) {
+            merged[img.filePath] = img
+        }
+    }
+    for (vid in videoResults) {
+        val prev = merged[vid.filePath]
+        if (prev == null || vid.similarity >= prev.similarity) {
+            merged[vid.filePath] = vid
+        }
+    }
+    return merged.values
+        .sortedWith(compareByDescending<VectorIndex.QueryResult> { it.similarity }.thenBy { it.filePath })
+        .take(safeTopK)
+}
+
+internal fun cosineSimilarityUnitSafe(a: FloatArray, b: FloatArray): Float {
+    if (a.size != b.size) return 0f
+    var dot = 0.0
+    var normA = 0.0
+    var normB = 0.0
+    for (i in a.indices) {
+        dot += (a[i] * b[i]).toDouble()
+        normA += (a[i] * a[i]).toDouble()
+        normB += (b[i] * b[i]).toDouble()
+    }
+    val denom = kotlin.math.sqrt(normA) * kotlin.math.sqrt(normB)
+    return if (denom > 0.0) (dot / denom).toFloat() else 0f
+}
+
 /**
  * Room 之上的精确分页向量索引基线。
  *
@@ -45,6 +172,7 @@ class ExactPagedVectorIndex(
     private val decode: (MediaEmbedding) -> FloatArray,
     private val cosineSimilarity: (FloatArray, FloatArray) -> Float,
     private val onInvalidEmbedding: (String, Throwable?) -> Unit = { _, _ -> },
+    private val videoSegmentEmbeddingDao: VideoSegmentEmbeddingDao? = null,
 ) : VectorIndex {
     companion object {
         const val DEFAULT_PAGE_SIZE = 500
@@ -97,7 +225,20 @@ class ExactPagedVectorIndex(
             if (page.size < pageSize) break
             afterPath = page.last().filePath
         }
-        return VectorIndex.SearchResult(heap.toList().sortedByDescending { it.similarity }, scannedCount, spaceId)
+
+        val (videoResults, videoScanned) = searchVideoSegmentMaxPooling(
+            videoSegmentEmbeddingDao = videoSegmentEmbeddingDao,
+            spaceId = spaceId,
+            queryVector = queryVector,
+            topK = safeTopK,
+            minSimilarity = minSimilarity,
+            excludedPath = excludedPath,
+            pageSize = pageSize,
+            cosineSimilarity = cosineSimilarity,
+            onInvalidEmbedding = onInvalidEmbedding,
+        )
+        val merged = mergeImageAndVideoResults(heap.toList(), videoResults, safeTopK)
+        return VectorIndex.SearchResult(merged, scannedCount + videoScanned, spaceId)
     }
 }
 
@@ -105,7 +246,7 @@ class ExactPagedVectorIndex(
  * 有界内存 Int8 紧凑量化向量索引（包装 [ExactPagedVectorIndex] 精确回退基线）。
  *
  * - 首次按 `spaceId` 查询时通过 `getPagedAfterInSpace` 分页流式构建连续 `ByteArray(N * dim)` 矩阵，
- *   50,000 张 512 维向量仅占约 25MB 连续堆内存，余弦相似度检索从秒级 I/O 降至 ~10ms；
+ *   每个 DAO 最多 LRU 缓存 3 个空间（[DEFAULT_MAX_CACHED_SPACES_PER_DAO]），避免多空间 RRF 颠簸；
  * - 超过 [maxCachedVectors] 或内存不足时自动优雅退回 [fallback] 分页流式扫描；
  * - 每次搜索校验 `(spaceId, rowCount, invalidationVersion)`，在语义阶段写入/删除/空间切换时即时失效。
  */
@@ -115,25 +256,64 @@ class CompactQuantizedVectorIndex(
     private val pageSize: Int = ExactPagedVectorIndex.DEFAULT_PAGE_SIZE,
     private val maxCachedVectors: Int = DEFAULT_MAX_CACHED_VECTORS,
     private val onInvalidEmbedding: (String, Throwable?) -> Unit = { _, _ -> },
+    private val videoSegmentEmbeddingDao: VideoSegmentEmbeddingDao? = null,
 ) : VectorIndex {
 
     companion object {
         const val DEFAULT_MAX_CACHED_VECTORS = 50_000
+        const val DEFAULT_MAX_CACHED_SPACES_PER_DAO = 3
 
         private val globalVersion = java.util.concurrent.atomic.AtomicLong(0L)
+        private val globalResetVersion = java.util.concurrent.atomic.AtomicLong(0L)
         private val spaceVersions = java.util.concurrent.ConcurrentHashMap<String, Long>()
         private val cacheByDao = java.util.Collections.synchronizedMap(
-            java.util.WeakHashMap<EmbeddingDao, CachedSpaceMatrix>(),
+            java.util.WeakHashMap<EmbeddingDao, SpaceMatrixLruCache>(),
         )
+
+        private fun expectedVersionFor(spaceId: String): Long =
+            maxOf(globalResetVersion.get(), spaceVersions[spaceId] ?: 0L)
 
         /** 语义向量发生写入、删除或回填后调用，确保下一次查询立即重建紧凑矩阵。 */
         fun invalidate(spaceId: String? = null) {
             val next = globalVersion.incrementAndGet()
             if (spaceId != null) {
                 spaceVersions[spaceId] = next
+                synchronized(cacheByDao) {
+                    cacheByDao.values.forEach { it.remove(spaceId) }
+                }
             } else {
+                globalResetVersion.set(next)
                 spaceVersions.clear()
                 synchronized(cacheByDao) { cacheByDao.clear() }
+            }
+        }
+    }
+
+    private class SpaceMatrixLruCache(
+        private val maxSpaces: Int,
+        private val maxTotalVectors: Int,
+    ) {
+        private val entries = LinkedHashMap<String, CachedSpaceMatrix>(maxSpaces + 1, 0.75f, true)
+        private var totalVectors = 0
+
+        fun get(spaceId: String): CachedSpaceMatrix? = entries[spaceId]
+
+        fun put(spaceId: String, matrix: CachedSpaceMatrix) {
+            entries.remove(spaceId)?.let { old ->
+                totalVectors = (totalVectors - old.count).coerceAtLeast(0)
+            }
+            while (entries.size >= maxSpaces || (entries.isNotEmpty() && totalVectors + matrix.count > maxTotalVectors)) {
+                val eldest = entries.entries.iterator().next()
+                totalVectors = (totalVectors - eldest.value.count).coerceAtLeast(0)
+                entries.remove(eldest.key)
+            }
+            entries[spaceId] = matrix
+            totalVectors += matrix.count
+        }
+
+        fun remove(spaceId: String) {
+            entries.remove(spaceId)?.let { old ->
+                totalVectors = (totalVectors - old.count).coerceAtLeast(0)
             }
         }
     }
@@ -159,15 +339,36 @@ class CompactQuantizedVectorIndex(
         excludedPath: String?,
     ): VectorIndex.SearchResult {
         require(spaceId.isNotBlank()) { "向量查询必须指定 spaceId" }
+        var qNormSq = 0.0
+        for (v in queryVector) qNormSq += (v * v).toDouble()
+        val qNorm = kotlin.math.sqrt(qNormSq)
+        if (!qNorm.isFinite() || qNorm <= 1e-12) {
+            return VectorIndex.SearchResult(emptyList(), 0, spaceId)
+        }
+        val safeTopK = topK.coerceAtLeast(1)
         val dbCount = embeddingDao.getCountInSpace(spaceId)
         if (dbCount <= 0) {
-            return VectorIndex.SearchResult(emptyList(), 0, spaceId)
+            if (videoSegmentEmbeddingDao == null) {
+                return VectorIndex.SearchResult(emptyList(), 0, spaceId)
+            }
+            val (videoResults, videoScanned) = searchVideoSegmentMaxPooling(
+                videoSegmentEmbeddingDao = videoSegmentEmbeddingDao,
+                spaceId = spaceId,
+                queryVector = queryVector,
+                topK = safeTopK,
+                minSimilarity = minSimilarity,
+                excludedPath = excludedPath,
+                pageSize = pageSize,
+                cosineSimilarity = ::cosineSimilarityUnitSafe,
+                onInvalidEmbedding = onInvalidEmbedding,
+            )
+            return VectorIndex.SearchResult(videoResults, videoScanned, spaceId)
         }
         if (dbCount > maxCachedVectors) {
             return fallback.search(spaceId, queryVector, topK, minSimilarity, excludedPath)
         }
 
-        val expectedVersion = spaceVersions[spaceId] ?: globalVersion.get()
+        val expectedVersion = expectedVersionFor(spaceId)
         val cached = getOrBuildMatrix(spaceId, dbCount, expectedVersion, queryVector.size)
             ?: return fallback.search(spaceId, queryVector, topK, minSimilarity, excludedPath)
 
@@ -176,17 +377,10 @@ class CompactQuantizedVectorIndex(
         if (dim != queryVector.size) {
             return fallback.search(spaceId, queryVector, topK, minSimilarity, excludedPath)
         }
-        var qNormSq = 0.0
-        for (v in queryVector) qNormSq += (v * v).toDouble()
-        val qNorm = kotlin.math.sqrt(qNormSq)
-        if (qNorm <= 1e-12) {
-            return VectorIndex.SearchResult(emptyList(), cached.dbRowCount, spaceId)
-        }
         val invQNorm = (1.0 / qNorm).toFloat()
         val qUnit = FloatArray(dim) { queryVector[it] * invQNorm }
 
         val heap = PriorityQueue<VectorIndex.QueryResult>(compareBy { it.similarity })
-        val safeTopK = topK.coerceAtLeast(1)
         val matrix = cached.matrix
         val scales = cached.scales
         val paths = cached.paths
@@ -213,9 +407,22 @@ class CompactQuantizedVectorIndex(
                 }
             }
         }
+
+        val (videoResults, videoScanned) = searchVideoSegmentMaxPooling(
+            videoSegmentEmbeddingDao = videoSegmentEmbeddingDao,
+            spaceId = spaceId,
+            queryVector = queryVector,
+            topK = safeTopK,
+            minSimilarity = minSimilarity,
+            excludedPath = excludedPath,
+            pageSize = pageSize,
+            cosineSimilarity = ::cosineSimilarityUnitSafe,
+            onInvalidEmbedding = onInvalidEmbedding,
+        )
+        val merged = mergeImageAndVideoResults(heap.toList(), videoResults, safeTopK)
         return VectorIndex.SearchResult(
-            results = heap.toList().sortedByDescending { it.similarity },
-            scannedCount = cached.dbRowCount,
+            results = merged,
+            scannedCount = cached.dbRowCount + videoScanned,
             spaceId = spaceId,
         )
     }
@@ -227,7 +434,7 @@ class CompactQuantizedVectorIndex(
         expectedDim: Int,
     ): CachedSpaceMatrix? {
         synchronized(cacheByDao) {
-            val existing = cacheByDao[embeddingDao]
+            val existing = cacheByDao[embeddingDao]?.get(spaceId)
             if (existing != null &&
                 existing.spaceId == spaceId &&
                 existing.dbRowCount == dbRowCount &&
@@ -239,7 +446,7 @@ class CompactQuantizedVectorIndex(
         }
         return loadMutex.withLock {
             synchronized(cacheByDao) {
-                val existing = cacheByDao[embeddingDao]
+                val existing = cacheByDao[embeddingDao]?.get(spaceId)
                 if (existing != null &&
                     existing.spaceId == spaceId &&
                     existing.dbRowCount == dbRowCount &&
@@ -292,7 +499,7 @@ class CompactQuantizedVectorIndex(
                 }
 
                 // 若构建期间有并发写入导致表行数超出预算或版本号已递增，不缓存半截矩阵，安全回退精确分页扫描。
-                val currentVersion = spaceVersions[spaceId] ?: globalVersion.get()
+                val currentVersion = expectedVersionFor(spaceId)
                 if (truncated || currentVersion != expectedVersion) {
                     return@withLock null
                 }
@@ -308,7 +515,13 @@ class CompactQuantizedVectorIndex(
                     matrix = if (validCount * expectedDim == matrix.size) matrix else matrix.copyOf(validCount * expectedDim),
                 )
                 synchronized(cacheByDao) {
-                    cacheByDao[embeddingDao] = built
+                    val lru = cacheByDao.getOrPut(embeddingDao) {
+                        SpaceMatrixLruCache(
+                            maxSpaces = DEFAULT_MAX_CACHED_SPACES_PER_DAO,
+                            maxTotalVectors = maxCachedVectors * DEFAULT_MAX_CACHED_SPACES_PER_DAO,
+                        )
+                    }
+                    lru.put(spaceId, built)
                 }
                 built
             } catch (_: OutOfMemoryError) {

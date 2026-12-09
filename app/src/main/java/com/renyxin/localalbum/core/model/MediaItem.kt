@@ -45,6 +45,9 @@ data class MediaItem(
     val isCorrupted: Boolean = false,   // 文件损坏标记
     // ---- 人脸聚类 ID（Phase 3.3，代表该照片中出现的主要人物聚类） ----
     val faceClusterId: String? = null,
+    // ---- M5B Task 19: 双端共存与外置卷归属 ----
+    val isDualBackedUp: Boolean = false,
+    val libraryId: String? = null,
 ) {
     /** 是否为视频 */
     val isVideo: Boolean get() = type == MediaType.VIDEO

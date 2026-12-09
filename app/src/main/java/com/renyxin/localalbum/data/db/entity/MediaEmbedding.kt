@@ -20,14 +20,16 @@ import androidx.room.PrimaryKey
  */
 @Entity(
     tableName = "media_embeddings",
+    primaryKeys = ["filePath", "spaceId"],
     indices = [
         Index(value = ["modelVersion"]),
         Index(value = ["spaceId", "filePath"]),
         Index(value = ["providerId", "modelId", "modelVersion"]),
+        Index(value = ["mediaKey"]),
     ],
 )
 data class MediaEmbedding(
-    @PrimaryKey val filePath: String,
+    val filePath: String,
     val embedding: String,
     val modelVersion: Int,
     val generatedAtMs: Long = System.currentTimeMillis(),
@@ -38,8 +40,12 @@ data class MediaEmbedding(
     val providerId: String = "legacy",
     val modelId: String = "legacy",
     val dimension: Int = 0,
+    @androidx.room.ColumnInfo(defaultValue = "'semantic:legacy:v24'")
     val spaceId: String = com.renyxin.localalbum.core.search.SemanticVectorSpace.LEGACY_SPACE_ID,
     val generation: Long = 0,
     val codecId: String = com.renyxin.localalbum.core.search.EmbeddingCodec.CODEC_ID,
     val formatVersion: Int = com.renyxin.localalbum.core.search.EmbeddingCodec.FORMAT_VERSION,
+    val mediaKey: String? = null,
+    @androidx.room.ColumnInfo(defaultValue = "'LOCAL'")
+    val syncTier: String = "LOCAL",
 )

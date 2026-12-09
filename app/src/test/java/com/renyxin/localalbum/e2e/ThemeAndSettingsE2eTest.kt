@@ -153,11 +153,15 @@ class ThemeAndSettingsE2eTest {
             )
         }
 
-        // 4. Switch album sort mode (H18 sequential save + rebuild)
-        ComposeE2eUtils.scrollVerticalListToText(composeRule, "按数量").performClick()
+        // 4. Switch album sort mode via Albums tab display menu (H18 sequential save + rebuild;
+        //    redundant AlbumSortSection was removed from SettingsTabScreen)
+        ComposeE2eUtils.selectMainTab(composeRule, "相册")
+        composeRule.onNodeWithContentDescription("显示方式").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "按数量").performClick()
         ComposeE2eUtils.waitUntilCondition(composeRule, description = "albumSortMode == 3") {
             h.readSettingsState().albumSortMode == 3
         }
+        ComposeE2eUtils.selectMainTab(composeRule, "设置")
 
         // 5. Open AnalysisMaintenanceScreen (H20) and return
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "分析重建（按阶段重跑）").performClick()

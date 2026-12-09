@@ -207,6 +207,8 @@ class MediaDeletionCoordinator(
         database.userTagDao().deleteRefsByFilePaths(chunk)
         database.faceDao().deleteByFilePaths(chunk)
         database.embeddingDao().deleteByFilePaths(chunk)
+        database.videoSegmentEmbeddingDao().deleteByFilePaths(chunk)
+        database.lanUpgradeCheckpointDao().deleteByFilePaths(chunk)
         com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
         database.analysisStateDao().deleteByPaths(chunk)
         database.featureStoreDao().deleteByFilePaths(chunk)

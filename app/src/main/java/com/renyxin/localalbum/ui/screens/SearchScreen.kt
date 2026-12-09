@@ -132,7 +132,7 @@ fun SearchScreen(
     onBatchTrash: ((List<String>) -> Unit)? = null,
     onRemoveTagFromFiles: ((tagId: Long, filePaths: List<String>) -> Unit)? = null,
     onBack: () -> Unit,
-    onMediaClick: (MediaItem, MediaSearchQuery?, List<String>?) -> Unit,
+    onMediaClick: (MediaItem, MediaSearchQuery?, List<String>?, Long?) -> Unit,
 ) {
     val context = LocalContext.current
     // rememberSaveable：查看器返回后恢复搜索状态（离开组合时 remember 全部丢失）
@@ -1295,6 +1295,7 @@ fun SearchScreen(
                                     item,
                                     null,
                                     filteredOptionalResults.map { it.mediaItem.filePath },
+                                    result.initialSeekMs,
                                 )
                             }
                         },
@@ -1318,7 +1319,7 @@ fun SearchScreen(
                                 if (isSelectionMode) {
                                     selectedPaths = if (isSelected) selectedPaths - item.filePath else selectedPaths + item.filePath
                                 } else {
-                                    onMediaClick(item, searchQuery, null)
+                                    onMediaClick(item, searchQuery, null, null)
                                 }
                             },
                             onLongClick = {

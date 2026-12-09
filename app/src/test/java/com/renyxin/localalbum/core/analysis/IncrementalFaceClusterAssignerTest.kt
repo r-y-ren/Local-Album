@@ -178,17 +178,51 @@ class IncrementalFaceClusterAssignerTest {
                 .maxByOrNull { it.generation }
                 ?.personName
 
+        override suspend fun latestFacePersonName(clusterId: String): String? =
+            facesStore?.values
+                ?.firstOrNull { it.clusterId == clusterId && !it.personName.isNullOrBlank() }
+                ?.personName
+
         override suspend fun latestStatus(clusterId: String): String? =
             metas.values
                 .filter { it.clusterId == clusterId }
                 .maxByOrNull { it.generation }
                 ?.status
 
+        override suspend fun latestClusterUuid(clusterId: String): String? =
+            metas.values
+                .filter { it.clusterId == clusterId && !it.clusterUuid.isNullOrBlank() }
+                .maxByOrNull { it.generation }
+                ?.clusterUuid
+
+        override suspend fun backfillClusterUuidInMeta(clusterId: String, clusterUuid: String, now: Long): Int {
+            var count = 0
+            metas.entries.toList().forEach { (key, value) ->
+                if (value.clusterId == clusterId && value.clusterUuid.isNullOrBlank()) {
+                    metas[key] = value.copy(clusterUuid = clusterUuid, updatedAt = now)
+                    count++
+                }
+            }
+            return count
+        }
+
+        override suspend fun backfillClusterUuidInFaces(clusterId: String, clusterUuid: String): Int {
+            var count = 0
+            facesStore?.entries?.toList()?.forEach { (id, face) ->
+                if (face.clusterId == clusterId && face.clusterUuid.isNullOrBlank()) {
+                    facesStore[id] = face.copy(clusterUuid = clusterUuid)
+                    count++
+                }
+            }
+            return count
+        }
+
         override suspend fun updateNameInAllGenerations(clusterId: String, name: String?, now: Long): Int {
             var count = 0
             metas.entries.toList().forEach { (key, value) ->
                 if (value.clusterId == clusterId) {
-                    metas[key] = value.copy(personName = name, updatedAt = now)
+                    val uuid = value.clusterUuid?.takeIf { it.isNotBlank() } ?: defaultClusterUuid(clusterId)
+                    metas[key] = value.copy(personName = name, clusterUuid = uuid, updatedAt = now)
                     count++
                 }
             }
@@ -199,7 +233,8 @@ class IncrementalFaceClusterAssignerTest {
             var count = 0
             metas.entries.toList().forEach { (key, value) ->
                 if (value.clusterId == clusterId) {
-                    metas[key] = value.copy(status = status, updatedAt = now)
+                    val uuid = value.clusterUuid?.takeIf { it.isNotBlank() } ?: defaultClusterUuid(clusterId)
+                    metas[key] = value.copy(status = status, clusterUuid = uuid, updatedAt = now)
                     count++
                 }
             }

@@ -22,6 +22,12 @@ class BackupContractTest {
         assertTrue("custom_album_media" in tables)
         assertTrue("user_tags" in tables)
         assertTrue("media_tag_refs" in tables)
+        assertTrue("video_segment_embeddings" in tables)
+        assertTrue("face_cluster_tags" in tables)
+        assertEquals(
+            setOf("embeddingBlob"),
+            BackupContract.byEntry.getValue("video_segment_embeddings.ndjson").blobColumns,
+        )
         assertTrue(BackupContract.CAP_USER_ORGANIZATION in BackupContract.knownCapabilities)
         assertTrue(
             BackupContract.tables
@@ -36,7 +42,8 @@ class BackupContractTest {
         val included = BackupContract.tables.map { it.table }.toSet()
         listOf("thumbnail_cache_entries", "thumbnail_tasks", "thumbnail_lane_wake", "analysis_tasks", "scan_runs",
             "scan_staging", "media_change_events", "media_store_references",
-            "semantic_maintenance_runs", "duplicate_groups", "duplicate_members")
+            "semantic_maintenance_runs", "duplicate_groups", "duplicate_members",
+            "library_volumes", "sync_device_cursors", "lan_upgrade_checkpoints", "pending_portable_deltas")
             .forEach { table ->
                 assertFalse(table in included)
                 assertTrue(table in BackupContract.excludedTables)
@@ -55,8 +62,8 @@ class BackupContractTest {
     }
 
     @Test
-    fun `every Room v36 schema entity is accounted for in BackupContract without overlap`() {
-        val schemaJson = loadSchemaV36Json()
+    fun `every Room v37 schema entity is accounted for in BackupContract without overlap`() {
+        val schemaJson = loadSchemaV37Json()
         val entities = schemaJson.getJSONObject("database").getJSONArray("entities")
         val schemaTables = (0 until entities.length())
             .map { entities.getJSONObject(it).getString("tableName") }
@@ -75,7 +82,7 @@ class BackupContractTest {
 
     @Test
     fun `all BLOB columns in backed-up tables are declared in BackupContract`() {
-        val schemaJson = loadSchemaV36Json()
+        val schemaJson = loadSchemaV37Json()
         val entities = schemaJson.getJSONObject("database").getJSONArray("entities")
         val blobColumnsByTable = buildMap<String, Set<String>> {
             for (i in 0 until entities.length()) {
@@ -100,12 +107,12 @@ class BackupContractTest {
         }
     }
 
-    private fun loadSchemaV36Json(): org.json.JSONObject {
+    private fun loadSchemaV37Json(): org.json.JSONObject {
         val projectRoot = generateSequence(java.io.File(requireNotNull(System.getProperty("user.dir"))).absoluteFile) { current ->
             current.parentFile?.takeUnless { it == current }
         }.firstOrNull { java.io.File(it, "app/schemas").isDirectory }
             ?: error("Unable to locate app/schemas from user.dir")
-        val schemaFile = java.io.File(projectRoot, "app/schemas/com.renyxin.localalbum.data.db.AppDatabase/36.json")
+        val schemaFile = java.io.File(projectRoot, "app/schemas/com.renyxin.localalbum.data.db.AppDatabase/37.json")
         return org.json.JSONObject(schemaFile.readText(Charsets.UTF_8))
     }
 }

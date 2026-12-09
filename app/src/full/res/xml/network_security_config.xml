@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 仅 full 变体启用，用于局域网电脑伴侣 HTTP 通信（Android 不支持在 domain-config 中配置私有网段 CIDR）；
+         LanMediaUpgradeClient 在应用层强制校验仅允许本机/私有局域网地址，禁止向公网发送媒体。 -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

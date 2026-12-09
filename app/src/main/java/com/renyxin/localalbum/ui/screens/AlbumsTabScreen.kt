@@ -48,11 +48,15 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.SdStorage
+import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -78,6 +82,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -88,7 +93,9 @@ import com.renyxin.localalbum.core.model.Album
 import com.renyxin.localalbum.core.model.CustomAlbumNode
 import com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder
 import com.renyxin.localalbum.core.model.SmartTagKey
+import com.renyxin.localalbum.core.storage.MediaLocator
 import com.renyxin.localalbum.data.db.dao.UserTagDao
+import com.renyxin.localalbum.data.repo.MediaSourceScope
 import com.renyxin.localalbum.data.repo.ScanState
 import com.renyxin.localalbum.ui.AlbumSourceTab
 import com.renyxin.localalbum.ui.EmptyStateView
@@ -128,6 +135,7 @@ internal fun AlbumsTab(
     val userTags by viewModel.userTags.collectAsStateWithLifecycle()
     val smartTagAvailability by viewModel.smartTagAvailability.collectAsStateWithLifecycle()
     val settingsState by settingsViewModel.state.collectAsStateWithLifecycle()
+    val activePortableLeases by viewModel.activePortableLeases.collectAsStateWithLifecycle()
     val scanState by viewModel.scanState.collectAsStateWithLifecycle()
     val syncState by viewModel.albumSyncState.collectAsStateWithLifecycle()
 
@@ -137,6 +145,26 @@ internal fun AlbumsTab(
     var isTagsListView by rememberSaveable { mutableStateOf(false) }
     var tagSortMode by rememberSaveable { mutableStateOf(TagHubSortMode.PINNED_FIRST) }
     var isTagsSelecting by remember { mutableStateOf(false) }
+    var selectedFolderScopeName by rememberSaveable { mutableStateOf(MediaSourceScope.ALL.name) }
+
+    val hasExternalFolders = remember(tree) {
+        tree.any { MediaLocator.isExternalPath(it.directoryPath) }
+    }
+    val selectedFolderScope = remember(selectedFolderScopeName, hasExternalFolders) {
+        if (!hasExternalFolders) {
+            MediaSourceScope.ALL
+        } else {
+            runCatching { MediaSourceScope.valueOf(selectedFolderScopeName) }
+                .getOrDefault(MediaSourceScope.ALL)
+        }
+    }
+    val visibleFolderTree = remember(tree, selectedFolderScope) {
+        when (selectedFolderScope) {
+            MediaSourceScope.ALL -> tree
+            MediaSourceScope.LOCAL_ONLY -> tree.filter { !MediaLocator.isExternalPath(it.directoryPath) }
+            MediaSourceScope.EXTERNAL_ONLY -> tree.filter { MediaLocator.isExternalPath(it.directoryPath) }
+        }
+    }
 
     LaunchedEffect(sourceTab) {
         if (sourceTab != AlbumSourceTab.TAGS && isTagsSelecting) {
@@ -316,6 +344,7 @@ internal fun AlbumsTab(
         AlbumSyncStatusBanner(
             state = syncState,
             onRetry = viewModel::rescan,
+            activeLeases = activePortableLeases,
         )
         // 顶部单行控制栏：左侧 3 段切换（文件夹 | 分类 | 标签）+ 右侧统一「显示」按钮 + 上下文新建按钮
         if (!(sourceTab == AlbumSourceTab.TAGS && isTagsSelecting)) {
@@ -476,25 +505,95 @@ internal fun AlbumsTab(
 
         when (sourceTab) {
             AlbumSourceTab.FOLDERS -> {
+                if (hasExternalFolders) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = LocalAlbumSpacing.Medium, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChip(
+                            selected = selectedFolderScope == MediaSourceScope.ALL,
+                            onClick = {
+                                selectedFolderScopeName = MediaSourceScope.ALL.name
+                                folderDrillStack = emptyList()
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Storage,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            },
+                            label = { Text("全部来源", maxLines = 1, softWrap = false) },
+                            modifier = Modifier.testTag("albums_source_scope_all"),
+                        )
+                        FilterChip(
+                            selected = selectedFolderScope == MediaSourceScope.LOCAL_ONLY,
+                            onClick = {
+                                selectedFolderScopeName = MediaSourceScope.LOCAL_ONLY.name
+                                folderDrillStack = emptyList()
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Smartphone,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            },
+                            label = { Text("仅本机", maxLines = 1, softWrap = false) },
+                            modifier = Modifier.testTag("albums_source_scope_local"),
+                        )
+                        FilterChip(
+                            selected = selectedFolderScope == MediaSourceScope.EXTERNAL_ONLY,
+                            onClick = {
+                                selectedFolderScopeName = MediaSourceScope.EXTERNAL_ONLY.name
+                                folderDrillStack = emptyList()
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.SdStorage,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            },
+                            label = { Text("仅外置", maxLines = 1, softWrap = false) },
+                            modifier = Modifier.testTag("albums_source_scope_external"),
+                        )
+                    }
+                }
                 if (tree.isEmpty()) {
                     EmptyStateView(
                         icon = Icons.Outlined.PhotoLibrary,
                         title = "暂无本地相册",
-                        description = if (scanState is ScanState.Idle) "尚未进行目录扫描，点击下方按钮开始配置与扫描。"
+                        description = if (scanState is ScanState.Idle) "尚未进行目录扫描，点击下方按钮开始配置与扫描，或挂载外置硬盘 / NAS 便携库。"
                         else "未在选定的扫描根目录下找到包含媒体文件的文件夹。",
                         buttonText = "前往选择扫描目录",
                         onButtonClick = onNavigateToSettings,
                         modifier = Modifier.fillMaxSize(),
                     )
+                } else if (visibleFolderTree.isEmpty()) {
+                    EmptyStateView(
+                        icon = Icons.Outlined.PhotoLibrary,
+                        title = if (selectedFolderScope == MediaSourceScope.EXTERNAL_ONLY) "暂无外置相册" else "暂无本机相册",
+                        description = "当前来源筛选下没有可显示的文件夹，可切回“全部来源”查看。",
+                        buttonText = "查看全部来源",
+                        onButtonClick = {
+                            selectedFolderScopeName = MediaSourceScope.ALL.name
+                            folderDrillStack = emptyList()
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 } else if (isTreeView) {
                     AlbumTreeView(
-                        tree = tree,
+                        tree = visibleFolderTree,
                         onAlbumClick = onAlbumClick,
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
                     HierarchicalFolderGridView(
-                        tree = tree,
+                        tree = visibleFolderTree,
                         drillStack = folderDrillStack,
                         gridColumns = albumGridColumns,
                         onDrillStackChange = { folderDrillStack = it },
@@ -1541,7 +1640,12 @@ private fun CoverTileImage(
     if (activePath != null) {
         AsyncImage(
             model = coil.request.ImageRequest.Builder(context)
-                .data(java.io.File(activePath))
+                .data(
+                    com.renyxin.localalbum.core.storage.MediaCoilModel.forPath(
+                        activePath,
+                        com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.SIZE_GRID,
+                    ),
+                )
                 .crossfade(true)
                 .size(requestSize)
                 .build(),

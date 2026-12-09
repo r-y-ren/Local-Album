@@ -198,7 +198,12 @@ private fun ProgressThumbnail(
         // 缩略图
         AsyncImage(
             model = ImageRequest.Builder(context)
-                .data(java.io.File(filePath))
+                .data(
+                    com.renyxin.localalbum.core.storage.MediaCoilModel.forPath(
+                        filePath,
+                        com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.SIZE_GRID,
+                    ),
+                )
                 .crossfade(true)
                 .size(128)
                 .build(),

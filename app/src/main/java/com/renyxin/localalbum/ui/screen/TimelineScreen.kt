@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.CollectionsBookmark
+import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -95,6 +96,7 @@ fun PagedTimelineScreen(
     modifier: Modifier = Modifier,
     columnsOverride: Int? = null,
     monthBuckets: List<MediaDao.MonthBucket> = emptyList(),
+    dualBackedUpPaths: Set<String> = emptySet(),
     enableMultiSelect: Boolean = false,
     showSelectAll: Boolean = false,
     selectionTopBarUseStatusInsets: Boolean = false,
@@ -105,6 +107,7 @@ fun PagedTimelineScreen(
     onBatchAddToAlbum: ((List<String>) -> Unit)? = null,
     onBatchTrash: ((List<String>) -> Unit)? = null,
     onBatchShare: ((List<String>) -> Unit)? = null,
+    onBatchColdArchive: ((List<String>) -> Unit)? = null,
     headerContent: (@androidx.compose.runtime.Composable androidx.compose.foundation.lazy.grid.LazyGridItemScope.() -> Unit)? = null,
 ) {
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
@@ -304,6 +307,11 @@ fun PagedTimelineScreen(
                             modifier = Modifier.animateItem(),
                             isSelected = isSelected,
                             inSelectionMode = isSelectionMode,
+                            badgeText = if (item.isDualBackedUp || item.filePath in dualBackedUpPaths) {
+                                "已双端备份"
+                            } else {
+                                null
+                            },
                             cornerRadius = LocalAlbumRadius.Thumbnail,
                             onClick = {
                                 if (isSelectionMode) {
@@ -494,6 +502,24 @@ fun PagedTimelineScreen(
                             },
                         ),
                     )
+                }
+                if (onBatchColdArchive != null) {
+                    val localOnly = paths.filterNot {
+                        com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(it)
+                    }
+                    if (localOnly.isNotEmpty()) {
+                        add(
+                            SelectionAction(
+                                label = "归档",
+                                icon = Icons.Default.DriveFileMove,
+                                contentDescription = "迁移到外置卷",
+                                onClick = {
+                                    onBatchColdArchive(localOnly)
+                                    selectedPaths = emptySet()
+                                },
+                            ),
+                        )
+                    }
                 }
                 if (onBatchShare != null) {
                     add(

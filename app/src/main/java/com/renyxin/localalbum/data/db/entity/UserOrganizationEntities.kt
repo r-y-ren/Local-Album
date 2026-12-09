@@ -19,6 +19,7 @@ import androidx.room.PrimaryKey
     tableName = "custom_albums",
     indices = [
         Index(value = ["parentId", "sortOrder", "name"]),
+        Index(value = ["albumUuid"]),
     ],
 )
 data class CustomAlbumEntity(
@@ -30,6 +31,8 @@ data class CustomAlbumEntity(
     val sortOrder: Int = 0,
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis(),
+    @androidx.room.ColumnInfo(defaultValue = "''") val albumUuid: String = "",
+    @androidx.room.ColumnInfo(defaultValue = "0") val isDeleted: Boolean = false,
 )
 
 /**
@@ -63,6 +66,7 @@ data class CustomAlbumMediaEntity(
     indices = [
         Index(value = ["normalizedName"], unique = true),
         Index(value = ["pinned", "name"]),
+        Index(value = ["tagUuid"]),
     ],
 )
 data class UserTagEntity(
@@ -74,6 +78,8 @@ data class UserTagEntity(
     val pinned: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis(),
+    @androidx.room.ColumnInfo(defaultValue = "''") val tagUuid: String = "",
+    @androidx.room.ColumnInfo(defaultValue = "0") val isDeleted: Boolean = false,
 ) {
     companion object {
         fun displayName(raw: String): String =

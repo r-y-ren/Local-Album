@@ -11,11 +11,16 @@ import com.renyxin.localalbum.core.search.FtsTextCodec
 import com.renyxin.localalbum.data.db.AppDatabase
 import com.renyxin.localalbum.data.db.entity.AlbumSnapshotDirectoryEntity
 import com.renyxin.localalbum.data.db.entity.AlbumSnapshotMetaEntity
+import com.renyxin.localalbum.data.db.entity.CustomAlbumEntity
+import com.renyxin.localalbum.data.db.entity.CustomAlbumMediaEntity
+import com.renyxin.localalbum.data.db.entity.FaceClusterMetaEntity
+import com.renyxin.localalbum.data.db.entity.FaceClusterTagEntity
 import com.renyxin.localalbum.data.db.entity.FaceEntity
 import com.renyxin.localalbum.data.db.entity.MediaEmbedding
 import com.renyxin.localalbum.data.db.entity.MediaEntity
 import com.renyxin.localalbum.data.db.entity.MediaTagRefEntity
 import com.renyxin.localalbum.data.db.entity.UserTagEntity
+import com.renyxin.localalbum.data.db.entity.VideoSegmentEmbeddingEntity
 import com.renyxin.localalbum.data.db.entity.indexedMediaFtsOf
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
@@ -619,5 +624,389 @@ class DatabaseImporterHardeningTest {
         assertEquals(BackupErrorType.FIELD_TYPE, caught!!.backupError.type)
         assertEquals(42L, caught.backupError.line)
         assertEquals("user_tags.ndjson", caught.backupError.entry)
+    }
+
+    @Test
+    fun `v3ZipRoundTrip_multiSpaceEmbeddingsStraddlingExportPageBoundary_preservesAllSpacesAndV37Fields`() = runTest {
+        val mediaList = (1..260).map { i ->
+            val path = "/photos/ms_${i.toString().padStart(4, '0')}.jpg"
+            if (i == 250) {
+                sampleMedia(path).copy(
+                    libraryId = "lib-t7",
+                    relativePath = "DCIM/ms_0250.jpg",
+                    mediaKey = "mk-250",
+                    isOnline = true,
+                    syncTier = "PC_HIGH",
+                    contentFingerprint = "fp-250",
+                )
+            } else {
+                sampleMedia(path)
+            }
+        }
+        sourceDb.mediaDao().insertAll(mediaList)
+        sourceDb.faceDao().insertFaces(
+            listOf(
+                FaceEntity(
+                    faceId = 10L,
+                    filePath = "/photos/ms_0250.jpg",
+                    clusterId = "c-250",
+                    personName = "Alice",
+                    embedding = "0.1,0.2",
+                    boxLeft = 0.1f,
+                    boxTop = 0.2f,
+                    boxRight = 0.4f,
+                    boxBottom = 0.5f,
+                    faceKey = "fk-250",
+                    clusterUuid = "clu-250",
+                ),
+            ),
+        )
+
+        val spaceAlpha = "imported:semantic:siglip2_base"
+        val spaceBeta = "semantic:builtin:eva02"
+        val blobAlpha = EmbeddingCodec.encodeQuantized(floatArrayOf(0.8f, 0.2f, 0.1f, 0.3f))
+        val blobBeta = EmbeddingCodec.encodeQuantized(floatArrayOf(0.1f, 0.9f, 0.4f, 0.2f))
+
+        // Row 1 on ms_0001 (1 row), rows 2..499 on ms_0002..ms_0250 (249*2 = 498 rows),
+        // then ms_0251 has row 500 (spaceAlpha) and row 501 (spaceBeta) straddling EXPORT_PAGE_SIZE=500.
+        val embeddings = buildList {
+            add(
+                MediaEmbedding(
+                    filePath = "/photos/ms_0001.jpg",
+                    embedding = "",
+                    modelVersion = 2,
+                    embeddingBlob = blobBeta,
+                    providerId = "builtin",
+                    modelId = "eva02",
+                    dimension = 4,
+                    spaceId = spaceBeta,
+                    codecId = EmbeddingCodec.CODEC_ID_SQ8,
+                    mediaKey = "mk-1",
+                    syncTier = "LOCAL",
+                ),
+            )
+            for (i in 2..260) {
+                val path = "/photos/ms_${i.toString().padStart(4, '0')}.jpg"
+                add(
+                    MediaEmbedding(
+                        filePath = path,
+                        embedding = "",
+                        modelVersion = 2,
+                        embeddingBlob = blobAlpha,
+                        providerId = "imported",
+                        modelId = "siglip2",
+                        dimension = 4,
+                        spaceId = spaceAlpha,
+                        codecId = EmbeddingCodec.CODEC_ID_SQ8,
+                        mediaKey = "mk-$i",
+                        syncTier = "PC_HIGH",
+                    ),
+                )
+                add(
+                    MediaEmbedding(
+                        filePath = path,
+                        embedding = "",
+                        modelVersion = 2,
+                        embeddingBlob = blobBeta,
+                        providerId = "builtin",
+                        modelId = "eva02",
+                        dimension = 4,
+                        spaceId = spaceBeta,
+                        codecId = EmbeddingCodec.CODEC_ID_SQ8,
+                        mediaKey = "mk-$i",
+                        syncTier = "LOCAL",
+                    ),
+                )
+            }
+        }
+        sourceDb.embeddingDao().insertEmbeddings(embeddings)
+        assertEquals(1 + 259 * 2, embeddings.size)
+
+        val zipFile = tempFolder.newFile("multispace_v37.zip")
+        val exporter = DatabaseExporter(sourceDb.mediaDao(), sourceDb.faceDao(), sourceDb.embeddingDao(), sourceDb)
+        val exportResult = exporter.exportToFile(zipFile, "TestDevice")
+        assertTrue("Export failed: ${exportResult.errorMessage}", exportResult.success)
+        assertEquals(embeddings.size, exportResult.embeddingCount)
+
+        val importer = DatabaseImporter(targetDb.mediaDao(), targetDb.faceDao(), targetDb.embeddingDao(), targetDb)
+        val importResult = importer.importFromFile(zipFile)
+        assertTrue("Import failed: ${importResult.errorMessage}", importResult.success)
+        assertEquals(embeddings.size, importResult.embeddingCount)
+        assertEquals(embeddings.size, targetDb.embeddingDao().getPagedAfterComposite(null, null, 1000).size)
+        // 2 embeddings belong to /photos/ms_0250.jpg (libraryId = "lib-t7"), forced offline on restore
+        assertEquals(embeddings.size - 2, targetDb.embeddingDao().getCount())
+
+        val boundaryPath = "/photos/ms_0251.jpg"
+        val restoredAlpha = targetDb.embeddingDao().getByFilePathInSpace(boundaryPath, spaceAlpha)
+        val restoredBeta = targetDb.embeddingDao().getByFilePathInSpace(boundaryPath, spaceBeta)
+        assertNotNull("Expected spaceAlpha on boundary path", restoredAlpha)
+        assertNotNull("Expected spaceBeta on boundary path (must not drop across 500-row boundary)", restoredBeta)
+        assertEquals("mk-251", restoredAlpha!!.mediaKey)
+        assertEquals("PC_HIGH", restoredAlpha.syncTier)
+        assertEquals("LOCAL", restoredBeta!!.syncTier)
+
+        val restoredExt = targetDb.mediaDao().getByFilePathLight("/photos/ms_0250.jpg")
+        assertNotNull(restoredExt)
+        assertEquals("lib-t7", restoredExt!!.libraryId)
+        assertEquals("DCIM/ms_0250.jpg", restoredExt.relativePath)
+        assertEquals("mk-250", restoredExt.mediaKey)
+        assertEquals("PC_HIGH", restoredExt.syncTier)
+        assertEquals("fp-250", restoredExt.contentFingerprint)
+        assertFalse("Restored external media must be forced offline until mounted", restoredExt.isOnline)
+
+        val restoredFace = targetDb.faceDao().getByFilePath("/photos/ms_0250.jpg").single()
+        assertEquals("fk-250", restoredFace.faceKey)
+        assertEquals("clu-250", restoredFace.clusterUuid)
+    }
+
+    @Test
+    fun `insertJsonRowWithColumns_preV37MinimalBackupRows_succeedWithoutNotNullConstraintFailures`() = runTest {
+        val importer = DatabaseImporter(targetDb.mediaDao(), targetDb.faceDao(), targetDb.embeddingDao(), targetDb)
+        val db = targetDb.openHelper.writableDatabase
+
+        importer.insertJsonRowWithColumns(
+            db = db,
+            table = BackupContract.byEntry.getValue("media.ndjson"),
+            obj = JSONObject()
+                .put("filePath", "/legacy/a.jpg")
+                .put("fileName", "a.jpg")
+                .put("mediaType", "IMAGE")
+                .put("capturedAtMs", 1000L)
+                .put("modifiedAtMs", 1000L)
+                .put("indexedAtMs", 1000L)
+                .put("parentPath", "/legacy")
+                .put("fileSize", 100L)
+                .put("isFavorite", false)
+                .put("isTrashed", false)
+                .put("width", 100)
+                .put("height", 100)
+                .put("mimeType", "image/jpeg")
+                .put("durationMs", 0L)
+                .put("orientation", 0)
+                .put("deletedAtMs", 0L),
+        )
+        importer.insertJsonRowWithColumns(
+            db = db,
+            table = BackupContract.byEntry.getValue("embeddings.ndjson"),
+            obj = JSONObject()
+                .put("filePath", "/legacy/a.jpg")
+                .put("embedding", "0.1,0.2")
+                .put("modelVersion", 1)
+                .put("generatedAtMs", 1000L)
+                .put("source", "concept")
+                .put("providerId", "legacy")
+                .put("modelId", "legacy")
+                .put("dimension", 2)
+                .put("spaceId", "semantic:legacy:v24")
+                .put("generation", 1L)
+                .put("codecId", "float32-le")
+                .put("formatVersion", 1),
+        )
+        importer.insertJsonRowWithColumns(
+            db = db,
+            table = BackupContract.byEntry.getValue("custom_albums.ndjson"),
+            obj = JSONObject()
+                .put("albumId", 1L)
+                .put("name", "Legacy Album")
+                .put("sortOrder", 0)
+                .put("createdAtMs", 1000L)
+                .put("updatedAtMs", 1000L),
+        )
+        importer.insertJsonRowWithColumns(
+            db = db,
+            table = BackupContract.byEntry.getValue("custom_albums.ndjson"),
+            obj = JSONObject()
+                .put("albumId", 2L)
+                .put("name", "Legacy Album 2")
+                .put("sortOrder", 1)
+                .put("createdAtMs", 1000L)
+                .put("updatedAtMs", 1000L),
+        )
+        importer.insertJsonRowWithColumns(
+            db = db,
+            table = BackupContract.byEntry.getValue("user_tags.ndjson"),
+            obj = JSONObject()
+                .put("tagId", 1L)
+                .put("name", "Travel")
+                .put("normalizedName", "travel")
+                .put("pinned", false)
+                .put("createdAtMs", 1000L)
+                .put("updatedAtMs", 1000L),
+        )
+        importer.insertJsonRowWithColumns(
+            db = db,
+            table = BackupContract.byEntry.getValue("user_tags.ndjson"),
+            obj = JSONObject()
+                .put("tagId", 2L)
+                .put("name", "Food")
+                .put("normalizedName", "food")
+                .put("pinned", false)
+                .put("createdAtMs", 1000L)
+                .put("updatedAtMs", 1000L),
+        )
+
+        val restoredMedia = targetDb.mediaDao().getByFilePathLight("/legacy/a.jpg")
+        assertNotNull(restoredMedia)
+        assertTrue(restoredMedia!!.isOnline)
+        assertEquals("LOCAL", restoredMedia.syncTier)
+
+        val restoredEmbedding = targetDb.embeddingDao().getByFilePathInSpace("/legacy/a.jpg", "semantic:legacy:v24")
+        assertNotNull(restoredEmbedding)
+        assertEquals("LOCAL", restoredEmbedding!!.syncTier)
+
+        val albums = targetDb.customAlbumDao().getAllAlbums()
+        assertEquals(2, albums.size)
+        assertFalse(albums[0].isDeleted)
+        assertEquals("", albums[0].albumUuid)
+
+        val tags = targetDb.userTagDao().getTagsWithCounts()
+        assertEquals(2, tags.size)
+    }
+
+    @Test
+    fun `v3ZipRoundTrip_preservesV37OrganizationAndSegmentTables_andLegacyJsonForcesExternalOffline`() = runTest {
+        val localPhoto = sampleMedia("/local/photo.jpg")
+        val localVideo = sampleMedia("/local/video.mp4").copy(mediaType = MediaType.VIDEO, mimeType = "video/mp4")
+        val extPhoto = sampleMedia("ext://lib-t7/ext.jpg", parentPath = "ext://lib-t7").copy(
+            libraryId = "lib-t7",
+            relativePath = "ext.jpg",
+            mediaKey = "mk-ext",
+            isOnline = true,
+            syncTier = "PC_HIGH",
+        )
+        sourceDb.mediaDao().insertAll(listOf(localPhoto, localVideo, extPhoto))
+        sourceDb.faceDao().insertFaces(
+            listOf(
+                FaceEntity(
+                    faceId = 1L,
+                    filePath = localPhoto.filePath,
+                    clusterId = "c_1",
+                    personName = "Alice",
+                    embedding = "0.1,0.2",
+                    boxLeft = 0.1f,
+                    boxTop = 0.1f,
+                    boxRight = 0.5f,
+                    boxBottom = 0.5f,
+                    faceKey = "fk-1",
+                    clusterUuid = "clu-c1",
+                ),
+            ),
+        )
+        sourceDb.faceClusterDao().upsertMeta(
+            FaceClusterMetaEntity(
+                generation = 1L,
+                clusterId = "c_1",
+                personName = "Alice",
+                status = FaceClusterMetaEntity.STATUS_ACTIVE,
+                providerScope = "insightface",
+                modelScope = "dim512",
+                createdAt = 1000L,
+                updatedAt = 1000L,
+                clusterUuid = "clu-c1",
+            ),
+        )
+        sourceDb.faceClusterTagDao().upsertAll(
+            listOf(
+                FaceClusterTagEntity("clu-c1", "family", "Family", createdAtMs = 100L, updatedAtMs = 100L, isDeleted = false),
+                FaceClusterTagEntity("clu-c1", "oldnick", "OldNick", createdAtMs = 100L, updatedAtMs = 200L, isDeleted = true),
+            ),
+        )
+        val segBlob = EmbeddingCodec.encodeQuantized(floatArrayOf(0.5f, 0.5f, 0.1f, 0.2f))
+        sourceDb.videoSegmentEmbeddingDao().insertAll(
+            listOf(
+                VideoSegmentEmbeddingEntity(
+                    filePath = localVideo.filePath,
+                    spaceId = "imported:semantic:siglip2",
+                    segmentIndex = 0,
+                    startMs = 0L,
+                    endMs = 4000L,
+                    embeddingBlob = segBlob,
+                    dimension = 4,
+                    codecId = EmbeddingCodec.CODEC_ID_SQ8,
+                    formatVersion = EmbeddingCodec.FORMAT_VERSION,
+                    modelVersion = 2,
+                    syncTier = "PC_HIGH",
+                ),
+            ),
+        )
+        val activeAlbumId = sourceDb.customAlbumDao().insertAlbum(
+            CustomAlbumEntity(albumId = 10L, name = "Trips", albumUuid = "alb-trips", isDeleted = false),
+        )
+        sourceDb.customAlbumDao().insertAlbum(
+            CustomAlbumEntity(albumId = 11L, name = "DeletedAlbum", albumUuid = "alb-del", isDeleted = true),
+        )
+        sourceDb.customAlbumDao().insertMembers(listOf(CustomAlbumMediaEntity(activeAlbumId, localPhoto.filePath)))
+        val activeTagId = sourceDb.userTagDao().insertTag(
+            UserTagEntity(tagId = 20L, name = "Nature", normalizedName = "nature", tagUuid = "tag-nature", isDeleted = false),
+        )
+        sourceDb.userTagDao().insertTag(
+            UserTagEntity(tagId = 21L, name = "GoneTag", normalizedName = "gonetag", tagUuid = "tag-gone", isDeleted = true),
+        )
+        sourceDb.userTagDao().insertRefs(listOf(MediaTagRefEntity(localPhoto.filePath, activeTagId)))
+
+        val exporter = DatabaseExporter(sourceDb.mediaDao(), sourceDb.faceDao(), sourceDb.embeddingDao(), sourceDb)
+        val zipFile = tempFolder.newFile("full_v37_roundtrip.zip")
+        val exportResult = exporter.exportToFile(zipFile, "TestDevice")
+        assertTrue("Export failed: ${exportResult.errorMessage}", exportResult.success)
+
+        val importer = DatabaseImporter(targetDb.mediaDao(), targetDb.faceDao(), targetDb.embeddingDao(), targetDb)
+        val zipImport = importer.importFromFile(zipFile)
+        assertTrue("ZIP import failed: ${zipImport.errorMessage}", zipImport.success)
+
+        val restoredMeta = targetDb.faceClusterDao().getMeta(1L, "c_1")
+        assertNotNull(restoredMeta)
+        assertEquals("clu-c1", restoredMeta!!.clusterUuid)
+
+        val activeTags = targetDb.faceClusterTagDao().getActiveForCluster("clu-c1")
+        assertEquals(listOf("family"), activeTags.map { it.normalizedTag })
+        targetDb.openHelper.readableDatabase.query(
+            "SELECT isDeleted FROM face_cluster_tags WHERE clusterUuid = 'clu-c1' AND normalizedTag = 'oldnick'",
+        ).use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals(1, c.getInt(0))
+        }
+
+        val restoredSegs = targetDb.videoSegmentEmbeddingDao().getByFilePathInSpace(localVideo.filePath, "imported:semantic:siglip2")
+        assertEquals(1, restoredSegs.size)
+        assertEquals(0, restoredSegs[0].segmentIndex)
+        assertEquals("PC_HIGH", restoredSegs[0].syncTier)
+        assertArrayEquals(segBlob, restoredSegs[0].embeddingBlob)
+
+        val restoredAlbums = targetDb.customAlbumDao().getAllAlbums()
+        assertEquals(listOf("alb-trips"), restoredAlbums.map { it.albumUuid })
+        targetDb.openHelper.readableDatabase.query(
+            "SELECT isDeleted FROM custom_albums WHERE albumId = 11",
+        ).use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals(1, c.getInt(0))
+        }
+
+        val restoredTags = targetDb.userTagDao().getTagsWithCounts()
+        assertEquals(listOf("Nature"), restoredTags.map { it.name })
+        targetDb.openHelper.readableDatabase.query(
+            "SELECT tagUuid, isDeleted FROM user_tags WHERE tagId = 21",
+        ).use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals("tag-gone", c.getString(0))
+            assertEquals(1, c.getInt(1))
+        }
+
+        // Legacy importFromJson must also force isOnline = false for rows with libraryId != null
+        val legacyJson = exporter.exportToJson("LegacyDevice")
+        val legacyTarget = Room.inMemoryDatabaseBuilder(
+            ApplicationProvider.getApplicationContext<Application>(),
+            AppDatabase::class.java,
+        ).allowMainThreadQueries().build()
+        try {
+            val legacyImport = DatabaseImporter(legacyTarget.mediaDao(), legacyTarget.faceDao(), legacyTarget.embeddingDao(), legacyTarget)
+                .importFromJson(legacyJson)
+            assertTrue("Legacy JSON import failed: ${legacyImport.errorMessage}", legacyImport.success)
+            val restoredLegacyLocal = legacyTarget.mediaDao().getByFilePathLight(localPhoto.filePath)
+            val restoredLegacyExt = legacyTarget.mediaDao().getByFilePathLight(extPhoto.filePath)
+            assertTrue(restoredLegacyLocal!!.isOnline)
+            assertFalse("Legacy importFromJson must force libraryId != null media offline", restoredLegacyExt!!.isOnline)
+        } finally {
+            legacyTarget.close()
+        }
     }
 }

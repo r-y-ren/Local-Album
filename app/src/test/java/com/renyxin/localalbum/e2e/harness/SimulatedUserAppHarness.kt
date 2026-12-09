@@ -57,15 +57,34 @@ import com.renyxin.localalbum.core.plugin.modelimport.ModelImportSpec
 import com.renyxin.localalbum.core.plugin.modelimport.ModelPackageImporter
 import com.renyxin.localalbum.core.plugin.modelimport.ModelRuntimeVerifier
 import com.renyxin.localalbum.core.plugin.modelimport.ModelSelectionCoordinator
+import com.renyxin.localalbum.core.plugin.modelimport.NoOpTextCompanionLookup
+import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionLookup
 import com.renyxin.localalbum.core.plugin.modelimport.ZipModelSecurityValidator
 import com.renyxin.localalbum.core.plugin.modelimport.providers.ImportedProviderRegistryHelper
+import com.renyxin.localalbum.core.portable.ColdArchiveMigrator
+import com.renyxin.localalbum.core.portable.ExternalTrashPurgePort
+import com.renyxin.localalbum.core.portable.MobileFallbackOutcome
+import com.renyxin.localalbum.core.portable.PortableLibraryProbe
+import com.renyxin.localalbum.core.portable.PortableMobileFallbackRunner
+import com.renyxin.localalbum.core.portable.PortableSnapshotSyncEngine
+import com.renyxin.localalbum.core.portable.StorageBackendFactory
+import com.renyxin.localalbum.core.portable.TcpProbe
+import com.renyxin.localalbum.core.portable.VolumeMountMonitor
 import com.renyxin.localalbum.core.recommendation.RecommendationEngine
 import com.renyxin.localalbum.core.recommendation.RecommendationSnapshotStore
 import com.renyxin.localalbum.core.recommendation.SemanticClusterRecommender
 import com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex
+import com.renyxin.localalbum.core.storage.ExternalShareCache
+import com.renyxin.localalbum.core.storage.SmbConnectionPool
+import com.renyxin.localalbum.core.storage.SmbCredentialStore
+import com.renyxin.localalbum.core.storage.StorageBackendRegistry
 import com.renyxin.localalbum.data.backup.DatabaseExporter
 import com.renyxin.localalbum.data.backup.DatabaseImporter
+import com.renyxin.localalbum.data.backup.PortableArchiveExporter
+import com.renyxin.localalbum.data.backup.PortableArchiveImporter
 import com.renyxin.localalbum.data.db.AppDatabase
+import com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity
+import com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesStore
 import com.renyxin.localalbum.data.prefs.SettingsStore
 import com.renyxin.localalbum.data.repo.AlbumRepository
 import com.renyxin.localalbum.data.repo.LibraryPipelineCoordinator
@@ -142,6 +161,14 @@ open class SimulatedUserAppHarness(
         val modelRuntimeVerifier: ModelRuntimeVerifier? = null,
         val smokeTimeoutMs: Long = ModelContractAndSmokeValidator.DEFAULT_SMOKE_TIMEOUT_MS,
         val restorePersistedModelSelections: Boolean = true,
+        val textCompanionLookupOverride: TextCompanionLookup? = null,
+        val volumeMountMonitorDebounceMs: Long = VolumeMountMonitor.DEFAULT_DEBOUNCE_MS,
+        val tcpProbe: TcpProbe = TcpProbe { _, _, _ -> false },
+        val safAvailabilityChecker: (suspend (LibraryVolumeEntity) -> Boolean)? = null,
+        val wifiConnectedChecker: (() -> Boolean)? = null,
+        val volumeBackendFactory: StorageBackendFactory? = null,
+        val coldArchiveCleanupHandler: ColdArchiveMigrator.LocalFileCleanupHandler? = null,
+        val registerVolumeMountMonitorReceivers: Boolean = false,
     )
 
     val context: Application = ApplicationProvider.getApplicationContext()
@@ -158,9 +185,25 @@ open class SimulatedUserAppHarness(
 
     val database: AppDatabase
     private val dataStoreScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val portableScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val settingsPrefsFile: File
     val settingsDataStore: DataStore<Preferences>
     val settingsStore: SettingsStore
+    val externalVolumePrefsFile: File
+    val externalVolumePrefsDataStore: DataStore<Preferences>
+    val externalVolumePreferencesStore: ExternalVolumePreferencesStore
+    val smbCredsDir: File
+    val smbCredentialStore: SmbCredentialStore
+    val smbConnectionPool: SmbConnectionPool
+    val storageBackendRegistry: StorageBackendRegistry
+    val externalShareCache: ExternalShareCache
+    val portableLibraryProbe: PortableLibraryProbe
+    val textCompanionLookup: TextCompanionLookup
+    val portableArchiveExporter: PortableArchiveExporter
+    val portableArchiveImporter: PortableArchiveImporter
+    val portableSnapshotSyncEngine: PortableSnapshotSyncEngine
+    val coldArchiveMigrator: ColdArchiveMigrator
+    val volumeMountMonitor: VolumeMountMonitor
     val settingsRepository: SettingsRepository
 
     val fakeFaceProvider: FakeFaceProvider = FakeFaceProvider()
@@ -243,6 +286,31 @@ open class SimulatedUserAppHarness(
             if (!existedBeforeInit || config.reapplyInitialSettingsOnExistingStore) {
                 applyInitialSettings(settingsStore, config, mediaFactory.tempRoot)
             }
+
+            externalVolumePrefsFile = File(mediaFactory.tempRoot, "ext_volumes_${UUID.randomUUID()}.preferences_pb")
+            externalVolumePrefsDataStore = PreferenceDataStoreFactory.create(
+                scope = dataStoreScope,
+                produceFile = { externalVolumePrefsFile },
+            )
+            externalVolumePreferencesStore = ExternalVolumePreferencesStore(externalVolumePrefsDataStore)
+            smbCredsDir = File(mediaFactory.tempRoot, "smb_creds_${UUID.randomUUID()}").apply { mkdirs() }
+            smbCredentialStore = SmbCredentialStore(
+                storageDir = smbCredsDir,
+                cipherDelegate = SmbCredentialStore.InMemoryAeadCipherDelegate(),
+            )
+            smbConnectionPool = SmbConnectionPool(credentialStore = smbCredentialStore)
+            storageBackendRegistry = StorageBackendRegistry()
+            externalShareCache = ExternalShareCache(
+                cacheDir = File(mediaFactory.tempRoot, "ext_share_${UUID.randomUUID()}").apply { mkdirs() },
+                backendRegistry = storageBackendRegistry,
+            )
+            portableLibraryProbe = PortableLibraryProbe(
+                database = database,
+                storageBackendRegistry = storageBackendRegistry,
+                smbCredentialStore = smbCredentialStore,
+            )
+            textCompanionLookup = config.textCompanionLookupOverride
+                ?: EditionConfiguration.createTextCompanionLookup(context)
 
             importedModelStorage = ImportedModelStorage(context.filesDir, context.codeCacheDir)
             modelPackageImporter = ModelPackageImporter(
@@ -491,6 +559,61 @@ open class SimulatedUserAppHarness(
             null
         }
 
+        portableArchiveExporter = PortableArchiveExporter(
+            database = database,
+            isLite = !isFullEdition,
+        )
+        portableArchiveImporter = PortableArchiveImporter(
+            database = database,
+            isLite = !isFullEdition,
+        )
+
+        lateinit var lateSyncEngine: PortableSnapshotSyncEngine
+        lateinit var lateMountMonitor: VolumeMountMonitor
+
+        val delegatingExternalTrashPurgePort = object : ExternalTrashPurgePort {
+            override suspend fun purgeExternalTrashItems(
+                extPaths: List<String>,
+            ): ExternalTrashPurgePort.PurgeOutcome =
+                lateSyncEngine.purgeExternalTrashItems(extPaths)
+        }
+
+        coldArchiveMigrator = if (config.coldArchiveCleanupHandler != null) {
+            ColdArchiveMigrator(
+                database = database,
+                mediaDeletionCoordinator = mediaDeletionCoordinator,
+                prefsStore = externalVolumePreferencesStore,
+                syncEngineSupplier = { lateSyncEngine },
+                isLite = !isFullEdition,
+                cleanupHandler = config.coldArchiveCleanupHandler,
+            )
+        } else {
+            ColdArchiveMigrator(
+                database = database,
+                mediaDeletionCoordinator = mediaDeletionCoordinator,
+                prefsStore = externalVolumePreferencesStore,
+                syncEngineSupplier = { lateSyncEngine },
+                isLite = !isFullEdition,
+            )
+        }
+
+        val portableMobileFallbackRunnerInstance = EditionConfiguration.createMobileFallbackRunner(
+            appContext = context,
+            database = database,
+            storageBackendRegistry = storageBackendRegistry,
+            capabilityRegistry = capabilityRegistry,
+            prefsStore = externalVolumePreferencesStore,
+            externalShareCache = externalShareCache,
+            syncEngineSupplier = { lateSyncEngine },
+        )
+        val delegatingMobileFallbackRunner = PortableMobileFallbackRunner { libraryId ->
+            portableMobileFallbackRunnerInstance?.runManualFallback(libraryId)
+                ?: MobileFallbackOutcome(
+                    success = false,
+                    errorMessage = "当前版本不支持本机兜底识别",
+                )
+        }
+
         albumRepository = AlbumRepository(
             settingsRepository = settingsRepository,
             mediaDao = database.mediaDao(),
@@ -535,7 +658,77 @@ open class SimulatedUserAppHarness(
             },
             allowFaceClusterMaintenance = editionFeatures.allowFaceClusterMaintenance,
             context = context,
+            textCompanionLookup = if (editionFeatures.enableSemanticSearch) {
+                textCompanionLookup
+            } else {
+                NoOpTextCompanionLookup
+            },
+            externalShareCache = externalShareCache,
+            externalTrashPurgePort = delegatingExternalTrashPurgePort,
+            smbCredentialStore = smbCredentialStore,
+            onVolumeRemoved = { libraryId -> lateMountMonitor.onVolumeRemoved(libraryId) },
+            onPortableDeltasEnqueued = { libraryIds ->
+                lateSyncEngine.flushPendingIfOnlineAndWritable(libraryIds)
+            },
+            storageBackendRegistry = storageBackendRegistry,
+            portableLibraryProbe = portableLibraryProbe,
+            portableMobileFallbackRunner = delegatingMobileFallbackRunner,
+            coldArchiveMigrator = coldArchiveMigrator,
+            portableArchiveExporter = portableArchiveExporter,
+            portableArchiveImporter = portableArchiveImporter,
+            onSyncVolumeNow = { libraryId -> lateMountMonitor.triggerProbeNow(libraryId) },
+            smbConnectionPool = smbConnectionPool,
         )
+
+        lateSyncEngine = PortableSnapshotSyncEngine(
+            database = database,
+            storageBackendRegistry = storageBackendRegistry,
+            mediaDeletionCoordinator = mediaDeletionCoordinator,
+            prefsStore = externalVolumePreferencesStore,
+            isLite = !isFullEdition,
+            onVolumeUiRefresh = { libraryId ->
+                albumRepository.onExternalVolumeMounted(libraryId)
+            },
+            onLeaseObserved = { libraryId, lease ->
+                albumRepository.updatePortableLease(libraryId, lease)
+            },
+        )
+        portableSnapshotSyncEngine = lateSyncEngine
+
+        lateMountMonitor = VolumeMountMonitor(
+            context = context,
+            database = database,
+            prefsStore = externalVolumePreferencesStore,
+            storageBackendRegistry = storageBackendRegistry,
+            smbConnectionPool = smbConnectionPool,
+            monitorScope = portableScope,
+            tcpProbe = config.tcpProbe,
+            safAvailabilityChecker = config.safAvailabilityChecker ?: { vol ->
+                if (storageBackendRegistry.getBackend(vol.libraryId, com.renyxin.localalbum.core.storage.StorageChannel.SAF) != null) {
+                    true
+                } else {
+                    val uriStr = vol.safTreeUri?.trim()?.takeIf { it.isNotEmpty() }
+                    val doc = uriStr?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() }
+                        ?.let { runCatching { androidx.documentfile.provider.DocumentFile.fromTreeUri(context, it) }.getOrNull() }
+                    doc != null && doc.exists() && doc.isDirectory && doc.canRead()
+                }
+            },
+            wifiConnectedChecker = config.wifiConnectedChecker ?: { true },
+            backendFactory = config.volumeBackendFactory,
+            onVolumeUiRefresh = { libraryId ->
+                albumRepository.onExternalVolumeMounted(libraryId)
+            },
+            onVolumeDisconnected = { libraryId, clearExternalThumbs ->
+                albumRepository.onExternalVolumeDisconnected(libraryId, clearExternalThumbs)
+            },
+            debounceMs = config.volumeMountMonitorDebounceMs,
+        ).apply {
+            setFullSyncDelegate(portableSnapshotSyncEngine)
+            if (config.registerVolumeMountMonitorReceivers) {
+                start()
+            }
+        }
+        volumeMountMonitor = lateMountMonitor
 
         databaseExporter = DatabaseExporter(
             mediaDao = database.mediaDao(),
@@ -583,7 +776,10 @@ open class SimulatedUserAppHarness(
                         application = context,
                         progressManager = analysisProgressManager,
                     ) as T
-                    SettingsViewModel::class.java -> SettingsViewModel(settingsRepository) as T
+                    SettingsViewModel::class.java -> SettingsViewModel(
+                        repository = settingsRepository,
+                        externalVolumePreferencesStore = externalVolumePreferencesStore,
+                    ) as T
                     FaceSwapViewModel::class.java -> FaceSwapViewModel(
                         capabilityRegistry = capabilityRegistry,
                         extensionRegistry = extensionPluginRegistry,
@@ -855,6 +1051,13 @@ open class SimulatedUserAppHarness(
     fun close(deleteTempRoot: Boolean) {
         if (!closed.compareAndSet(false, true)) return
         try {
+            runCatching { volumeMountMonitor.close() }
+            runCatching {
+                portableScope.cancel()
+                runBlocking { portableScope.coroutineContext[Job]?.join() }
+            }
+            runCatching { smbConnectionPool.close() }
+            runCatching { runBlocking { externalShareCache.evictAll() } }
             runCatching { viewModelStore.clear() }
             runCatching { albumRepository.dispose() }
             runCatching { extensionPluginRegistry.shutdown() }

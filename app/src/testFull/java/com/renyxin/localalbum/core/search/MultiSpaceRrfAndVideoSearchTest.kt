@@ -1,0 +1,630 @@
+package com.renyxin.localalbum.core.search
+
+import android.app.Application
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.renyxin.localalbum.core.model.MediaType
+import com.renyxin.localalbum.core.plugin.PluginManifest.TensorDataType
+import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
+import com.renyxin.localalbum.core.plugin.modelimport.ImportedModelManifest
+import com.renyxin.localalbum.core.plugin.modelimport.ImportedModelRecord
+import com.renyxin.localalbum.core.plugin.modelimport.ImportedSlotContract
+import com.renyxin.localalbum.core.plugin.modelimport.ModelImportUnitTestFixtures
+import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionLookup
+import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionSpaceInfo
+import com.renyxin.localalbum.core.plugin.modelimport.providers.ImportedClipSemanticProvider
+import com.renyxin.localalbum.core.plugin.modelimport.providers.ImportedOnnxRunResult
+import com.renyxin.localalbum.core.plugin.modelimport.providers.ImportedOnnxSessionFactory
+import com.renyxin.localalbum.core.plugin.modelimport.providers.ImportedOnnxSessionHandle
+import com.renyxin.localalbum.core.plugin.modelimport.providers.ImportedOnnxTensorInput
+import com.renyxin.localalbum.data.db.AppDatabase
+import com.renyxin.localalbum.data.db.dao.EmbeddingDao
+import com.renyxin.localalbum.data.db.entity.MediaEmbedding
+import com.renyxin.localalbum.data.db.entity.MediaEntity
+import com.renyxin.localalbum.data.db.entity.VideoSegmentEmbeddingEntity
+import com.renyxin.localalbum.data.prefs.SettingsStore
+import com.renyxin.localalbum.data.repo.AlbumRepository
+import com.renyxin.localalbum.data.repo.SettingsRepository
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.nio.charset.StandardCharsets
+import kotlin.math.sqrt
+
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, sdk = [34])
+class MultiSpaceRrfAndVideoSearchTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private lateinit var db: AppDatabase
+
+    @Before
+    fun setUp() {
+        CompactQuantizedVectorIndex.invalidate()
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+    }
+
+    @After
+    fun tearDown() {
+        CompactQuantizedVectorIndex.invalidate()
+        db.close()
+    }
+
+    @Test
+    fun `multiSpaceRrf fuses eva02 and siglip2 without cross-space cache thrash`() = runTest {
+        val evaProvider = object : SemanticEmbedProvider {
+            override val providerId = "builtin:eva02_clip"
+            override val modelId = "eva02-clip-b16-224"
+            override val modelVersion = 1
+            override val displayName = "EVA02"
+            override val embeddingDim = 2
+            override suspend fun embedImage(file: File, context: SemanticEmbedProvider.ImageContext?) = floatArrayOf(1f, 0f)
+            override suspend fun embedText(query: String) = floatArrayOf(1f, 0f)
+            override suspend fun release() {}
+        }
+        val evaSpaceId = SemanticVectorSpace.from(evaProvider).spaceId
+        val siglipSpaceId = SemanticVectorSpace(
+            providerId = "imported:semantic:siglip2",
+            modelId = "siglip2-base",
+            modelVersion = 1,
+            dimension = 2,
+        ).spaceId
+
+        // Incompatible cosine ranges: EVA02 ~0.18 vs SigLIP2 ~0.85
+        val rows = listOf(
+            MediaEmbedding(
+                filePath = "/photos/eva_top.jpg",
+                embedding = "",
+                spaceId = evaSpaceId,
+                providerId = evaProvider.providerId,
+                modelId = evaProvider.modelId,
+                modelVersion = evaProvider.modelVersion,
+                dimension = 2,
+                embeddingBlob = EmbeddingCodec.encodeQuantized(unitVec(0.18f, 0.9836f)),
+            ),
+            MediaEmbedding(
+                filePath = "/photos/both_hit.jpg",
+                embedding = "",
+                spaceId = evaSpaceId,
+                providerId = evaProvider.providerId,
+                modelId = evaProvider.modelId,
+                modelVersion = evaProvider.modelVersion,
+                dimension = 2,
+                embeddingBlob = EmbeddingCodec.encodeQuantized(unitVec(0.14f, 0.9901f)),
+            ),
+            MediaEmbedding(
+                filePath = "/photos/siglip_top.jpg",
+                embedding = "",
+                spaceId = siglipSpaceId,
+                providerId = "imported:semantic:siglip2",
+                modelId = "siglip2-base",
+                modelVersion = 1,
+                dimension = 2,
+                embeddingBlob = EmbeddingCodec.encodeQuantized(unitVec(0.85f, 0.5268f)),
+            ),
+            MediaEmbedding(
+                filePath = "/photos/both_hit.jpg",
+                embedding = "",
+                spaceId = siglipSpaceId,
+                providerId = "imported:semantic:siglip2",
+                modelId = "siglip2-base",
+                modelVersion = 1,
+                dimension = 2,
+                embeddingBlob = EmbeddingCodec.encodeQuantized(unitVec(0.80f, 0.6000f)),
+            ),
+        )
+        db.embeddingDao().insertEmbeddings(rows)
+
+        val scanCountBySpace = LinkedHashMap<String, Int>()
+        val spyEmbeddingDao = object : EmbeddingDao by db.embeddingDao() {
+            override suspend fun getPagedAfterInSpace(
+                spaceId: String,
+                afterPath: String?,
+                limit: Int,
+            ): List<MediaEmbedding> {
+                scanCountBySpace[spaceId] = (scanCountBySpace[spaceId] ?: 0) + 1
+                return db.embeddingDao().getPagedAfterInSpace(spaceId, afterPath, limit)
+            }
+        }
+
+        val companionLookup = object : TextCompanionLookup {
+            override fun activeCompanionSpaces(): List<TextCompanionSpaceInfo> = listOf(
+                TextCompanionSpaceInfo(
+                    spaceId = siglipSpaceId,
+                    providerId = "imported:semantic:siglip2",
+                    modelId = "siglip2-base",
+                    modelVersion = 1,
+                    displayName = "SigLIP2",
+                    embeddingDim = 2,
+                    skipEnglishTranslation = true,
+                    tokenizerType = "sentencepiece",
+                ),
+            )
+
+            override suspend fun embedQuery(spaceId: String, query: String): FloatArray? =
+                if (spaceId == siglipSpaceId) floatArrayOf(1f, 0f) else null
+
+            override fun trimMemory(level: Int) = Unit
+        }
+
+        val searcher = SemanticSearcher(
+            provider = evaProvider,
+            embeddingDao = spyEmbeddingDao,
+            semanticDao = db.semanticDao(),
+            textCompanionLookup = companionLookup,
+        )
+
+        val pass1 = searcher.searchMultiSpace(
+            query = "sunset",
+            activeSpaces = listOf(evaSpaceId, siglipSpaceId),
+            topK = 10,
+            minSimilarity = 0.05f,
+        )
+        assertEquals(1, scanCountBySpace[evaSpaceId])
+        assertEquals(1, scanCountBySpace[siglipSpaceId])
+        assertEquals("/photos/eva_top.jpg", pass1[evaSpaceId]?.firstOrNull()?.filePath)
+        assertEquals("/photos/siglip_top.jpg", pass1[siglipSpaceId]?.firstOrNull()?.filePath)
+
+        // Second alternating multi-space query must hit per-DAO LRU(3) with zero extra DB scans
+        val pass2 = searcher.searchMultiSpace(
+            query = "sunset",
+            activeSpaces = listOf(evaSpaceId, siglipSpaceId),
+            topK = 10,
+            minSimilarity = 0.05f,
+        )
+        assertEquals(1, scanCountBySpace[evaSpaceId])
+        assertEquals(1, scanCountBySpace[siglipSpaceId])
+
+        // Invalidating siglipSpaceId only must NOT invalidate evaSpaceId
+        CompactQuantizedVectorIndex.invalidate(siglipSpaceId)
+        searcher.searchMultiSpace(
+            query = "sunset",
+            activeSpaces = listOf(evaSpaceId, siglipSpaceId),
+            topK = 10,
+            minSimilarity = 0.05f,
+        )
+        assertEquals(1, scanCountBySpace[evaSpaceId])
+        assertEquals(2, scanCountBySpace[siglipSpaceId])
+
+        // RRF fuses rank positions: both_hit (#2 in both = 2/(60+2)) beats single-space #1 (1/(60+1))
+        val fused = HybridSearchRanker.fuseMultiSpaceResults(
+            semanticLists = listOf(pass2.getValue(evaSpaceId), pass2.getValue(siglipSpaceId)),
+            keywordPaths = emptyList(),
+            k = 60,
+        )
+        assertEquals("/photos/both_hit.jpg", fused.first().filePath)
+    }
+
+    @Test
+    fun `videoSegmentMaxPooling returns highest segment similarity per video and excludes offline`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val evaProvider = object : SemanticEmbedProvider {
+            override val providerId = "builtin:eva02_clip"
+            override val modelId = "eva02-clip-b16-224"
+            override val modelVersion = 1
+            override val displayName = "EVA02"
+            override val embeddingDim = 2
+            override suspend fun embedImage(file: File, context: SemanticEmbedProvider.ImageContext?) = floatArrayOf(1f, 0f)
+            override suspend fun embedText(query: String) = floatArrayOf(1f, 0f)
+            override suspend fun release() {}
+        }
+        val spaceId = SemanticVectorSpace.from(evaProvider).spaceId
+
+        val videoPath = "ext://lib-v1/trip.mp4"
+        db.mediaDao().insertAll(
+            listOf(
+                MediaEntity(
+                    filePath = videoPath,
+                    fileName = "trip.mp4",
+                    parentPath = "ext://lib-v1",
+                    mediaType = MediaType.VIDEO,
+                    fileSize = 1024L,
+                    capturedAtMs = 5_000L,
+                    modifiedAtMs = 5_000L,
+                    libraryId = "lib-v1",
+                    relativePath = "trip.mp4",
+                    mediaKey = "mk-trip-1",
+                    isOnline = true,
+                ),
+            ),
+        )
+        db.videoSegmentEmbeddingDao().insertAll(
+            listOf(
+                VideoSegmentEmbeddingEntity(
+                    filePath = videoPath,
+                    spaceId = spaceId,
+                    segmentIndex = 0,
+                    startMs = 0L,
+                    endMs = 5_000L,
+                    embeddingBlob = EmbeddingCodec.encodeQuantized(unitVec(0.05f, 0.9987f)),
+                    dimension = 2,
+                ),
+                VideoSegmentEmbeddingEntity(
+                    filePath = videoPath,
+                    spaceId = spaceId,
+                    segmentIndex = 1,
+                    startMs = 15_000L,
+                    endMs = 20_000L,
+                    embeddingBlob = EmbeddingCodec.encodeQuantized(unitVec(0.72f, 0.6939f)),
+                    dimension = 2,
+                ),
+                VideoSegmentEmbeddingEntity(
+                    filePath = videoPath,
+                    spaceId = spaceId,
+                    segmentIndex = 2,
+                    startMs = 30_000L,
+                    endMs = 35_000L,
+                    embeddingBlob = EmbeddingCodec.encodeQuantized(unitVec(0.12f, 0.9927f)),
+                    dimension = 2,
+                ),
+            ),
+        )
+
+        // Direct VectorIndex test with pageSize = 2 (straddling segment 1 and segment 2 across page boundary)
+        val exactIndex = ExactPagedVectorIndex(
+            embeddingDao = db.embeddingDao(),
+            pageSize = 2,
+            decode = { EmbeddingCodec.decode(requireNotNull(it.embeddingBlob)) },
+            cosineSimilarity = { a, b ->
+                var dot = 0.0
+                for (i in a.indices) dot += a[i] * b[i]
+                dot.toFloat()
+            },
+            videoSegmentEmbeddingDao = db.videoSegmentEmbeddingDao(),
+        )
+        val compactIndex = CompactQuantizedVectorIndex(
+            embeddingDao = db.embeddingDao(),
+            fallback = exactIndex,
+            pageSize = 2,
+            videoSegmentEmbeddingDao = db.videoSegmentEmbeddingDao(),
+        )
+
+        val exactRes = exactIndex.search(spaceId, floatArrayOf(1f, 0f), topK = 10, minSimilarity = 0.10f)
+        assertEquals(1, exactRes.results.size)
+        assertEquals(videoPath, exactRes.results[0].filePath)
+        assertEquals(0.72f, exactRes.results[0].similarity, 0.02f)
+        assertEquals(15_000L, exactRes.results[0].bestSegmentStartMs)
+
+        // Even with 0 rows in media_embeddings, CompactQuantizedVectorIndex must NOT return early
+        val compactRes = compactIndex.search(spaceId, floatArrayOf(1f, 0f), topK = 10, minSimilarity = 0.10f)
+        assertEquals(1, compactRes.results.size)
+        assertEquals(0.72f, compactRes.results[0].similarity, 0.02f)
+        assertEquals(15_000L, compactRes.results[0].bestSegmentStartMs)
+
+        // End-to-end AlbumRepository.semanticSearch propagates initialSeekMs = 15_000L
+        val settingsRepo = SettingsRepository(SettingsStore(context)) { _ -> }
+        val repo = AlbumRepository(
+            settingsRepository = settingsRepo,
+            mediaDao = db.mediaDao(),
+            database = db,
+            embeddingDao = db.embeddingDao(),
+            semanticSearchEnabled = true,
+            semanticProviderFactory = { evaProvider },
+            context = context,
+        )
+        repo.semanticSearch("trip")
+        val onlineResults = repo.semanticSearchResults.value
+        assertEquals(1, onlineResults.size)
+        assertEquals(videoPath, onlineResults[0].mediaItem.filePath)
+        assertEquals(15_000L, onlineResults[0].initialSeekMs)
+
+        // Offline volume hides video segment results
+        db.mediaDao().setVolumeOnlineState("lib-v1", online = false)
+        val offlineRes = compactIndex.search(spaceId, floatArrayOf(1f, 0f), topK = 10, minSimilarity = 0.10f)
+        assertTrue(offlineRes.results.isEmpty())
+
+        repo.semanticSearch("trip")
+        assertTrue(repo.semanticSearchResults.value.isEmpty())
+    }
+
+    @Test
+    fun `skipEnglishTranslation bypasses BilingualQueryBridge for multilingual encoder`() = runTest {
+        val dir = tempFolder.newFolder("multilingual_clip")
+        File(dir, "visual.onnx").writeBytes(byteArrayOf(1))
+        File(dir, "text.onnx").writeBytes(byteArrayOf(2))
+        File(dir, "vocab.json").writeText(ModelImportUnitTestFixtures.minimalClipVocabJson(), StandardCharsets.UTF_8)
+        File(dir, "merges.txt").writeText(ModelImportUnitTestFixtures.minimalClipMergesTxt(), StandardCharsets.UTF_8)
+
+        fun buildRecord(skip: Boolean): ImportedModelRecord = ImportedModelRecord(
+            providerId = "imported:semantic:multi_${skip}",
+            slotId = "semantic",
+            modelId = "multi-clip",
+            displayName = "Multi CLIP",
+            modelVersion = 1,
+            architectureFamily = "clip_dual_encoder_onnx",
+            runtime = "onnx",
+            storageDirPath = dir.absolutePath,
+            importedAtMs = 1L,
+            totalBytes = 100L,
+            manifest = ImportedModelManifest(
+                schemaVersion = 2,
+                slotId = "semantic",
+                architectureFamily = "clip_dual_encoder_onnx",
+                providerId = "imported:semantic:multi_${skip}",
+                modelId = "multi-clip",
+                displayName = "Multi CLIP",
+                modelVersion = 1,
+                runtime = "onnx",
+                description = null,
+                files = mapOf(
+                    "visualModel" to "visual.onnx",
+                    "textModel" to "text.onnx",
+                    "vocab" to "vocab.json",
+                    "merges" to "merges.txt",
+                ),
+                contract = ImportedSlotContract.SemanticClipContract(
+                    imageSize = 224,
+                    contextLength = 16,
+                    embeddingDim = 2,
+                    skipEnglishTranslation = skip,
+                ),
+            ),
+        )
+
+        val capturedIdsBySkip = LinkedHashMap<Boolean, LongArray>()
+        for (skip in listOf(true, false)) {
+            val fakeFactory = object : ImportedOnnxSessionFactory {
+                override fun createSession(
+                    cacheKey: String,
+                    modelFile: File,
+                    disableXnnpack: Boolean,
+                    intraOpThreads: Int,
+                ): ImportedOnnxSessionHandle = object : ImportedOnnxSessionHandle {
+                    override val inputNames = setOf("text")
+                    override fun inputDataType(inputName: String) = TensorDataType.INT64
+                    override fun run(inputs: Map<String, ImportedOnnxTensorInput>): ImportedOnnxRunResult {
+                        val tensor = inputs.values.first() as ImportedOnnxTensorInput.Int64Tensor
+                        val buf = tensor.buffer.duplicate()
+                        val arr = LongArray(buf.remaining())
+                        buf.get(arr)
+                        capturedIdsBySkip[skip] = arr
+                        return object : ImportedOnnxRunResult {
+                            override val outputs = mapOf("out" to arrayOf(floatArrayOf(1f, 0f)))
+                            override val firstOutputValue = arrayOf(floatArrayOf(1f, 0f))
+                            override fun close() {}
+                        }
+                    }
+
+                    override fun close() {}
+                }
+            }
+            val provider = ImportedClipSemanticProvider(
+                record = buildRecord(skip),
+                sessionFactory = fakeFactory,
+                bitmapDecoder = { _, _ -> null },
+            )
+            assertEquals(skip, provider.skipEnglishTranslation)
+            provider.embedText("猫")
+            provider.release()
+        }
+
+        // With skip=true, "猫" bypasses BilingualQueryBridge (does NOT translate to "cat" = vocab id 3);
+        // with skip=false, BilingualQueryBridge translates "猫" -> "cat" -> vocab id 3.
+        assertTrue(3L !in capturedIdsBySkip.getValue(true).toList())
+        assertTrue(3L in capturedIdsBySkip.getValue(false).toList())
+
+        // Verify SemanticSearcher.searchMultiSpace honors skipEnglishTranslation for companion spaces
+        val seenQueries = LinkedHashMap<String, String>()
+        val spaceSkipTrue = "sem:companion_skip_true"
+        val spaceSkipFalse = "sem:companion_skip_false"
+        val primaryProvider = object : SemanticEmbedProvider {
+            override val providerId = "builtin:eva02_clip"
+            override val modelId = "eva02"
+            override val modelVersion = 1
+            override val displayName = "EVA02"
+            override val embeddingDim = 2
+            override suspend fun embedImage(file: File, context: SemanticEmbedProvider.ImageContext?) = floatArrayOf(1f, 0f)
+            override suspend fun embedText(query: String) = floatArrayOf(1f, 0f)
+            override suspend fun release() {}
+        }
+        val companionLookup = object : TextCompanionLookup {
+            override fun activeCompanionSpaces() = listOf(
+                TextCompanionSpaceInfo(spaceSkipTrue, "p1", "m1", 1, "SkipTrue", 2, skipEnglishTranslation = true, "sentencepiece"),
+                TextCompanionSpaceInfo(spaceSkipFalse, "p2", "m2", 1, "SkipFalse", 2, skipEnglishTranslation = false, "sentencepiece"),
+            )
+
+            override suspend fun embedQuery(spaceId: String, query: String): FloatArray {
+                seenQueries[spaceId] = query
+                return floatArrayOf(1f, 0f)
+            }
+
+            override fun trimMemory(level: Int) = Unit
+        }
+        val searcher = SemanticSearcher(
+            provider = primaryProvider,
+            embeddingDao = db.embeddingDao(),
+            textCompanionLookup = companionLookup,
+        )
+        searcher.searchMultiSpace(
+            query = "海边日落",
+            activeSpaces = listOf(spaceSkipTrue, spaceSkipFalse),
+        )
+        assertEquals("海边日落", seenQueries[spaceSkipTrue])
+        assertEquals(BilingualQueryBridge.toClipPrompt("海边日落"), seenQueries[spaceSkipFalse])
+    }
+
+    @Test
+    fun `fuseMultiSpaceResults selects bestTimestampMs using deduplicated rank`() {
+        val listA = listOf(
+            SemanticSearcher.SearchResult("/photos/dup.mp4", similarity = 0.95f, matchedTimestampMs = 1_000L),
+            SemanticSearcher.SearchResult("/photos/dup.mp4", similarity = 0.90f, matchedTimestampMs = 2_000L),
+            // Raw index 2, but deduplicated rank is 1!
+            SemanticSearcher.SearchResult("/photos/target.mp4", similarity = 0.70f, matchedTimestampMs = 11_000L),
+        )
+        val listB = listOf(
+            SemanticSearcher.SearchResult("/photos/other1.mp4", similarity = 0.92f, matchedTimestampMs = 3_000L),
+            SemanticSearcher.SearchResult("/photos/other2.mp4", similarity = 0.88f, matchedTimestampMs = 4_000L),
+            // Raw index 2 and deduplicated rank 2; higher raw similarity than listA, but worse deduplicated rank (2 > 1).
+            SemanticSearcher.SearchResult("/photos/target.mp4", similarity = 0.85f, matchedTimestampMs = 22_000L),
+        )
+
+        val fused = HybridSearchRanker.fuseMultiSpaceResults(
+            semanticLists = listOf(listA, listB),
+            keywordPaths = emptyList(),
+            k = 60,
+        )
+        val targetHit = fused.first { it.filePath == "/photos/target.mp4" }
+        assertEquals(11_000L, targetHit.bestTimestampMs)
+    }
+
+    @Test
+    fun `compactQuantizedVectorIndex returns empty on zero-norm query regardless of dbCount and findSimilarMedia filters offline`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val evaProvider = object : SemanticEmbedProvider {
+            override val providerId = "builtin:eva02_clip"
+            override val modelId = "eva02-clip-b16-224"
+            override val modelVersion = 1
+            override val displayName = "EVA02"
+            override val embeddingDim = 2
+            override suspend fun embedImage(file: File, context: SemanticEmbedProvider.ImageContext?) = floatArrayOf(1f, 0f)
+            override suspend fun embedText(query: String) = floatArrayOf(1f, 0f)
+            override suspend fun release() {}
+        }
+        val spaceId = SemanticVectorSpace.from(evaProvider).spaceId
+
+        val anchorPath = "/local/anchor.jpg"
+        val onlineMatchPath = "/local/online_match.jpg"
+        val offlineMatchPath = "ext://lib-off/offline_match.jpg"
+
+        db.mediaDao().insertAll(
+            listOf(
+                MediaEntity(
+                    filePath = anchorPath,
+                    fileName = "anchor.jpg",
+                    parentPath = "/local",
+                    mediaType = MediaType.IMAGE,
+                    fileSize = 100L,
+                    capturedAtMs = 1_000L,
+                    modifiedAtMs = 1_000L,
+                    isOnline = true,
+                ),
+                MediaEntity(
+                    filePath = onlineMatchPath,
+                    fileName = "online_match.jpg",
+                    parentPath = "/local",
+                    mediaType = MediaType.IMAGE,
+                    fileSize = 100L,
+                    capturedAtMs = 2_000L,
+                    modifiedAtMs = 2_000L,
+                    isOnline = true,
+                ),
+                MediaEntity(
+                    filePath = offlineMatchPath,
+                    fileName = "offline_match.jpg",
+                    parentPath = "ext://lib-off",
+                    mediaType = MediaType.IMAGE,
+                    fileSize = 100L,
+                    capturedAtMs = 3_000L,
+                    modifiedAtMs = 3_000L,
+                    libraryId = "lib-off",
+                    relativePath = "offline_match.jpg",
+                    mediaKey = "mk-off",
+                    isOnline = false,
+                ),
+            ),
+        )
+        db.videoSegmentEmbeddingDao().insertAll(
+            listOf(
+                VideoSegmentEmbeddingEntity(
+                    filePath = "/local/video.mp4",
+                    spaceId = spaceId,
+                    segmentIndex = 0,
+                    startMs = 5_000L,
+                    endMs = 10_000L,
+                    embeddingBlob = EmbeddingCodec.encodeQuantized(unitVec(1f, 0f)),
+                    dimension = 2,
+                ),
+            ),
+        )
+
+        val exactIndex = ExactPagedVectorIndex(
+            embeddingDao = db.embeddingDao(),
+            decode = { EmbeddingCodec.decode(requireNotNull(it.embeddingBlob)) },
+            cosineSimilarity = ::cosineSimilarityUnitSafe,
+            videoSegmentEmbeddingDao = db.videoSegmentEmbeddingDao(),
+        )
+        val compactIndex = CompactQuantizedVectorIndex(
+            embeddingDao = db.embeddingDao(),
+            fallback = exactIndex,
+            videoSegmentEmbeddingDao = db.videoSegmentEmbeddingDao(),
+        )
+
+        // 1. dbCount == 0 + zero-norm query with minSimilarity = 0f -> emptyList(), scannedCount = 0
+        val emptyZeroQuery = compactIndex.search(spaceId, floatArrayOf(0f, 0f), topK = 10, minSimilarity = 0f)
+        assertTrue(emptyZeroQuery.results.isEmpty())
+        assertEquals(0, emptyZeroQuery.scannedCount)
+
+        // 2. dbCount > 0 + zero-norm query with minSimilarity = 0f -> identical emptyList(), scannedCount = 0
+        db.embeddingDao().insertEmbeddings(
+            listOf(
+                MediaEmbedding(
+                    filePath = anchorPath,
+                    embedding = "",
+                    spaceId = spaceId,
+                    providerId = evaProvider.providerId,
+                    modelId = evaProvider.modelId,
+                    modelVersion = evaProvider.modelVersion,
+                    dimension = 2,
+                    embeddingBlob = EmbeddingCodec.encodeQuantized(unitVec(1f, 0f)),
+                ),
+                MediaEmbedding(
+                    filePath = onlineMatchPath,
+                    embedding = "",
+                    spaceId = spaceId,
+                    providerId = evaProvider.providerId,
+                    modelId = evaProvider.modelId,
+                    modelVersion = evaProvider.modelVersion,
+                    dimension = 2,
+                    embeddingBlob = EmbeddingCodec.encodeQuantized(unitVec(0.9f, 0.4359f)),
+                ),
+                MediaEmbedding(
+                    filePath = offlineMatchPath,
+                    embedding = "",
+                    spaceId = spaceId,
+                    providerId = evaProvider.providerId,
+                    modelId = evaProvider.modelId,
+                    modelVersion = evaProvider.modelVersion,
+                    dimension = 2,
+                    embeddingBlob = EmbeddingCodec.encodeQuantized(unitVec(0.95f, 0.3122f)),
+                ),
+            ),
+        )
+        CompactQuantizedVectorIndex.invalidate(spaceId)
+        val nonEmptyZeroQuery = compactIndex.search(spaceId, floatArrayOf(0f, 0f), topK = 10, minSimilarity = 0f)
+        assertTrue(nonEmptyZeroQuery.results.isEmpty())
+        assertEquals(0, nonEmptyZeroQuery.scannedCount)
+
+        // 3. AlbumRepository.findSimilarMedia must exclude offline media (isOnline = false)
+        val settingsRepo = SettingsRepository(SettingsStore(context)) { _ -> }
+        val repo = AlbumRepository(
+            settingsRepository = settingsRepo,
+            mediaDao = db.mediaDao(),
+            database = db,
+            embeddingDao = db.embeddingDao(),
+            semanticSearchEnabled = true,
+            semanticProviderFactory = { evaProvider },
+            context = context,
+        )
+        val similar = repo.findSimilarMedia(anchorPath, topK = 10)
+        assertEquals(listOf(onlineMatchPath), similar.map { it.filePath })
+    }
+
+    private fun unitVec(x: Float, y: Float): FloatArray {
+        val norm = sqrt((x * x + y * y).toDouble()).toFloat()
+        return floatArrayOf(x / norm, y / norm)
+    }
+}

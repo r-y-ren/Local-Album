@@ -48,6 +48,7 @@ data class Eva02ClipSpec(
     val imageSize: Int,
     val embeddingDim: Int,
     val modelVersion: Int,
+    val skipEnglishTranslation: Boolean = false,
 )
 
 /**
@@ -124,6 +125,7 @@ class Eva02ClipProvider(
     override val modelVersion: Int = spec.modelVersion
     override val displayName: String = spec.displayName
     override val embeddingDim: Int = spec.embeddingDim
+    override val skipEnglishTranslation: Boolean = spec.skipEnglishTranslation
     private val imageSize: Int = spec.imageSize
 
     private val env: OrtEnvironment by lazy { NativeAiRuntime.getOrtEnvironment() }
@@ -444,7 +446,11 @@ class Eva02ClipProvider(
             val session = textSession ?: return@withLock FloatArray(embeddingDim)
             val tk = tokenizer ?: return@withLock FloatArray(embeddingDim)
             try {
-                val effectiveQuery = com.renyxin.localalbum.core.search.BilingualQueryBridge.toClipPrompt(query)
+                val effectiveQuery = if (skipEnglishTranslation) {
+                    query.trim()
+                } else {
+                    com.renyxin.localalbum.core.search.BilingualQueryBridge.toClipPrompt(query)
+                }
                 val ids = tk.encode(effectiveQuery)
                 val longBuf = LongBuffer.wrap(ids)
                 val vec = OnnxTensor.createTensor(env, longBuf, longArrayOf(1, CONTEXT_LENGTH.toLong())).use { tensor ->

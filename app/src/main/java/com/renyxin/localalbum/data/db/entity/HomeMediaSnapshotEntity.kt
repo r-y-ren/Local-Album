@@ -19,6 +19,8 @@ import com.renyxin.localalbum.core.model.MediaType
         Index(value = ["publishedGeneration"]),
         Index(value = ["capturedAtMs", "filePath"]),
         Index(value = ["parentPath", "capturedAtMs", "filePath"]),
+        Index(value = ["isOnline", "capturedAtMs", "filePath"]),
+        Index(value = ["libraryId"]),
     ],
 )
 data class HomeMediaSnapshotEntity(
@@ -47,6 +49,8 @@ data class HomeMediaSnapshotEntity(
     val thumbnailState: String,
     val isCorrupted: Boolean,
     val publishedGeneration: Long,
+    val libraryId: String? = null,
+    @androidx.room.ColumnInfo(defaultValue = "1") val isOnline: Boolean = true,
 ) {
     companion object {
         const val THUMBNAIL_READY = "READY"

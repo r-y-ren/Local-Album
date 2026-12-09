@@ -25,7 +25,7 @@ object DirectoryMediaQueryMapper {
     }
 
     private fun where(query: DirectoryMediaQuery): Pair<String, List<Any>> {
-        val clauses = mutableListOf("isTrashed = 0", "parentPath = ?")
+        val clauses = mutableListOf("isTrashed = 0", "isOnline = 1", "parentPath = ?")
         val args = mutableListOf<Any>(query.directoryPath)
         query.mediaType?.let {
             clauses += "mediaType = ?"

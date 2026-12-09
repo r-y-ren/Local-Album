@@ -59,6 +59,9 @@ import coil.request.ImageRequest
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.saf.MediaStoreDeleteRequest
+import com.renyxin.localalbum.core.storage.MediaCoilModel
+import com.renyxin.localalbum.core.storage.MediaLocator
+import com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
 import com.renyxin.localalbum.ui.EmptyStateView
 import com.renyxin.localalbum.ui.LoadingStateView
 import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
@@ -105,6 +108,8 @@ fun TrashScreen(
     var deleteFlowBusy by remember { mutableStateOf(false) }
     val anyDeleteBusy = operationInFlight || deleteFlowBusy
     var pendingSystemDeletePaths by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingExtDeletePaths by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingAccumulatedLocalDeleted by remember { mutableStateOf<List<String>>(emptyList()) }
     var pendingClearTrash by remember { mutableStateOf(false) }
     var pendingUnresolvedCount by remember { mutableIntStateOf(0) }
     // MediaStore 解析不到、等待用户 SAF 目录授权后删除的路径（Android 13+ 唯一途径）
@@ -118,6 +123,24 @@ fun TrashScreen(
 
     fun clearPendingDelete(paths: List<String>) {
         paths.forEach { pendingDeletePaths.remove(it) }
+    }
+
+    /**
+     * Merges settled local deletions + any pending `ext://` deletions into a single
+     * [onClearTrash] or [onPermanentlyDelete] call so [AlbumViewModel.TrashOperationState.Running]
+     * never drops the second call when local and external items are purged together.
+     */
+    fun dispatchMergedPurge(localDeleted: List<String>, clear: Boolean, allLocalSettled: Boolean) {
+        val extToPurge = pendingExtDeletePaths
+        val accLocal = pendingAccumulatedLocalDeleted
+        pendingExtDeletePaths = emptyList()
+        pendingAccumulatedLocalDeleted = emptyList()
+        val combined = (accLocal + localDeleted + extToPurge).distinct()
+        if (clear && allLocalSettled) {
+            onClearTrash()
+        } else if (combined.isNotEmpty()) {
+            onPermanentlyDelete(combined)
+        }
     }
 
     androidx.activity.compose.BackHandler(enabled = isSelectionMode) {
@@ -134,7 +157,11 @@ fun TrashScreen(
         safClearTrash = false
         if (uri == null) {
             clearPendingDelete(paths)
-            scope.launch { snackbarHostState.showSnackbar("已取消文件夹授权") }
+            if (pendingAccumulatedLocalDeleted.isNotEmpty() || pendingExtDeletePaths.isNotEmpty()) {
+                dispatchMergedPurge(emptyList(), clear = false, allLocalSettled = false)
+            } else {
+                scope.launch { snackbarHostState.showSnackbar("已取消文件夹授权") }
+            }
             return@rememberLauncherForActivityResult
         }
         // 持久化授权：同一目录后续删除不再弹选择器
@@ -150,13 +177,10 @@ fun TrashScreen(
             val outcome = withContext(Dispatchers.IO) {
                 com.renyxin.localalbum.core.saf.SafTreeDelete.deleteUnderTree(context, uri, paths)
             }
-            if (outcome.deleted.isNotEmpty()) {
+            val allLocalSettled = outcome.deleted.size == paths.size
+            if (outcome.deleted.isNotEmpty() || pendingAccumulatedLocalDeleted.isNotEmpty() || pendingExtDeletePaths.isNotEmpty()) {
                 // SAF 已物理删除；仅在整批全部删除时调用 onClearTrash，部分删除仅清理已删路径避免波及未授权目录文件
-                if (clear && outcome.deleted.size == paths.size) {
-                    onClearTrash()
-                } else {
-                    onPermanentlyDelete(outcome.deleted)
-                }
+                dispatchMergedPurge(outcome.deleted, clear = clear, allLocalSettled = allLocalSettled)
             }
             deleteFlowBusy = false
             clearPendingDelete(paths)
@@ -175,9 +199,9 @@ fun TrashScreen(
      * 先消费已持久化的目录授权：覆盖到的文件直接删除，不再弹任何选择器/说明框。
      * 返回仍未删除的路径（无覆盖授权或授权树下已找不到）。
      */
-    suspend fun deleteViaPersistedTrees(paths: List<String>, clear: Boolean): List<String> =
+    suspend fun deleteViaPersistedTrees(paths: List<String>): Pair<List<String>, List<String>> =
         withContext(Dispatchers.IO) {
-            var remaining = paths.distinct()
+            var remaining = paths.distinct().filterNot { MediaLocator.isExternalPath(it) }
             val deletedAll = mutableListOf<String>()
             val granted = context.contentResolver.persistedUriPermissions
                 .filter { it.isWritePermission }
@@ -195,28 +219,33 @@ fun TrashScreen(
                 }
                 remaining = remaining - outcome.deleted.toSet()
             }
-            if (deletedAll.isNotEmpty()) {
-                if (clear && remaining.isEmpty()) onClearTrash() else onPermanentlyDelete(deletedAll)
-            }
-            remaining
+            deletedAll to remaining
         }
 
     fun offerSafFor(paths: List<String>, clear: Boolean) {
+        val localOnly = paths.filterNot { MediaLocator.isExternalPath(it) }
+        if (localOnly.isEmpty()) {
+            deleteFlowBusy = false
+            dispatchMergedPurge(emptyList(), clear = clear, allLocalSettled = true)
+            return
+        }
         scope.launch {
             safClearTrash = clear
             deleteFlowBusy = true
             // 已授权目录能覆盖的直接删；剩下没有授权覆盖的才引导用户授权
-            val remaining = deleteViaPersistedTrees(paths, clear)
+            val (deletedAll, remaining) = deleteViaPersistedTrees(localOnly)
             deleteFlowBusy = false
             if (remaining.isEmpty()) {
-                clearPendingDelete(paths)
+                dispatchMergedPurge(deletedAll, clear = clear, allLocalSettled = true)
+                clearPendingDelete(localOnly)
                 safClearTrash = false
-                snackbarHostState.showSnackbar("已删除 ${paths.size} 项", duration = SnackbarDuration.Long)
-            } else if (remaining.size < paths.size) {
-                clearPendingDelete(paths - remaining.toSet())
+                snackbarHostState.showSnackbar("已删除 ${localOnly.size} 项", duration = SnackbarDuration.Long)
+            } else if (remaining.size < localOnly.size) {
+                pendingAccumulatedLocalDeleted = (pendingAccumulatedLocalDeleted + deletedAll).distinct()
+                clearPendingDelete(localOnly - remaining.toSet())
                 scope.launch {
                     snackbarHostState.showSnackbar(
-                        "已删除 ${paths.size - remaining.size} 项；${remaining.size} 项需要新的文件夹授权",
+                        "已删除 ${localOnly.size - remaining.size} 项；${remaining.size} 项需要新的文件夹授权",
                     )
                 }
                 pendingSafPaths = remaining
@@ -235,28 +264,27 @@ fun TrashScreen(
     ) { result ->
         val paths = pendingSystemDeletePaths
         val clear = pendingClearTrash
-        val unresolved = pendingUnresolvedCount
         val unresolvedPaths = pendingUnresolvedPaths
         pendingSystemDeletePaths = emptyList()
         pendingClearTrash = false
         pendingUnresolvedCount = 0
         pendingUnresolvedPaths = emptyList()
         if (result.resultCode == Activity.RESULT_OK) {
-            // 系统已删除文件；若有未解析项待走 SAF，先只清理已通过 MediaStore 删除的 paths，避免并发清空未授权项。
-            if (clear && unresolvedPaths.isEmpty()) {
-                onClearTrash()
-            } else if (paths.isNotEmpty()) {
-                onPermanentlyDelete(paths)
-            }
-            if (unresolvedPaths.isNotEmpty()) {
-                // 未解析项优先消费已有目录授权，无覆盖授权才引导新的 SAF 授权
+            val resolvedLocal = paths - unresolvedPaths.toSet()
+            if (unresolvedPaths.isEmpty()) {
+                dispatchMergedPurge(resolvedLocal, clear = clear, allLocalSettled = true)
+            } else {
+                // Hold resolved local + external items and settle in a single merged call after SAF
+                pendingAccumulatedLocalDeleted = (pendingAccumulatedLocalDeleted + resolvedLocal).distinct()
                 offerSafFor(unresolvedPaths, clear)
             }
             // 待删态由仓库操作完成回调清除（operationState 观察者）
         } else {
-            clearPendingDelete(paths)
+            clearPendingDelete(paths - unresolvedPaths.toSet())
             if (unresolvedPaths.isNotEmpty()) {
                 offerSafFor(unresolvedPaths, clear)
+            } else if (pendingExtDeletePaths.isNotEmpty()) {
+                dispatchMergedPurge(emptyList(), clear = false, allLocalSettled = false)
             } else {
                 scope.launch { snackbarHostState.showSnackbar("已取消系统删除授权") }
             }
@@ -265,12 +293,17 @@ fun TrashScreen(
 
     fun requestPermanentDelete(paths: List<String>, clearTrash: Boolean = false) {
         val distinct = paths.distinct()
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+        if (distinct.isEmpty()) return
+        val (extPaths, localPaths) = distinct.partition { MediaLocator.isExternalPath(it) }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || localPaths.isEmpty()) {
+            distinct.forEach { pendingDeletePaths[it] = true }
             if (clearTrash) onClearTrash() else onPermanentlyDelete(distinct)
             return
         }
         // 即将删除的文件立即进入待删态：缩略图转圈 + 行加深 + 行内操作禁用
         distinct.forEach { pendingDeletePaths[it] = true }
+        pendingExtDeletePaths = extPaths
+        pendingAccumulatedLocalDeleted = emptyList()
         // 路径解析与后续授权链路可能耗时：先亮指示条并给出非阻塞文字反馈
         deleteFlowBusy = true
         scope.launch {
@@ -279,14 +312,15 @@ fun TrashScreen(
         scope.launch {
             // 逐路径反查 MediaStore 是每路径一次 query：清空回收站时可达数千条，
             // 必须离开主线程执行；启动系统授权弹窗仍回主线程。
+            // 仅 localPaths 允许进入 MediaStore / SAF，ext:// 绝不走本地系统删除流程。
             val request = withContext(Dispatchers.IO) {
-                MediaStoreDeleteRequest.create(context, distinct)
+                MediaStoreDeleteRequest.create(context, localPaths)
             }
             if (request == null) {
                 // 全部无法解析（.nomedia/未索引目录）：先消费已有授权，无覆盖再引导 SAF
-                offerSafFor(distinct, clearTrash)
+                offerSafFor(localPaths, clearTrash)
             } else {
-                pendingSystemDeletePaths = distinct
+                pendingSystemDeletePaths = localPaths
                 pendingClearTrash = clearTrash
                 pendingUnresolvedCount = request.unresolvedPaths.size
                 pendingUnresolvedPaths = request.unresolvedPaths
@@ -328,6 +362,9 @@ fun TrashScreen(
                 clearPendingDelete(pendingSafPaths)
                 pendingSafPaths = emptyList()
                 safClearTrash = false
+                if (pendingAccumulatedLocalDeleted.isNotEmpty() || pendingExtDeletePaths.isNotEmpty()) {
+                    dispatchMergedPurge(emptyList(), clear = false, allLocalSettled = false)
+                }
             },
             icon = {
                 Icon(
@@ -359,8 +396,8 @@ fun TrashScreen(
                     val clear = safClearTrash
                     pendingSafPaths = emptyList()
                     safClearTrash = false
-                    // 用户拒绝授权：仍走仓库链路尽力删（多数会 MISSING/FAILED 落墓碑）
-                    if (clear) onClearTrash() else onPermanentlyDelete(paths)
+                    // 用户拒绝授权：仍走仓库链路尽力删（多数会 MISSING/FAILED 落墓碑），并合并外部路径
+                    dispatchMergedPurge(paths, clear = clear, allLocalSettled = true)
                 }) { Text("暂不授权") }
             },
         )
@@ -673,7 +710,7 @@ private fun TrashItemRow(
             Box(modifier = Modifier.size(56.dp)) {
                 AsyncImage(
                     model = ImageRequest.Builder(LocalContext.current)
-                        .data(java.io.File(item.thumbnailPath ?: item.filePath))
+                        .data(MediaCoilModel.forPath(item.thumbnailPath ?: item.filePath, ThumbnailIdentity.SIZE_GRID))
                         .crossfade(true)
                         .size(112)
                         .build(),

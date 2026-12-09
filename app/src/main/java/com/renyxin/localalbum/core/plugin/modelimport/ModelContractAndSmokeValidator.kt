@@ -2,6 +2,7 @@ package com.renyxin.localalbum.core.plugin.modelimport
 
 import com.renyxin.localalbum.core.plugin.PluginManifest.TensorDataType
 import com.renyxin.localalbum.core.plugin.capability.builtin.ClipBpeTokenizer
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -69,189 +70,412 @@ class ModelContractAndSmokeValidator(
         manifest: ImportedModelManifest,
         contract: ImportedSlotContract.SemanticClipContract,
     ) {
-        val visualFile = resolveDeclaredFile(contentDir, manifest, "visualModel")
+        val effectiveMode = manifest.mode ?: contract.mode
+        val isV2 = manifest.schemaVersion >= 2
+        val seqLen = if (isV2) contract.maxSeqLen else contract.contextLength
         val textFile = resolveDeclaredFile(contentDir, manifest, "textModel")
-        val vocabFile = resolveDeclaredFile(contentDir, manifest, "vocab")
-        val mergesFile = resolveDeclaredFile(contentDir, manifest, "merges")
 
-        // 1) 词表 & merges 校验
-        val vocabObj = try {
-            JSONObject(vocabFile.readText(StandardCharsets.UTF_8))
-        } catch (e: Exception) {
-            throw ModelImportException("semantic vocab.json 解析失败: ${e.message}", e)
-        }
-        if (vocabObj.length() == 0) {
-            throw ModelImportException("semantic vocab.json 不能为空")
-        }
-        var hasSot = false
-        var hasEot = false
-        val keys = vocabObj.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            val id = vocabObj.optInt(k, -1)
-            if (id < 0) throw ModelImportException("vocab 条目 '$k' token id 非法")
-            if (id == contract.sotTokenId) hasSot = true
-            if (id == contract.eotTokenId) hasEot = true
-        }
-        if (!hasSot || !hasEot) {
-            throw ModelImportException(
-                "semantic vocab.json 缺少 contract 声明的特殊 token (sot=${contract.sotTokenId}, eot=${contract.eotTokenId})",
-            )
+        if (effectiveMode == ModelImportSpec.MODE_TEXT_ONLY_COMPANION &&
+            manifest.files.containsKey("visualModel")
+        ) {
+            throw ModelImportException("semantic text_only_companion 禁止包含 visualModel")
         }
 
-        val mergeCount = mergesFile.bufferedReader(StandardCharsets.UTF_8).useLines { lines ->
-            lines.count { line ->
-                val t = line.trim()
-                t.isNotEmpty() && !t.startsWith("#") && t.contains(' ')
-            }
+        val visualFile = if (effectiveMode == ModelImportSpec.MODE_FULL_DUAL_ENCODER) {
+            resolveDeclaredFile(contentDir, manifest, "visualModel")
+        } else {
+            null
         }
-        if (mergeCount <= 0) {
-            throw ModelImportException("semantic merges.txt 不包含有效 BPE 合并规则")
-        }
-        // 验证 ClipBpeTokenizer 可正常构造并编码
-        try {
-            vocabFile.bufferedReader(StandardCharsets.UTF_8).use { vr ->
-                mergesFile.bufferedReader(StandardCharsets.UTF_8).use { mr ->
-                    val tk = ClipBpeTokenizer(vr, mr, contract.contextLength)
-                    val encoded = tk.encode("a photo of a cat")
-                    if (encoded.size != contract.contextLength) {
-                        throw ModelImportException("BPE 编码长度异常: ${encoded.size}")
+
+        // 1) 分词器资产校验（不导入 full-only 分词器实现类）
+        when (contract.tokenizerType) {
+            ModelImportSpec.TOKENIZER_BYTE_BPE -> {
+                val vocabFile = resolveDeclaredFile(contentDir, manifest, "vocab")
+                val mergesFile = resolveDeclaredFile(contentDir, manifest, "merges")
+                val vocabObj = try {
+                    JSONObject(TextAssetSyntaxValidator.decodeStrictUtf8(vocabFile, "vocab"))
+                } catch (e: ModelImportException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw ModelImportException("semantic vocab.json 解析失败: ${e.message}", e)
+                }
+                if (vocabObj.length() == 0) {
+                    throw ModelImportException("semantic vocab.json 不能为空")
+                }
+                var hasSot = false
+                var hasEot = false
+                val keys = vocabObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val id = vocabObj.optInt(k, -1)
+                    if (id < 0) throw ModelImportException("vocab 条目 '$k' token id 非法")
+                    if (id == contract.sotTokenId) hasSot = true
+                    if (id == contract.eotTokenId) hasEot = true
+                }
+                if (!hasSot || !hasEot) {
+                    throw ModelImportException(
+                        "semantic vocab.json 缺少 contract 声明的特殊 token (sot=${contract.sotTokenId}, eot=${contract.eotTokenId})",
+                    )
+                }
+
+                val mergesText = TextAssetSyntaxValidator.decodeStrictUtf8(mergesFile, "merges")
+                val mergeCount = mergesText.lineSequence().count { line ->
+                    val t = line.trim()
+                    t.isNotEmpty() && !t.startsWith("#") && t.contains(' ')
+                }
+                if (mergeCount <= 0) {
+                    throw ModelImportException("semantic merges.txt 不包含有效 BPE 合并规则")
+                }
+                try {
+                    vocabFile.bufferedReader(StandardCharsets.UTF_8).use { vr ->
+                        mergesFile.bufferedReader(StandardCharsets.UTF_8).use { mr ->
+                            val tk = ClipBpeTokenizer(vr, mr, seqLen)
+                            val encoded = tk.encode("a photo of a cat")
+                            if (encoded.size != seqLen) {
+                                throw ModelImportException("BPE 编码长度异常: ${encoded.size}")
+                            }
+                        }
                     }
+                } catch (e: ModelImportException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw ModelImportException("CLIP BPE 分词器初始化失败: ${e.message}", e)
                 }
             }
-        } catch (e: ModelImportException) {
-            throw e
-        } catch (e: Exception) {
-            throw ModelImportException("CLIP BPE 分词器初始化失败: ${e.message}", e)
+            ModelImportSpec.TOKENIZER_WORDPIECE -> {
+                val hasVocabTxt = manifest.files.containsKey("vocabTxt")
+                val hasTokenizerJson = manifest.files.containsKey("tokenizerJson")
+                if (!hasVocabTxt && !hasTokenizerJson) {
+                    throw ModelImportException("wordpiece semantic 模型必须提供 vocabTxt 或 tokenizerJson")
+                }
+                if (hasVocabTxt) {
+                    validateVocabTxtFile(resolveDeclaredFile(contentDir, manifest, "vocabTxt"))
+                }
+                if (hasTokenizerJson) {
+                    validateTokenizerJsonFile(resolveDeclaredFile(contentDir, manifest, "tokenizerJson"))
+                }
+            }
+            ModelImportSpec.TOKENIZER_SENTENCEPIECE -> {
+                val hasSpModel = manifest.files.containsKey("spModel")
+                val hasTokenizerJson = manifest.files.containsKey("tokenizerJson")
+                if (!hasSpModel && !hasTokenizerJson) {
+                    throw ModelImportException("sentencepiece semantic 模型必须提供 spModel 或 tokenizerJson")
+                }
+                if (hasSpModel) {
+                    val spFile = resolveDeclaredFile(contentDir, manifest, "spModel")
+                    TextAssetSyntaxValidator.validateSentencePieceModelProto(spFile)
+                }
+                if (hasTokenizerJson) {
+                    validateTokenizerJsonFile(resolveDeclaredFile(contentDir, manifest, "tokenizerJson"))
+                }
+            }
+            else -> throw ModelImportException("不支持的 tokenizerType: ${contract.tokenizerType}")
         }
 
-        // 2) Visual ONNX 静态校验
-        val visualGraph = OnnxGraphInspector.inspect(visualFile)
-        val vIn = visualGraph.inputs.singleOrNull()
-            ?: throw ModelImportException("semantic visualModel 必须仅有 1 个输入，实际=${visualGraph.inputs.size}")
-        if (vIn.elemType != OnnxGraphInspector.OnnxElemType.FLOAT) {
-            throw ModelImportException("semantic visualModel 输入类型必须为 FLOAT，实际=${vIn.elemType}")
+        if (manifest.files.containsKey("tokenizerConfig")) {
+            val cfgFile = resolveDeclaredFile(contentDir, manifest, "tokenizerConfig")
+            val cfgText = TextAssetSyntaxValidator.decodeStrictUtf8(cfgFile, "tokenizerConfig")
+            try {
+                JSONObject(cfgText)
+            } catch (e: Exception) {
+                throw ModelImportException("tokenizerConfig JSON 解析失败: ${e.message}", e)
+            }
         }
-        if (vIn.dims.size != 4) {
-            throw ModelImportException("semantic visualModel 输入 rank 必须为 4 (NCHW)，实际=${vIn.dims.size}")
-        }
-        checkStaticDim(vIn.dims[1], 3L, "visualModel channel")
-        checkStaticDim(vIn.dims[2], contract.imageSize.toLong(), "visualModel height")
-        checkStaticDim(vIn.dims[3], contract.imageSize.toLong(), "visualModel width")
 
-        val vOut = visualGraph.outputs.firstOrNull()
-            ?: throw ModelImportException("semantic visualModel 缺少输出张量")
-        if (vOut.elemType != OnnxGraphInspector.OnnxElemType.FLOAT) {
-            throw ModelImportException("semantic visualModel 输出类型必须为 FLOAT，实际=${vOut.elemType}")
+        // 2) Visual ONNX 静态校验（仅 full_dual_encoder）
+        if (visualFile != null) {
+            val visualGraph = OnnxGraphInspector.inspect(visualFile)
+            val vIn = visualGraph.inputs.singleOrNull()
+                ?: throw ModelImportException("semantic visualModel 必须仅有 1 个输入，实际=${visualGraph.inputs.size}")
+            if (vIn.elemType != OnnxGraphInspector.OnnxElemType.FLOAT) {
+                throw ModelImportException("semantic visualModel 输入类型必须为 FLOAT，实际=${vIn.elemType}")
+            }
+            if (vIn.dims.size != 4) {
+                throw ModelImportException("semantic visualModel 输入 rank 必须为 4 (NCHW)，实际=${vIn.dims.size}")
+            }
+            checkStaticDim(vIn.dims[1], 3L, "visualModel channel")
+            checkStaticDim(vIn.dims[2], contract.imageSize.toLong(), "visualModel height")
+            checkStaticDim(vIn.dims[3], contract.imageSize.toLong(), "visualModel width")
+
+            val vOut = visualGraph.outputs.firstOrNull()
+                ?: throw ModelImportException("semantic visualModel 缺少输出张量")
+            if (vOut.elemType != OnnxGraphInspector.OnnxElemType.FLOAT) {
+                throw ModelImportException("semantic visualModel 输出类型必须为 FLOAT，实际=${vOut.elemType}")
+            }
+            if (vOut.dims.size !in 2..3) {
+                throw ModelImportException("semantic visualModel 输出 rank 必须为 2 或 3，实际=${vOut.dims.size}")
+            }
+            checkStaticDim(vOut.dims.last(), contract.embeddingDim.toLong(), "visualModel embeddingDim")
         }
-        if (vOut.dims.size !in 2..3) {
-            throw ModelImportException("semantic visualModel 输出 rank 必须为 2 或 3，实际=${vOut.dims.size}")
-        }
-        checkStaticDim(vOut.dims.last(), contract.embeddingDim.toLong(), "visualModel embeddingDim")
 
         // 3) Text ONNX 静态校验
         val textGraph = OnnxGraphInspector.inspect(textFile)
-        val tIn = textGraph.inputs.singleOrNull()
-            ?: throw ModelImportException("semantic textModel 必须仅有 1 个输入，实际=${textGraph.inputs.size}")
-        if (tIn.elemType != OnnxGraphInspector.OnnxElemType.INT64 &&
-            tIn.elemType != OnnxGraphInspector.OnnxElemType.INT32
-        ) {
-            throw ModelImportException("semantic textModel 输入类型必须为 INT64 或 INT32，实际=${tIn.elemType}")
-        }
-        if (tIn.dims.size != 2) {
-            throw ModelImportException("semantic textModel 输入 rank 必须为 2 [B, L]，实际=${tIn.dims.size}")
-        }
-        checkStaticDim(tIn.dims[1], contract.contextLength.toLong(), "textModel contextLength")
+        val bindings = contract.inputBindings
+        if (!isV2) {
+            val tIn = textGraph.inputs.singleOrNull()
+                ?: throw ModelImportException("semantic textModel 必须仅有 1 个输入，实际=${textGraph.inputs.size}")
+            if (tIn.elemType != OnnxGraphInspector.OnnxElemType.INT64 &&
+                tIn.elemType != OnnxGraphInspector.OnnxElemType.INT32
+            ) {
+                throw ModelImportException("semantic textModel 输入类型必须为 INT64 或 INT32，实际=${tIn.elemType}")
+            }
+            if (tIn.dims.size != 2) {
+                throw ModelImportException("semantic textModel 输入 rank 必须为 2 [B, L]，实际=${tIn.dims.size}")
+            }
+            checkStaticDim(tIn.dims[1], seqLen.toLong(), "textModel contextLength")
 
-        val tOut = textGraph.outputs.firstOrNull()
-            ?: throw ModelImportException("semantic textModel 缺少输出张量")
-        if (tOut.elemType != OnnxGraphInspector.OnnxElemType.FLOAT) {
-            throw ModelImportException("semantic textModel 输出类型必须为 FLOAT，实际=${tOut.elemType}")
-        }
-        if (tOut.dims.size !in 2..3) {
-            throw ModelImportException("semantic textModel 输出 rank 必须为 2 或 3，实际=${tOut.dims.size}")
-        }
-        checkStaticDim(tOut.dims.last(), contract.embeddingDim.toLong(), "textModel embeddingDim")
-
-        // 4) 运行时哑推理自检
-        runtimeVerifier.verifyOnnx(
-            modelFile = visualFile,
-            timeoutMs = smokeTimeoutMs,
-            planInputs = { inputs, outputs ->
-                val pIn = inputs.singleOrNull()
-                    ?: throw ModelImportException("visualModel 运行时输入数量异常: ${inputs.size}")
-                if (pIn.dataType != TensorDataType.FLOAT32 || pIn.shape.size != 4) {
-                    throw ModelImportException("visualModel 运行时输入契约不匹配: ${pIn.dataType} ${pIn.shape.contentToString()}")
+            val tOut = textGraph.outputs.singleOrNull()
+                ?: throw ModelImportException("v1 semantic textModel 必须仅有 1 个输出，实际=${textGraph.outputs.size}")
+            if (tOut.elemType != OnnxGraphInspector.OnnxElemType.FLOAT) {
+                throw ModelImportException("semantic textModel 输出类型必须为 FLOAT，实际=${tOut.elemType}")
+            }
+            if (tOut.dims.size != 2) {
+                throw ModelImportException("v1 semantic textModel 输出 rank 必须为 2，实际=${tOut.dims.size}")
+            }
+            checkStaticDim(tOut.dims.last(), contract.embeddingDim.toLong(), "textModel embeddingDim")
+        } else {
+            if (textGraph.inputs.size !in 1..3) {
+                throw ModelImportException("v2 semantic textModel 输入数量必须为 1..3，实际=${textGraph.inputs.size}")
+            }
+            val expectedStaticElem = when (bindings?.dtype) {
+                "int64" -> OnnxGraphInspector.OnnxElemType.INT64
+                "int32" -> OnnxGraphInspector.OnnxElemType.INT32
+                else -> null
+            }
+            val modelInputNames = ArrayList<String>(textGraph.inputs.size)
+            for (tIn in textGraph.inputs) {
+                if (tIn.elemType != OnnxGraphInspector.OnnxElemType.INT64 &&
+                    tIn.elemType != OnnxGraphInspector.OnnxElemType.INT32
+                ) {
+                    throw ModelImportException("v2 semantic textModel 输入 '${tIn.name}' 类型必须为 INT64 或 INT32，实际=${tIn.elemType}")
                 }
-                checkRuntimeDim(pIn.shape[1], 3L, "visualModel channel")
-                checkRuntimeDim(pIn.shape[2], contract.imageSize.toLong(), "visualModel height")
-                checkRuntimeDim(pIn.shape[3], contract.imageSize.toLong(), "visualModel width")
-
-                val pOut = outputs.firstOrNull()
-                    ?: throw ModelImportException("visualModel 运行时缺少输出")
-                if (pOut.dataType != TensorDataType.FLOAT32 || pOut.shape.size !in 2..3) {
-                    throw ModelImportException("visualModel 运行时输出契约不匹配: ${pOut.dataType} ${pOut.shape.contentToString()}")
-                }
-                checkRuntimeDim(pOut.shape.last(), contract.embeddingDim.toLong(), "visualModel embeddingDim")
-
-                mapOf(
-                    pIn.name to ModelRuntimeVerifier.DummyInputSpec.Float4d(
-                        longArrayOf(1L, 3L, contract.imageSize.toLong(), contract.imageSize.toLong()),
-                    ),
-                )
-            },
-            validateOutputs = { outputs ->
-                val out = outputs.firstOrNull()
-                    ?: throw ModelImportException("visualModel 哑推理无输出")
-                if (out.shape.size !in 2..3 || out.shape.last() != contract.embeddingDim.toLong()) {
+                if (expectedStaticElem != null && tIn.elemType != expectedStaticElem) {
                     throw ModelImportException(
-                        "visualModel 哑推理输出维度不匹配: ${out.shape.contentToString()} 期望末尾=${contract.embeddingDim}",
+                        "v2 semantic textModel 输入 '${tIn.name}' 类型 ${tIn.elemType} 与 inputBindings.dtype=${bindings?.dtype} 不匹配",
                     )
                 }
-                val floats = out.floatValues
-                if (floats == null || floats.size < contract.embeddingDim) {
-                    throw ModelImportException("visualModel 哑推理输出数值无效")
+                if (tIn.dims.size != 2) {
+                    throw ModelImportException("v2 semantic textModel 输入 '${tIn.name}' rank 必须为 2 [B, L]，实际=${tIn.dims.size}")
                 }
-            },
-        )
+                checkStaticDim(tIn.dims[1], seqLen.toLong(), "textModel input '${tIn.name}' maxSeqLen")
+                modelInputNames.add(tIn.name)
+            }
+            val modelInputSet = modelInputNames.toSet()
+            if (modelInputSet.size != modelInputNames.size) {
+                throw ModelImportException("v2 semantic textModel 存在重复输入张量名: $modelInputNames")
+            }
+            if (bindings != null) {
+                val boundNames = listOfNotNull(
+                    bindings.inputIdsName,
+                    bindings.attentionMaskName,
+                    bindings.tokenTypeIdsName,
+                ).toSet()
+                val missingInModel = boundNames - modelInputSet
+                if (missingInModel.isNotEmpty()) {
+                    throw ModelImportException(
+                        "contract.inputBindings 引用了 textModel 中不存在的输入张量: ${missingInModel.sorted().joinToString()}",
+                    )
+                }
+                val unboundInModel = modelInputSet - boundNames
+                if (unboundInModel.isNotEmpty()) {
+                    throw ModelImportException(
+                        "textModel 存在未被 contract.inputBindings 绑定的输入张量: ${unboundInModel.sorted().joinToString()}",
+                    )
+                }
+            } else if (textGraph.inputs.size > 1) {
+                throw ModelImportException(
+                    "v2 semantic textModel 有 ${textGraph.inputs.size} 个输入，必须声明 contract.inputBindings",
+                )
+            }
+
+            val tOut = textGraph.outputs.firstOrNull()
+                ?: throw ModelImportException("v2 semantic textModel 缺少输出张量")
+            if (tOut.elemType != OnnxGraphInspector.OnnxElemType.FLOAT) {
+                throw ModelImportException("v2 semantic textModel 输出类型必须为 FLOAT，实际=${tOut.elemType}")
+            }
+            if (tOut.dims.size !in 2..3) {
+                throw ModelImportException("v2 semantic textModel 主输出 rank 必须为 2 或 3，实际=${tOut.dims.size}")
+            }
+            checkStaticDim(tOut.dims.last(), contract.embeddingDim.toLong(), "textModel embeddingDim")
+        }
+
+        // 4) 运行时哑推理自检
+        if (visualFile != null) {
+            runtimeVerifier.verifyOnnx(
+                modelFile = visualFile,
+                timeoutMs = smokeTimeoutMs,
+                planInputs = { inputs, outputs ->
+                    val pIn = inputs.singleOrNull()
+                        ?: throw ModelImportException("visualModel 运行时输入数量异常: ${inputs.size}")
+                    if (pIn.dataType != TensorDataType.FLOAT32 || pIn.shape.size != 4) {
+                        throw ModelImportException("visualModel 运行时输入契约不匹配: ${pIn.dataType} ${pIn.shape.contentToString()}")
+                    }
+                    checkRuntimeDim(pIn.shape[1], 3L, "visualModel channel")
+                    checkRuntimeDim(pIn.shape[2], contract.imageSize.toLong(), "visualModel height")
+                    checkRuntimeDim(pIn.shape[3], contract.imageSize.toLong(), "visualModel width")
+
+                    val pOut = outputs.firstOrNull()
+                        ?: throw ModelImportException("visualModel 运行时缺少输出")
+                    if (pOut.dataType != TensorDataType.FLOAT32 || pOut.shape.size !in 2..3) {
+                        throw ModelImportException("visualModel 运行时输出契约不匹配: ${pOut.dataType} ${pOut.shape.contentToString()}")
+                    }
+                    checkRuntimeDim(pOut.shape.last(), contract.embeddingDim.toLong(), "visualModel embeddingDim")
+
+                    mapOf(
+                        pIn.name to ModelRuntimeVerifier.DummyInputSpec.Float4d(
+                            longArrayOf(1L, 3L, contract.imageSize.toLong(), contract.imageSize.toLong()),
+                        ),
+                    )
+                },
+                validateOutputs = { outputs ->
+                    val out = outputs.firstOrNull()
+                        ?: throw ModelImportException("visualModel 哑推理无输出")
+                    if (out.shape.size !in 2..3 || out.shape.last() != contract.embeddingDim.toLong()) {
+                        throw ModelImportException(
+                            "visualModel 哑推理输出维度不匹配: ${out.shape.contentToString()} 期望末尾=${contract.embeddingDim}",
+                        )
+                    }
+                    val floats = out.floatValues
+                    if (floats == null || floats.size < contract.embeddingDim) {
+                        throw ModelImportException("visualModel 哑推理输出数值无效")
+                    }
+                },
+            )
+        }
 
         runtimeVerifier.verifyOnnx(
             modelFile = textFile,
             timeoutMs = smokeTimeoutMs,
             planInputs = { inputs, outputs ->
-                val pIn = inputs.singleOrNull()
-                    ?: throw ModelImportException("textModel 运行时输入数量异常: ${inputs.size}")
-                if ((pIn.dataType != TensorDataType.INT64 && pIn.dataType != TensorDataType.INT32) ||
-                    pIn.shape.size != 2
-                ) {
-                    throw ModelImportException("textModel 运行时输入契约不匹配: ${pIn.dataType} ${pIn.shape.contentToString()}")
-                }
-                checkRuntimeDim(pIn.shape[1], contract.contextLength.toLong(), "textModel contextLength")
+                if (!isV2) {
+                    val pIn = inputs.singleOrNull()
+                        ?: throw ModelImportException("textModel 运行时输入数量异常: ${inputs.size}")
+                    if ((pIn.dataType != TensorDataType.INT64 && pIn.dataType != TensorDataType.INT32) ||
+                        pIn.shape.size != 2
+                    ) {
+                        throw ModelImportException("textModel 运行时输入契约不匹配: ${pIn.dataType} ${pIn.shape.contentToString()}")
+                    }
+                    checkRuntimeDim(pIn.shape[1], seqLen.toLong(), "textModel contextLength")
 
-                val pOut = outputs.firstOrNull()
-                    ?: throw ModelImportException("textModel 运行时缺少输出")
-                if (pOut.dataType != TensorDataType.FLOAT32 || pOut.shape.size !in 2..3) {
-                    throw ModelImportException("textModel 运行时输出契约不匹配: ${pOut.dataType} ${pOut.shape.contentToString()}")
-                }
-                checkRuntimeDim(pOut.shape.last(), contract.embeddingDim.toLong(), "textModel embeddingDim")
+                    val pOut = outputs.singleOrNull()
+                        ?: throw ModelImportException("v1 textModel 运行时输出数量异常: ${outputs.size}")
+                    if (pOut.dataType != TensorDataType.FLOAT32 || pOut.shape.size != 2) {
+                        throw ModelImportException("v1 textModel 运行时输出契约不匹配: ${pOut.dataType} ${pOut.shape.contentToString()}")
+                    }
+                    checkRuntimeDim(pOut.shape.last(), contract.embeddingDim.toLong(), "textModel embeddingDim")
 
-                val dummyIds = LongArray(contract.contextLength)
-                dummyIds[0] = contract.sotTokenId.toLong()
-                if (contract.contextLength > 1) {
-                    dummyIds[1] = contract.eotTokenId.toLong()
+                    val dummyIds = LongArray(seqLen)
+                    dummyIds[0] = contract.sotTokenId.toLong()
+                    if (seqLen > 1) {
+                        dummyIds[1] = contract.eotTokenId.toLong()
+                    }
+                    mapOf(
+                        pIn.name to ModelRuntimeVerifier.DummyInputSpec.TokenIds2d(
+                            shape = longArrayOf(1L, seqLen.toLong()),
+                            tokenIds = dummyIds,
+                            dataType = pIn.dataType,
+                        ),
+                    )
+                } else {
+                    if (inputs.size !in 1..3) {
+                        throw ModelImportException("v2 textModel 运行时输入数量异常: ${inputs.size}")
+                    }
+                    val expectedDtype = when (bindings?.dtype) {
+                        "int64" -> TensorDataType.INT64
+                        "int32" -> TensorDataType.INT32
+                        else -> null
+                    }
+                    val inputByName = LinkedHashMap<String, ModelRuntimeVerifier.ProbedTensor>(inputs.size)
+                    for (pIn in inputs) {
+                        if ((pIn.dataType != TensorDataType.INT64 && pIn.dataType != TensorDataType.INT32) ||
+                            pIn.shape.size != 2
+                        ) {
+                            throw ModelImportException("v2 textModel 运行时输入契约不匹配 '${pIn.name}': ${pIn.dataType} ${pIn.shape.contentToString()}")
+                        }
+                        if (expectedDtype != null && pIn.dataType != expectedDtype) {
+                            throw ModelImportException("v2 textModel 运行时输入 '${pIn.name}' dtype=${pIn.dataType} 与 $expectedDtype 不匹配")
+                        }
+                        checkRuntimeDim(pIn.shape[1], seqLen.toLong(), "textModel '${pIn.name}' maxSeqLen")
+                        inputByName[pIn.name] = pIn
+                    }
+                    if (bindings != null) {
+                        val boundNames = listOfNotNull(
+                            bindings.inputIdsName,
+                            bindings.attentionMaskName,
+                            bindings.tokenTypeIdsName,
+                        ).toSet()
+                        if (boundNames != inputByName.keys) {
+                            throw ModelImportException("v2 textModel 运行时输入名 ${inputByName.keys} 与 inputBindings $boundNames 不匹配")
+                        }
+                    } else if (inputs.size > 1) {
+                        throw ModelImportException("v2 textModel 有 ${inputs.size} 个运行时输入，必须提供 inputBindings")
+                    }
+
+                    val pOut = outputs.firstOrNull()
+                        ?: throw ModelImportException("v2 textModel 运行时缺少输出")
+                    if (pOut.dataType != TensorDataType.FLOAT32 || pOut.shape.size !in 2..3) {
+                        throw ModelImportException("v2 textModel 运行时输出契约不匹配: ${pOut.dataType} ${pOut.shape.contentToString()}")
+                    }
+                    checkRuntimeDim(pOut.shape.last(), contract.embeddingDim.toLong(), "textModel embeddingDim")
+
+                    val dummyShape = longArrayOf(1L, seqLen.toLong())
+                    val dummyIds = LongArray(seqLen).apply {
+                        if (contract.tokenizerType == ModelImportSpec.TOKENIZER_BYTE_BPE) {
+                            this[0] = contract.sotTokenId.toLong()
+                            if (seqLen > 1) this[1] = contract.eotTokenId.toLong()
+                        } else {
+                            this[0] = 1L
+                            if (seqLen > 1) this[1] = 2L
+                        }
+                    }
+                    val dummyMask = LongArray(seqLen).apply {
+                        this[0] = 1L
+                        if (seqLen > 1) this[1] = 1L
+                    }
+                    val dummyTypes = LongArray(seqLen)
+
+                    val feed = LinkedHashMap<String, ModelRuntimeVerifier.DummyInputSpec>(inputs.size)
+                    if (bindings != null) {
+                        val idsIn = inputByName.getValue(bindings.inputIdsName)
+                        feed[bindings.inputIdsName] = ModelRuntimeVerifier.DummyInputSpec.TokenIds2d(
+                            shape = dummyShape,
+                            tokenIds = dummyIds,
+                            dataType = idsIn.dataType,
+                        )
+                        bindings.attentionMaskName?.let { maskName ->
+                            val maskIn = inputByName.getValue(maskName)
+                            feed[maskName] = ModelRuntimeVerifier.DummyInputSpec.TokenIds2d(
+                                shape = dummyShape,
+                                tokenIds = dummyMask,
+                                dataType = maskIn.dataType,
+                            )
+                        }
+                        bindings.tokenTypeIdsName?.let { typeName ->
+                            val typeIn = inputByName.getValue(typeName)
+                            feed[typeName] = ModelRuntimeVerifier.DummyInputSpec.TokenIds2d(
+                                shape = dummyShape,
+                                tokenIds = dummyTypes,
+                                dataType = typeIn.dataType,
+                            )
+                        }
+                    } else {
+                        val pIn = inputs.single()
+                        feed[pIn.name] = ModelRuntimeVerifier.DummyInputSpec.TokenIds2d(
+                            shape = dummyShape,
+                            tokenIds = dummyIds,
+                            dataType = pIn.dataType,
+                        )
+                    }
+                    feed
                 }
-                mapOf(
-                    pIn.name to ModelRuntimeVerifier.DummyInputSpec.TokenIds2d(
-                        shape = longArrayOf(1L, contract.contextLength.toLong()),
-                        tokenIds = dummyIds,
-                        dataType = pIn.dataType,
-                    ),
-                )
             },
             validateOutputs = { outputs ->
-                val out = outputs.firstOrNull()
-                    ?: throw ModelImportException("textModel 哑推理无输出")
-                if (out.shape.size !in 2..3 || out.shape.last() != contract.embeddingDim.toLong()) {
+                val out = if (!isV2) outputs.singleOrNull() else outputs.firstOrNull()
+                if (out == null) {
+                    throw ModelImportException("textModel 哑推理无输出")
+                }
+                val validRank = if (!isV2) out.shape.size == 2 else out.shape.size in 2..3
+                if (!validRank || out.shape.last() != contract.embeddingDim.toLong()) {
                     throw ModelImportException(
                         "textModel 哑推理输出维度不匹配: ${out.shape.contentToString()} 期望末尾=${contract.embeddingDim}",
                     )
@@ -262,6 +486,80 @@ class ModelContractAndSmokeValidator(
                 }
             },
         )
+    }
+
+    private fun validateVocabTxtFile(file: File) {
+        val text = TextAssetSyntaxValidator.decodeStrictUtf8(file, "vocabTxt")
+        val normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        val lines = normalized.split('\n').toMutableList()
+        while (lines.isNotEmpty() && lines.last().isEmpty()) {
+            lines.removeAt(lines.lastIndex)
+        }
+        if (lines.isEmpty()) {
+            throw ModelImportException("semantic vocabTxt 不能为空")
+        }
+        for ((idx, line) in lines.withIndex()) {
+            if (line.isBlank()) {
+                throw ModelImportException("semantic vocabTxt 第 ${idx + 1} 行为空白行")
+            }
+        }
+    }
+
+    private fun validateTokenizerJsonFile(file: File) {
+        val text = TextAssetSyntaxValidator.decodeStrictUtf8(file, "tokenizerJson")
+        val root = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            throw ModelImportException("tokenizerJson JSON 解析失败: ${e.message}", e)
+        }
+        val model = root.optJSONObject("model")
+            ?: throw ModelImportException("tokenizerJson 缺少非空 'model' 对象")
+        if (model.length() == 0) {
+            throw ModelImportException("tokenizerJson 'model' 对象不能为空")
+        }
+        val vocabRaw = model.opt("vocab")
+        when (vocabRaw) {
+            is JSONObject -> {
+                if (vocabRaw.length() == 0) {
+                    throw ModelImportException("tokenizerJson model.vocab 对象不能为空")
+                }
+                val keys = vocabRaw.keys()
+                while (keys.hasNext()) {
+                    val tok = keys.next()
+                    val rawId = vocabRaw.opt(tok)
+                    val id = when (rawId) {
+                        is Int -> rawId.toLong()
+                        is Long -> rawId
+                        else -> -1L
+                    }
+                    if (id < 0L) {
+                        throw ModelImportException("tokenizerJson model.vocab['$tok'] token id 非法: $rawId")
+                    }
+                }
+            }
+            is JSONArray -> {
+                if (vocabRaw.length() == 0) {
+                    throw ModelImportException("tokenizerJson model.vocab 数组不能为空")
+                }
+                for (i in 0 until vocabRaw.length()) {
+                    val item = vocabRaw.opt(i) as? JSONArray
+                    if (item == null || item.length() != 2 || item.opt(0) !is String) {
+                        throw ModelImportException("tokenizerJson Unigram model.vocab[$i] 格式无效")
+                    }
+                    val scoreNum = item.opt(1) as? Number
+                        ?: throw ModelImportException("tokenizerJson Unigram model.vocab[$i] 分数必须为数值")
+                    if (!scoreNum.toDouble().isFinite()) {
+                        throw ModelImportException("tokenizerJson Unigram model.vocab[$i] 分数非有限值")
+                    }
+                }
+            }
+            else -> {
+                throw ModelImportException("tokenizerJson model.vocab 必须是非空 JSON 对象或 Unigram 词条数组")
+            }
+        }
+        if (root.has("added_tokens") && !root.isNull("added_tokens") && root.opt("added_tokens") !is JSONArray) {
+            throw ModelImportException("tokenizerJson added_tokens 必须为数组")
+        }
     }
 
     // ===================== 2. Scene =====================

@@ -11,6 +11,7 @@ import com.renyxin.localalbum.data.db.entity.HomeMediaSnapshotEntity
 abstract class HomeMediaSnapshotDao {
     @Query(
         """SELECT * FROM home_media_snapshot
+           WHERE isOnline = 1
            ORDER BY capturedAtMs DESC, filePath ASC""",
     )
     abstract fun pagingSource(): PagingSource<Int, HomeMediaSnapshotEntity>
@@ -18,13 +19,13 @@ abstract class HomeMediaSnapshotDao {
     @Query("SELECT * FROM home_media_snapshot WHERE filePath = :path LIMIT 1")
     abstract suspend fun getByPath(path: String): HomeMediaSnapshotEntity?
 
-    @Query("SELECT COUNT(*) FROM home_media_snapshot")
+    @Query("SELECT COUNT(*) FROM home_media_snapshot WHERE isOnline = 1")
     abstract suspend fun count(): Int
 
-    @Query("SELECT COALESCE(MAX(publishedGeneration), 0) FROM home_media_snapshot")
+    @Query("SELECT COALESCE(MAX(publishedGeneration), 0) FROM home_media_snapshot WHERE isOnline = 1")
     abstract suspend fun publishedGeneration(): Long
 
-    @Query("SELECT COUNT(DISTINCT publishedGeneration) FROM home_media_snapshot")
+    @Query("SELECT COUNT(DISTINCT publishedGeneration) FROM home_media_snapshot WHERE isOnline = 1")
     abstract suspend fun distinctPublishedGenerationCount(): Int
 
     @Query("DELETE FROM home_media_snapshot")
@@ -40,7 +41,7 @@ abstract class HomeMediaSnapshotDao {
                filePath,fileName,mediaType,capturedAtMs,modifiedAtMs,fileSize,isFavorite,
                width,height,mimeType,durationMs,parentPath,latitude,longitude,make,model,
                aperture,focalLength,iso,exposureTime,orientation,thumbnailPath,thumbnailState,
-               isCorrupted,publishedGeneration
+               isCorrupted,publishedGeneration,libraryId,isOnline
            )
            SELECT media.filePath,media.fileName,media.mediaType,media.capturedAtMs,
                media.modifiedAtMs,media.fileSize,media.isFavorite,media.width,media.height,
@@ -48,7 +49,7 @@ abstract class HomeMediaSnapshotDao {
                media.make,media.model,media.aperture,media.focalLength,media.iso,
                media.exposureTime,media.orientation,cache.path,
                CASE WHEN cache.path IS NULL THEN 'PLACEHOLDER' ELSE 'READY' END,
-               media.isCorrupted,:generation
+               media.isCorrupted,:generation,media.libraryId,media.isOnline
            FROM media_items AS media
            LEFT JOIN thumbnail_cache_entries AS cache
              ON cache.filePath = media.filePath
@@ -59,7 +60,7 @@ abstract class HomeMediaSnapshotDao {
                 media.fileSize || '|f=' || COALESCE(LOWER(media.fingerprintHead),'-')
             AND cache.path = media.thumbnailPath
             AND cache.state = 'READY'
-           WHERE media.isTrashed = 0""",
+           WHERE media.isTrashed = 0 AND media.isOnline = 1""",
     )
     protected abstract suspend fun insertCanonicalProjection(generation: Long)
 
@@ -89,7 +90,7 @@ abstract class HomeMediaSnapshotDao {
                filePath,fileName,mediaType,capturedAtMs,modifiedAtMs,fileSize,isFavorite,
                width,height,mimeType,durationMs,parentPath,latitude,longitude,make,model,
                aperture,focalLength,iso,exposureTime,orientation,thumbnailPath,thumbnailState,
-               isCorrupted,publishedGeneration
+               isCorrupted,publishedGeneration,libraryId,isOnline
            )
            SELECT media.filePath,media.fileName,media.mediaType,media.capturedAtMs,
                media.modifiedAtMs,media.fileSize,media.isFavorite,media.width,media.height,
@@ -97,7 +98,7 @@ abstract class HomeMediaSnapshotDao {
                media.make,media.model,media.aperture,media.focalLength,media.iso,
                media.exposureTime,media.orientation,cache.path,
                CASE WHEN cache.path IS NULL THEN 'PLACEHOLDER' ELSE 'READY' END,
-               media.isCorrupted,pipeline.publishedGeneration
+               media.isCorrupted,pipeline.publishedGeneration,media.libraryId,media.isOnline
            FROM media_items AS media
            JOIN library_pipeline AS pipeline
              ON pipeline.pipelineId = 'default' AND pipeline.hasPublishedBaseline = 1
@@ -110,9 +111,85 @@ abstract class HomeMediaSnapshotDao {
                 media.fileSize || '|f=' || COALESCE(LOWER(media.fingerprintHead),'-')
             AND cache.path = media.thumbnailPath
             AND cache.state = 'READY'
-           WHERE media.isTrashed = 0 AND media.filePath IN (:paths)""",
+           WHERE media.isTrashed = 0 AND media.isOnline = 1 AND media.filePath IN (:paths)""",
     )
     abstract suspend fun restoreFromCanonical(paths: List<String>): Long
+
+    /**
+     * Projects mounted external (`libraryId IS NOT NULL`) canonical rows into `home_media_snapshot`
+     * without requiring a prior local-folder scan (`hasPublishedBaseline = 1`), so a fresh device
+     * that mounts a portable SSD / NAS sees external media in the home timeline immediately.
+     * Local trash restores continue using [restoreFromCanonical] to preserve the initial home gate.
+     */
+    @Query(
+        """INSERT OR REPLACE INTO home_media_snapshot(
+               filePath,fileName,mediaType,capturedAtMs,modifiedAtMs,fileSize,isFavorite,
+               width,height,mimeType,durationMs,parentPath,latitude,longitude,make,model,
+               aperture,focalLength,iso,exposureTime,orientation,thumbnailPath,thumbnailState,
+               isCorrupted,publishedGeneration,libraryId,isOnline
+           )
+           SELECT media.filePath,media.fileName,media.mediaType,media.capturedAtMs,
+               media.modifiedAtMs,media.fileSize,media.isFavorite,media.width,media.height,
+               media.mimeType,media.durationMs,media.parentPath,media.latitude,media.longitude,
+               media.make,media.model,media.aperture,media.focalLength,media.iso,
+               media.exposureTime,media.orientation,cache.path,
+               CASE WHEN cache.path IS NULL THEN 'PLACEHOLDER' ELSE 'READY' END,
+               media.isCorrupted,
+               COALESCE((SELECT publishedGeneration FROM library_pipeline WHERE pipelineId = 'default' LIMIT 1), 0),
+               media.libraryId,media.isOnline
+           FROM media_items AS media
+           LEFT JOIN thumbnail_cache_entries AS cache
+             ON cache.filePath = media.filePath
+            AND cache.mediaType = media.mediaType
+            AND cache.sizeClass = 'grid'
+            AND cache.formatVersion = 5
+            AND cache.sourceVersion = 'sv1|m=' || media.modifiedAtMs || '|s=' ||
+                media.fileSize || '|f=' || COALESCE(LOWER(media.fingerprintHead),'-')
+            AND cache.path = media.thumbnailPath
+            AND cache.state = 'READY'
+           WHERE media.isTrashed = 0
+             AND media.isOnline = 1
+             AND media.libraryId IS NOT NULL
+             AND media.filePath IN (:paths)""",
+    )
+    abstract suspend fun upsertExternalFromCanonical(paths: List<String>): Long
+
+    /**
+     * Backfills any missing online external rows for [libraryId] into `home_media_snapshot` in a
+     * single SQLite statement (no `IN` bind limit), used by fast-reconnect to self-heal devices
+     * that previously mounted an external library before any local baseline scan existed.
+     */
+    @Query(
+        """INSERT OR IGNORE INTO home_media_snapshot(
+               filePath,fileName,mediaType,capturedAtMs,modifiedAtMs,fileSize,isFavorite,
+               width,height,mimeType,durationMs,parentPath,latitude,longitude,make,model,
+               aperture,focalLength,iso,exposureTime,orientation,thumbnailPath,thumbnailState,
+               isCorrupted,publishedGeneration,libraryId,isOnline
+           )
+           SELECT media.filePath,media.fileName,media.mediaType,media.capturedAtMs,
+               media.modifiedAtMs,media.fileSize,media.isFavorite,media.width,media.height,
+               media.mimeType,media.durationMs,media.parentPath,media.latitude,media.longitude,
+               media.make,media.model,media.aperture,media.focalLength,media.iso,
+               media.exposureTime,media.orientation,cache.path,
+               CASE WHEN cache.path IS NULL THEN 'PLACEHOLDER' ELSE 'READY' END,
+               media.isCorrupted,
+               COALESCE((SELECT publishedGeneration FROM library_pipeline WHERE pipelineId = 'default' LIMIT 1), 0),
+               media.libraryId,media.isOnline
+           FROM media_items AS media
+           LEFT JOIN thumbnail_cache_entries AS cache
+             ON cache.filePath = media.filePath
+            AND cache.mediaType = media.mediaType
+            AND cache.sizeClass = 'grid'
+            AND cache.formatVersion = 5
+            AND cache.sourceVersion = 'sv1|m=' || media.modifiedAtMs || '|s=' ||
+                media.fileSize || '|f=' || COALESCE(LOWER(media.fingerprintHead),'-')
+            AND cache.path = media.thumbnailPath
+            AND cache.state = 'READY'
+           WHERE media.libraryId = :libraryId
+             AND media.isTrashed = 0
+             AND media.isOnline = 1""",
+    )
+    abstract suspend fun backfillExternalLibrary(libraryId: String): Long
 
     @Query(
         """SELECT thumbnailPath FROM home_media_snapshot
@@ -122,7 +199,7 @@ abstract class HomeMediaSnapshotDao {
 
     @Query(
         """SELECT COUNT(*) FROM home_media_snapshot h
-           WHERE h.thumbnailState = 'READY' AND NOT EXISTS(
+           WHERE h.isOnline = 1 AND h.thumbnailState = 'READY' AND NOT EXISTS(
                SELECT 1 FROM thumbnail_cache_entries c
                WHERE c.filePath = h.filePath AND c.mediaType = h.mediaType
                  AND c.sizeClass = 'grid' AND c.formatVersion = 5

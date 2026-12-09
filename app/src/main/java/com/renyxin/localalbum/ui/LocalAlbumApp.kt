@@ -133,6 +133,7 @@ sealed interface Screen {
         val initialPath: String,
         val queryContext: MediaQueryContext,
         val returnTo: Screen,
+        val initialSeekMs: Long? = null,
     ) : Screen
     data object Search : Screen
     data class TagSearch(val tagId: Long) : Screen
@@ -188,8 +189,9 @@ internal fun encodeScreen(screen: Screen): List<String>? = when (screen) {
         screen.albumName,
     )
     is Screen.MediaViewer -> buildList {
-        add("viewer")
+        add("viewer-v2")
         add(screen.initialPath)
+        add(screen.initialSeekMs?.toString().orEmpty())
         val contextTokens = encodeQueryContext(screen.queryContext) ?: return null
         addAll(contextTokens)
         // returnTo 编码直接拼接在尾部；解码端按上下文 token 数定长消费后再递归解码。
@@ -240,6 +242,18 @@ internal fun decodeScreen(tokens: List<String>): Screen? {
             val returnTo = decodeScreen(tokens.subList(next, tokens.size)) ?: Screen.Main
             Screen.MediaViewer(initialPath = tokens[1], queryContext = context, returnTo = returnTo)
         }
+        "viewer-v2" -> {
+            if (tokens.size < 4) return null
+            val initialSeekMs = tokens[2].takeIf { it.isNotBlank() }?.toLongOrNull()
+            val (context, next) = decodeQueryContext(tokens, from = 3) ?: return null
+            val returnTo = decodeScreen(tokens.subList(next, tokens.size)) ?: Screen.Main
+            Screen.MediaViewer(
+                initialPath = tokens[1],
+                queryContext = context,
+                returnTo = returnTo,
+                initialSeekMs = initialSeekMs,
+            )
+        }
         "search" -> Screen.Search
         "tag-search" -> tokens.getOrNull(1)?.toLongOrNull()?.let { Screen.TagDetail(tagId = it) }
         "tag-detail" -> tokens.getOrNull(1)?.toLongOrNull()?.let {
@@ -281,7 +295,7 @@ private fun encodeQueryContext(context: MediaQueryContext): List<String>? = when
         context.mediaType?.name.orEmpty(),
     )
     is MediaQueryContext.Search -> listOf(
-        "ctx-search-v3",
+        "ctx-search-v4",
         context.query.text,
         context.query.mediaType?.name.orEmpty(),
         context.query.startMs?.toString().orEmpty(),
@@ -294,6 +308,7 @@ private fun encodeQueryContext(context: MediaQueryContext): List<String>? = when
         if (context.query.excludeScreenshotsAndDocs) "1" else "0",
         context.query.tagIds.joinToString(","),
         if (context.query.tagMatchAll) "1" else "0",
+        context.query.sourceScope.name,
     )
     is MediaQueryContext.Face -> listOf("ctx-face", context.clusterId)
     is MediaQueryContext.StablePaths -> listOf("ctx-stable", context.paths.size.toString()) + context.paths
@@ -386,6 +401,36 @@ private fun decodeQueryContext(tokens: List<String>, from: Int): Pair<MediaQuery
                     tagMatchAll = tokens.getOrNull(from + 12) != "0",
                 ),
             ) to from + 13
+        }
+        "ctx-search-v4" -> {
+            val text = tokens.getOrNull(from + 1) ?: return null
+            val mediaType = tokens.getOrNull(from + 2)?.takeIf(String::isNotBlank)
+                ?.let { runCatching { MediaType.valueOf(it) }.getOrNull() }
+            val tagIds = tokens.getOrNull(from + 11)
+                ?.split(',')
+                ?.mapNotNull { it.trim().toLongOrNull() }
+                ?.distinct()
+                .orEmpty()
+            val scope = tokens.getOrNull(from + 13)?.takeIf(String::isNotBlank)
+                ?.let { runCatching { com.renyxin.localalbum.data.repo.MediaSourceScope.valueOf(it) }.getOrNull() }
+                ?: com.renyxin.localalbum.data.repo.MediaSourceScope.ALL
+            MediaQueryContext.Search(
+                MediaSearchQuery(
+                    text = text,
+                    mediaType = mediaType,
+                    startMs = tokens.getOrNull(from + 3)?.takeIf(String::isNotBlank)?.toLongOrNull(),
+                    endMs = tokens.getOrNull(from + 4)?.takeIf(String::isNotBlank)?.toLongOrNull(),
+                    model = tokens.getOrNull(from + 5)?.takeIf(String::isNotBlank),
+                    mediaDomain = tokens.getOrNull(from + 6)?.takeIf(String::isNotBlank),
+                    aigcModel = tokens.getOrNull(from + 7)?.takeIf(String::isNotBlank),
+                    onlyAigc = tokens.getOrNull(from + 8) == "1",
+                    onlyFavorite = tokens.getOrNull(from + 9) == "1",
+                    excludeScreenshotsAndDocs = tokens.getOrNull(from + 10) == "1",
+                    tagIds = tagIds,
+                    tagMatchAll = tokens.getOrNull(from + 12) != "0",
+                    sourceScope = scope,
+                ),
+            ) to from + 14
         }
         "ctx-face" -> tokens.getOrNull(from + 1)?.let { MediaQueryContext.Face(it) to from + 2 }
         "ctx-stable" -> {
@@ -697,14 +742,24 @@ fun LocalAlbumApp(
                         val tagName = userTags.firstOrNull { it.tagId == tagId }?.name.orEmpty()
                         navigateTo(Screen.TagDetail(tagId = tagId, fallbackName = tagName))
                     },
+                    initialSeekMs = s.initialSeekMs,
+                    loadVideoMarkers = { path ->
+                        EditionUiContribution.loadVideoMarkers(albumViewModel, path)
+                    },
+                    volumeAliases = albumViewModel.libraryVolumes
+                        .collectAsStateWithLifecycle().value
+                        .associate { it.libraryId to it.alias },
                 )
 
-                // 手势引导浮层（4秒后自动消失）
+                // 手势引导浮层置于顶栏下方，避免遮挡底部元数据栏与视频播放控制栏（4秒后自动消失）
                 AnimatedVisibility(
                     visible = showSwipeGuide,
                     enter = fadeIn(),
                     exit = fadeOut(),
-                    modifier = Modifier.align(Alignment.BottomCenter),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 60.dp),
                 ) {
                     GestureGuideOverlay(
                         onDismiss = { showSwipeGuide = false },
@@ -978,12 +1033,13 @@ fun LocalAlbumApp(
                     albumViewModel.applyBatchTagChanges(paths, emptySet(), setOf(tagId))
                 },
                 onBack = { goBack() },
-                onMediaClick = { item, query, stablePaths ->
+                onMediaClick = { item, query, stablePaths, initialSeekMs ->
                     navigateTo(Screen.MediaViewer(
                         initialPath = item.filePath,
                         queryContext = query?.let(MediaQueryContext::Search)
                             ?: MediaQueryContext.StablePaths.of(stablePaths.orEmpty()),
                         returnTo = s,
+                        initialSeekMs = initialSeekMs,
                     ))
                 },
             )
@@ -1315,20 +1371,24 @@ private fun MainTabScaffoldBody(
             )
         }
         // Phase 5.2: 全局进度指示器浮层；多选态避让底栏，设置仅隐藏 UI，不中止后台扫描/识别。
-        if (!hasActiveMainTabSelection && shouldShowGlobalProgressIndicator(
-            showAnalysisProgressUi = showAnalysisProgressUi,
-            hasProgressManager = progressManager != null,
-        )) {
-            GlobalProgressIndicator(
-                progressManager = requireNotNull(progressManager),
-                pipelineState = pipelineState,
-                automaticAnalysisEnabled = editionFeatures.scanFeaturePolicy
-                    .stageIds(com.renyxin.localalbum.core.pipeline.AnalysisPlanType.ENHANCEMENT)
-                    .isNotEmpty(),
-                onCancel = albumViewModel::cancelTask,
-                modifier = Modifier.align(Alignment.BottomCenter),
-                scanMessage = progressScanMessage,
+        Column(modifier = Modifier.align(Alignment.BottomCenter)) {
+            com.renyxin.localalbum.edition.EditionUiContribution.LanUpgradeGlobalProgressOverlay(
+                visible = !hasActiveMainTabSelection && showAnalysisProgressUi,
             )
+            if (!hasActiveMainTabSelection && shouldShowGlobalProgressIndicator(
+                showAnalysisProgressUi = showAnalysisProgressUi,
+                hasProgressManager = progressManager != null,
+            )) {
+                GlobalProgressIndicator(
+                    progressManager = requireNotNull(progressManager),
+                    pipelineState = pipelineState,
+                    automaticAnalysisEnabled = editionFeatures.scanFeaturePolicy
+                        .stageIds(com.renyxin.localalbum.core.pipeline.AnalysisPlanType.ENHANCEMENT)
+                        .isNotEmpty(),
+                    onCancel = albumViewModel::cancelTask,
+                    scanMessage = progressScanMessage,
+                )
+            }
         }
     }
 }
@@ -1416,12 +1476,13 @@ private fun currentTabContent(
                     albumViewModel.applyBatchTagChanges(paths, emptySet(), setOf(tagId))
                 },
                 onBack = { onSwitchTab(MainTabIndex.PHOTOS) },
-                onMediaClick = { item, query, stablePaths ->
+                onMediaClick = { item, query, stablePaths, initialSeekMs ->
                     navigateTo(Screen.MediaViewer(
                         initialPath = item.filePath,
                         queryContext = query?.let(MediaQueryContext::Search)
                             ?: MediaQueryContext.StablePaths.of(stablePaths.orEmpty()),
                         returnTo = Screen.Search,
+                        initialSeekMs = initialSeekMs,
                     ))
                 },
             )

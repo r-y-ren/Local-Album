@@ -16,20 +16,26 @@ import com.renyxin.localalbum.data.db.dao.DuplicateMaintenanceDao
 import com.renyxin.localalbum.data.db.dao.EmbeddingDao
 import com.renyxin.localalbum.data.db.dao.EnhancementOutboxDao
 import com.renyxin.localalbum.data.db.dao.FaceClusterDao
+import com.renyxin.localalbum.data.db.dao.FaceClusterTagDao
 import com.renyxin.localalbum.data.db.dao.FaceDao
 import com.renyxin.localalbum.data.db.dao.FeatureStoreDao
 import com.renyxin.localalbum.data.db.dao.ImportStagingDao
 import com.renyxin.localalbum.data.db.dao.HomeMediaSnapshotDao
+import com.renyxin.localalbum.data.db.dao.LanUpgradeCheckpointDao
 import com.renyxin.localalbum.data.db.dao.LibraryPipelineDao
+import com.renyxin.localalbum.data.db.dao.LibraryVolumeDao
 import com.renyxin.localalbum.data.db.dao.MediaChangeDao
 import com.renyxin.localalbum.data.db.dao.MediaDao
+import com.renyxin.localalbum.data.db.dao.PendingPortableDeltaDao
 import com.renyxin.localalbum.data.db.dao.PluginManifestDao
 import com.renyxin.localalbum.data.db.dao.ScanRunDao
 import com.renyxin.localalbum.data.db.dao.ScanStagingDao
 import com.renyxin.localalbum.data.db.dao.SemanticDao
+import com.renyxin.localalbum.data.db.dao.SyncDeviceCursorDao
 import com.renyxin.localalbum.data.db.dao.ThumbnailCacheDao
 import com.renyxin.localalbum.data.db.dao.ThumbnailTaskDao
 import com.renyxin.localalbum.data.db.dao.UserTagDao
+import com.renyxin.localalbum.data.db.dao.VideoSegmentEmbeddingDao
 import com.renyxin.localalbum.data.db.entity.AlbumSnapshotDirectoryEntity
 import com.renyxin.localalbum.data.db.entity.AlbumSnapshotMetaEntity
 import com.renyxin.localalbum.data.db.entity.AnalysisStateEntity
@@ -44,6 +50,7 @@ import com.renyxin.localalbum.data.db.entity.EnhancementOutboxEntity
 import com.renyxin.localalbum.data.db.entity.MaintenanceRunEntity
 import com.renyxin.localalbum.data.db.entity.FaceClusterMetaEntity
 import com.renyxin.localalbum.data.db.entity.FaceClusterPrototypeEntity
+import com.renyxin.localalbum.data.db.entity.FaceClusterTagEntity
 import com.renyxin.localalbum.data.db.entity.FaceEntity
 import com.renyxin.localalbum.data.db.entity.FeatureStoreEntity
 import com.renyxin.localalbum.data.db.entity.ImportEmbeddingStagingEntity
@@ -51,13 +58,16 @@ import com.renyxin.localalbum.data.db.entity.ImportFaceStagingEntity
 import com.renyxin.localalbum.data.db.entity.ImportFtsStagingEntity
 import com.renyxin.localalbum.data.db.entity.ImportMediaStagingEntity
 import com.renyxin.localalbum.data.db.entity.HomeMediaSnapshotEntity
+import com.renyxin.localalbum.data.db.entity.LanUpgradeCheckpointEntity
 import com.renyxin.localalbum.data.db.entity.LibraryPipelineEntity
+import com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity
 import com.renyxin.localalbum.data.db.entity.MediaChangeEventEntity
 import com.renyxin.localalbum.data.db.entity.MediaEmbedding
 import com.renyxin.localalbum.data.db.entity.MediaEntity
 import com.renyxin.localalbum.data.db.entity.MediaStoreReferenceEntity
 import com.renyxin.localalbum.data.db.entity.MediaFts
 import com.renyxin.localalbum.data.db.entity.MediaTagRefEntity
+import com.renyxin.localalbum.data.db.entity.PendingPortableDeltaEntity
 import com.renyxin.localalbum.data.db.entity.PluginManifestEntity
 import com.renyxin.localalbum.data.db.entity.SemanticClusterGenerationEntity
 import com.renyxin.localalbum.data.db.entity.SemanticClusterMemberEntity
@@ -66,10 +76,12 @@ import com.renyxin.localalbum.data.db.entity.SemanticIndexMetaEntity
 import com.renyxin.localalbum.data.db.entity.SemanticMaintenanceRunEntity
 import com.renyxin.localalbum.data.db.entity.ScanRunEntity
 import com.renyxin.localalbum.data.db.entity.ScanStagingEntity
+import com.renyxin.localalbum.data.db.entity.SyncDeviceCursorEntity
 import com.renyxin.localalbum.data.db.entity.ThumbnailCacheEntryEntity
 import com.renyxin.localalbum.data.db.entity.ThumbnailLaneWakeEntity
 import com.renyxin.localalbum.data.db.entity.ThumbnailTaskEntity
 import com.renyxin.localalbum.data.db.entity.UserTagEntity
+import com.renyxin.localalbum.data.db.entity.VideoSegmentEmbeddingEntity
 
 @Database(
     entities = [
@@ -114,12 +126,18 @@ import com.renyxin.localalbum.data.db.entity.UserTagEntity
         CustomAlbumMediaEntity::class,
         UserTagEntity::class,
         MediaTagRefEntity::class,
+        LibraryVolumeEntity::class,
+        VideoSegmentEmbeddingEntity::class,
+        FaceClusterTagEntity::class,
+        SyncDeviceCursorEntity::class,
+        LanUpgradeCheckpointEntity::class,
+        PendingPortableDeltaEntity::class,
     ],
-    version = 36,
+    version = 37,
     exportSchema = true,
 )
 /**
- * 应用主数据库（Room，schema version 36，exportSchema = true）。
+ * 应用主数据库（Room，schema version 37，exportSchema = true）。
  *
  * 单例入口见 [getDatabase]；全部 DAO 通过 abstract 访问器暴露。
  *
@@ -130,7 +148,7 @@ import com.renyxin.localalbum.data.db.entity.UserTagEntity
  * 3. bump `@Database(version = ...)` 并重新编译生成 `app/schemas/.../{N+1}.json`；
  * 4. 验证导出的 schema JSON 与预期 diff 一致（历史版本 31/32.json 为参照）。
  *
- * companion object 中 MIGRATION_8_9 … MIGRATION_35_36 迁移链集中声明，
+ * companion object 中 MIGRATION_8_9 … MIGRATION_36_37 迁移链集中声明，
  * 为刻意保留：Room Migration 数组需静态引用，拆文件收益低且有 exportSchema 回归风险。
  */
 abstract class AppDatabase : RoomDatabase() {
@@ -158,6 +176,12 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun deletionTombstoneDao(): DeletionTombstoneDao
     abstract fun customAlbumDao(): CustomAlbumDao
     abstract fun userTagDao(): UserTagDao
+    abstract fun libraryVolumeDao(): LibraryVolumeDao
+    abstract fun videoSegmentEmbeddingDao(): VideoSegmentEmbeddingDao
+    abstract fun faceClusterTagDao(): FaceClusterTagDao
+    abstract fun syncDeviceCursorDao(): SyncDeviceCursorDao
+    abstract fun lanUpgradeCheckpointDao(): LanUpgradeCheckpointDao
+    abstract fun pendingPortableDeltaDao(): PendingPortableDeltaDao
 
     companion object {
         @Volatile
@@ -1342,9 +1366,293 @@ abstract class AppDatabase : RoomDatabase() {
         }
 
         /**
+         * Migration 36 → 37：升级至 Portable NAS、跨设备 AI 多空间向量与多端增量同步架构。
+         * - 新增 `library_volumes`、`video_segment_embeddings`、`face_cluster_tags`、`sync_device_cursors`、
+         *   `lan_upgrade_checkpoints`、`pending_portable_deltas` 6 张表及对应索引；
+         * - 扩展 `media_items` + `import_media_staging`、`home_media_snapshot`、`faces` + `import_face_staging`、
+         *   `face_cluster_meta`、`custom_albums`、`user_tags`（含匹配 `@ColumnInfo(defaultValue)` 的 DEFAULT）；
+         * - 重建 `media_embeddings` 为 `(filePath, spaceId)` 复合主键及 `import_embedding_staging` 为
+         *   `(generation, filePath, spaceId)` 复合主键（空 `spaceId` 回填为 `'semantic:legacy:v24'`）；
+         * - 回填既有 `albumUuid`、`tagUuid`、`clusterUuid`。
+         */
+        val MIGRATION_36_37 = object : Migration(36, 37) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS library_volumes (
+                        libraryId TEXT NOT NULL PRIMARY KEY,
+                        alias TEXT NOT NULL,
+                        transportKind TEXT NOT NULL,
+                        localRootPath TEXT,
+                        safTreeUri TEXT,
+                        smbHost TEXT,
+                        smbPort INTEGER NOT NULL,
+                        smbShare TEXT,
+                        smbSubdir TEXT,
+                        smbUsername TEXT,
+                        smbCredentialKey TEXT,
+                        localReadOnly INTEGER NOT NULL,
+                        safReadOnly INTEGER NOT NULL,
+                        smbReadOnly INTEGER NOT NULL,
+                        isOnline INTEGER NOT NULL,
+                        lastSnapshotVersion TEXT,
+                        lastPatchesDigest TEXT,
+                        lastDeltasDigest TEXT,
+                        lastLocalFlushMs INTEGER NOT NULL,
+                        clearThumbsOnDisconnect INTEGER NOT NULL,
+                        lastMountedAtMs INTEGER NOT NULL
+                    )""".trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_library_volumes_isOnline ON library_volumes(isOnline)")
+
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS video_segment_embeddings (
+                        filePath TEXT NOT NULL,
+                        spaceId TEXT NOT NULL,
+                        segmentIndex INTEGER NOT NULL,
+                        startMs INTEGER NOT NULL,
+                        endMs INTEGER NOT NULL,
+                        embeddingBlob BLOB NOT NULL,
+                        dimension INTEGER NOT NULL,
+                        codecId TEXT NOT NULL,
+                        formatVersion INTEGER NOT NULL,
+                        modelVersion INTEGER NOT NULL,
+                        syncTier TEXT NOT NULL DEFAULT 'LOCAL',
+                        PRIMARY KEY(filePath, spaceId, segmentIndex)
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_video_segment_embeddings_spaceId_filePath_segmentIndex " +
+                        "ON video_segment_embeddings(spaceId, filePath, segmentIndex)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_video_segment_embeddings_filePath " +
+                        "ON video_segment_embeddings(filePath)",
+                )
+
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS face_cluster_tags (
+                        clusterUuid TEXT NOT NULL,
+                        normalizedTag TEXT NOT NULL,
+                        tagName TEXT NOT NULL,
+                        createdAtMs INTEGER NOT NULL,
+                        updatedAtMs INTEGER NOT NULL,
+                        isDeleted INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(clusterUuid, normalizedTag)
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_face_cluster_tags_clusterUuid_isDeleted " +
+                        "ON face_cluster_tags(clusterUuid, isDeleted)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_face_cluster_tags_normalizedTag " +
+                        "ON face_cluster_tags(normalizedTag)",
+                )
+
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS sync_device_cursors (
+                        libraryId TEXT NOT NULL,
+                        deviceId TEXT NOT NULL,
+                        lastByteOffset INTEGER NOT NULL,
+                        lastOpId TEXT,
+                        updatedAtMs INTEGER NOT NULL,
+                        PRIMARY KEY(libraryId, deviceId)
+                    )""".trimIndent(),
+                )
+
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS lan_upgrade_checkpoints (
+                        filePath TEXT NOT NULL PRIMARY KEY,
+                        sessionId TEXT,
+                        mediaType TEXT NOT NULL,
+                        stageMask INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        updatedAtMs INTEGER NOT NULL
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_lan_upgrade_checkpoints_status_updatedAtMs " +
+                        "ON lan_upgrade_checkpoints(status, updatedAtMs)",
+                )
+
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS pending_portable_deltas (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        libraryId TEXT NOT NULL,
+                        opId TEXT NOT NULL,
+                        opType TEXT NOT NULL,
+                        payloadJson TEXT NOT NULL,
+                        createdAtMs INTEGER NOT NULL
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS index_pending_portable_deltas_libraryId_opId " +
+                        "ON pending_portable_deltas(libraryId, opId)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_pending_portable_deltas_libraryId_createdAtMs " +
+                        "ON pending_portable_deltas(libraryId, createdAtMs)",
+                )
+
+                db.execSQL("ALTER TABLE media_items ADD COLUMN libraryId TEXT")
+                db.execSQL("ALTER TABLE media_items ADD COLUMN relativePath TEXT")
+                db.execSQL("ALTER TABLE media_items ADD COLUMN mediaKey TEXT")
+                db.execSQL("ALTER TABLE media_items ADD COLUMN isOnline INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE media_items ADD COLUMN syncTier TEXT NOT NULL DEFAULT 'LOCAL'")
+                db.execSQL("ALTER TABLE media_items ADD COLUMN contentFingerprint TEXT")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_items_libraryId_isOnline_isTrashed_capturedAtMs " +
+                        "ON media_items(libraryId, isOnline, isTrashed, capturedAtMs)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_items_isOnline_isTrashed_capturedAtMs " +
+                        "ON media_items(isOnline, isTrashed, capturedAtMs)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_media_items_mediaKey ON media_items(mediaKey)")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_items_fileSize_fingerprintHead " +
+                        "ON media_items(fileSize, fingerprintHead)",
+                )
+
+                db.execSQL("ALTER TABLE import_media_staging ADD COLUMN libraryId TEXT")
+                db.execSQL("ALTER TABLE import_media_staging ADD COLUMN relativePath TEXT")
+                db.execSQL("ALTER TABLE import_media_staging ADD COLUMN mediaKey TEXT")
+                db.execSQL("ALTER TABLE import_media_staging ADD COLUMN isOnline INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE import_media_staging ADD COLUMN syncTier TEXT NOT NULL DEFAULT 'LOCAL'")
+                db.execSQL("ALTER TABLE import_media_staging ADD COLUMN contentFingerprint TEXT")
+
+                db.execSQL("ALTER TABLE home_media_snapshot ADD COLUMN libraryId TEXT")
+                db.execSQL("ALTER TABLE home_media_snapshot ADD COLUMN isOnline INTEGER NOT NULL DEFAULT 1")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_home_media_snapshot_isOnline_capturedAtMs_filePath " +
+                        "ON home_media_snapshot(isOnline, capturedAtMs, filePath)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_home_media_snapshot_libraryId " +
+                        "ON home_media_snapshot(libraryId)",
+                )
+
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS media_embeddings_v37 (
+                        filePath TEXT NOT NULL,
+                        embedding TEXT NOT NULL,
+                        modelVersion INTEGER NOT NULL,
+                        generatedAtMs INTEGER NOT NULL,
+                        source TEXT NOT NULL,
+                        embeddingBlob BLOB,
+                        providerId TEXT NOT NULL,
+                        modelId TEXT NOT NULL,
+                        dimension INTEGER NOT NULL,
+                        spaceId TEXT NOT NULL DEFAULT 'semantic:legacy:v24',
+                        generation INTEGER NOT NULL,
+                        codecId TEXT NOT NULL,
+                        formatVersion INTEGER NOT NULL,
+                        mediaKey TEXT,
+                        syncTier TEXT NOT NULL DEFAULT 'LOCAL',
+                        PRIMARY KEY(filePath, spaceId)
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    """INSERT OR REPLACE INTO media_embeddings_v37(
+                        filePath, embedding, modelVersion, generatedAtMs, source, embeddingBlob,
+                        providerId, modelId, dimension, spaceId, generation, codecId, formatVersion,
+                        mediaKey, syncTier
+                    )
+                    SELECT filePath, embedding, modelVersion, generatedAtMs, source, embeddingBlob,
+                        providerId, modelId, dimension,
+                        COALESCE(NULLIF(spaceId, ''), 'semantic:legacy:v24'),
+                        generation, codecId, formatVersion,
+                        NULL, 'LOCAL'
+                    FROM media_embeddings""".trimIndent(),
+                )
+                db.execSQL("DROP TABLE media_embeddings")
+                db.execSQL("ALTER TABLE media_embeddings_v37 RENAME TO media_embeddings")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_media_embeddings_modelVersion ON media_embeddings(modelVersion)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_media_embeddings_spaceId_filePath ON media_embeddings(spaceId, filePath)")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_embeddings_providerId_modelId_modelVersion " +
+                        "ON media_embeddings(providerId, modelId, modelVersion)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_media_embeddings_mediaKey ON media_embeddings(mediaKey)")
+
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS import_embedding_staging_v37 (
+                        generation TEXT NOT NULL,
+                        filePath TEXT NOT NULL,
+                        embedding TEXT NOT NULL,
+                        modelVersion INTEGER NOT NULL,
+                        generatedAtMs INTEGER NOT NULL,
+                        source TEXT NOT NULL,
+                        embeddingBlob BLOB,
+                        providerId TEXT NOT NULL,
+                        modelId TEXT NOT NULL,
+                        dimension INTEGER NOT NULL,
+                        spaceId TEXT NOT NULL DEFAULT 'semantic:legacy:v24',
+                        vectorGeneration INTEGER NOT NULL,
+                        codecId TEXT NOT NULL,
+                        formatVersion INTEGER NOT NULL,
+                        mediaKey TEXT,
+                        syncTier TEXT NOT NULL DEFAULT 'LOCAL',
+                        PRIMARY KEY(generation, filePath, spaceId)
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    """INSERT OR REPLACE INTO import_embedding_staging_v37(
+                        generation, filePath, embedding, modelVersion, generatedAtMs, source, embeddingBlob,
+                        providerId, modelId, dimension, spaceId, vectorGeneration, codecId, formatVersion,
+                        mediaKey, syncTier
+                    )
+                    SELECT generation, filePath, embedding, modelVersion, generatedAtMs, source, embeddingBlob,
+                        providerId, modelId, dimension,
+                        COALESCE(NULLIF(spaceId, ''), 'semantic:legacy:v24'),
+                        vectorGeneration, codecId, formatVersion,
+                        NULL, 'LOCAL'
+                    FROM import_embedding_staging""".trimIndent(),
+                )
+                db.execSQL("DROP TABLE import_embedding_staging")
+                db.execSQL("ALTER TABLE import_embedding_staging_v37 RENAME TO import_embedding_staging")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_import_embedding_staging_generation " +
+                        "ON import_embedding_staging(generation)",
+                )
+
+                db.execSQL("ALTER TABLE faces ADD COLUMN faceKey TEXT")
+                db.execSQL("ALTER TABLE faces ADD COLUMN clusterUuid TEXT")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_faces_faceKey ON faces(faceKey)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_faces_clusterUuid ON faces(clusterUuid)")
+                db.execSQL(
+                    "UPDATE faces SET clusterUuid = 'clu-' || clusterId " +
+                        "WHERE clusterId IS NOT NULL AND clusterId != '' AND (clusterUuid IS NULL OR clusterUuid = '')",
+                )
+
+                db.execSQL("ALTER TABLE import_face_staging ADD COLUMN faceKey TEXT")
+                db.execSQL("ALTER TABLE import_face_staging ADD COLUMN clusterUuid TEXT")
+
+                db.execSQL("ALTER TABLE face_cluster_meta ADD COLUMN clusterUuid TEXT")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_face_cluster_meta_clusterUuid ON face_cluster_meta(clusterUuid)",
+                )
+                db.execSQL(
+                    "UPDATE face_cluster_meta SET clusterUuid = 'clu-' || clusterId " +
+                        "WHERE clusterId IS NOT NULL AND clusterId != '' AND (clusterUuid IS NULL OR clusterUuid = '')",
+                )
+
+                db.execSQL("ALTER TABLE custom_albums ADD COLUMN albumUuid TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE custom_albums ADD COLUMN isDeleted INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_albums_albumUuid ON custom_albums(albumUuid)")
+                db.execSQL("UPDATE custom_albums SET albumUuid = 'alb-' || albumId WHERE albumUuid = ''")
+
+                db.execSQL("ALTER TABLE user_tags ADD COLUMN tagUuid TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE user_tags ADD COLUMN isDeleted INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_user_tags_tagUuid ON user_tags(tagUuid)")
+                db.execSQL("UPDATE user_tags SET tagUuid = 'tag-' || tagId WHERE tagUuid = ''")
+            }
+        }
+
+        /**
          * 数据库单例入口（double-checked locking，进程内唯一实例，库名 `local_album_db`）。
          *
-         * 注册了 MIGRATION_8_9 至 MIGRATION_35_36 的完整迁移链；升级缺失迁移时抛异常，
+         * 注册了 MIGRATION_8_9 至 MIGRATION_36_37 的完整迁移链；升级缺失迁移时抛异常，
          * 仅降级时允许销毁重建（fallbackToDestructiveMigrationOnDowngrade）。
          *
          * @param context 任意 Context，内部取 applicationContext，持有进程级单例安全
@@ -1386,6 +1694,7 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_33_34,
                         MIGRATION_34_35,
                         MIGRATION_35_36,
+                        MIGRATION_36_37,
                     )
                     // 1.2: 仅在降级时销毁数据；升级缺失迁移时抛异常而非静默清库
                     .fallbackToDestructiveMigrationOnDowngrade()

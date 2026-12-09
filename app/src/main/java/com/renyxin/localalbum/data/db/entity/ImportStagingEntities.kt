@@ -53,6 +53,12 @@ data class ImportMediaStagingEntity(
     val aiLabels: String? = null,
     val aigcPrompt: String? = null,
     val aigcModel: String? = null,
+    val libraryId: String? = null,
+    val relativePath: String? = null,
+    val mediaKey: String? = null,
+    @androidx.room.ColumnInfo(defaultValue = "1") val isOnline: Boolean = true,
+    @androidx.room.ColumnInfo(defaultValue = "'LOCAL'") val syncTier: String = "LOCAL",
+    val contentFingerprint: String? = null,
 )
 
 @Entity(
@@ -73,11 +79,13 @@ data class ImportFaceStagingEntity(
     val boxBottom: Float,
     val thumbnailPath: String?,
     val detectedAtMs: Long,
+    val faceKey: String? = null,
+    val clusterUuid: String? = null,
 )
 
 @Entity(
     tableName = "import_embedding_staging",
-    primaryKeys = ["generation", "filePath"],
+    primaryKeys = ["generation", "filePath", "spaceId"],
     indices = [Index(value = ["generation"])],
 )
 data class ImportEmbeddingStagingEntity(
@@ -91,10 +99,12 @@ data class ImportEmbeddingStagingEntity(
     val providerId: String,
     val modelId: String,
     val dimension: Int,
-    val spaceId: String,
+    @androidx.room.ColumnInfo(defaultValue = "'semantic:legacy:v24'") val spaceId: String,
     val vectorGeneration: Long,
     val codecId: String,
     val formatVersion: Int,
+    val mediaKey: String? = null,
+    @androidx.room.ColumnInfo(defaultValue = "'LOCAL'") val syncTier: String = "LOCAL",
 )
 
 @Entity(
@@ -119,18 +129,20 @@ fun MediaEntity.toImportStaging(generation: String) = ImportMediaStagingEntity(
     sceneType, thumbnailPath, fingerprintHead, perceptualHash, ocrText, qualityScore,
     deletedAtMs, isCorrupted, faceClusterId, scanGeneration,
     mediaDomain, aiLabels, aigcPrompt, aigcModel,
+    libraryId, relativePath, mediaKey, isOnline, syncTier, contentFingerprint,
 )
 
 fun FaceEntity.toImportStaging(generation: String) = ImportFaceStagingEntity(
     generation = generation, faceId = faceId, filePath = filePath, clusterId = clusterId,
     personName = personName, embedding = embedding, boxLeft = boxLeft, boxTop = boxTop,
     boxRight = boxRight, boxBottom = boxBottom, thumbnailPath = thumbnailPath,
-    detectedAtMs = detectedAtMs,
+    detectedAtMs = detectedAtMs, faceKey = faceKey, clusterUuid = clusterUuid,
 )
 
 fun MediaEmbedding.toImportStaging(generation: String) = ImportEmbeddingStagingEntity(
     generation, filePath, embedding, modelVersion, generatedAtMs, source, embeddingBlob,
     providerId, modelId, dimension, spaceId, this.generation, codecId, formatVersion,
+    mediaKey, syncTier,
 )
 
 fun MediaFts.toImportStaging(generation: String) = ImportFtsStagingEntity(

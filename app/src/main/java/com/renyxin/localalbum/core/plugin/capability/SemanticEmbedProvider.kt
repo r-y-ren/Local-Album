@@ -30,6 +30,9 @@ interface SemanticEmbedProvider {
     /** 嵌入向量维度 */
     val embeddingDim: Int
 
+    /** 若为 true，检索路径跳过 BilingualQueryBridge 英文翻译，直接传入原生查询词。 */
+    val skipEnglishTranslation: Boolean get() = false
+
     /**
      * 将图片编码为语义嵌入向量。
      *

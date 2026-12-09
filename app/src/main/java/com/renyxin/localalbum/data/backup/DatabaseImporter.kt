@@ -174,6 +174,9 @@ class DatabaseImporter(
                             )
                         }
                     }
+                    if (table.table == "media_embeddings" && (!obj.has("spaceId") || obj.isNull("spaceId") || obj.optString("spaceId", "").isBlank())) {
+                        obj.put("spaceId", com.renyxin.localalbum.core.search.SemanticVectorSpace.LEGACY_SPACE_ID)
+                    }
                     table.blobColumns.forEach { column ->
                         if (obj.has(column) && !obj.isNull(column)) try {
                             java.util.Base64.getDecoder().decode(obj.getString(column))
@@ -207,7 +210,7 @@ class DatabaseImporter(
         // maintenance_runs 必须在恢复声明行之前整体清空；否则同库覆盖恢复时，已有
         // FACE_PROTOTYPES 主键会与 complete backup 中的同一快照冲突。
         listOf("media_items_fts", "custom_album_media", "custom_albums", "media_tag_refs", "user_tags",
-            "faces", "media_embeddings", "analysis_state", "feature_store",
+            "face_cluster_tags", "faces", "video_segment_embeddings", "media_embeddings", "analysis_state", "feature_store",
             "face_cluster_prototypes", "face_cluster_meta", "semantic_cluster_members", "semantic_cluster_meta",
             "semantic_cluster_generations", "semantic_index_meta", "plugin_manifest", "deletion_tombstones",
             "maintenance_runs", "media_items")
@@ -350,6 +353,7 @@ class DatabaseImporter(
             "scan_staging", "scan_runs", "media_change_events", "media_store_references",
             "album_snapshot_directories", "album_snapshot_meta",
             "semantic_maintenance_runs", "duplicate_hash_staging", "duplicate_members", "duplicate_groups",
+            "library_volumes", "sync_device_cursors", "lan_upgrade_checkpoints", "pending_portable_deltas",
         ).forEach { table -> db.execSQL("DELETE FROM $table") }
     }
 
@@ -528,14 +532,28 @@ class DatabaseImporter(
         // 聚类/重复结果同样不可跨备份继承。遗漏会导致本机 tombstone 把导入文件重新标记
         // 回收，甚至按旧 deletedAtMs 被回收站清理物理删除（审计 F-P1-2）。
         listOf("media_items_fts", "custom_album_media", "custom_albums", "media_tag_refs", "user_tags",
-            "faces", "media_embeddings", "analysis_state", "feature_store",
+            "face_cluster_tags", "faces", "video_segment_embeddings", "media_embeddings", "analysis_state", "feature_store",
             "face_cluster_prototypes", "face_cluster_meta", "semantic_cluster_members", "semantic_cluster_meta",
             "semantic_cluster_generations", "semantic_index_meta", "plugin_manifest", "deletion_tombstones",
             "maintenance_runs", "media_items",
         ).forEach { db.execSQL("DELETE FROM $it") }
-        db.execSQL("""INSERT INTO media_items SELECT filePath,fileName,mediaType,capturedAtMs,modifiedAtMs,indexedAtMs,parentPath,fileSize,isFavorite,isTrashed,width,height,mimeType,durationMs,latitude,longitude,make,model,aperture,focalLength,iso,exposureTime,orientation,sceneType,thumbnailPath,fingerprintHead,perceptualHash,ocrText,qualityScore,deletedAtMs,isCorrupted,faceClusterId,scanGeneration,mediaDomain,aiLabels,aigcPrompt,aigcModel FROM import_media_staging WHERE generation = ?""", arrayOf(generation))
-        db.execSQL("""INSERT INTO faces(faceId,filePath,clusterId,personName,embedding,boxLeft,boxTop,boxRight,boxBottom,thumbnailPath,detectedAtMs) SELECT faceId,filePath,clusterId,personName,embedding,boxLeft,boxTop,boxRight,boxBottom,thumbnailPath,detectedAtMs FROM import_face_staging WHERE generation = ?""", arrayOf(generation))
-        db.execSQL("""INSERT INTO media_embeddings(filePath,embedding,modelVersion,generatedAtMs,source,embeddingBlob,providerId,modelId,dimension,spaceId,generation,codecId,formatVersion) SELECT filePath,embedding,modelVersion,generatedAtMs,source,embeddingBlob,providerId,modelId,dimension,spaceId,vectorGeneration,codecId,formatVersion FROM import_embedding_staging WHERE generation = ?""", arrayOf(generation))
+        db.execSQL(
+            """INSERT INTO media_items(
+                filePath,fileName,mediaType,capturedAtMs,modifiedAtMs,indexedAtMs,parentPath,fileSize,
+                isFavorite,isTrashed,width,height,mimeType,durationMs,latitude,longitude,make,model,
+                aperture,focalLength,iso,exposureTime,orientation,sceneType,thumbnailPath,fingerprintHead,
+                perceptualHash,ocrText,qualityScore,deletedAtMs,isCorrupted,faceClusterId,scanGeneration,
+                mediaDomain,aiLabels,aigcPrompt,aigcModel,libraryId,relativePath,mediaKey,isOnline,syncTier,contentFingerprint
+            ) SELECT filePath,fileName,mediaType,capturedAtMs,modifiedAtMs,indexedAtMs,parentPath,fileSize,
+                isFavorite,isTrashed,width,height,mimeType,durationMs,latitude,longitude,make,model,
+                aperture,focalLength,iso,exposureTime,orientation,sceneType,thumbnailPath,fingerprintHead,
+                perceptualHash,ocrText,qualityScore,deletedAtMs,isCorrupted,faceClusterId,scanGeneration,
+                mediaDomain,aiLabels,aigcPrompt,aigcModel,libraryId,relativePath,mediaKey,isOnline,syncTier,contentFingerprint
+              FROM import_media_staging WHERE generation = ?""",
+            arrayOf(generation),
+        )
+        db.execSQL("""INSERT INTO faces(faceId,filePath,clusterId,personName,embedding,boxLeft,boxTop,boxRight,boxBottom,thumbnailPath,detectedAtMs,faceKey,clusterUuid) SELECT faceId,filePath,clusterId,personName,embedding,boxLeft,boxTop,boxRight,boxBottom,thumbnailPath,detectedAtMs,faceKey,clusterUuid FROM import_face_staging WHERE generation = ?""", arrayOf(generation))
+        db.execSQL("""INSERT INTO media_embeddings(filePath,embedding,modelVersion,generatedAtMs,source,embeddingBlob,providerId,modelId,dimension,spaceId,generation,codecId,formatVersion,mediaKey,syncTier) SELECT filePath,embedding,modelVersion,generatedAtMs,source,embeddingBlob,providerId,modelId,dimension,COALESCE(NULLIF(spaceId, ''), 'semantic:legacy:v24'),vectorGeneration,codecId,formatVersion,mediaKey,syncTier FROM import_embedding_staging WHERE generation = ?""", arrayOf(generation))
         // 导入结果默认不激活任何空间；运行时 Provider 需重新声明/建立 metadata，避免跨设备静默混用。
         db.execSQL("UPDATE semantic_index_meta SET isActive = 0")
         db.execSQL("UPDATE semantic_cluster_generations SET isActive = 0")
@@ -570,18 +588,30 @@ class DatabaseImporter(
     ) {
         db.execSQL("UPDATE media_items SET thumbnailPath = NULL")
         db.execSQL("UPDATE faces SET thumbnailPath = NULL")
+        db.execSQL("UPDATE media_items SET isOnline = 0 WHERE libraryId IS NOT NULL")
+        db.execSQL("UPDATE custom_albums SET albumUuid = 'alb-' || albumId WHERE albumUuid IS NULL OR TRIM(albumUuid) = ''")
+        db.execSQL("UPDATE user_tags SET tagUuid = 'tag-' || tagId WHERE tagUuid IS NULL OR TRIM(tagUuid) = ''")
+        db.execSQL("UPDATE face_cluster_meta SET clusterUuid = 'clu-' || clusterId WHERE clusterUuid IS NULL OR TRIM(clusterUuid) = ''")
+        db.execSQL(
+            """UPDATE faces SET clusterUuid = COALESCE(
+                (SELECT m.clusterUuid FROM face_cluster_meta m
+                  WHERE m.clusterId = faces.clusterId AND m.clusterUuid IS NOT NULL AND m.clusterUuid != ''
+                  ORDER BY m.generation DESC LIMIT 1),
+                'clu-' || clusterId
+            ) WHERE clusterId IS NOT NULL AND clusterId != '' AND (clusterUuid IS NULL OR TRIM(clusterUuid) = '')""",
+        )
         db.execSQL("DELETE FROM home_media_snapshot")
         db.execSQL(
             """INSERT INTO home_media_snapshot(
                 filePath,fileName,mediaType,capturedAtMs,modifiedAtMs,fileSize,isFavorite,
                 width,height,mimeType,durationMs,parentPath,latitude,longitude,make,model,
                 aperture,focalLength,iso,exposureTime,orientation,thumbnailPath,thumbnailState,
-                isCorrupted,publishedGeneration
+                isCorrupted,publishedGeneration,libraryId,isOnline
             ) SELECT filePath,fileName,mediaType,capturedAtMs,modifiedAtMs,fileSize,isFavorite,
                 width,height,mimeType,durationMs,parentPath,latitude,longitude,make,model,
                 aperture,focalLength,iso,exposureTime,orientation,NULL,'PLACEHOLDER',
-                isCorrupted,?
-              FROM media_items WHERE isTrashed = 0""",
+                isCorrupted,?,libraryId,isOnline
+              FROM media_items WHERE isTrashed = 0 AND isOnline = 1""",
             arrayOf(now),
         )
         db.execSQL(
@@ -789,6 +819,12 @@ class DatabaseImporter(
                     aiLabels = obj.optStringOrNull("aiLabels"),
                     aigcPrompt = obj.optStringOrNull("aigcPrompt"),
                     aigcModel = obj.optStringOrNull("aigcModel"),
+                    libraryId = obj.optStringOrNull("libraryId"),
+                    relativePath = obj.optStringOrNull("relativePath"),
+                    mediaKey = obj.optStringOrNull("mediaKey"),
+                    isOnline = obj.optBoolean("isOnline", true),
+                    syncTier = obj.optStringOrNull("syncTier") ?: "LOCAL",
+                    contentFingerprint = obj.optStringOrNull("contentFingerprint"),
                 ),
             )
         }
@@ -813,6 +849,8 @@ class DatabaseImporter(
                     boxBottom = obj.optDouble("boxBottom", 0.0).toFloat(),
                     thumbnailPath = null,
                     detectedAtMs = obj.optLong("detectedAtMs", System.currentTimeMillis()),
+                    faceKey = obj.optStringOrNull("faceKey"),
+                    clusterUuid = obj.optStringOrNull("clusterUuid"),
                 ),
             )
         }
@@ -844,10 +882,12 @@ class DatabaseImporter(
                     providerId = obj.optString("providerId", "legacy"),
                     modelId = obj.optString("modelId", "legacy"),
                     dimension = obj.optInt("dimension", 0),
-                    spaceId = obj.optString("spaceId", com.renyxin.localalbum.core.search.SemanticVectorSpace.LEGACY_SPACE_ID),
+                    spaceId = obj.optStringOrNull("spaceId") ?: com.renyxin.localalbum.core.search.SemanticVectorSpace.LEGACY_SPACE_ID,
                     generation = obj.optLong("generation", 0L),
                     codecId = obj.optString("codecId", com.renyxin.localalbum.core.search.EmbeddingCodec.CODEC_ID),
                     formatVersion = obj.optInt("formatVersion", com.renyxin.localalbum.core.search.EmbeddingCodec.FORMAT_VERSION),
+                    mediaKey = obj.optStringOrNull("mediaKey"),
+                    syncTier = obj.optStringOrNull("syncTier") ?: "LOCAL",
                 ),
             )
         }

@@ -137,7 +137,7 @@ class FullAiUserJourneysE2eTest {
         ComposeE2eUtils.waitUntilText(composeRule, "3 张照片").assertIsDisplayed()
 
         // 4. Open "小明" cluster detail -> trashed photo must NOT appear; remove hong_1 from cluster
-        composeRule.onNodeWithText("小明").performClick()
+        composeRule.onNodeWithContentDescription("小明").performClick()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, hongPhotos.first().fileName).assertIsDisplayed()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, mingPhotos.first().fileName).assertIsDisplayed()
         assertTrue(

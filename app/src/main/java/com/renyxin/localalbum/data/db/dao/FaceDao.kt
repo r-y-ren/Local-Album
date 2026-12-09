@@ -70,33 +70,47 @@ interface FaceDao {
     @Query("SELECT * FROM faces WHERE faceId > :afterId ORDER BY faceId LIMIT :limit")
     suspend fun getMaintenanceBatchAfter(afterId: Long, limit: Int): List<FaceEntity>
 
-    @Query("SELECT * FROM faces WHERE clusterId = :clusterId ORDER BY detectedAtMs DESC")
+    @Query("""
+        SELECT f.* FROM faces f
+        INNER JOIN media_items m ON m.filePath = f.filePath AND m.isTrashed = 0 AND m.isOnline = 1
+        WHERE f.clusterId = :clusterId
+        ORDER BY f.detectedAtMs DESC
+    """)
     suspend fun getByCluster(clusterId: String): List<FaceEntity>
 
-    @Query("SELECT * FROM faces WHERE clusterId = :clusterId ORDER BY detectedAtMs DESC")
+    @Query("""
+        SELECT f.* FROM faces f
+        INNER JOIN media_items m ON m.filePath = f.filePath AND m.isTrashed = 0 AND m.isOnline = 1
+        WHERE f.clusterId = :clusterId
+        ORDER BY f.detectedAtMs DESC
+    """)
     fun getByClusterFlow(clusterId: String): Flow<List<FaceEntity>>
 
     /**
      * 查询所有非空 clusterId（去重），用于人脸相册分组展示。
      */
-    @Query("SELECT DISTINCT clusterId FROM faces WHERE clusterId IS NOT NULL AND clusterId NOT LIKE 'pending:%'")
+    @Query("""
+        SELECT DISTINCT f.clusterId FROM faces f
+        INNER JOIN media_items m ON m.filePath = f.filePath AND m.isTrashed = 0 AND m.isOnline = 1
+        WHERE f.clusterId IS NOT NULL AND f.clusterId NOT LIKE 'pending:%'
+    """)
     suspend fun getClusterIds(): List<String>
 
     /**
      * 查询每个可见聚类的代表信息（clusterId + 去重后的照片数量 + 最佳人脸头像路径）。
      * - 优先选取已裁剪人脸头像且人脸框面积最大的代表图（避免全身远景糊脸）；
-     * - 自动过滤回收站照片（media_items.isTrashed = 0）与状态为 HIDDEN 的已隐藏人物。
+     * - 自动过滤回收站照片（media_items.isTrashed = 0）、离线外置卷（media_items.isOnline = 1）与状态为 HIDDEN 的已隐藏人物。
      */
     @Query("""
         SELECT f1.clusterId, COUNT(DISTINCT f1.filePath) AS faceCount,
                (SELECT f2.thumbnailPath FROM faces f2
-                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0
+                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
                  WHERE f2.clusterId = f1.clusterId
                  ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
                           (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
                           f2.detectedAtMs DESC, f2.faceId ASC LIMIT 1) AS representativeThumb,
                (SELECT f2.filePath FROM faces f2
-                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0
+                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
                  WHERE f2.clusterId = f1.clusterId
                  ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
                           (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
@@ -108,9 +122,16 @@ interface FaceDao {
                  (SELECT f3.personName FROM faces f3
                    WHERE f3.clusterId = f1.clusterId AND f3.personName IS NOT NULL
                    LIMIT 1)
-               ) AS personName
+               ) AS personName,
+               COALESCE(
+                 (SELECT meta.clusterUuid FROM face_cluster_meta meta
+                   WHERE meta.clusterId = f1.clusterId AND meta.clusterUuid IS NOT NULL AND meta.clusterUuid != ''
+                   ORDER BY meta.generation DESC LIMIT 1),
+                 NULLIF(f1.clusterUuid, ''),
+                 'clu-' || f1.clusterId
+               ) AS clusterUuid
         FROM faces f1
-        INNER JOIN media_items m ON m.filePath = f1.filePath AND m.isTrashed = 0
+        INNER JOIN media_items m ON m.filePath = f1.filePath AND m.isTrashed = 0 AND m.isOnline = 1
         WHERE f1.clusterId IS NOT NULL AND f1.clusterId NOT LIKE 'pending:%'
           AND NOT EXISTS (
             SELECT 1 FROM face_cluster_meta hm
@@ -129,13 +150,13 @@ interface FaceDao {
     @Query("""
         SELECT f1.clusterId, COUNT(DISTINCT f1.filePath) AS faceCount,
                (SELECT f2.thumbnailPath FROM faces f2
-                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0
+                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
                  WHERE f2.clusterId = f1.clusterId
                  ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
                           (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
                           f2.detectedAtMs DESC, f2.faceId ASC LIMIT 1) AS representativeThumb,
                (SELECT f2.filePath FROM faces f2
-                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0
+                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
                  WHERE f2.clusterId = f1.clusterId
                  ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
                           (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
@@ -147,9 +168,16 @@ interface FaceDao {
                  (SELECT f3.personName FROM faces f3
                    WHERE f3.clusterId = f1.clusterId AND f3.personName IS NOT NULL
                    LIMIT 1)
-               ) AS personName
+               ) AS personName,
+               COALESCE(
+                 (SELECT meta.clusterUuid FROM face_cluster_meta meta
+                   WHERE meta.clusterId = f1.clusterId AND meta.clusterUuid IS NOT NULL AND meta.clusterUuid != ''
+                   ORDER BY meta.generation DESC LIMIT 1),
+                 NULLIF(f1.clusterUuid, ''),
+                 'clu-' || f1.clusterId
+               ) AS clusterUuid
         FROM faces f1
-        INNER JOIN media_items m ON m.filePath = f1.filePath AND m.isTrashed = 0
+        INNER JOIN media_items m ON m.filePath = f1.filePath AND m.isTrashed = 0 AND m.isOnline = 1
         WHERE f1.clusterId IS NOT NULL AND f1.clusterId NOT LIKE 'pending:%'
           AND NOT EXISTS (
             SELECT 1 FROM face_cluster_meta hm
@@ -166,13 +194,13 @@ interface FaceDao {
     @Query("""
         SELECT f1.clusterId, COUNT(DISTINCT f1.filePath) AS faceCount,
                (SELECT f2.thumbnailPath FROM faces f2
-                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0
+                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
                  WHERE f2.clusterId = f1.clusterId
                  ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
                           (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
                           f2.detectedAtMs DESC, f2.faceId ASC LIMIT 1) AS representativeThumb,
                (SELECT f2.filePath FROM faces f2
-                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0
+                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
                  WHERE f2.clusterId = f1.clusterId
                  ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
                           (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
@@ -184,9 +212,16 @@ interface FaceDao {
                  (SELECT f3.personName FROM faces f3
                    WHERE f3.clusterId = f1.clusterId AND f3.personName IS NOT NULL
                    LIMIT 1)
-               ) AS personName
+               ) AS personName,
+               COALESCE(
+                 (SELECT meta.clusterUuid FROM face_cluster_meta meta
+                   WHERE meta.clusterId = f1.clusterId AND meta.clusterUuid IS NOT NULL AND meta.clusterUuid != ''
+                   ORDER BY meta.generation DESC LIMIT 1),
+                 NULLIF(f1.clusterUuid, ''),
+                 'clu-' || f1.clusterId
+               ) AS clusterUuid
         FROM faces f1
-        INNER JOIN media_items m ON m.filePath = f1.filePath AND m.isTrashed = 0
+        INNER JOIN media_items m ON m.filePath = f1.filePath AND m.isTrashed = 0 AND m.isOnline = 1
         WHERE f1.clusterId IS NOT NULL AND f1.clusterId NOT LIKE 'pending:%'
           AND EXISTS (
             SELECT 1 FROM face_cluster_meta hm
@@ -227,7 +262,7 @@ interface FaceDao {
     """)
     suspend fun getRemainingClusterIdForPhoto(filePath: String): String?
 
-    /** 单行聚合统计；faces / media_items 变更后由 Room 自动重新发射，且自动排除回收站照片。 */
+    /** 单行聚合统计；faces / media_items 变更后由 Room 自动重新发射，且自动排除回收站及离线照片。 */
     @Query("""
         SELECT COUNT(*) AS totalFaces,
                COALESCE(SUM(CASE WHEN f.clusterId IS NOT NULL AND f.clusterId NOT LIKE 'pending:%'
@@ -235,7 +270,7 @@ interface FaceDao {
                COUNT(DISTINCT CASE WHEN f.clusterId IS NOT NULL AND f.clusterId NOT LIKE 'pending:%'
                                    THEN f.clusterId ELSE NULL END) AS clusterCount
         FROM faces f
-        INNER JOIN media_items m ON m.filePath = f.filePath AND m.isTrashed = 0
+        INNER JOIN media_items m ON m.filePath = f.filePath AND m.isTrashed = 0 AND m.isOnline = 1
     """)
     fun getStatsFlow(): Flow<FaceStatsSummary>
 
@@ -270,10 +305,18 @@ interface FaceDao {
     @Query("SELECT COUNT(*) FROM faces")
     suspend fun getCount(): Int
 
-    @Query("SELECT COUNT(*) FROM faces WHERE clusterId IS NOT NULL AND clusterId NOT LIKE 'pending:%'")
+    @Query("""
+        SELECT COUNT(*) FROM faces f
+        INNER JOIN media_items m ON m.filePath = f.filePath AND m.isTrashed = 0 AND m.isOnline = 1
+        WHERE f.clusterId IS NOT NULL AND f.clusterId NOT LIKE 'pending:%'
+    """)
     suspend fun getClusteredCount(): Int
 
-    @Query("SELECT COUNT(DISTINCT clusterId) FROM faces WHERE clusterId IS NOT NULL AND clusterId NOT LIKE 'pending:%'")
+    @Query("""
+        SELECT COUNT(DISTINCT f.clusterId) FROM faces f
+        INNER JOIN media_items m ON m.filePath = f.filePath AND m.isTrashed = 0 AND m.isOnline = 1
+        WHERE f.clusterId IS NOT NULL AND f.clusterId NOT LIKE 'pending:%'
+    """)
     suspend fun getClusterCount(): Int
 }
 
@@ -284,6 +327,7 @@ data class FaceClusterSummary(
     val representativeThumb: String?,
     val representativeFilePath: String?,
     val personName: String? = null,
+    val clusterUuid: String? = null,
 )
 
 /** 人物页统计聚合 DTO。 */

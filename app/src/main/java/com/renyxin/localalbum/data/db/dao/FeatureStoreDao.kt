@@ -63,13 +63,25 @@ interface FeatureStoreDao {
     @Query("SELECT * FROM feature_store WHERE filePath = :filePath")
     fun getByFilePathFlow(filePath: String): Flow<List<FeatureStoreEntity>>
 
-    @Query("SELECT * FROM feature_store WHERE pluginId = :pluginId")
+    @Query(
+        """SELECT * FROM feature_store
+           WHERE pluginId = :pluginId
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = feature_store.filePath AND (m.isOnline = 0 OR m.isTrashed = 1))""",
+    )
     suspend fun getByPlugin(pluginId: String): List<FeatureStoreEntity>
 
-    @Query("SELECT * FROM feature_store WHERE pluginId = :pluginId")
+    @Query(
+        """SELECT * FROM feature_store
+           WHERE pluginId = :pluginId
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = feature_store.filePath AND (m.isOnline = 0 OR m.isTrashed = 1))""",
+    )
     fun getByPluginFlow(pluginId: String): Flow<List<FeatureStoreEntity>>
 
-    @Query("SELECT * FROM feature_store WHERE featureType = :featureType")
+    @Query(
+        """SELECT * FROM feature_store
+           WHERE featureType = :featureType
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = feature_store.filePath AND (m.isOnline = 0 OR m.isTrashed = 1))""",
+    )
     suspend fun getByFeatureType(featureType: String): List<FeatureStoreEntity>
 
     @Query("SELECT * FROM feature_store WHERE filePath = :filePath AND pluginId = :pluginId LIMIT 1")
@@ -78,19 +90,36 @@ interface FeatureStoreDao {
     @Query("SELECT * FROM feature_store")
     suspend fun getAll(): List<FeatureStoreEntity>
 
-    @Query("SELECT COUNT(*) FROM feature_store")
+    @Query(
+        """SELECT COUNT(*) FROM feature_store
+           WHERE NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = feature_store.filePath AND (m.isOnline = 0 OR m.isTrashed = 1))""",
+    )
     suspend fun getCount(): Int
 
-    @Query("SELECT COUNT(*) FROM feature_store WHERE pluginId = :pluginId")
+    @Query(
+        """SELECT COUNT(*) FROM feature_store
+           WHERE pluginId = :pluginId
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = feature_store.filePath AND (m.isOnline = 0 OR m.isTrashed = 1))""",
+    )
     suspend fun getCountByPlugin(pluginId: String): Int
 
-    @Query("SELECT COUNT(*) FROM feature_store WHERE pluginId = :pluginId AND modelVersion = :modelVersion")
+    @Query(
+        """SELECT COUNT(*) FROM feature_store
+           WHERE pluginId = :pluginId AND modelVersion = :modelVersion
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = feature_store.filePath AND (m.isOnline = 0 OR m.isTrashed = 1))""",
+    )
     suspend fun getCountByPluginAndVersion(pluginId: String, modelVersion: Int): Int
 
-    @Query("SELECT DISTINCT pluginId FROM feature_store")
+    @Query(
+        """SELECT DISTINCT pluginId FROM feature_store
+           WHERE NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = feature_store.filePath AND (m.isOnline = 0 OR m.isTrashed = 1))""",
+    )
     suspend fun getPluginIds(): List<String>
 
-    @Query("SELECT DISTINCT featureType FROM feature_store")
+    @Query(
+        """SELECT DISTINCT featureType FROM feature_store
+           WHERE NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = feature_store.filePath AND (m.isOnline = 0 OR m.isTrashed = 1))""",
+    )
     suspend fun getFeatureTypes(): List<String>
 
     // ---- 增量补齐 ----
@@ -101,7 +130,7 @@ interface FeatureStoreDao {
     @Query("""
         SELECT m.filePath FROM media_items m
         LEFT JOIN feature_store f ON m.filePath = f.filePath AND f.pluginId = :pluginId
-        WHERE m.isTrashed = 0 AND f.filePath IS NULL
+        WHERE m.isTrashed = 0 AND m.isOnline = 1 AND m.libraryId IS NULL AND f.filePath IS NULL
         LIMIT :limit
     """)
     suspend fun getMissingFeatures(pluginId: String, limit: Int): List<String>
@@ -109,6 +138,10 @@ interface FeatureStoreDao {
     /**
      * 查询模型版本过期的特征记录路径（模型升级后需重建）。
      */
-    @Query("SELECT filePath FROM feature_store WHERE pluginId = :pluginId AND modelVersion != :currentVersion")
+    @Query(
+        """SELECT filePath FROM feature_store
+           WHERE pluginId = :pluginId AND modelVersion != :currentVersion
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = feature_store.filePath AND (m.isOnline = 0 OR m.isTrashed = 1 OR m.libraryId IS NOT NULL))""",
+    )
     suspend fun getStaleFeatures(pluginId: String, currentVersion: Int): List<String>
 }

@@ -13,9 +13,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.BufferedWriter
 import java.io.File
+import java.io.OutputStream
 import java.io.OutputStreamWriter
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -103,6 +106,52 @@ class DatabaseExporter(
         }
 
     /**
+     * Streams a v3 NDJSON-ZIP backup directly into [outputStream] without creating a
+     * full temporary `.zip` copy in `cacheDir`.
+     */
+    suspend fun exportToStream(
+        outputStream: OutputStream,
+        scratchParentDir: File? = null,
+        deviceModel: String = "",
+    ): ExportResult = withContext(Dispatchers.IO) {
+        val tempDir = if (scratchParentDir != null) {
+            scratchParentDir.mkdirs()
+            File(scratchParentDir, ".stream_export_${System.nanoTime()}.parts").apply {
+                deleteRecursively()
+                check(mkdirs()) { "无法创建备份临时目录" }
+            }
+        } else {
+            Files.createTempDirectory("localalbum_stream_parts").toFile()
+        }
+        try {
+            val countingOut = CountingOutputStream(BufferedOutputStream(outputStream))
+            val result = writeZipArchiveToStream(countingOut, tempDir, deviceModel, outputPath = null)
+            result.copy(fileSizeBytes = countingOut.bytesWritten)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ExportResult(success = false, errorMessage = e.message)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    private class CountingOutputStream(private val delegate: OutputStream) : OutputStream() {
+        var bytesWritten: Long = 0L
+            private set
+        override fun write(b: Int) {
+            delegate.write(b)
+            bytesWritten++
+        }
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            delegate.write(b, off, len)
+            bytesWritten += len
+        }
+        override fun flush() = delegate.flush()
+        override fun close() = delegate.close()
+    }
+
+    /**
      * 默认大图库备份格式：ZIP 中每张表一个 NDJSON 条目。
      *
      * 每页只保留最多 [EXPORT_PAGE_SIZE] 个实体，避免导出数万媒体或高维向量时构造
@@ -114,76 +163,88 @@ class DatabaseExporter(
         tempDir.deleteRecursively()
         check(tempDir.mkdirs()) { "无法创建备份临时目录" }
         try {
-            lateinit var metadata: Map<String, EntryMetadata>
-            val contractTables = if (database == null) BackupContract.tables.take(4) else BackupContract.tables
-            suspend fun snapshot() {
-                val result = linkedMapOf(
-                    "media.ndjson" to writeNdjsonFile<MediaEntity, String?>(tempDir, "media.ndjson", null,
-                        { cursor -> mediaDao.getExportPageAfter(cursor, EXPORT_PAGE_SIZE) },
-                        { it.filePath }, { mediaItemsToJsonArray(listOf(it)).getJSONObject(0) }),
-                    "faces.ndjson" to writeNdjsonFile(tempDir, "faces.ndjson", 0L,
-                        { cursor -> faceDao?.getPagedAfter(cursor, EXPORT_PAGE_SIZE) ?: emptyList() },
-                        { it.faceId }, { facesToJsonArray(listOf(it)).getJSONObject(0) }),
-                    "embeddings.ndjson" to writeNdjsonFile<MediaEmbedding, String?>(tempDir, "embeddings.ndjson", null,
-                        { cursor -> embeddingDao?.getPagedAfter(cursor, EXPORT_PAGE_SIZE) ?: emptyList() },
-                        { it.filePath }, { embeddingsToJsonArray(listOf(it), includeLegacyCsvFallback = false).getJSONObject(0) }),
-                    "fts.ndjson" to writeNdjsonFile<MediaFts, String?>(tempDir, "fts.ndjson", null,
-                        { cursor -> mediaDao.getFtsEntriesAfter(cursor, EXPORT_PAGE_SIZE) },
-                        { it.filePath }, { ftsToJsonArray(listOf(it)).getJSONObject(0) }),
-                )
-                database?.openHelper?.readableDatabase?.let { db ->
-                    BackupContract.tables.drop(4).forEach { table ->
-                        result[table.entry] = writeSqlTableNdjson(tempDir, table, db)
-                    }
-                }
-                metadata = result
+            val result = outputFile.outputStream().buffered().use { out ->
+                writeZipArchiveToStream(out, tempDir, deviceModel, outputFile.absolutePath)
             }
-            if (database != null) database.withTransaction { snapshot() } else snapshot()
-            val manifest = JSONObject().apply {
-                put("version", STREAMING_EXPORT_FORMAT_VERSION)
-                put("format", BackupContract.FORMAT)
-                put("roomSchemaVersion", database?.openHelper?.readableDatabase?.version ?: 0)
-                put("capabilities", JSONArray(contractTables.map { it.capability }.toSet().sorted()))
-                put("profile", if (database == null) "core-test" else "complete")
-                put("tables", JSONArray().apply {
-                    contractTables.forEach { table -> put(JSONObject().apply {
-                        put("entry", table.entry); put("table", table.table)
-                        put("required", table.required); put("capability", table.capability)
-                    }) }
-                })
-                put("excludedTables", JSONArray(BackupContract.excludedTables))
-                put("exportedAt", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date()))
-                put("deviceModel", deviceModel)
-                put("counts", JSONObject().apply {
-                    put("media", metadata.getValue("media.ndjson").lineCount)
-                    put("faces", metadata.getValue("faces.ndjson").lineCount)
-                    put("embeddings", metadata.getValue("embeddings.ndjson").lineCount)
-                    put("fts", metadata.getValue("fts.ndjson").lineCount)
-                })
-                put("entries", JSONObject().apply {
-                    metadata.forEach { (name, value) -> put(name, value.toJson()) }
-                })
-            }
-            ZipOutputStream(outputFile.outputStream().buffered()).use { zip ->
-                writeZipText(zip, "manifest.json", manifest.toString())
-                contractTables.forEach { table ->
-                    val name = table.entry
-                    zip.putNextEntry(ZipEntry(name))
-                    File(tempDir, name).inputStream().buffered().use { it.copyTo(zip) }
-                    zip.closeEntry()
-                }
-            }
-            return ExportResult(
-                true, outputFile.absolutePath,
-                metadata.getValue("media.ndjson").lineCount,
-                metadata.getValue("faces.ndjson").lineCount,
-                metadata.getValue("embeddings.ndjson").lineCount,
-                metadata.getValue("fts.ndjson").lineCount,
-                outputFile.length(),
-            )
+            return result.copy(fileSizeBytes = outputFile.length())
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    private suspend fun writeZipArchiveToStream(
+        outputStream: OutputStream,
+        tempDir: File,
+        deviceModel: String,
+        outputPath: String?,
+    ): ExportResult {
+        lateinit var metadata: Map<String, EntryMetadata>
+        val contractTables = if (database == null) BackupContract.tables.take(4) else BackupContract.tables
+        suspend fun snapshot() {
+            val result = linkedMapOf(
+                "media.ndjson" to writeNdjsonFile<MediaEntity, String?>(tempDir, "media.ndjson", null,
+                    { cursor -> mediaDao.getExportPageAfter(cursor, EXPORT_PAGE_SIZE) },
+                    { it.filePath }, { mediaItemsToJsonArray(listOf(it)).getJSONObject(0) }),
+                "faces.ndjson" to writeNdjsonFile(tempDir, "faces.ndjson", 0L,
+                    { cursor -> faceDao?.getPagedAfter(cursor, EXPORT_PAGE_SIZE) ?: emptyList() },
+                    { it.faceId }, { facesToJsonArray(listOf(it)).getJSONObject(0) }),
+                "embeddings.ndjson" to writeNdjsonFile<MediaEmbedding, Pair<String, String>?>(tempDir, "embeddings.ndjson", null,
+                    { cursor -> embeddingDao?.getPagedAfterComposite(cursor?.first, cursor?.second, EXPORT_PAGE_SIZE) ?: emptyList() },
+                    { it.filePath to it.spaceId }, { embeddingsToJsonArray(listOf(it), includeLegacyCsvFallback = false).getJSONObject(0) }),
+                "fts.ndjson" to writeNdjsonFile<MediaFts, String?>(tempDir, "fts.ndjson", null,
+                    { cursor -> mediaDao.getFtsEntriesAfter(cursor, EXPORT_PAGE_SIZE) },
+                    { it.filePath }, { ftsToJsonArray(listOf(it)).getJSONObject(0) }),
+            )
+            database?.openHelper?.readableDatabase?.let { db ->
+                BackupContract.tables.drop(4).forEach { table ->
+                    result[table.entry] = writeSqlTableNdjson(tempDir, table, db)
+                }
+            }
+            metadata = result
+        }
+        if (database != null) database.withTransaction { snapshot() } else snapshot()
+        val manifest = JSONObject().apply {
+            put("version", STREAMING_EXPORT_FORMAT_VERSION)
+            put("format", BackupContract.FORMAT)
+            put("roomSchemaVersion", database?.openHelper?.readableDatabase?.version ?: 0)
+            put("capabilities", JSONArray(contractTables.map { it.capability }.toSet().sorted()))
+            put("profile", if (database == null) "core-test" else "complete")
+            put("tables", JSONArray().apply {
+                contractTables.forEach { table -> put(JSONObject().apply {
+                    put("entry", table.entry); put("table", table.table)
+                    put("required", table.required); put("capability", table.capability)
+                }) }
+            })
+            put("excludedTables", JSONArray(BackupContract.excludedTables))
+            put("exportedAt", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date()))
+            put("deviceModel", deviceModel)
+            put("counts", JSONObject().apply {
+                put("media", metadata.getValue("media.ndjson").lineCount)
+                put("faces", metadata.getValue("faces.ndjson").lineCount)
+                put("embeddings", metadata.getValue("embeddings.ndjson").lineCount)
+                put("fts", metadata.getValue("fts.ndjson").lineCount)
+            })
+            put("entries", JSONObject().apply {
+                metadata.forEach { (name, value) -> put(name, value.toJson()) }
+            })
+        }
+        ZipOutputStream(outputStream).use { zip ->
+            writeZipText(zip, "manifest.json", manifest.toString())
+            contractTables.forEach { table ->
+                val name = table.entry
+                zip.putNextEntry(ZipEntry(name))
+                File(tempDir, name).inputStream().buffered().use { it.copyTo(zip) }
+                zip.closeEntry()
+            }
+        }
+        return ExportResult(
+            true, outputPath,
+            metadata.getValue("media.ndjson").lineCount,
+            metadata.getValue("faces.ndjson").lineCount,
+            metadata.getValue("embeddings.ndjson").lineCount,
+            metadata.getValue("fts.ndjson").lineCount,
+            0L,
+        )
     }
 
     @Suppress("DEPRECATION")
@@ -379,6 +440,12 @@ class DatabaseExporter(
             obj.putOpt("aiLabels", item.aiLabels)
             obj.putOpt("aigcPrompt", item.aigcPrompt)
             obj.putOpt("aigcModel", item.aigcModel)
+            obj.putOpt("libraryId", item.libraryId)
+            obj.putOpt("relativePath", item.relativePath)
+            obj.putOpt("mediaKey", item.mediaKey)
+            obj.put("isOnline", item.isOnline)
+            obj.put("syncTier", item.syncTier)
+            obj.putOpt("contentFingerprint", item.contentFingerprint)
             arr.put(obj)
         }
         return arr
@@ -402,6 +469,8 @@ class DatabaseExporter(
             obj.put("boxBottom", face.boxBottom)
             obj.putOpt("thumbnailPath", face.thumbnailPath)
             obj.put("detectedAtMs", face.detectedAtMs)
+            obj.putOpt("faceKey", face.faceKey)
+            obj.putOpt("clusterUuid", face.clusterUuid)
             arr.put(obj)
         }
         return arr
@@ -443,6 +512,8 @@ class DatabaseExporter(
             obj.put("generation", emb.generation)
             obj.put("codecId", emb.codecId)
             obj.put("formatVersion", emb.formatVersion)
+            obj.putOpt("mediaKey", emb.mediaKey)
+            obj.put("syncTier", emb.syncTier)
             arr.put(obj)
         }
         return arr

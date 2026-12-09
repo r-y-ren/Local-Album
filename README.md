@@ -13,7 +13,7 @@
 
 > Android 10+ 的本地智能相册。媒体索引、AI 分析、搜索和特征数据均在设备端完成。
 
-[下载正式版 (GitHub Releases)](https://github.com/r-y-ren/Local-Album/releases/latest) · [English](#english) · [中文](#中文) · [模型包规范](docs/MODEL_PACKAGE_SPEC.md) · [开发贡献](CONTRIBUTING.md) · [架构文档](ARCHITECTURE.md) · [变更记录](CHANGELOG.md) · [安全策略](SECURITY.md)
+[下载正式版 (GitHub Releases)](https://github.com/r-y-ren/Local-Album/releases/latest) · [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md) · [English](#english) · [中文](#中文) · [模型包规范](docs/MODEL_PACKAGE_SPEC.md) · [开发贡献](CONTRIBUTING.md) · [架构文档](ARCHITECTURE.md) · [变更记录](CHANGELOG.md) · [安全策略](SECURITY.md)
 
 ## 效果预览 / Screenshots
 
@@ -32,6 +32,7 @@
 - **本地媒体库**：在设置中配置扫描根目录后，使用 MediaStore 与文件系统双通道并行索引图片和视频；支持全量/增量扫描、多级文件夹目录与自定义相册、统一标签分类、分页时间线、收藏、回收站与媒体查看/播放。应用在前台时通过 ContentObserver 监听媒体库变更并防抖触发增量扫描。
 - **检索与整理**：支持文件名、相机信息、场景、用户标签和 OCR 文本的全文检索（FTS4），以及端侧语义搜索与混合检索；支持为照片/视频打自定义标签并跨目录筛选，可按人物浏览、查看字节级完全重复文件分组、浏览推荐内容。
 - **端侧 AI 分析**：对图片执行人脸检测/聚类、场景分类、质量评分、OCR 与语义嵌入，分析以持久化任务队列在后台分阶段运行，支持断点续跑；支持在 Full 版「AI 插件管理」中离线导入和切换标准 `.zip` 模型包（规范见 [`docs/MODEL_PACKAGE_SPEC.md`](docs/MODEL_PACKAGE_SPEC.md)）。
+- **电脑伴侣与外置便携库（Full 扩展 + 共享外置卷）**：支持通过 [`LocalAlbum.py`](LocalAlbum.py) 一键启动纯离线 PC 网页控制台，使用本地 ONNX（CPU / CUDA / DirectML / MPS）扫描 USB 硬盘 / SMB/NAS 便携库、执行视频抽帧与语音转写（ASR），并通过 Wi-Fi / USB / 私有组网接收手机媒体进行全量 AI 升级与本地伴侣包缓存（使用说明见 [`docs/PC_COMPANION_GUIDE.md`](docs/PC_COMPANION_GUIDE.md)）。
 - **模型与后端**：内置 TFLite、ONNX Runtime、PyTorch Mobile 运行时，以及可切换的能力 Provider（人脸、场景、质量、OCR、语义等能力槽位）。已对部分模型提供 CPU 回退和可观测性；不同设备、模型和 NNAPI 驱动的实际加速效果不同。
 - **数据维护**：支持将媒体索引、FTS、人脸与语义嵌入等数据导出为 JSON 备份，并可覆盖式导入恢复。导入写入使用 staging 隔离 + 单个 Room 事务提交，失败时不会提交部分数据。
 - **后台与进度**：扫描、分析、缩略图、重复检测、删除重试等任务由 WorkManager 驱动的持久任务队列执行，前台扫描通过前台服务保活；全局进度指示器展示各阶段进度与 ETA。
@@ -196,6 +197,7 @@ LocalAlbum is an Android 10+ local media manager. It indexes user-selected folde
 - Four main tabs: Photos (paged timeline with quick-access cards), Search, Albums, Settings.
 - Directory albums, favorites, trash, media viewing, and video playback.
 - On-device face detection and clustering, scene classification, quality scoring, OCR, and semantic embeddings for images, executed as persistent, resumable background task queues.
+- Offline PC companion console (`python LocalAlbum.py`) for scanning portable USB/SMB libraries, running local ONNX image/video AI + ASR pipelines, and handling Full-edition LAN/USB/private-VPN media AI upgrades with local text-companion caching (see [PC Companion Guide](docs/PC_COMPANION_GUIDE.md)).
 - Keyword search over filenames, metadata, scene labels, and OCR text (FTS4); semantic and hybrid search are also available.
 - Exact-duplicate detection based on byte-level SHA-256 grouping (with segmented pre-screening for large files); no perceptual-similarity claims.
 - JSON index export/import (staging + single-transaction commit) for media records, FTS entries, faces, and embeddings.
@@ -230,6 +232,8 @@ The model-download script places shared face-swap/scene models under `app/src/ma
 
 ### Documentation
 
+- [PC companion & mobile upgrade guide (Web + Android)](docs/PC_COMPANION_GUIDE.md)
+- [Model package specification](docs/MODEL_PACKAGE_SPEC.md)
 - [Contributing guide](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 - [Security policy](SECURITY.md)

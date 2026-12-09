@@ -13,11 +13,21 @@ class ModelImportException(
 ) : Exception(message, cause)
 
 /**
+ * v2 semantic 文本编码器多输入张量绑定与输入整数类型。
+ */
+data class SemanticInputBindings(
+    val inputIdsName: String = "input_ids",
+    val attentionMaskName: String? = null,
+    val tokenTypeIdsName: String? = null,
+    val dtype: String? = null,
+)
+
+/**
  * 四大能力槽位的架构契约。
  */
 sealed interface ImportedSlotContract {
     data class SemanticClipContract(
-        val imageSize: Int,
+        val imageSize: Int = 0,
         val contextLength: Int = 77,
         val embeddingDim: Int,
         val mean: FloatArray = floatArrayOf(0.48145466f, 0.4578275f, 0.40821073f),
@@ -25,6 +35,14 @@ sealed interface ImportedSlotContract {
         val sotTokenId: Int = 49406,
         val eotTokenId: Int = 49407,
         val l2Normalize: Boolean = true,
+        val mode: String = ModelImportSpec.MODE_FULL_DUAL_ENCODER,
+        val tokenizerType: String = ModelImportSpec.TOKENIZER_BYTE_BPE,
+        val maxSeqLen: Int = contextLength,
+        val lowercase: Boolean = true,
+        val nfkcNormalize: Boolean = false,
+        val skipEnglishTranslation: Boolean = false,
+        val pooling: String = ModelImportSpec.POOLING_EOS,
+        val inputBindings: SemanticInputBindings? = null,
     ) : ImportedSlotContract {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
@@ -36,7 +54,15 @@ sealed interface ImportedSlotContract {
                 std.contentEquals(other.std) &&
                 sotTokenId == other.sotTokenId &&
                 eotTokenId == other.eotTokenId &&
-                l2Normalize == other.l2Normalize
+                l2Normalize == other.l2Normalize &&
+                mode == other.mode &&
+                tokenizerType == other.tokenizerType &&
+                maxSeqLen == other.maxSeqLen &&
+                lowercase == other.lowercase &&
+                nfkcNormalize == other.nfkcNormalize &&
+                skipEnglishTranslation == other.skipEnglishTranslation &&
+                pooling == other.pooling &&
+                inputBindings == other.inputBindings
         }
 
         override fun hashCode(): Int {
@@ -48,6 +74,14 @@ sealed interface ImportedSlotContract {
             result = 31 * result + sotTokenId
             result = 31 * result + eotTokenId
             result = 31 * result + l2Normalize.hashCode()
+            result = 31 * result + mode.hashCode()
+            result = 31 * result + tokenizerType.hashCode()
+            result = 31 * result + maxSeqLen
+            result = 31 * result + lowercase.hashCode()
+            result = 31 * result + nfkcNormalize.hashCode()
+            result = 31 * result + skipEnglishTranslation.hashCode()
+            result = 31 * result + pooling.hashCode()
+            result = 31 * result + (inputBindings?.hashCode() ?: 0)
             return result
         }
     }
@@ -132,7 +166,7 @@ sealed interface ImportedSlotContract {
 }
 
 /**
- * 标准化 `.zip` 模型包根目录 `manifest.json`（v1）结构。
+ * 标准化 `.zip` 模型包根目录 `manifest.json`（v1 & v2）结构。
  */
 data class ImportedModelManifest(
     val schemaVersion: Int,
@@ -146,6 +180,7 @@ data class ImportedModelManifest(
     val description: String?,
     val files: Map<String, String>,
     val contract: ImportedSlotContract,
+    val mode: String? = null,
 )
 
 /**
@@ -167,6 +202,7 @@ data class ImportedModelRecord(
 
 object ModelImportSpec {
     const val SUPPORTED_SCHEMA_VERSION = 1
+    val SUPPORTED_SCHEMA_VERSIONS: Set<Int> = setOf(1, 2)
 
     const val SLOT_SEMANTIC = "semantic"
     const val SLOT_SCENE = "scene"
@@ -174,6 +210,32 @@ object ModelImportSpec {
     const val SLOT_OCR = "ocr"
 
     val ALLOWED_SLOTS: Set<String> = setOf(SLOT_SEMANTIC, SLOT_SCENE, SLOT_FACE, SLOT_OCR)
+
+    const val MODE_FULL_DUAL_ENCODER = "full_dual_encoder"
+    const val MODE_TEXT_ONLY_COMPANION = "text_only_companion"
+    val ALLOWED_SEMANTIC_MODES: Set<String> = setOf(MODE_FULL_DUAL_ENCODER, MODE_TEXT_ONLY_COMPANION)
+
+    const val TOKENIZER_BYTE_BPE = "byte_bpe"
+    const val TOKENIZER_WORDPIECE = "wordpiece"
+    const val TOKENIZER_SENTENCEPIECE = "sentencepiece"
+    val ALLOWED_TOKENIZER_TYPES: Set<String> = setOf(
+        TOKENIZER_BYTE_BPE,
+        TOKENIZER_WORDPIECE,
+        TOKENIZER_SENTENCEPIECE,
+    )
+
+    const val POOLING_EOS = "eos"
+    const val POOLING_CLS = "cls"
+    const val POOLING_MEAN = "mean"
+    const val POOLING_FIRST_OUTPUT = "first_output"
+    val ALLOWED_POOLING_MODES: Set<String> = setOf(
+        POOLING_EOS,
+        POOLING_CLS,
+        POOLING_MEAN,
+        POOLING_FIRST_OUTPUT,
+    )
+
+    val ALLOWED_INPUT_DTYPES: Set<String> = setOf("int64", "int32")
 
     const val ARCH_CLIP_DUAL_ENCODER_ONNX = "clip_dual_encoder_onnx"
     const val ARCH_IMAGE_CLASSIFIER_ONNX = "image_classifier_onnx"
@@ -235,6 +297,21 @@ object ImportedModelManifestParser {
 
     private val SEMANTIC_REQUIRED_FILE_KEYS: Set<String> = setOf("visualModel", "textModel", "vocab", "merges")
     private val SEMANTIC_ALLOWED_FILE_KEYS: Set<String> = SEMANTIC_REQUIRED_FILE_KEYS + "tokenizerConfig"
+    private val SEMANTIC_V2_ONLY_CONTRACT_KEYS: Set<String> = setOf(
+        "tokenizerType",
+        "maxSeqLen",
+        "lowercase",
+        "nfkcNormalize",
+        "skipEnglishTranslation",
+        "pooling",
+        "inputBindings",
+    )
+    private val INPUT_BINDINGS_ALLOWED_KEYS: Set<String> = setOf(
+        "input_ids",
+        "attention_mask",
+        "token_type_ids",
+        "dtype",
+    )
     private val SCENE_ALLOWED_FILE_KEYS: Set<String> = setOf("model", "labels")
     private val FACE_ALLOWED_FILE_KEYS: Set<String> = setOf("detectorModel", "recognizerModel")
     private val OCR_REQUIRED_FILE_KEYS: Set<String> = setOf("detectorModel", "recognizerModel", "dictionary")
@@ -251,13 +328,35 @@ object ImportedModelManifestParser {
             throw ModelImportException("manifest.json 缺少 schemaVersion")
         }
         val schemaVersion = parseStrictInt(root, "schemaVersion", scope = "manifest.json")
-        if (schemaVersion != ModelImportSpec.SUPPORTED_SCHEMA_VERSION) {
-            throw ModelImportException("不支持的 schemaVersion: $schemaVersion（仅支持 ${ModelImportSpec.SUPPORTED_SCHEMA_VERSION}）")
+        if (schemaVersion !in ModelImportSpec.SUPPORTED_SCHEMA_VERSIONS) {
+            throw ModelImportException(
+                "不支持的 schemaVersion: $schemaVersion（仅支持 ${ModelImportSpec.SUPPORTED_SCHEMA_VERSIONS.sorted().joinToString()}）",
+            )
         }
 
         val slotId = requireNonBlankString(root, "slotId")
         if (slotId !in ModelImportSpec.ALLOWED_SLOTS) {
             throw ModelImportException("不支持的 slotId: $slotId")
+        }
+
+        val mode = if (root.has("mode") && !root.isNull("mode")) {
+            val rawMode = root.opt("mode")
+            if (rawMode !is String || rawMode.trim().isEmpty()) {
+                throw ModelImportException("manifest.json 字段 'mode' 必须是非空字符串，实际为 $rawMode")
+            }
+            val normalizedMode = rawMode.trim()
+            if (normalizedMode !in ModelImportSpec.ALLOWED_SEMANTIC_MODES) {
+                throw ModelImportException("不支持的 semantic mode: $normalizedMode")
+            }
+            if (slotId != ModelImportSpec.SLOT_SEMANTIC) {
+                throw ModelImportException("mode='$normalizedMode' 仅允许用于 semantic 槽位，实际 slotId='$slotId'")
+            }
+            if (schemaVersion == 1 && normalizedMode == ModelImportSpec.MODE_TEXT_ONLY_COMPANION) {
+                throw ModelImportException("schemaVersion=1 不允许 mode='text_only_companion'")
+            }
+            normalizedMode
+        } else {
+            null
         }
 
         val architectureFamily = requireNonBlankString(root, "architectureFamily")
@@ -327,8 +426,21 @@ object ImportedModelManifestParser {
 
         val contract = when (slotId) {
             ModelImportSpec.SLOT_SEMANTIC -> {
-                requireFileKeys(files, SEMANTIC_REQUIRED_FILE_KEYS, SEMANTIC_ALLOWED_FILE_KEYS)
-                parseSemanticContract(contractObj)
+                if (schemaVersion == 1) {
+                    val presentV2 = SEMANTIC_V2_ONLY_CONTRACT_KEYS.filter { contractObj.has(it) }.sorted()
+                    if (presentV2.isNotEmpty()) {
+                        throw ModelImportException(
+                            "schemaVersion=1 semantic contract 不允许 v2 字段: ${presentV2.joinToString()}",
+                        )
+                    }
+                    requireFileKeys(files, SEMANTIC_REQUIRED_FILE_KEYS, SEMANTIC_ALLOWED_FILE_KEYS)
+                    parseSemanticContractV1(contractObj, mode ?: ModelImportSpec.MODE_FULL_DUAL_ENCODER)
+                } else {
+                    val effectiveMode = mode ?: ModelImportSpec.MODE_FULL_DUAL_ENCODER
+                    val parsedContract = parseSemanticContractV2(contractObj, effectiveMode)
+                    validateSemanticV2Files(files, effectiveMode, parsedContract.tokenizerType)
+                    parsedContract
+                }
             }
             ModelImportSpec.SLOT_SCENE -> {
                 requireFileKeys(files, SCENE_ALLOWED_FILE_KEYS, SCENE_ALLOWED_FILE_KEYS)
@@ -357,6 +469,7 @@ object ImportedModelManifestParser {
             description = description,
             files = files,
             contract = contract,
+            mode = mode,
         )
     }
 
@@ -364,6 +477,9 @@ object ImportedModelManifestParser {
         val obj = JSONObject().apply {
             put("schemaVersion", manifest.schemaVersion)
             put("slotId", manifest.slotId)
+            if (manifest.mode != null) {
+                put("mode", manifest.mode)
+            }
             put("architectureFamily", manifest.architectureFamily)
             put("providerId", manifest.providerId)
             put("modelId", manifest.modelId)
@@ -376,7 +492,7 @@ object ImportedModelManifestParser {
             put("files", JSONObject().apply {
                 manifest.files.forEach { (k, v) -> put(k, v) }
             })
-            put("contract", contractToJson(manifest.contract))
+            put("contract", contractToJson(manifest.contract, manifest.schemaVersion))
         }
         return obj.toString(2)
     }
@@ -454,7 +570,63 @@ object ImportedModelManifestParser {
         }
     }
 
-    private fun parseSemanticContract(obj: JSONObject): ImportedSlotContract.SemanticClipContract {
+    private fun validateSemanticV2Files(
+        files: Map<String, String>,
+        effectiveMode: String,
+        tokenizerType: String,
+    ) {
+        if (effectiveMode == ModelImportSpec.MODE_FULL_DUAL_ENCODER && files["visualModel"].isNullOrBlank()) {
+            throw ModelImportException("semantic full_dual_encoder 必须在 manifest.files 中声明 'visualModel'")
+        }
+        if (effectiveMode == ModelImportSpec.MODE_TEXT_ONLY_COMPANION && files.containsKey("visualModel")) {
+            throw ModelImportException("semantic text_only_companion 禁止在 manifest.files 中包含 'visualModel'")
+        }
+        if (files["textModel"].isNullOrBlank()) {
+            throw ModelImportException("semantic manifest.files 缺少必需文件字段 'textModel'")
+        }
+        val baseKeys = if (effectiveMode == ModelImportSpec.MODE_FULL_DUAL_ENCODER) {
+            setOf("visualModel", "textModel", "tokenizerConfig")
+        } else {
+            setOf("textModel", "tokenizerConfig")
+        }
+        val allowedKeys = when (tokenizerType) {
+            ModelImportSpec.TOKENIZER_BYTE_BPE -> {
+                val reqTok = setOf("vocab", "merges")
+                for (key in reqTok) {
+                    if (files[key].isNullOrBlank()) {
+                        throw ModelImportException("byte_bpe semantic files 缺少必需文件字段 '$key'")
+                    }
+                }
+                baseKeys + reqTok
+            }
+            ModelImportSpec.TOKENIZER_WORDPIECE -> {
+                val tokKeys = setOf("vocabTxt", "tokenizerJson")
+                if (tokKeys.none { !files[it].isNullOrBlank() }) {
+                    throw ModelImportException("wordpiece semantic files 至少需要声明 'vocabTxt' 或 'tokenizerJson'")
+                }
+                baseKeys + tokKeys
+            }
+            ModelImportSpec.TOKENIZER_SENTENCEPIECE -> {
+                val tokKeys = setOf("spModel", "tokenizerJson")
+                if (tokKeys.none { !files[it].isNullOrBlank() }) {
+                    throw ModelImportException("sentencepiece semantic files 至少需要声明 'spModel' 或 'tokenizerJson'")
+                }
+                baseKeys + tokKeys
+            }
+            else -> throw ModelImportException("不支持的 tokenizerType: $tokenizerType")
+        }
+        val extraKeys = files.keys - allowedKeys
+        if (extraKeys.isNotEmpty()) {
+            throw ModelImportException(
+                "manifest.files 包含与 mode=$effectiveMode, tokenizerType=$tokenizerType 不兼容的字段: ${extraKeys.sorted().joinToString()}",
+            )
+        }
+    }
+
+    private fun parseSemanticContractV1(
+        obj: JSONObject,
+        effectiveMode: String,
+    ): ImportedSlotContract.SemanticClipContract {
         val imageSize = requirePositiveInt(obj, "imageSize", maxValue = 4096)
         val contextLength = optPositiveInt(obj, "contextLength", 77, maxValue = 4096)
         val embeddingDim = requirePositiveInt(obj, "embeddingDim", maxValue = 16384)
@@ -472,7 +644,169 @@ object ImportedModelManifestParser {
             sotTokenId = sotTokenId,
             eotTokenId = eotTokenId,
             l2Normalize = l2Normalize,
+            mode = effectiveMode,
+            tokenizerType = ModelImportSpec.TOKENIZER_BYTE_BPE,
+            maxSeqLen = contextLength,
+            lowercase = true,
+            nfkcNormalize = false,
+            skipEnglishTranslation = false,
+            pooling = ModelImportSpec.POOLING_EOS,
+            inputBindings = null,
         )
+    }
+
+    private fun parseSemanticContractV2(
+        obj: JSONObject,
+        effectiveMode: String,
+    ): ImportedSlotContract.SemanticClipContract {
+        val tokenizerType = optNonBlankString(obj, "tokenizerType", ModelImportSpec.TOKENIZER_BYTE_BPE)
+        if (tokenizerType !in ModelImportSpec.ALLOWED_TOKENIZER_TYPES) {
+            throw ModelImportException("contract['tokenizerType'] 非法: $tokenizerType")
+        }
+        val pooling = optNonBlankString(obj, "pooling", ModelImportSpec.POOLING_EOS)
+        if (pooling !in ModelImportSpec.ALLOWED_POOLING_MODES) {
+            throw ModelImportException("contract['pooling'] 非法: $pooling")
+        }
+        val lowercase = optStrictBoolean(obj, "lowercase", true)
+        val nfkcNormalize = optStrictBoolean(obj, "nfkcNormalize", false)
+        val skipEnglishTranslation = optStrictBoolean(obj, "skipEnglishTranslation", false)
+        val l2Normalize = optStrictBoolean(obj, "l2Normalize", true)
+        val embeddingDim = requirePositiveInt(obj, "embeddingDim", maxValue = 16384)
+
+        val hasCtx = obj.has("contextLength") && !obj.isNull("contextLength")
+        val hasMax = obj.has("maxSeqLen") && !obj.isNull("maxSeqLen")
+        val contextLength: Int
+        val maxSeqLen: Int
+        when {
+            hasCtx && hasMax -> {
+                contextLength = requirePositiveInt(obj, "contextLength", maxValue = 4096)
+                maxSeqLen = requirePositiveInt(obj, "maxSeqLen", maxValue = 4096)
+                if (maxSeqLen > contextLength) {
+                    throw ModelImportException("contract.maxSeqLen=$maxSeqLen 不能大于 contract.contextLength=$contextLength")
+                }
+            }
+            hasMax -> {
+                maxSeqLen = requirePositiveInt(obj, "maxSeqLen", maxValue = 4096)
+                contextLength = maxSeqLen
+            }
+            hasCtx -> {
+                contextLength = requirePositiveInt(obj, "contextLength", maxValue = 4096)
+                maxSeqLen = contextLength
+            }
+            else -> {
+                contextLength = 77
+                maxSeqLen = 77
+            }
+        }
+
+        val imageSize = if (effectiveMode == ModelImportSpec.MODE_FULL_DUAL_ENCODER) {
+            requirePositiveInt(obj, "imageSize", maxValue = 4096)
+        } else if (obj.has("imageSize") && !obj.isNull("imageSize")) {
+            requirePositiveInt(obj, "imageSize", maxValue = 4096)
+        } else {
+            0
+        }
+        val mean = optFloat3(obj, "mean", floatArrayOf(0.48145466f, 0.4578275f, 0.40821073f), positiveOnly = false)
+        val std = optFloat3(obj, "std", floatArrayOf(0.26862954f, 0.26130258f, 0.27577711f), positiveOnly = true)
+        val sotTokenId = optStrictInt(obj, "sotTokenId", defaultValue = 49406, minValue = 0)
+        val eotTokenId = optStrictInt(obj, "eotTokenId", defaultValue = 49407, minValue = 0)
+        val inputBindings = if (obj.has("inputBindings") && !obj.isNull("inputBindings")) {
+            parseInputBindings(obj.opt("inputBindings"))
+        } else {
+            null
+        }
+
+        return ImportedSlotContract.SemanticClipContract(
+            imageSize = imageSize,
+            contextLength = contextLength,
+            embeddingDim = embeddingDim,
+            mean = mean,
+            std = std,
+            sotTokenId = sotTokenId,
+            eotTokenId = eotTokenId,
+            l2Normalize = l2Normalize,
+            mode = effectiveMode,
+            tokenizerType = tokenizerType,
+            maxSeqLen = maxSeqLen,
+            lowercase = lowercase,
+            nfkcNormalize = nfkcNormalize,
+            skipEnglishTranslation = skipEnglishTranslation,
+            pooling = pooling,
+            inputBindings = inputBindings,
+        )
+    }
+
+    private fun parseInputBindings(raw: Any?): SemanticInputBindings {
+        val obj = raw as? JSONObject
+            ?: throw ModelImportException("contract['inputBindings'] 必须是 JSON 对象")
+        val keys = ArrayList<String>()
+        val it = obj.keys()
+        while (it.hasNext()) keys.add(it.next())
+        val extra = keys.toSet() - INPUT_BINDINGS_ALLOWED_KEYS
+        if (extra.isNotEmpty()) {
+            throw ModelImportException("contract['inputBindings'] 包含未知字段: ${extra.sorted().joinToString()}")
+        }
+        val inputIds = if (obj.has("input_ids")) {
+            val v = obj.opt("input_ids") as? String
+            val trimmed = v?.trim()
+            if (trimmed.isNullOrEmpty()) {
+                throw ModelImportException("contract.inputBindings.input_ids 必须是非空字符串")
+            }
+            trimmed
+        } else {
+            "input_ids"
+        }
+        val attentionMask = optNullableDistinctTensorName(obj, "attention_mask", setOf(inputIds))
+        val used = if (attentionMask != null) setOf(inputIds, attentionMask) else setOf(inputIds)
+        val tokenTypeIds = optNullableDistinctTensorName(obj, "token_type_ids", used)
+        val dtype = if (obj.has("dtype") && !obj.isNull("dtype")) {
+            val rawDtype = obj.opt("dtype") as? String
+                ?: throw ModelImportException("contract.inputBindings.dtype 必须是字符串或 null")
+            val trimmed = rawDtype.trim()
+            if (trimmed !in ModelImportSpec.ALLOWED_INPUT_DTYPES) {
+                throw ModelImportException(
+                    "contract.inputBindings.dtype 必须为 ${ModelImportSpec.ALLOWED_INPUT_DTYPES.sorted()} 之一，实际为 '$trimmed'",
+                )
+            }
+            trimmed
+        } else {
+            null
+        }
+        return SemanticInputBindings(
+            inputIdsName = inputIds,
+            attentionMaskName = attentionMask,
+            tokenTypeIdsName = tokenTypeIds,
+            dtype = dtype,
+        )
+    }
+
+    private fun optNullableDistinctTensorName(
+        obj: JSONObject,
+        key: String,
+        alreadyUsed: Set<String>,
+    ): String? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val raw = obj.opt(key) as? String
+            ?: throw ModelImportException("contract.inputBindings.$key 必须是非空字符串或 null")
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            throw ModelImportException("contract.inputBindings.$key 必须是非空字符串或 null")
+        }
+        if (trimmed in alreadyUsed) {
+            throw ModelImportException("contract.inputBindings.$key='$trimmed' 与其他输入张量名重复")
+        }
+        return trimmed
+    }
+
+    private fun optNonBlankString(obj: JSONObject, key: String, defaultValue: String): String {
+        if (!obj.has(key) || obj.isNull(key)) return defaultValue
+        val raw = obj.opt(key) as? String
+            ?: throw ModelImportException("contract['$key'] 必须是字符串，实际为 ${obj.opt(key)}")
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            throw ModelImportException("contract['$key'] 不能为空")
+        }
+        return trimmed
     }
 
     private fun parseSceneContract(obj: JSONObject): ImportedSlotContract.SceneClassifierContract {
@@ -563,9 +897,11 @@ object ImportedModelManifestParser {
         )
     }
 
-    private fun contractToJson(contract: ImportedSlotContract): JSONObject = when (contract) {
+    private fun contractToJson(contract: ImportedSlotContract, schemaVersion: Int = 1): JSONObject = when (contract) {
         is ImportedSlotContract.SemanticClipContract -> JSONObject().apply {
-            put("imageSize", contract.imageSize)
+            if (contract.imageSize > 0) {
+                put("imageSize", contract.imageSize)
+            }
             put("contextLength", contract.contextLength)
             put("embeddingDim", contract.embeddingDim)
             put("mean", JSONArray(contract.mean.map { it.toDouble() }))
@@ -573,6 +909,37 @@ object ImportedModelManifestParser {
             put("sotTokenId", contract.sotTokenId)
             put("eotTokenId", contract.eotTokenId)
             put("l2Normalize", contract.l2Normalize)
+            if (schemaVersion >= 2) {
+                put("tokenizerType", contract.tokenizerType)
+                put("maxSeqLen", contract.maxSeqLen)
+                put("lowercase", contract.lowercase)
+                put("nfkcNormalize", contract.nfkcNormalize)
+                put("skipEnglishTranslation", contract.skipEnglishTranslation)
+                put("pooling", contract.pooling)
+                if (contract.inputBindings != null) {
+                    put(
+                        "inputBindings",
+                        JSONObject().apply {
+                            put("input_ids", contract.inputBindings.inputIdsName)
+                            if (contract.inputBindings.attentionMaskName != null) {
+                                put("attention_mask", contract.inputBindings.attentionMaskName)
+                            } else {
+                                put("attention_mask", JSONObject.NULL)
+                            }
+                            if (contract.inputBindings.tokenTypeIdsName != null) {
+                                put("token_type_ids", contract.inputBindings.tokenTypeIdsName)
+                            } else {
+                                put("token_type_ids", JSONObject.NULL)
+                            }
+                            if (contract.inputBindings.dtype != null) {
+                                put("dtype", contract.inputBindings.dtype)
+                            } else {
+                                put("dtype", JSONObject.NULL)
+                            }
+                        },
+                    )
+                }
+            }
         }
         is ImportedSlotContract.SceneClassifierContract -> JSONObject().apply {
             put("inputWidth", contract.inputWidth)

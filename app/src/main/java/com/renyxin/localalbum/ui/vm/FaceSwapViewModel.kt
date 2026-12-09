@@ -11,8 +11,11 @@ import com.renyxin.localalbum.core.plugin.capability.FaceProvider
 import com.renyxin.localalbum.core.plugin.extension.ExtensionPluginRegistry
 import com.renyxin.localalbum.core.plugin.extension.OnDemandGenerativePlugin
 import com.renyxin.localalbum.core.plugin.extension.OnDemandRuntimeState
+import com.renyxin.localalbum.core.storage.ExternalShareCache
+import com.renyxin.localalbum.core.storage.MediaLocator
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -25,6 +28,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 /** Lightweight host for the direct face-swap entry; it does not expose plugin-management state. */
@@ -32,6 +36,7 @@ import kotlinx.coroutines.withTimeout
 class FaceSwapViewModel(
     private val capabilityRegistry: CapabilityRegistryV2,
     private val extensionRegistry: ExtensionPluginRegistry,
+    private val externalShareCache: ExternalShareCache? = null,
 ) : ViewModel() {
 
     sealed interface UiState {
@@ -78,6 +83,19 @@ class FaceSwapViewModel(
     private var performJob: Job? = null
 
     fun perform(sourceFile: File, targetFile: File) {
+        performInternal(sourcePath = sourceFile.absolutePath, targetPath = targetFile.absolutePath, preResolvedSource = sourceFile, preResolvedTarget = targetFile)
+    }
+
+    fun perform(sourcePath: String, targetPath: String) {
+        performInternal(sourcePath = sourcePath, targetPath = targetPath, preResolvedSource = null, preResolvedTarget = null)
+    }
+
+    private fun performInternal(
+        sourcePath: String,
+        targetPath: String,
+        preResolvedSource: File?,
+        preResolvedTarget: File?,
+    ) {
         // A cancelled job may still be executing NonCancellable model cleanup. Do not admit a new
         // request until that job is fully complete, otherwise its finally block could evict sessions
         // registered by the new request.
@@ -113,13 +131,40 @@ class FaceSwapViewModel(
                     )
                     return@launch
                 }
+                val resolvedSource = preResolvedSource ?: resolveInputFile(sourcePath)
+                val resolvedTarget = preResolvedTarget ?: resolveInputFile(targetPath)
+                val sourceInput = when {
+                    resolvedSource != null -> PluginInput.ImageInput(
+                        file = resolvedSource,
+                        filePath = resolvedSource.absolutePath,
+                    )
+                    MediaLocator.isExternalPath(sourcePath) && externalShareCache == null ->
+                        PluginInput.ImageInput(
+                            file = File("/ext_virtual_placeholder"),
+                            filePath = sourcePath,
+                        )
+                    else -> null
+                }
+                val targetInput = when {
+                    resolvedTarget != null -> PluginInput.ImageInput(
+                        file = resolvedTarget,
+                        filePath = resolvedTarget.absolutePath,
+                    )
+                    MediaLocator.isExternalPath(targetPath) && externalShareCache == null ->
+                        PluginInput.ImageInput(
+                            file = File("/ext_virtual_placeholder"),
+                            filePath = targetPath,
+                        )
+                    else -> null
+                }
+                if (sourceInput == null || targetInput == null) {
+                    updateState(UiState.Error("无法读取媒体文件，请确认外置存储已连接"))
+                    return@launch
+                }
                 val output = withTimeout(FACE_SWAP_TIMEOUT_MS) {
                     plugin.execute(
                         PluginInput.MultiModalInput(
-                            listOf(
-                                PluginInput.ImageInput(file = sourceFile),
-                                PluginInput.ImageInput(file = targetFile),
-                            ),
+                            listOf(sourceInput, targetInput),
                         ),
                     )
                 }
@@ -184,14 +229,23 @@ class FaceSwapViewModel(
         if (!bitmap.isRecycled) bitmap.recycle()
     }
 
+    private suspend fun resolveInputFile(path: String): File? = withContext(Dispatchers.IO) {
+        if (MediaLocator.isExternalPath(path)) {
+            externalShareCache?.getOrFetch(path)
+        } else {
+            File(path).takeIf { it.isFile }
+        }
+    }
+
     class Factory(
         private val capabilityRegistry: CapabilityRegistryV2,
         private val extensionRegistry: ExtensionPluginRegistry,
+        private val externalShareCache: ExternalShareCache? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             require(modelClass.isAssignableFrom(FaceSwapViewModel::class.java))
-            return FaceSwapViewModel(capabilityRegistry, extensionRegistry) as T
+            return FaceSwapViewModel(capabilityRegistry, extensionRegistry, externalShareCache) as T
         }
     }
 

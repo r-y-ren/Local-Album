@@ -12,6 +12,8 @@ import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingMode
 import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingResolver
 import com.renyxin.localalbum.core.concurrent.EnhancementResourceGate
 import com.renyxin.localalbum.core.model.MediaType
+import com.renyxin.localalbum.core.storage.MediaLocator
+import com.renyxin.localalbum.core.storage.StorageBackendRegistry
 import com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
 import com.renyxin.localalbum.data.db.AppDatabase
 import com.renyxin.localalbum.data.db.dao.ThumbnailPublicationResult
@@ -125,7 +127,14 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
                             // 结束后才返回，租约清理语义与波模型一致。
                             val taskResults = mapWithConcurrency(tasks,thumbnailConcurrency) { task ->
                                 withContext(Dispatchers.IO) {
-                                    val failure = processTask(task,laneId,leaseToken,database,mediaSource)
+                                    val failure = processTask(
+                                        task = task,
+                                        laneId = laneId,
+                                        leaseToken = leaseToken,
+                                        database = database,
+                                        mediaSource = mediaSource,
+                                        storageBackendRegistry = container.storageBackendRegistry,
+                                    )
                                     if (failure == null) {
                                         TaskProcessingResult(processed=1,failed=0)
                                     } else {
@@ -232,6 +241,7 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
         leaseToken: String,
         database: AppDatabase,
         mediaSource: MediaSource,
+        storageBackendRegistry: StorageBackendRegistry? = null,
     ): TaskFailure? {
         val taskStartedAt = SystemClock.elapsedRealtime()
         var decodeMs = 0L
@@ -257,7 +267,7 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
             return TaskFailure("invalid_identity", isPermanent = true)
         }
         val media = database.mediaDao().getByFilePathLight(task.filePath)
-        if (media == null || media.isTrashed || media.mediaType.name != task.mediaType) {
+        if (media == null || media.isTrashed || !media.isOnline || media.mediaType.name != task.mediaType) {
             database.thumbnailTaskDao().supersedeClaimedTask(task.taskId,leaseToken)
             logTask("superseded")
             return null
@@ -279,29 +289,48 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
         val publicationNonce = UUID.randomUUID().toString()
         var staged: String? = null
         var installed: String? = null
-        var generationResult = mediaSource.generateThumbnailResult(
-            file = File(identity.canonicalPath),
-            type = MediaType.valueOf(identity.mediaType),
-            identity = identity,
-            taskId = task.taskId,
-            leaseToken = leaseToken,
-            publicationNonce = publicationNonce,
-        )
-        if (generationResult is MediaSource.ThumbnailGenerationResult.Failure &&
-            generationResult.code == "permission_denied"
-        ) {
-            val contentUri = database.mediaChangeDao().getLatestContentUriByPath(identity.canonicalPath)
-            if (contentUri != null) {
-                generationResult = mediaSource.generateThumbnailResult(
-                    file = File(identity.canonicalPath),
-                    type = MediaType.valueOf(identity.mediaType),
-                    identity = identity,
-                    taskId = task.taskId,
-                    leaseToken = leaseToken,
-                    publicationNonce = publicationNonce,
-                    contentUri = contentUri,
-                )
+        var generationResult = if (MediaLocator.isExternalPath(identity.canonicalPath)) {
+            val pair = storageBackendRegistry?.getForExternalPath(identity.canonicalPath)
+            if (pair == null) {
+                logTask("external_backend_unavailable")
+                return TaskFailure("external_backend_unavailable", isPermanent = false)
             }
+            mediaSource.generateExternalThumbnailResult(
+                backend = pair.first,
+                relPath = pair.second,
+                mediaKey = media.mediaKey,
+                type = MediaType.valueOf(identity.mediaType),
+                identity = identity,
+                taskId = task.taskId,
+                leaseToken = leaseToken,
+                publicationNonce = publicationNonce,
+            )
+        } else {
+            var localResult = mediaSource.generateThumbnailResult(
+                file = File(identity.canonicalPath),
+                type = MediaType.valueOf(identity.mediaType),
+                identity = identity,
+                taskId = task.taskId,
+                leaseToken = leaseToken,
+                publicationNonce = publicationNonce,
+            )
+            if (localResult is MediaSource.ThumbnailGenerationResult.Failure &&
+                localResult.code == "permission_denied"
+            ) {
+                val contentUri = database.mediaChangeDao().getLatestContentUriByPath(identity.canonicalPath)
+                if (contentUri != null) {
+                    localResult = mediaSource.generateThumbnailResult(
+                        file = File(identity.canonicalPath),
+                        type = MediaType.valueOf(identity.mediaType),
+                        identity = identity,
+                        taskId = task.taskId,
+                        leaseToken = leaseToken,
+                        publicationNonce = publicationNonce,
+                        contentUri = contentUri,
+                    )
+                }
+            }
+            localResult
         }
         val generated = when (generationResult) {
             is MediaSource.ThumbnailGenerationResult.Success -> generationResult.thumbnail

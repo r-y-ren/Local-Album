@@ -44,6 +44,14 @@ class LocalAlbumApplication : Application(), ImageLoaderFactory {
             .allowRgb565(true)
             .respectCacheHeaders(false)
             .components {
+                add(com.renyxin.localalbum.core.storage.PortableMediaKeyer())
+                add(
+                    com.renyxin.localalbum.core.storage.PortableMediaCoilFetcher.Factory(
+                        context = this@LocalAlbumApplication,
+                        backendRegistryProvider = { container.storageBackendRegistry },
+                        mediaKeyLookup = { path -> container.database.mediaDao().getByFilePathLight(path)?.mediaKey },
+                    ),
+                )
                 add(VideoFrameDecoder.Factory())
                 add(ImageDecoderFallbackDecoderFactory())
             }
@@ -60,6 +68,7 @@ class LocalAlbumApplication : Application(), ImageLoaderFactory {
             options: Options,
             imageLoader: ImageLoader,
         ): Decoder? {
+            if (result.mimeType?.startsWith("video/") == true) return null
             val file = result.source.fileOrNull()?.toFile() ?: return null
             if (!file.isFile) return null
             if (file.extension.lowercase() in MediaSource.VIDEO_EXTS) return null
@@ -107,6 +116,8 @@ class LocalAlbumApplication : Application(), ImageLoaderFactory {
         com.renyxin.localalbum.data.worker.ScanServiceController.ensureChannels(this)
         // 注册 MediaStore ContentObserver，监听图片/视频变更并触发防抖增量扫描
         container.registerContentObserver()
+        // 在主线程注册 ProcessLifecycleOwner / Wi-Fi / USB 外置库挂载监听（零阻塞、零原生 AI 初始化）
+        container.startVolumeMountMonitoring()
         // 将 WorkManager 清理/调度、恢复扫描队列、插件加载与一次性 FTS 升级回填移至后台 IO 协程，
         // 避免阻塞首帧冷启动。
         container.runPostCreateStartup()

@@ -7,6 +7,7 @@ import android.util.Log
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import com.renyxin.localalbum.LocalAlbumApplication
 import com.renyxin.localalbum.core.concurrent.EnhancementResourceGate
 import com.renyxin.localalbum.core.image.RobustImageDecode
 import com.renyxin.localalbum.core.plugin.PluginContext
@@ -17,6 +18,8 @@ import com.renyxin.localalbum.core.plugin.PluginOutput
 import com.renyxin.localalbum.core.plugin.capability.FaceProvider
 import com.renyxin.localalbum.core.plugin.model.ModelManager
 import com.renyxin.localalbum.core.runtime.NativeAiRuntime
+import com.renyxin.localalbum.core.storage.ExternalShareCache
+import com.renyxin.localalbum.core.storage.MediaLocator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -68,17 +71,20 @@ class InSwapperPlugin internal constructor(
     private val faceProviderFactory: () -> FaceProvider?,
     private val faceModelIdsFactory: () -> List<String>,
     private val runtimeInitializer: () -> Unit,
+    private val externalShareCacheProvider: () -> ExternalShareCache? = { null },
 ) : OnDemandGenerativePlugin {
 
     constructor(
         modelManager: ModelManager,
         faceProviderFactory: () -> FaceProvider? = { null },
         faceModelIdsFactory: () -> List<String> = { emptyList() },
+        externalShareCacheProvider: () -> ExternalShareCache? = { null },
     ) : this(
         modelManager = modelManager,
         faceProviderFactory = faceProviderFactory,
         faceModelIdsFactory = faceModelIdsFactory,
         runtimeInitializer = NativeAiRuntime::ensureFaceSwapRuntime,
+        externalShareCacheProvider = externalShareCacheProvider,
     )
 
     companion object {
@@ -580,13 +586,23 @@ class InSwapperPlugin internal constructor(
 
     // ---- 人脸检测辅助 ----
 
+    /** 解析本地或 `ext://` 媒体为可读本地文件。 */
+    private suspend fun resolveReadableFile(path: String): File? {
+        if (!MediaLocator.isExternalPath(path)) {
+            return File(path).takeIf { it.exists() }
+        }
+        val cache = externalShareCacheProvider()
+            ?: (appContext as? LocalAlbumApplication)?.container?.externalShareCache
+            ?: return null
+        return cache.getOrFetch(path)
+    }
+
     /** 检测图中最大人脸（含 bbox、嵌入、5关键点），走高分辨率解码避免源脸下采样失真；无脸或文件不可用时返回 null */
     private suspend fun detectLargestFace(
         provider: FaceProvider,
         path: String,
     ): FaceProvider.DetectedFace? {
-        val file = File(path)
-        if (!file.exists()) return null
+        val file = resolveReadableFile(path) ?: return null
         val faces = provider.detectFacesHighRes(file)
         if (faces.isEmpty()) return null
         return faces.maxByOrNull { faceArea(it.box) }
@@ -827,9 +843,10 @@ class InSwapperPlugin internal constructor(
      * 高分辨率方向感知解码：对标 InsightFace 的 EXIF 方向校正与 16-bit PNG / ARGB_8888 兜底，
      * ≤4096px 保持 1:1 原始分辨率，对 16MP~50MP+ 超大图精确缩放到 [MAX_TARGET_DIM] 而非 2 的幂砍半。
      */
-    private fun decodeBitmapFullResolution(path: String): Bitmap? {
+    private suspend fun decodeBitmapFullResolution(path: String): Bitmap? {
         return try {
-            RobustImageDecode.decodeFileScaledWithExif(File(path), maxDim = MAX_TARGET_DIM)
+            val file = resolveReadableFile(path) ?: return null
+            RobustImageDecode.decodeFileScaledWithExif(file, maxDim = MAX_TARGET_DIM)
         } catch (_: Exception) {
             null
         }

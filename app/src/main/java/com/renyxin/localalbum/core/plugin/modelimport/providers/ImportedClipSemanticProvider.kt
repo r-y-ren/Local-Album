@@ -73,6 +73,7 @@ class ImportedClipSemanticProvider internal constructor(
     override val modelVersion: Int = record.modelVersion
     override val displayName: String = record.displayName
     override val embeddingDim: Int = contract.embeddingDim
+    override val skipEnglishTranslation: Boolean = contract.skipEnglishTranslation
 
     private val visualMutex = Mutex()
     private val textMutex = Mutex()
@@ -156,7 +157,11 @@ class ImportedClipSemanticProvider internal constructor(
             val session = ensureTextSessionLocked() ?: return@withLock FloatArray(embeddingDim)
             val tk = tokenizer ?: return@withLock FloatArray(embeddingDim)
             try {
-                val effectiveQuery = BilingualQueryBridge.toClipPrompt(query)
+                val effectiveQuery = if (skipEnglishTranslation) {
+                    query.trim()
+                } else {
+                    BilingualQueryBridge.toClipPrompt(query)
+                }
                 val ids = tk.encode(effectiveQuery)
                 remapSpecialTokensIfNeeded(ids)
 

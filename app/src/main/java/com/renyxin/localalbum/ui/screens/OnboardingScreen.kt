@@ -121,7 +121,7 @@ private fun WelcomePage(onNext: () -> Unit, onSkip: () -> Unit) {
         Spacer(Modifier.height(LocalAlbumSpacing.Standard))
 
         Text(
-            text = "你的本地相册管家，无需联网、不上传隐私。\n智能按文件夹组织相册，支持搜索、收藏与回收站。",
+            text = "你的本地相册管家，离线私密、无需上传。\n支持本机目录、移动硬盘与无线 NAS，\n轻松检索、收藏与整理照片。",
             style = MaterialTheme.typography.bodyLarge,
             textAlign = TextAlign.Center,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

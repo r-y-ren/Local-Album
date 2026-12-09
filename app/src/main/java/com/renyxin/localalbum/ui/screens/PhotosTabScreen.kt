@@ -39,7 +39,10 @@ import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.SwipeLeft
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.AlertDialog
@@ -66,6 +69,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -121,11 +125,17 @@ internal fun PhotosTab(
     val userTags by viewModel.userTags.collectAsStateWithLifecycle()
     val smartTagAvailability by viewModel.smartTagAvailability.collectAsStateWithLifecycle()
     val customAlbumTree by viewModel.customAlbumTree.collectAsStateWithLifecycle()
+    val libraryVolumes by viewModel.libraryVolumes.collectAsStateWithLifecycle()
+    val hasOnlineExternalMedia by viewModel.hasOnlineExternalMedia.collectAsStateWithLifecycle()
+    val dualBackedUpPaths by viewModel.dualBackedUpPaths.collectAsStateWithLifecycle()
 
     // 统一标签筛选态：自定义标签可多选叠加 + 可选 1 个智能标签 + 独立「隐藏截图与文档」开关
     var selectedUserTagIds by rememberSaveable { mutableStateOf(emptyList<Long>()) }
     var selectedSmartTagName by rememberSaveable { mutableStateOf<String?>(null) }
     var hideClutter by rememberSaveable { mutableStateOf(false) }
+    var selectedSourceScopeName by rememberSaveable {
+        mutableStateOf(com.renyxin.localalbum.data.repo.MediaSourceScope.ALL.name)
+    }
     // 0 表示自动按屏幕宽度适配，其余为手动指定的 3 / 4 / 5 / 6 列密度
     var gridColumnsPref by rememberSaveable { mutableIntStateOf(0) }
     var isTimelineSelecting by remember { mutableStateOf(false) }
@@ -134,9 +144,16 @@ internal fun PhotosTab(
     var deletingTag by remember { mutableStateOf<UserTagDao.TagWithCount?>(null) }
     var batchTagPaths by remember { mutableStateOf<List<String>?>(null) }
     var batchAlbumPaths by remember { mutableStateOf<List<String>?>(null) }
+    var batchColdArchivePaths by remember { mutableStateOf<List<String>?>(null) }
+    val onlineExternalVolumes = remember(libraryVolumes) { libraryVolumes.filter { it.isOnline } }
 
     val selectedSmartTag = remember(selectedSmartTagName) {
         selectedSmartTagName?.let { runCatching { SmartTagKey.valueOf(it) }.getOrNull() }
+    }
+    val selectedSourceScope = remember(selectedSourceScopeName) {
+        runCatching {
+            com.renyxin.localalbum.data.repo.MediaSourceScope.valueOf(selectedSourceScopeName)
+        }.getOrDefault(com.renyxin.localalbum.data.repo.MediaSourceScope.ALL)
     }
     val validUserTagIds = remember(selectedUserTagIds, userTags) {
         if (selectedUserTagIds.isEmpty()) emptyList()
@@ -145,16 +162,20 @@ internal fun PhotosTab(
             selectedUserTagIds.filter { it in existing }
         }
     }
-    val hasActiveUnifiedFilter = validUserTagIds.isNotEmpty() || selectedSmartTag != null || hideClutter
+    val hasActiveUnifiedFilter = validUserTagIds.isNotEmpty() ||
+        selectedSmartTag != null ||
+        hideClutter ||
+        selectedSourceScope != com.renyxin.localalbum.data.repo.MediaSourceScope.ALL
 
     // 首页已选标签或隐藏截图时，按系统返回键一键退回「全部」
     BackHandler(enabled = hasActiveUnifiedFilter && !isTimelineSelecting) {
         selectedUserTagIds = emptyList()
         selectedSmartTagName = null
         hideClutter = false
+        selectedSourceScopeName = com.renyxin.localalbum.data.repo.MediaSourceScope.ALL.name
     }
 
-    val activeSearchQuery = remember(validUserTagIds, selectedSmartTag, hideClutter) {
+    val activeSearchQuery = remember(validUserTagIds, selectedSmartTag, hideClutter, selectedSourceScope) {
         MediaSearchQuery(
             text = "",
             mediaDomain = selectedSmartTag?.mediaDomain,
@@ -162,6 +183,7 @@ internal fun PhotosTab(
             excludeScreenshotsAndDocs = hideClutter,
             tagIds = validUserTagIds,
             tagMatchAll = true,
+            sourceScope = selectedSourceScope,
         )
     }
 
@@ -221,6 +243,23 @@ internal fun PhotosTab(
         )
     }
 
+    batchColdArchivePaths?.let { paths ->
+        com.renyxin.localalbum.ui.screens.settings.ColdArchiveMigrationDialog(
+            onlineVolumes = onlineExternalVolumes,
+            initialLocalPaths = paths,
+            onDismiss = { batchColdArchivePaths = null },
+            onConfirm = { localPaths, targetLibraryId, targetSubdir, cleanupPolicy ->
+                batchColdArchivePaths = null
+                viewModel.coldArchiveLocalPathsToVolume(
+                    localPaths = localPaths,
+                    targetLibraryId = targetLibraryId,
+                    targetSubdir = targetSubdir,
+                    cleanupPolicy = cleanupPolicy,
+                )
+            },
+        )
+    }
+
     // Paging 3 是时间线唯一的媒体数据源，禁止维护全库 List 镜像。
     val pagedFlow = remember(hasActiveUnifiedFilter, activeSearchQuery) {
         if (!hasActiveUnifiedFilter) {
@@ -239,6 +278,7 @@ internal fun PhotosTab(
             excludeScreenshotsAndDocs = activeSearchQuery.excludeScreenshotsAndDocs,
             tagIds = activeSearchQuery.tagIds,
             tagMatchAll = activeSearchQuery.tagMatchAll,
+            sourceScope = activeSearchQuery.sourceScope,
         )
     }
 
@@ -279,7 +319,7 @@ internal fun PhotosTab(
             EmptyStateView(
                 icon = Icons.Outlined.PhotoLibrary,
                 title = "暂无媒体文件",
-                description = "请在设置中添加扫描目录并开始扫描。",
+                description = "请在设置中添加本地扫描目录，或挂载外置硬盘 / NAS 便携库。",
                 buttonText = "前往设置",
                 onButtonClick = onNavigateToSettings,
                 modifier = modifier,
@@ -309,6 +349,7 @@ internal fun PhotosTab(
                     selectedUserTagIds = emptyList()
                     selectedSmartTagName = null
                     hideClutter = false
+                    selectedSourceScopeName = com.renyxin.localalbum.data.repo.MediaSourceScope.ALL.name
                 },
                 onToggleUserTag = { tagId ->
                     selectedUserTagIds = if (tagId in validUserTagIds) {
@@ -328,6 +369,68 @@ internal fun PhotosTab(
                 onTogglePinTag = viewModel::setUserTagPinned,
                 onDeleteTag = { deletingTag = it },
             )
+            if (libraryVolumes.isNotEmpty() ||
+                hasOnlineExternalMedia ||
+                selectedSourceScope != com.renyxin.localalbum.data.repo.MediaSourceScope.ALL
+            ) {
+                // 非滚动 Row：避免与 UnifiedHomeTagAndDensityBar 的 hasHorizontalScrollAxis() 锚点冲突
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = LocalAlbumSpacing.Medium, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilterChip(
+                        selected = selectedSourceScope == com.renyxin.localalbum.data.repo.MediaSourceScope.ALL,
+                        onClick = {
+                            selectedSourceScopeName =
+                                com.renyxin.localalbum.data.repo.MediaSourceScope.ALL.name
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Storage,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        },
+                        label = { Text("全部来源", maxLines = 1, softWrap = false) },
+                        modifier = Modifier.testTag("source_scope_all"),
+                    )
+                    FilterChip(
+                        selected = selectedSourceScope == com.renyxin.localalbum.data.repo.MediaSourceScope.LOCAL_ONLY,
+                        onClick = {
+                            selectedSourceScopeName =
+                                com.renyxin.localalbum.data.repo.MediaSourceScope.LOCAL_ONLY.name
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Smartphone,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        },
+                        label = { Text("仅本机", maxLines = 1, softWrap = false) },
+                        modifier = Modifier.testTag("source_scope_local"),
+                    )
+                    FilterChip(
+                        selected = selectedSourceScope == com.renyxin.localalbum.data.repo.MediaSourceScope.EXTERNAL_ONLY,
+                        onClick = {
+                            selectedSourceScopeName =
+                                com.renyxin.localalbum.data.repo.MediaSourceScope.EXTERNAL_ONLY.name
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.SdStorage,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        },
+                        label = { Text("仅外置", maxLines = 1, softWrap = false) },
+                        modifier = Modifier.testTag("source_scope_external"),
+                    )
+                }
+            }
         }
     }
 
@@ -341,6 +444,11 @@ internal fun PhotosTab(
             validUserTagIds.mapNotNull(tagNameById::get).forEach { add("#$it") }
             selectedSmartTag?.let { add(it.label) }
             if (hideClutter) add("隐藏截图")
+            when (selectedSourceScope) {
+                com.renyxin.localalbum.data.repo.MediaSourceScope.LOCAL_ONLY -> add("仅本机")
+                com.renyxin.localalbum.data.repo.MediaSourceScope.EXTERNAL_ONLY -> add("仅外置")
+                com.renyxin.localalbum.data.repo.MediaSourceScope.ALL -> Unit
+            }
         }.joinToString(" + ")
         Column(modifier = modifier.fillMaxSize()) {
             headerBlock()
@@ -353,6 +461,7 @@ internal fun PhotosTab(
                     selectedUserTagIds = emptyList()
                     selectedSmartTagName = null
                     hideClutter = false
+                    selectedSourceScopeName = com.renyxin.localalbum.data.repo.MediaSourceScope.ALL.name
                 },
                 modifier = Modifier
                     .weight(1f)
@@ -377,6 +486,7 @@ internal fun PhotosTab(
         onThumbnailWindowChanged = viewModel::requestGridThumbnails,
         columnsOverride = gridColumnsPref.takeIf { it in 3..6 },
         monthBuckets = monthBuckets,
+        dualBackedUpPaths = dualBackedUpPaths,
         enableMultiSelect = true,
         showSelectAll = false,
         onSelectionModeChanged = { selecting ->
@@ -388,6 +498,11 @@ internal fun PhotosTab(
         onBatchAddToAlbum = { paths -> batchAlbumPaths = paths },
         onBatchTrash = viewModel::deleteMediaItems,
         onBatchShare = { paths -> shareMultipleMediaFiles(context, paths) },
+        onBatchColdArchive = if (onlineExternalVolumes.isNotEmpty()) {
+            { localPaths -> batchColdArchivePaths = localPaths }
+        } else {
+            null
+        },
         modifier = modifier.fillMaxSize(),
         headerContent = { headerBlock() },
     )
@@ -795,51 +910,48 @@ internal fun GestureGuideOverlay(
     onDismiss: () -> Unit,
 ) {
     Surface(
+        onClick = onDismiss,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = LocalAlbumSpacing.Large, vertical = LocalAlbumSpacing.Standard),
-        shape = RoundedCornerShape(LocalAlbumRadius.Section),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.XSmall),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
         tonalElevation = 6.dp,
-        shadowElevation = 12.dp,
+        shadowElevation = 8.dp,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(LocalAlbumSpacing.Standard),
+                .padding(start = LocalAlbumSpacing.Medium, end = LocalAlbumSpacing.XSmall, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // 左滑图标
             Surface(
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.primaryContainer,
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(34.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = Icons.Default.SwipeLeft,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(22.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
             Spacer(Modifier.width(LocalAlbumSpacing.Small))
-            // 中间说明文字
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "左右滑动切换图片",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
+                    text = "左右滑动切换媒体",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
                 )
-                Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "双指捏合可缩放·双击快速切换缩放",
+                    text = "双指捏合或双击缩放 · 轻触关闭提示",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            // 关闭按钮
             IconButton(
                 onClick = onDismiss,
                 modifier = Modifier.size(LocalAlbumTouchTarget.MinSize),

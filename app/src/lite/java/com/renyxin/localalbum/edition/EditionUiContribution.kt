@@ -1,6 +1,7 @@
 package com.renyxin.localalbum.edition
 
 import androidx.compose.runtime.Composable
+import com.renyxin.localalbum.core.media.VideoTimelineMarker
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaQueryContext
 import com.renyxin.localalbum.data.repo.ScanState
@@ -32,4 +33,43 @@ object EditionUiContribution {
     @Composable
     @Suppress("UNUSED_PARAMETER")
     fun settingsFeatureEntries(onNavigate: (String) -> Unit) = Unit
+
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun loadVideoMarkers(
+        albumViewModel: AlbumViewModel,
+        filePath: String,
+    ): List<VideoTimelineMarker> = emptyList()
+
+    fun supportsPortableMobileFallback(): Boolean = false
+
+    @Composable
+    @Suppress("UNUSED_PARAMETER")
+    fun PortableMobileFallbackAction(
+        volume: com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity,
+        activeLease: com.renyxin.localalbum.core.portable.PortableLeaseStatus?,
+        isRunning: Boolean,
+        isWritable: Boolean,
+        onRunFallback: (String) -> Unit,
+    ) = Unit
+
+    @Composable
+    @Suppress("UNUSED_PARAMETER")
+    fun ExternalVolumesCompanionSection(
+        externalPrefs: com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesSnapshot,
+        settingsViewModel: SettingsViewModel,
+    ) = Unit
+
+    @Composable
+    @Suppress("UNUSED_PARAMETER")
+    fun ScanRootsPcOnlyAiToggle(
+        externalPrefs: com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesSnapshot,
+        settingsViewModel: SettingsViewModel,
+    ) = Unit
+
+    @Composable
+    @Suppress("UNUSED_PARAMETER")
+    fun LanUpgradeGlobalProgressOverlay(
+        visible: Boolean,
+        modifier: androidx.compose.ui.Modifier = androidx.compose.ui.Modifier,
+    ) = Unit
 }

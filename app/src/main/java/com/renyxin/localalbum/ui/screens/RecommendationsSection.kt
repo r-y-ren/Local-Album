@@ -366,7 +366,12 @@ private fun RecommendationThumbnailGrid(
             // 仅 1 张，全幅显示
             AsyncImage(
                 model = coil.request.ImageRequest.Builder(context)
-                    .data(java.io.File(thumbnailPaths[0]))
+                    .data(
+                        com.renyxin.localalbum.core.storage.MediaCoilModel.forPath(
+                            thumbnailPaths[0],
+                            com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.SIZE_GRID,
+                        ),
+                    )
                     .crossfade(true)
                     .size(THUMB_REQUEST_SIZE_GRID)
                     .build(),
@@ -380,7 +385,12 @@ private fun RecommendationThumbnailGrid(
                 thumbnailPaths.forEach { path ->
                     AsyncImage(
                         model = coil.request.ImageRequest.Builder(context)
-                            .data(java.io.File(path))
+                            .data(
+                                com.renyxin.localalbum.core.storage.MediaCoilModel.forPath(
+                                    path,
+                                    com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.SIZE_GRID,
+                                ),
+                            )
                             .crossfade(true)
                             .size(THUMB_REQUEST_SIZE_CARD)
                             .build(),
@@ -405,7 +415,12 @@ private fun RecommendationThumbnailGrid(
                         rowPaths.forEach { path ->
                             AsyncImage(
                                 model = coil.request.ImageRequest.Builder(context)
-                                    .data(java.io.File(path))
+                                    .data(
+                                        com.renyxin.localalbum.core.storage.MediaCoilModel.forPath(
+                                            path,
+                                            com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.SIZE_GRID,
+                                        ),
+                                    )
                                     .crossfade(true)
                                     .size(THUMB_REQUEST_SIZE_CARD)
                                     .build(),

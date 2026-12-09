@@ -1,0 +1,345 @@
+package com.renyxin.localalbum.core.storage
+
+import android.media.MediaDataSource
+import android.net.Uri
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
+import java.io.IOException
+import kotlinx.coroutines.runBlocking
+
+/**
+ * Media3 [DataSource] reading `ext://<libraryId>/<relPath>` via [StorageBackend.openRandomAccess]
+ * with a `256 KiB` block buffer and `4 × 256 KiB = 1 MiB` per-stream LRU read-ahead cache.
+ *
+ * Supports arbitrary random seek (`DataSpec.position`), [C.LENGTH_UNSET] stream lengths,
+ * percent-encoded `#`/`?`/`%` URIs via [toMedia3Uri] + [DataSpec.key], and guaranteed
+ * `try/finally` reader cleanup on [close] even on seek cancellation.
+ */
+@UnstableApi
+open class SeekableStorageDataSource(
+    private val backendRegistry: StorageBackendRegistry,
+    isNetwork: Boolean = true,
+) : BaseDataSource(isNetwork) {
+
+    private var reader: SeekableMediaReader? = null
+    private var currentUri: Uri? = null
+    private var position: Long = 0L
+    private var bytesRemaining: Long = 0L
+    private var totalLength: Long = C.LENGTH_UNSET.toLong()
+    private var opened: Boolean = false
+
+    private val blockCache = object : LinkedHashMap<Long, ByteArray>(
+        MAX_CACHED_BLOCKS + 1,
+        0.75f,
+        true,
+    ) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean =
+            size > MAX_CACHED_BLOCKS
+    }
+
+    internal val cachedBlockCount: Int
+        get() = blockCache.size
+
+    override fun open(dataSpec: DataSpec): Long {
+        if (opened || reader != null) {
+            close()
+        }
+        val extPath = fromDataSpec(dataSpec)
+            ?: throw IOException("Not an external media DataSpec: ${dataSpec.uri}")
+        val (backend, relPath) = backendRegistry.getForExternalPath(extPath)
+            ?: throw IOException("StorageBackend unavailable for $extPath")
+
+        currentUri = dataSpec.uri
+        transferInitializing(dataSpec)
+
+        val openedReader = try {
+            runBlocking { backend.openRandomAccess(relPath) }
+        } catch (error: Throwable) {
+            throw (error as? IOException) ?: IOException("Failed to open random access: $extPath", error)
+        }
+
+        return try {
+            val totalLen = openedReader.length
+            val startPos = dataSpec.position
+            if (startPos < 0L) {
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
+            if (totalLen >= 0L && startPos > totalLen) {
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
+
+            reader = openedReader
+            totalLength = totalLen
+            position = startPos
+            bytesRemaining = when {
+                dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
+                totalLen >= 0L -> (totalLen - startPos).coerceAtLeast(0L)
+                else -> C.LENGTH_UNSET.toLong()
+            }
+            opened = true
+            transferStarted(dataSpec)
+            bytesRemaining
+        } catch (error: Throwable) {
+            runCatching { openedReader.close() }
+            reader = null
+            currentUri = null
+            opened = false
+            blockCache.clear()
+            throw error
+        }
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
+        val activeReader = reader ?: return C.RESULT_END_OF_INPUT
+
+        val maxToRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) {
+            length
+        } else {
+            minOf(length.toLong(), bytesRemaining).toInt()
+        }
+        if (maxToRead <= 0) return C.RESULT_END_OF_INPUT
+
+        val blockIndex = position / BLOCK_SIZE
+        val blockOffset = (position % BLOCK_SIZE).toInt()
+        val block = try {
+            getOrReadBlock(activeReader, blockIndex)
+        } catch (io: IOException) {
+            throw io
+        } catch (rt: RuntimeException) {
+            throw IOException("Storage read failed at position=$position", rt)
+        }
+        if (blockOffset >= block.size) {
+            return C.RESULT_END_OF_INPUT
+        }
+
+        val toCopy = minOf(maxToRead, block.size - blockOffset)
+        System.arraycopy(block, blockOffset, buffer, offset, toCopy)
+        position += toCopy
+        if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+            bytesRemaining -= toCopy
+        }
+        bytesTransferred(toCopy)
+        return toCopy
+    }
+
+    private fun getOrReadBlock(activeReader: SeekableMediaReader, blockIndex: Long): ByteArray {
+        blockCache[blockIndex]?.let { return it }
+        val blockStart = blockIndex * BLOCK_SIZE
+        val targetLen = if (totalLength >= 0L) {
+            minOf(BLOCK_SIZE.toLong(), (totalLength - blockStart).coerceAtLeast(0L)).toInt()
+        } else {
+            BLOCK_SIZE
+        }
+        if (targetLen <= 0) {
+            return ByteArray(0)
+        }
+        val buf = ByteArray(targetLen)
+        var filled = 0
+        while (filled < targetLen) {
+            val n = activeReader.readAt(blockStart + filled, buf, filled, targetLen - filled)
+            if (n <= 0) break
+            filled += n
+        }
+        val result = if (filled == buf.size) buf else buf.copyOf(filled)
+        if (result.isNotEmpty()) {
+            blockCache[blockIndex] = result
+        }
+        return result
+    }
+
+    override fun getUri(): Uri? = currentUri
+
+    override fun close() {
+        try {
+            reader?.close()
+        } finally {
+            reader = null
+            blockCache.clear()
+            currentUri = null
+            if (opened) {
+                opened = false
+                transferEnded()
+            }
+        }
+    }
+
+    class Factory(
+        private val backendRegistry: StorageBackendRegistry,
+        private val fallbackFactory: DataSource.Factory? = null,
+    ) : DataSource.Factory {
+        override fun createDataSource(): DataSource =
+            RoutingStorageDataSource(backendRegistry, fallbackFactory)
+    }
+
+    private class RoutingStorageDataSource(
+        private val backendRegistry: StorageBackendRegistry,
+        private val fallbackFactory: DataSource.Factory?,
+    ) : DataSource {
+        private val transferListeners = ArrayList<TransferListener>()
+        private var delegate: DataSource? = null
+
+        override fun addTransferListener(transferListener: TransferListener) {
+            transferListeners += transferListener
+            delegate?.addTransferListener(transferListener)
+        }
+
+        override fun open(dataSpec: DataSpec): Long {
+            delegate?.let { runCatching { it.close() } }
+            val extPath = fromDataSpec(dataSpec)
+            val chosen: DataSource = if (extPath != null) {
+                val backend = backendRegistry.getForExternalPath(extPath)?.first
+                when (backend?.channel) {
+                    StorageChannel.SMB -> SmbSeekableDataSource(backendRegistry)
+                    StorageChannel.SAF -> SafSeekableDataSource(backendRegistry)
+                    else -> SeekableStorageDataSource(backendRegistry, isNetwork = false)
+                }
+            } else {
+                fallbackFactory?.createDataSource()
+                    ?: throw IOException("No fallback DataSource for URI: ${dataSpec.uri}")
+            }
+            transferListeners.forEach { chosen.addTransferListener(it) }
+            delegate = chosen
+            return chosen.open(dataSpec)
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            delegate?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+
+        override fun getUri(): Uri? = delegate?.uri
+
+        override fun getResponseHeaders(): Map<String, List<String>> =
+            delegate?.responseHeaders ?: emptyMap()
+
+        override fun close() {
+            try {
+                delegate?.close()
+            } finally {
+                delegate = null
+            }
+        }
+    }
+
+    companion object {
+        const val BLOCK_SIZE: Int = 262_144 // 256 KiB
+        const val MAX_CACHED_BLOCKS: Int = 4 // 1 MiB total LRU
+
+        fun toMedia3Uri(extPath: String): Uri {
+            val parts = MediaLocator.parseExternalPath(extPath)
+                ?: throw IllegalArgumentException("Invalid external path: $extPath")
+            val builder = Uri.Builder()
+                .scheme("ext")
+                .authority(parts.libraryId)
+            for (segment in parts.relativePath.split('/')) {
+                builder.appendPath(segment)
+            }
+            return builder.build()
+        }
+
+        fun fromDataSpec(dataSpec: DataSpec): String? {
+            val key = dataSpec.key?.takeIf { MediaLocator.isExternalPath(it) }
+            if (key != null && MediaLocator.parseExternalPath(key) != null) {
+                return key
+            }
+            val uri = dataSpec.uri
+            if (uri.scheme != "ext") return null
+            val libraryId = uri.authority ?: return null
+            val segments = uri.pathSegments.takeIf { it.isNotEmpty() }
+                ?: uri.path?.removePrefix("/")?.split('/')?.filter { it.isNotEmpty() }
+                ?: return null
+            if (segments.isEmpty()) return null
+            val relPath = segments.joinToString("/")
+            return runCatching { MediaLocator.toExternalPath(libraryId, relPath) }.getOrNull()
+        }
+    }
+}
+
+@UnstableApi
+class SmbSeekableDataSource(
+    backendRegistry: StorageBackendRegistry,
+) : SeekableStorageDataSource(backendRegistry, isNetwork = true)
+
+@UnstableApi
+class SafSeekableDataSource(
+    backendRegistry: StorageBackendRegistry,
+) : SeekableStorageDataSource(backendRegistry, isNetwork = false)
+
+/**
+ * [android.media.MediaDataSource] backed by [SeekableMediaReader] with the same
+ * `256 KiB × 4` block LRU cache, enabling `MediaMetadataRetriever` frame/poster
+ * extraction over SMB/SAF without downloading the full video file.
+ */
+class StorageMediaDataSource(
+    private val reader: SeekableMediaReader,
+) : MediaDataSource() {
+
+    private val lock = Any()
+    private val blockCache = object : LinkedHashMap<Long, ByteArray>(
+        SeekableStorageDataSource.MAX_CACHED_BLOCKS + 1,
+        0.75f,
+        true,
+    ) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean =
+            size > SeekableStorageDataSource.MAX_CACHED_BLOCKS
+    }
+
+    override fun getSize(): Long = reader.length
+
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+        if (position < 0L) return -1
+        if (size == 0) return 0
+        val total = reader.length
+        if (total >= 0L && position >= total) return -1
+
+        synchronized(lock) {
+            val blockSize = SeekableStorageDataSource.BLOCK_SIZE
+            val blockIndex = position / blockSize
+            val blockOffset = (position % blockSize).toInt()
+            val block = getOrReadBlock(blockIndex, total, blockSize)
+            if (blockOffset >= block.size) return -1
+            val toCopy = minOf(size, block.size - blockOffset)
+            System.arraycopy(block, blockOffset, buffer, offset, toCopy)
+            return toCopy
+        }
+    }
+
+    private fun getOrReadBlock(blockIndex: Long, total: Long, blockSize: Int): ByteArray {
+        blockCache[blockIndex]?.let { return it }
+        val blockStart = blockIndex * blockSize
+        val targetLen = if (total >= 0L) {
+            minOf(blockSize.toLong(), (total - blockStart).coerceAtLeast(0L)).toInt()
+        } else {
+            blockSize
+        }
+        if (targetLen <= 0) return ByteArray(0)
+        val buf = ByteArray(targetLen)
+        var filled = 0
+        while (filled < targetLen) {
+            val n = reader.readAt(blockStart + filled, buf, filled, targetLen - filled)
+            if (n <= 0) break
+            filled += n
+        }
+        val result = if (filled == buf.size) buf else buf.copyOf(filled)
+        if (result.isNotEmpty()) {
+            blockCache[blockIndex] = result
+        }
+        return result
+    }
+
+    override fun close() {
+        synchronized(lock) {
+            try {
+                reader.close()
+            } finally {
+                blockCache.clear()
+            }
+        }
+    }
+}

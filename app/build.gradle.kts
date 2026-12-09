@@ -248,6 +248,7 @@ dependencies {
     add("implementation", libs.androidx.lifecycle.runtime.ktx)
     add("implementation", libs.androidx.lifecycle.viewmodel.compose)
     add("implementation", libs.androidx.lifecycle.runtime.compose)
+    add("implementation", libs.androidx.lifecycle.process)
     add("implementation", libs.androidx.activity.compose)
 
     add("implementation", composeBom)
@@ -262,7 +263,8 @@ dependencies {
 
     add("implementation", libs.androidx.datastore.preferences)
     add("implementation", libs.androidx.exifinterface)
-    add("implementation", "androidx.documentfile:documentfile:1.0.1")
+    add("implementation", libs.androidx.documentfile)
+    add("implementation", libs.smbj)
     add("implementation", libs.kotlinx.coroutines.android)
 
     // Coil for image loading (含视频帧解码，使视频预览图可直接从视频文件提取)
@@ -325,6 +327,7 @@ dependencies {
     add("testImplementation", libs.robolectric)
 
     add("androidTestImplementation", libs.androidx.test.ext.junit)
+    add("androidTestImplementation", libs.androidx.test.runner)
 
     add("debugImplementation", libs.androidx.compose.ui.tooling)
     add("debugImplementation", libs.androidx.compose.ui.test.manifest)

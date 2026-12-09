@@ -21,6 +21,10 @@ import com.renyxin.localalbum.core.model.MediaType
         Index(value = ["sceneType", "isTrashed", "capturedAtMs"]),
         Index(value = ["mediaDomain", "isTrashed", "capturedAtMs"]),
         Index(value = ["scanGeneration"]),
+        Index(value = ["libraryId", "isOnline", "isTrashed", "capturedAtMs"]),
+        Index(value = ["isOnline", "isTrashed", "capturedAtMs"]),
+        Index(value = ["mediaKey"]),
+        Index(value = ["fileSize", "fingerprintHead"]),
     ],
 )
 data class MediaEntity(
@@ -69,4 +73,11 @@ data class MediaEntity(
     val aiLabels: String? = null,
     val aigcPrompt: String? = null,
     val aigcModel: String? = null,
+    // ---- v37 新增: 便携外置卷归属、跨端身份与在线可见状态 ----
+    val libraryId: String? = null,
+    val relativePath: String? = null,
+    val mediaKey: String? = null,
+    @androidx.room.ColumnInfo(defaultValue = "1") val isOnline: Boolean = true,
+    @androidx.room.ColumnInfo(defaultValue = "'LOCAL'") val syncTier: String = "LOCAL",
+    val contentFingerprint: String? = null,
 )

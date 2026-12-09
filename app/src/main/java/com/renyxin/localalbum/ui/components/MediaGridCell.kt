@@ -49,10 +49,11 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.renyxin.localalbum.core.model.MediaItem
+import com.renyxin.localalbum.core.storage.MediaCoilModel
+import com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_GRID
 import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
 import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
-import java.io.File
 import java.util.Locale
 
 object MediaGridCellTestTags {
@@ -106,7 +107,7 @@ fun MediaGridCell(
     val imageRequest = remember(activePath, thumbnailSizePx, context) {
         activePath?.let { target ->
             ImageRequest.Builder(context)
-                .data(File(target))
+                .data(MediaCoilModel.forPath(target, ThumbnailIdentity.SIZE_GRID))
                 .size(thumbnailSizePx, thumbnailSizePx)
                 .allowRgb565(true)
                 .crossfade(false)

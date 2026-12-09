@@ -488,6 +488,111 @@ object ModelImportTestFixtures {
         ),
     )
 
+    fun buildMultiInputTextOnnxBytes(
+        inputSpecs: List<Pair<String, OnnxElemType>> = listOf(
+            "input_ids" to OnnxElemType.INT64,
+            "attention_mask" to OnnxElemType.INT64,
+        ),
+        seqLen: Int = 64,
+        embeddingDim: Int = 768,
+        outputRank: Int = 2,
+        irVersion: Long = 9L,
+        opsetDomains: List<Pair<String, Long>> = listOf("" to 17L),
+        nodeDomain: String = "",
+        externalInitializer: OnnxExternalInitializerDef? = null,
+    ): ByteArray {
+        val outputDims = if (outputRank == 3) {
+            listOf(
+                OnnxDim.Symbolic("batch_size"),
+                OnnxDim.Fixed(seqLen.toLong()),
+                OnnxDim.Fixed(embeddingDim.toLong()),
+            )
+        } else {
+            listOf(
+                OnnxDim.Symbolic("batch_size"),
+                OnnxDim.Fixed(embeddingDim.toLong()),
+            )
+        }
+        return buildMinimalOnnxProtoBytes(
+            irVersion = irVersion,
+            opsetDomains = opsetDomains,
+            nodes = listOf(
+                OnnxNodeDef(
+                    opType = "Identity",
+                    domain = nodeDomain,
+                    inputs = listOf(inputSpecs.first().first),
+                    outputs = listOf("last_hidden_state"),
+                ),
+            ),
+            inputs = inputSpecs.map { (name, elemType) ->
+                OnnxTensorDef(
+                    name = name,
+                    elemType = elemType,
+                    dims = listOf(OnnxDim.Symbolic("batch_size"), OnnxDim.Fixed(seqLen.toLong())),
+                )
+            },
+            outputs = listOf(
+                OnnxTensorDef(
+                    name = "last_hidden_state",
+                    elemType = OnnxElemType.FLOAT,
+                    dims = outputDims,
+                ),
+            ),
+            initializers = listOfNotNull(externalInitializer),
+        )
+    }
+
+    /**
+     * Builds a valid binary SentencePiece `ModelProto` containing `pieces` (field 1)
+     * and optional `TrainerSpec` (field 2).
+     */
+    fun buildMinimalSentencePieceProtoBytes(
+        pieces: List<Pair<String, Float>> = listOf(
+            "<unk>" to 0.0f,
+            "<s>" to 0.0f,
+            "</s>" to 0.0f,
+            "\u2581hello" to -1.5f,
+            "\u2581world" to -2.0f,
+        ),
+        unkId: Int = 0,
+        bosId: Int = 1,
+        eosId: Int = 2,
+        padId: Int = -1,
+        modelType: Int = 1, // 1 = UNIGRAM
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        for ((idx, pair) in pieces.withIndex()) {
+            val (piece, score) = pair
+            val spEntry = ByteArrayOutputStream().apply {
+                writeStringField(this, fieldNumber = 1, value = piece)
+                // score: field 2, wireType 5 (fixed32)
+                writeRawVarint(this, (2L shl 3) or 5L)
+                val bits = java.lang.Float.floatToIntBits(score)
+                write(bits and 0xFF)
+                write((bits ushr 8) and 0xFF)
+                write((bits ushr 16) and 0xFF)
+                write((bits ushr 24) and 0xFF)
+                // type: field 3 (UNKNOWN=2 for <unk>, CONTROL=3 for <s>/</s>, NORMAL=1 otherwise)
+                val pieceType = when {
+                    idx == unkId -> 2L
+                    idx == bosId || idx == eosId || idx == padId -> 3L
+                    else -> 1L
+                }
+                writeVarintField(this, fieldNumber = 3, value = pieceType)
+            }.toByteArray()
+            writeBytesField(out, fieldNumber = 1, value = spEntry)
+        }
+        val trainerSpec = ByteArrayOutputStream().apply {
+            writeVarintField(this, fieldNumber = 3, value = modelType.toLong())
+            if (unkId >= 0) writeVarintField(this, fieldNumber = 40, value = unkId.toLong())
+            if (bosId >= 0) writeVarintField(this, fieldNumber = 41, value = bosId.toLong())
+            if (eosId >= 0) writeVarintField(this, fieldNumber = 42, value = eosId.toLong())
+            if (padId >= 0) writeVarintField(this, fieldNumber = 43, value = padId.toLong())
+        }.toByteArray()
+        writeBytesField(out, fieldNumber = 2, value = trainerSpec)
+        return out.toByteArray()
+    }
+
     fun buildSceneOnnxBytes(
         inputWidth: Int = 224,
         inputHeight: Int = 224,
@@ -900,6 +1005,205 @@ object ModelImportTestFixtures {
                 if (base.size >= count) base else base + (base.size until count).map { "c$it" }
             }
             .joinToString("\n")
+
+    fun minimalVocabTxt(): String = listOf(
+        "[PAD]",
+        "[UNK]",
+        "[CLS]",
+        "[SEP]",
+        "hello",
+        "world",
+        "##s",
+        "日",
+        "落",
+    ).joinToString("\n")
+
+    fun minimalTokenizerJson(
+        modelType: String = "Unigram",
+        unigramVocab: List<Pair<String, Double>> = listOf(
+            "<unk>" to 0.0,
+            "<s>" to 0.0,
+            "</s>" to 0.0,
+            "\u2581hello" to -1.2,
+            "\u2581world" to -1.5,
+        ),
+        wordPieceVocab: Map<String, Int> = mapOf(
+            "[PAD]" to 0,
+            "[UNK]" to 100,
+            "[CLS]" to 101,
+            "[SEP]" to 102,
+            "hello" to 103,
+            "world" to 104,
+            "##s" to 105,
+        ),
+    ): String {
+        val modelObj = JSONObject().apply {
+            put("type", modelType)
+            if (modelType.equals("Unigram", ignoreCase = true)) {
+                put("unk_id", 0)
+                put(
+                    "vocab",
+                    JSONArray().apply {
+                        unigramVocab.forEach { (piece, score) ->
+                            put(JSONArray().apply { put(piece); put(score) })
+                        }
+                    },
+                )
+            } else {
+                put(
+                    "vocab",
+                    JSONObject().apply {
+                        wordPieceVocab.forEach { (tok, id) -> put(tok, id) }
+                    },
+                )
+            }
+        }
+        return JSONObject().apply {
+            put("version", "1.0")
+            put("model", modelObj)
+            put("added_tokens", JSONArray())
+        }.toString(2)
+    }
+
+    fun v2CompanionManifestJson(
+        providerId: String = "imported:semantic:siglip2_base_test",
+        modelId: String = "siglip2-base-patch16-224",
+        displayName: String = "SigLIP2 Base (Text Companion)",
+        tokenizerType: String = "sentencepiece",
+        embeddingDim: Int = 768,
+        maxSeqLen: Int = 64,
+        pooling: String = "eos",
+        skipEnglishTranslation: Boolean = true,
+        lowercase: Boolean = true,
+        nfkcNormalize: Boolean = true,
+        inputIdsName: String = "input_ids",
+        attentionMaskName: String? = "attention_mask",
+        tokenTypeIdsName: String? = null,
+        dtype: String? = "int64",
+        filesOverride: Map<String, String>? = null,
+    ): String = JSONObject().apply {
+        put("schemaVersion", 2)
+        put("slotId", "semantic")
+        put("mode", "text_only_companion")
+        put("architectureFamily", "clip_dual_encoder_onnx")
+        put("providerId", providerId)
+        put("modelId", modelId)
+        put("displayName", displayName)
+        put("modelVersion", 1)
+        put("runtime", "onnx")
+        put(
+            "files",
+            JSONObject().apply {
+                if (filesOverride != null) {
+                    filesOverride.forEach { (k, v) -> put(k, v) }
+                } else {
+                    put("textModel", "text_model.onnx")
+                    when (tokenizerType) {
+                        "wordpiece" -> put("vocabTxt", "vocab.txt")
+                        "sentencepiece" -> put("tokenizerJson", "tokenizer.json")
+                        else -> {
+                            put("vocab", "vocab.json")
+                            put("merges", "merges.txt")
+                        }
+                    }
+                }
+            },
+        )
+        put(
+            "contract",
+            JSONObject().apply {
+                put("embeddingDim", embeddingDim)
+                put("contextLength", maxSeqLen)
+                put("maxSeqLen", maxSeqLen)
+                put("tokenizerType", tokenizerType)
+                put("lowercase", lowercase)
+                put("nfkcNormalize", nfkcNormalize)
+                put("skipEnglishTranslation", skipEnglishTranslation)
+                put("l2Normalize", true)
+                put("pooling", pooling)
+                put(
+                    "inputBindings",
+                    JSONObject().apply {
+                        put("input_ids", inputIdsName)
+                        put("attention_mask", attentionMaskName ?: JSONObject.NULL)
+                        put("token_type_ids", tokenTypeIdsName ?: JSONObject.NULL)
+                        put("dtype", dtype ?: JSONObject.NULL)
+                    },
+                )
+            },
+        )
+    }.toString(2)
+
+    fun createValidV2CompanionZip(
+        targetFile: File,
+        providerId: String = "imported:semantic:siglip2_base_test",
+        modelId: String = "siglip2-base-patch16-224",
+        displayName: String = "SigLIP2 Base (Text Companion)",
+        tokenizerType: String = "sentencepiece",
+        embeddingDim: Int = 768,
+        maxSeqLen: Int = 64,
+        pooling: String = "eos",
+        skipEnglishTranslation: Boolean = true,
+        outputRank: Int = 2,
+        includeTokenTypeIds: Boolean = (tokenizerType == "wordpiece"),
+        elemType: OnnxElemType = OnnxElemType.INT64,
+        useSpModelFile: Boolean = false,
+    ): File {
+        val dtypeStr = if (elemType == OnnxElemType.INT32) "int32" else "int64"
+        val tokenTypeName = if (includeTokenTypeIds) "token_type_ids" else null
+        val inputSpecs = buildList {
+            add("input_ids" to elemType)
+            add("attention_mask" to elemType)
+            if (includeTokenTypeIds) add("token_type_ids" to elemType)
+        }
+        val filesMap = linkedMapOf("textModel" to "text_model.onnx")
+        val entries = linkedMapOf<String, ByteArray>()
+        when (tokenizerType) {
+            "wordpiece" -> {
+                filesMap["vocabTxt"] = "vocab.txt"
+                entries["vocab.txt"] = minimalVocabTxt().toByteArray(StandardCharsets.UTF_8)
+            }
+            "sentencepiece" -> {
+                if (useSpModelFile) {
+                    filesMap["spModel"] = "spiece.model"
+                    entries["spiece.model"] = buildMinimalSentencePieceProtoBytes()
+                } else {
+                    filesMap["tokenizerJson"] = "tokenizer.json"
+                    entries["tokenizer.json"] = minimalTokenizerJson(modelType = "Unigram").toByteArray(StandardCharsets.UTF_8)
+                }
+            }
+            else -> {
+                filesMap["vocab"] = "vocab.json"
+                filesMap["merges"] = "merges.txt"
+                entries["vocab.json"] = minimalClipVocabJson().toByteArray(StandardCharsets.UTF_8)
+                entries["merges.txt"] = minimalClipMergesTxt().toByteArray(StandardCharsets.UTF_8)
+            }
+        }
+        val manifestJson = v2CompanionManifestJson(
+            providerId = providerId,
+            modelId = modelId,
+            displayName = displayName,
+            tokenizerType = tokenizerType,
+            embeddingDim = embeddingDim,
+            maxSeqLen = maxSeqLen,
+            pooling = pooling,
+            skipEnglishTranslation = skipEnglishTranslation,
+            tokenTypeIdsName = tokenTypeName,
+            dtype = dtypeStr,
+            filesOverride = filesMap,
+        )
+        val orderedEntries = linkedMapOf<String, ByteArray>(
+            "manifest.json" to manifestJson.toByteArray(StandardCharsets.UTF_8),
+            "text_model.onnx" to buildMultiInputTextOnnxBytes(
+                inputSpecs = inputSpecs,
+                seqLen = maxSeqLen,
+                embeddingDim = embeddingDim,
+                outputRank = outputRank,
+            ),
+        )
+        orderedEntries.putAll(entries)
+        return writeZipEntries(targetFile, orderedEntries)
+    }
 
     // =========================================================================
     // Valid 4-Slot .zip Package Builders

@@ -28,6 +28,7 @@ object EditionSearchContribution {
                 OptionalSearchResult(
                     mediaItem = result.mediaItem,
                     relevance = result.similarity,
+                    initialSeekMs = result.initialSeekMs,
                 )
             },
             copy = copy,

@@ -1,14 +1,21 @@
 package com.renyxin.localalbum.e2e.harness
 
 import android.graphics.Color
+import com.renyxin.localalbum.core.plugin.PluginManifest.TensorDataType
 import com.renyxin.localalbum.core.plugin.capability.ModelReadiness
 import com.renyxin.localalbum.core.plugin.capability.ProviderType
 import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
 import com.renyxin.localalbum.core.plugin.capability.builtin.ClipZeroShotSceneProvider
+import com.renyxin.localalbum.core.plugin.modelimport.ModelContractAndSmokeValidator
+import com.renyxin.localalbum.core.plugin.modelimport.ModelRuntimeVerifier
+import com.renyxin.localalbum.core.plugin.modelimport.OnnxGraphInspector
+import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionRegistry
+import com.renyxin.localalbum.core.plugin.modelimport.ZipModelSecurityValidator
 import com.renyxin.localalbum.data.db.entity.FaceClusterMetaEntity
 import com.renyxin.localalbum.data.db.entity.MediaEntity
 import com.renyxin.localalbum.data.db.entity.SemanticIndexMetaEntity
 import com.renyxin.localalbum.ui.vm.PluginViewModel
+import java.io.File
 
 /**
  * Full-edition simulated-user harness (`app/src/testFull/`).
@@ -31,6 +38,9 @@ class FullSimulatedUserAppHarness(
         get() = requireNotNull(pluginViewModel) {
             "PluginViewModel must be non-null in Full edition"
         }
+
+    val textCompanionRegistry: TextCompanionRegistry?
+        get() = textCompanionLookup as? TextCompanionRegistry
 
     data class PersonClusterSpec(
         val clusterId: String,
@@ -232,6 +242,91 @@ class FullSimulatedUserAppHarness(
         } else if (text != null) {
             fakeOcrProvider.failureByPath.remove(filePath)
             fakeOcrProvider.textByPath[filePath] = text
+        }
+    }
+
+    companion object {
+        /**
+         * Creates a host-JVM-safe [TextCompanionRegistry] executing real ZIP security validation,
+         * manifest/ONNX graph contract checks, and pure-Kotlin WordPiece/SentencePiece/BPE tokenizers
+         * with a deterministic session runner (avoiding `libonnxruntime.so` on Robolectric host JVM).
+         */
+        internal fun createTestTextCompanionRegistry(
+            modelsRootDir: File,
+            tempStagingRootDir: File = File(modelsRootDir, ".staging"),
+            embeddingDim: Int = 4,
+            queryVectorProvider: (spaceId: String, inputs: Map<String, TextCompanionRegistry.CompanionTensorInput>) -> FloatArray = { _, _ ->
+                FloatArray(embeddingDim) { idx -> if (idx == 0) 1f else 0f }
+            },
+        ): TextCompanionRegistry {
+            val sessionFactory = object : TextCompanionRegistry.CompanionSessionFactory {
+                override fun openSession(
+                    spaceId: String,
+                    textModelFile: File,
+                ): TextCompanionRegistry.CompanionSessionHandle =
+                    object : TextCompanionRegistry.CompanionSessionHandle {
+                        override val inputNames: Set<String> = setOf("input_ids", "attention_mask")
+                        override fun inputDataType(inputName: String): TensorDataType = TensorDataType.INT64
+                        override fun run(inputs: Map<String, TextCompanionRegistry.CompanionTensorInput>): Any {
+                            val vec = queryVectorProvider(spaceId, inputs)
+                            return arrayOf(arrayOf(vec))
+                        }
+
+                        override fun close() = Unit
+                    }
+            }
+            val verifier = object : ModelRuntimeVerifier {
+                override suspend fun verifyOnnx(
+                    modelFile: File,
+                    timeoutMs: Long,
+                    planInputs: (List<ModelRuntimeVerifier.ProbedTensor>, List<ModelRuntimeVerifier.ProbedTensor>) -> Map<String, ModelRuntimeVerifier.DummyInputSpec>,
+                    validateOutputs: (List<ModelRuntimeVerifier.ProbedOutput>) -> Unit,
+                ) {
+                    val inspected = OnnxGraphInspector.inspect(modelFile)
+                    val inputs = inspected.inputs.map {
+                        ModelRuntimeVerifier.ProbedTensor(
+                            it.name,
+                            it.elemType.manifestType ?: TensorDataType.INT64,
+                            it.dims.map { d -> d.value ?: -1L }.toLongArray(),
+                        )
+                    }
+                    val outputs = inspected.outputs.map {
+                        ModelRuntimeVerifier.ProbedTensor(
+                            it.name,
+                            it.elemType.manifestType ?: TensorDataType.FLOAT32,
+                            it.dims.map { d -> d.value ?: -1L }.toLongArray(),
+                        )
+                    }
+                    planInputs(inputs, outputs)
+                    val firstOut = outputs.first()
+                    val outShape = firstOut.shape.map { if (it <= 0L) 1L else it }.toLongArray()
+                    val count = outShape.fold(1L) { acc, v -> acc * v }.toInt().coerceAtLeast(1)
+                    validateOutputs(
+                        listOf(
+                            ModelRuntimeVerifier.ProbedOutput(
+                                name = firstOut.name,
+                                dataType = TensorDataType.FLOAT32,
+                                shape = outShape,
+                                floatValues = FloatArray(count) { 0.1f },
+                            ),
+                        ),
+                    )
+                }
+
+                override suspend fun verifyTflite(
+                    modelFile: File,
+                    timeoutMs: Long,
+                    planInput: (List<ModelRuntimeVerifier.ProbedTensor>, List<ModelRuntimeVerifier.ProbedTensor>) -> ModelRuntimeVerifier.DummyInputSpec,
+                    validateOutputs: (List<ModelRuntimeVerifier.ProbedOutput>) -> Unit,
+                ) = error("Unused")
+            }
+            return TextCompanionRegistry(
+                modelsRootDir = modelsRootDir,
+                sessionFactory = sessionFactory,
+                zipValidator = ZipModelSecurityValidator(),
+                contractValidator = ModelContractAndSmokeValidator(runtimeVerifier = verifier),
+                tempStagingRootDir = tempStagingRootDir,
+            )
         }
     }
 }

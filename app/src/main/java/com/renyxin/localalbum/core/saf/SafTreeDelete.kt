@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
+import com.renyxin.localalbum.core.storage.MediaLocator
 
 /**
  * SAF 树授权删除：MediaStore 解析不到的文件（.nomedia 目录、未索引的自定义扫描根）
@@ -26,6 +27,7 @@ object SafTreeDelete {
 
     /** 授权树是否覆盖该文件（按外部存储 treeDocumentId 卷与完整路径分段精确前缀匹配，零 Binder IPC）。 */
     fun covers(context: Context, treeUri: Uri, filePath: String): Boolean {
+        if (MediaLocator.isExternalPath(filePath)) return false
         val treeDocId = extractExternalTreeDocumentId(treeUri) ?: return false
         return relativeSegmentsUnderTree(treeDocId, filePath) != null
     }
@@ -88,6 +90,10 @@ object SafTreeDelete {
         }
 
         for (path in paths.distinct()) {
+            if (MediaLocator.isExternalPath(path)) {
+                notFound += path
+                continue
+            }
             val relativeSegments = relativeSegmentsUnderTree(treeDocumentId, path)
             if (relativeSegments.isNullOrEmpty()) {
                 notFound += path
@@ -126,7 +132,7 @@ object SafTreeDelete {
     }
 
     internal fun parseStorageFilePath(filePath: String): VolumePath? {
-        if (!filePath.startsWith("/")) return null
+        if (MediaLocator.isExternalPath(filePath) || !filePath.startsWith("/")) return null
         val parts = filePath.split('/').filter { it.isNotEmpty() }
         if (parts.isEmpty() || parts.any { it == "." || it == ".." }) return null
         return when {

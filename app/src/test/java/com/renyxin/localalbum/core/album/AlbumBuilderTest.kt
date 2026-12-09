@@ -89,4 +89,62 @@ class AlbumBuilderTest {
         )
         assertEquals(emptyMap<String, String>(), leaves.first { it.name == "Screenshots" }.summaryCoverFallbackPaths)
     }
+
+    @Test
+    fun `buildFromDirectorySummaries keeps external roots alongside local scanRoots and applies volume alias`() {
+        val summaries = listOf(
+            DirectorySummary(
+                parentPath = "/storage/DCIM/Camera",
+                mediaCount = 6,
+                latestCapturedAtMs = 1_700_000_000_000L,
+                coverThumbnailPath = null,
+                coverFilePath = "/storage/DCIM/Camera/local.jpg",
+            ),
+            DirectorySummary(
+                parentPath = "ext://lib-5ee294fc47384d1e",
+                mediaCount = 19,
+                latestCapturedAtMs = 1_710_000_000_000L,
+                coverThumbnailPath = null,
+                coverFilePath = "ext://lib-5ee294fc47384d1e/a.jpg",
+            ),
+            DirectorySummary(
+                parentPath = "ext://lib-5ee294fc47384d1e/archived",
+                mediaCount = 6,
+                latestCapturedAtMs = 1_720_000_000_000L,
+                coverThumbnailPath = null,
+                coverFilePath = "ext://lib-5ee294fc47384d1e/archived/b.jpg",
+            ),
+            DirectorySummary(
+                parentPath = "ext://lib-nested/2026/trip",
+                mediaCount = 3,
+                latestCapturedAtMs = 1_705_000_000_000L,
+                coverThumbnailPath = null,
+                coverFilePath = "ext://lib-nested/2026/trip/c.jpg",
+            ),
+        )
+
+        val (tree, _) = AlbumBuilder().buildFromDirectorySummaries(
+            summaries = summaries,
+            roots = listOf("/storage/DCIM"),
+            sortMode = 0,
+            volumeAliases = mapOf(
+                "lib-5ee294fc47384d1e" to "Samsung T7",
+                "lib-nested" to "Travel SSD",
+            ),
+        )
+
+        assertEquals(3, tree.size)
+        val t7 = tree.first { it.directoryPath == "ext://lib-5ee294fc47384d1e" }
+        assertEquals("Samsung T7", t7.name)
+        assertEquals(19, t7.directMediaCount)
+        assertEquals(25, t7.totalMediaCount)
+        assertEquals(listOf("archived"), t7.children.map { it.name })
+
+        val nested = tree.first { it.directoryPath == "ext://lib-nested" }
+        assertEquals("Travel SSD", nested.name)
+        assertEquals(0, nested.directMediaCount)
+        assertEquals(3, nested.totalMediaCount)
+        assertEquals("2026", nested.children.single().name)
+        assertEquals("trip", nested.children.single().children.single().name)
+    }
 }

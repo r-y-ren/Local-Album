@@ -87,6 +87,7 @@ abstract class EnhancementOutboxDao {
     @Query(
         """SELECT outboxId FROM enhancement_outbox
            WHERE status = 'PENDING' AND nextRetryAt <= :now
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = enhancement_outbox.filePath AND m.isOnline = 0)
              AND scanId IN (
                  SELECT scanId FROM scan_runs
                  WHERE coreScanState = 'COMPLETED' AND indexAvailability = 'PUBLISHED'
@@ -99,6 +100,7 @@ abstract class EnhancementOutboxDao {
     @Query(
         """SELECT outboxId FROM enhancement_outbox
            WHERE scanId = :scanId AND status = 'PENDING' AND nextRetryAt <= :now
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = enhancement_outbox.filePath AND m.isOnline = 0)
              AND EXISTS(
                  SELECT 1 FROM scan_runs run
                  WHERE run.scanId = :scanId AND run.coreScanState = 'COMPLETED'
@@ -197,6 +199,7 @@ abstract class EnhancementOutboxDao {
     @Query(
         """SELECT EXISTS(SELECT 1 FROM enhancement_outbox
            WHERE status IN ('PENDING', 'RUNNING')
+              AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = enhancement_outbox.filePath AND m.isOnline = 0)
               AND scanId IN (
                   SELECT scanId FROM scan_runs
                   WHERE coreScanState = 'COMPLETED' AND indexAvailability = 'PUBLISHED'
@@ -209,6 +212,7 @@ abstract class EnhancementOutboxDao {
     @Query(
         """SELECT EXISTS(SELECT 1 FROM enhancement_outbox
            WHERE status = 'PENDING' AND nextRetryAt <= :now
+              AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = enhancement_outbox.filePath AND m.isOnline = 0)
               AND scanId IN (
                   SELECT scanId FROM scan_runs
                   WHERE coreScanState = 'COMPLETED' AND indexAvailability = 'PUBLISHED'
@@ -217,12 +221,17 @@ abstract class EnhancementOutboxDao {
     )
     abstract suspend fun hasClaimableEntries(now: Long): Boolean
 
-    @Query("SELECT COUNT(*) FROM enhancement_outbox WHERE scanId = :scanId AND status IN ('PENDING', 'RUNNING')")
+    @Query(
+        """SELECT COUNT(*) FROM enhancement_outbox
+           WHERE scanId = :scanId AND status IN ('PENDING', 'RUNNING')
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = enhancement_outbox.filePath AND m.isOnline = 0)""",
+    )
     abstract suspend fun countActiveForScan(scanId: String): Int
 
     @Query(
         """SELECT EXISTS(SELECT 1 FROM enhancement_outbox
-           WHERE scanId = :scanId AND status = 'PENDING' AND nextRetryAt <= :now)""",
+           WHERE scanId = :scanId AND status = 'PENDING' AND nextRetryAt <= :now
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = enhancement_outbox.filePath AND m.isOnline = 0))""",
     )
     abstract suspend fun hasClaimableForScan(scanId: String, now: Long): Boolean
 
@@ -234,18 +243,31 @@ abstract class EnhancementOutboxDao {
     )
     abstract suspend fun completeForScan(scanId: String, now: Long): Int
 
-    @Query("SELECT COUNT(*) FROM enhancement_outbox WHERE scanId = :scanId AND status = 'FAILED'")
+    @Query(
+        """SELECT COUNT(*) FROM enhancement_outbox
+           WHERE scanId = :scanId AND status = 'FAILED'
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = enhancement_outbox.filePath AND m.isOnline = 0)""",
+    )
     abstract suspend fun countFailedForScan(scanId: String): Int
 
-    @Query("SELECT COUNT(*) FROM enhancement_outbox WHERE status = 'FAILED'")
+    @Query(
+        """SELECT COUNT(*) FROM enhancement_outbox
+           WHERE status = 'FAILED'
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = enhancement_outbox.filePath AND (m.isOnline = 0 OR m.isTrashed = 1 OR m.isCorrupted = 1))""",
+    )
     abstract suspend fun countFailed(): Int
 
-    @Query("SELECT COUNT(*) FROM enhancement_outbox WHERE status = 'FAILED'")
+    @Query(
+        """SELECT COUNT(*) FROM enhancement_outbox
+           WHERE status = 'FAILED'
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = enhancement_outbox.filePath AND (m.isOnline = 0 OR m.isTrashed = 1 OR m.isCorrupted = 1))""",
+    )
     abstract fun observeFailedCount(): kotlinx.coroutines.flow.Flow<Int>
 
     @Query(
         """SELECT * FROM enhancement_outbox
            WHERE status = 'FAILED'
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = enhancement_outbox.filePath AND (m.isOnline = 0 OR m.isTrashed = 1 OR m.isCorrupted = 1))
            ORDER BY updatedAt ASC, outboxId ASC
            LIMIT :limit""",
     )
@@ -257,7 +279,7 @@ abstract class EnhancementOutboxDao {
                   o.mediaType AS mediaType, o.attemptCount AS attemptCount,
                   o.lastError AS lastError, o.updatedAt AS updatedAt
            FROM enhancement_outbox o INNER JOIN media_items m ON o.filePath = m.filePath
-           WHERE o.status = 'FAILED' AND m.isTrashed = 0 AND m.isCorrupted = 0
+           WHERE o.status = 'FAILED' AND m.isTrashed = 0 AND m.isCorrupted = 0 AND m.isOnline = 1
            ORDER BY o.updatedAt DESC LIMIT :limit""",
     )
     abstract fun observeVisibleFailures(
@@ -293,7 +315,11 @@ abstract class EnhancementOutboxDao {
         now: Long,
     ): Int
 
-    @Query("SELECT DISTINCT scanId FROM enhancement_outbox WHERE status IN ('PENDING', 'RUNNING')")
+    @Query(
+        """SELECT DISTINCT scanId FROM enhancement_outbox
+           WHERE status IN ('PENDING', 'RUNNING')
+             AND NOT EXISTS (SELECT 1 FROM media_items m WHERE m.filePath = enhancement_outbox.filePath AND m.isOnline = 0)""",
+    )
     abstract suspend fun getActiveScanIds(): List<String>
 
     @Query("DELETE FROM enhancement_outbox WHERE filePath IN (:paths)")

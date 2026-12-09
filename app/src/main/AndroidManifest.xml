@@ -19,9 +19,10 @@
         android:maxSdkVersion="32"
         tools:ignore="ScopedStorage" />
 
-    <!-- 网络权限（模型下载、HuggingFace 远程仓库等） -->
+    <!-- 网络权限（模型下载、HuggingFace 远程仓库、局域网 SMB/LAN 升级等） -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
     <application
         android:name=".LocalAlbumApplication"

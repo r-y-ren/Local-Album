@@ -111,7 +111,13 @@ abstract class SemanticDao {
     @Query("SELECT * FROM semantic_cluster_meta WHERE spaceId = :spaceId AND generation = :generation AND status = 'READY' ORDER BY score DESC, clusterId ASC")
     abstract suspend fun getClusters(spaceId: String, generation: Long): List<SemanticClusterMetaEntity>
 
-    @Query("SELECT * FROM semantic_cluster_members WHERE spaceId = :spaceId AND generation = :generation AND clusterId = :clusterId ORDER BY rank ASC LIMIT :limit")
+    @Query("""
+        SELECT sm.* FROM semantic_cluster_members sm
+        LEFT JOIN media_items m ON m.filePath = sm.filePath
+        WHERE sm.spaceId = :spaceId AND sm.generation = :generation AND sm.clusterId = :clusterId
+          AND (m.filePath IS NULL OR (m.isTrashed = 0 AND m.isOnline = 1))
+        ORDER BY sm.rank ASC LIMIT :limit
+    """)
     abstract suspend fun getClusterMembers(spaceId: String, generation: Long, clusterId: String, limit: Int): List<SemanticClusterMemberEntity>
 
     /** 删除单路径成员并失效受影响 cluster；generation/index metadata 是全局控制面，不得随路径删除。 */

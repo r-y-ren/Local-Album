@@ -1,6 +1,8 @@
 package com.renyxin.localalbum.core.exif
 
 import androidx.exifinterface.media.ExifInterface
+import com.renyxin.localalbum.core.storage.MediaLocator
+import com.renyxin.localalbum.core.storage.StorageBackendRegistry
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -82,6 +84,7 @@ object AigcMetadataExtractor {
      * 从本地图片文件提取 AIGC 元数据；无 AIGC 信息时返回 null。
      */
     fun extract(filePath: String): AigcMetadata? {
+        if (MediaLocator.isExternalPath(filePath)) return null
         val file = File(filePath)
         if (!file.isFile || file.length() < 16L) return null
         val ext = file.extension.lowercase()
@@ -94,6 +97,37 @@ object AigcMetadataExtractor {
             }.getOrNull()
             else -> null
         }
+    }
+
+    fun extract(
+        inputStream: InputStream,
+        fileExtension: String,
+    ): AigcMetadata? = when (fileExtension.trim().lowercase().removePrefix(".")) {
+        "png" -> runCatching {
+            inputStream.buffered().use { extractFromPngStream(it) }
+        }.getOrNull()
+        "webp", "jpg", "jpeg" -> runCatching {
+            extractFromExif(ExifInterface(inputStream))
+        }.getOrNull()
+        else -> null
+    }
+
+    suspend fun extractFromPath(
+        filePath: String,
+        backendRegistry: StorageBackendRegistry? = null,
+    ): AigcMetadata? {
+        if (!MediaLocator.isExternalPath(filePath)) {
+            return extract(filePath)
+        }
+        val registry = backendRegistry ?: return null
+        val (backend, relPath) = registry.getForExternalPath(filePath) ?: return null
+        val ext = relPath.substringAfterLast('/', "").substringAfterLast('.', "").lowercase()
+        if (ext !in setOf("png", "webp", "jpg", "jpeg")) return null
+        return runCatching {
+            backend.openInputStream(relPath).buffered().use { stream ->
+                extract(stream, fileExtension = ext)
+            }
+        }.getOrNull()
     }
 
     /**

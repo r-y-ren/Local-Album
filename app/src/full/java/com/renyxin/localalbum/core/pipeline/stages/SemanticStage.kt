@@ -194,7 +194,7 @@ class SemanticStage(
                                 .filter { !it.isTrashed }
                                 .map { it.filePath }
                                 .toHashSet()
-                            embeddingDao.deleteByFilePaths(succeededPaths)
+                            embeddingDao.deleteByFilePathsInSpace(succeededPaths, space.spaceId)
                             val liveEmbeddings = batchEmbeddings.filter { it.filePath in livePaths }
                             if (liveEmbeddings.isNotEmpty()) {
                                 embeddingDao.insertEmbeddings(liveEmbeddings)
@@ -202,7 +202,7 @@ class SemanticStage(
                             liveEmbeddings.map { it.filePath }
                         }
                     } else {
-                        embeddingDao.deleteByFilePaths(succeededPaths)
+                        embeddingDao.deleteByFilePathsInSpace(succeededPaths, space.spaceId)
                         embeddingDao.insertEmbeddings(batchEmbeddings)
                         succeededPaths
                     }

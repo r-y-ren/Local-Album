@@ -11,13 +11,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.renyxin.localalbum.edition.EditionFeatures
 import com.renyxin.localalbum.ui.components.DirectoryPickerDialog
@@ -50,6 +55,12 @@ internal fun SettingsTab(
     val coreScanActive = pipelineState.hasStartedOrRequestedScan ||
         isCoreScanActive(scanState, coreScanState)
     val trashedCount by albumViewModel.trashedCount.collectAsStateWithLifecycle()
+    // 预热三类失败计数 StateFlow（WhileSubscribed），避免下方扫描操作卡首次滚入时首帧仍为 0 导致闪跳或漏检
+    albumViewModel.failedThumbnailCount.collectAsStateWithLifecycle()
+    albumViewModel.failedAnalysisTaskCount.collectAsStateWithLifecycle()
+    albumViewModel.failedEnhancementOutboxCount.collectAsStateWithLifecycle()
+    val libraryVolumes by albumViewModel.libraryVolumes.collectAsStateWithLifecycle()
+    val externalVolumePrefs by viewModel.externalVolumePreferences.collectAsStateWithLifecycle()
 
     var showPicker by remember { mutableStateOf(false) }
 
@@ -71,10 +82,10 @@ internal fun SettingsTab(
             end = LocalAlbumSpacing.Standard,
             bottom = LocalAlbumSpacing.FloatingProgressClearance + LocalAlbumSpacing.Large,
         ),
-        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Standard),
+        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
     ) {
-        // Section 0: 更多功能入口
-        item {
+        // Group 1: 快捷入口（AI/性能/回收站）
+        item(key = "section-more") {
             MoreFeaturesSection(
                 editionFeatures = editionFeatures,
                 trashedCount = trashedCount,
@@ -86,59 +97,35 @@ internal fun SettingsTab(
             )
         }
 
-        // Section 0.5: 外观主题（支持引导后随时切换跟随系统/浅色/深色）
-        item {
-            ThemeSection(
-                persistedThemeMode = state.themeMode,
-                viewModel = viewModel,
+        // Group 2: 存储与图库（优先外置存储/NAS，紧邻本地目录与扫描控制）
+        item(key = "header-storage") {
+            SettingsGroupHeader("存储与图库")
+        }
+        item(key = "section-external-volumes") {
+            ExternalVolumesSection(
+                volumes = libraryVolumes,
+                externalPrefs = externalVolumePrefs,
+                settingsViewModel = viewModel,
+                albumViewModel = albumViewModel,
             )
         }
-
-        // Section 1: Scan Roots
-        item {
+        if (editionFeatures.showPeopleAlbums) {
+            item(key = "section-lan-companion") {
+                com.renyxin.localalbum.edition.EditionUiContribution.ExternalVolumesCompanionSection(
+                    externalPrefs = externalVolumePrefs,
+                    settingsViewModel = viewModel,
+                )
+            }
+        }
+        item(key = "section-scan-roots") {
             ScanRootsSection(
                 scanRoots = state.scanRoots,
                 viewModel = viewModel,
                 onOpenPicker = { showPicker = true },
+                externalPrefs = externalVolumePrefs,
             )
         }
-
-        // Section 2: Ignore Directory Names
-        item {
-            IgnoreRulesSection(
-                ignoreDirNames = state.ignoreDirNames,
-                viewModel = viewModel,
-            )
-        }
-
-        // Section 2.5: .nomedia 显示开关
-        item {
-            NomediaToggleSection(
-                showNomediaDirectories = state.showNomediaDirectories,
-                viewModel = viewModel,
-            )
-        }
-
-        // Section 2.6: 扫描识别进度 UI
-        item {
-            ProgressUiToggleSection(
-                showAnalysisProgressUi = state.showAnalysisProgressUi,
-                viewModel = viewModel,
-                showPeopleAlbums = editionFeatures.showPeopleAlbums,
-            )
-        }
-
-        // Section 2.7: 相册排序模式
-        item {
-            AlbumSortSection(
-                albumSortMode = state.albumSortMode,
-                viewModel = viewModel,
-                albumViewModel = albumViewModel,
-            )
-        }
-
-        // Section 3: Scan Control Card
-        item {
+        item(key = "section-scan-control") {
             ScanControlSection(
                 coreScanActive = coreScanActive,
                 hasScanRoots = state.scanRoots.isNotEmpty(),
@@ -152,9 +139,56 @@ internal fun SettingsTab(
             )
         }
 
-        // Section 4: Backup & Restore (Phase 4.2)
-        item {
-            BackupRestoreSection(albumViewModel = albumViewModel)
+        // Group 3: 数据迁移与备份
+        item(key = "header-backup") {
+            SettingsGroupHeader("数据迁移与备份")
+        }
+        item(key = "section-backup") {
+            BackupRestoreSection(
+                albumViewModel = albumViewModel,
+                scanRoots = state.scanRoots,
+            )
+        }
+
+        // Group 4: 外观与扫描偏好
+        item(key = "header-preferences") {
+            SettingsGroupHeader("外观与扫描偏好")
+        }
+        item(key = "section-theme") {
+            ThemeSection(
+                persistedThemeMode = state.themeMode,
+                viewModel = viewModel,
+            )
+        }
+        item(key = "section-ignore-rules") {
+            IgnoreRulesSection(
+                ignoreDirNames = state.ignoreDirNames,
+                viewModel = viewModel,
+            )
+        }
+        item(key = "section-progress-ui") {
+            ProgressUiToggleSection(
+                showAnalysisProgressUi = state.showAnalysisProgressUi,
+                viewModel = viewModel,
+                showPeopleAlbums = editionFeatures.showPeopleAlbums,
+            )
+        }
+        item(key = "section-nomedia") {
+            NomediaToggleSection(
+                showNomediaDirectories = state.showNomediaDirectories,
+                viewModel = viewModel,
+            )
         }
     }
+}
+
+@Composable
+private fun SettingsGroupHeader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(start = 6.dp, top = LocalAlbumSpacing.Small, bottom = 2.dp),
+    )
 }

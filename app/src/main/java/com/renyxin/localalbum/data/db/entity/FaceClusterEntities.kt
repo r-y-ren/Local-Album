@@ -14,6 +14,7 @@ import androidx.room.Index
     indices = [
         Index(value = ["generation", "status", "clusterId"]),
         Index(value = ["clusterId"]),
+        Index(value = ["clusterUuid"]),
     ],
 )
 data class FaceClusterMetaEntity(
@@ -25,6 +26,7 @@ data class FaceClusterMetaEntity(
     val modelScope: String,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
+    val clusterUuid: String? = null,
 ) {
     companion object {
         const val STATUS_ACTIVE = "ACTIVE"

@@ -15,6 +15,7 @@ object AnalysisResumePrefs {
     private const val KEY_PENDING = "analysis_pending"
     private const val KEY_USER_PAUSED = "analysis_user_paused"
     private const val KEY_CHARGING_ONLY = "analysis_charging_only"
+    private const val KEY_PC_ONLY_AI_MODE = "analysis_pc_only_ai_mode"
     private const val KEY_FORCE_UNPLUGGED_UNTIL_MS = "analysis_force_unplugged_until_ms"
 
     /** 点击“立即在后台分析（忽略充电限制）”后的默认豁免窗口（2 小时）。 */
@@ -50,6 +51,17 @@ object AnalysisResumePrefs {
 
     fun isAnalyzeOnlyWhenCharging(context: Context): Boolean =
         preferences(context).getBoolean(KEY_CHARGING_ONLY, true)
+
+    /** 开启后手机本地扫描仅做轻量入库与缩略图，跳过本机自动 AI 分析，交由电脑伴侣统一升级。 */
+    fun setPcOnlyAiMode(context: Context, enabled: Boolean) {
+        preferences(context)
+            .edit()
+            .putBoolean(KEY_PC_ONLY_AI_MODE, enabled)
+            .apply()
+    }
+
+    fun isPcOnlyAiMode(context: Context): Boolean =
+        preferences(context).getBoolean(KEY_PC_ONLY_AI_MODE, false)
 
     /** 用户手动要求立即分析时，允许在 [durationMs] 内跳过充电约束。 */
     fun grantUnpluggedRunOverride(

@@ -140,6 +140,28 @@ class AppContainer(context: Context) {
 
     private val mediaSource = MediaSource(context.applicationContext)
 
+    val externalVolumePreferencesStore =
+        com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesStore(appContext)
+    val smbCredentialStore = com.renyxin.localalbum.core.storage.SmbCredentialStore(appContext)
+    val smbConnectionPool = com.renyxin.localalbum.core.storage.SmbConnectionPool(
+        credentialStore = smbCredentialStore,
+    )
+    val storageBackendRegistry = com.renyxin.localalbum.core.storage.StorageBackendRegistry()
+    val externalShareCache = com.renyxin.localalbum.core.storage.ExternalShareCache(
+        context = appContext,
+        backendRegistry = storageBackendRegistry,
+    )
+    val portableLibraryProbe = com.renyxin.localalbum.core.portable.PortableLibraryProbe(
+        database = database,
+        storageBackendRegistry = storageBackendRegistry,
+        smbCredentialStore = smbCredentialStore,
+        ancestorLibraryDetector = com.renyxin.localalbum.core.portable.PortableLibraryProbe
+            .createDefaultAncestorLibraryDetector(
+                context = appContext,
+                smbConnectionPool = smbConnectionPool,
+            ),
+    )
+
     // ---- Phase 1 改进: 统一模型管理器 ----
 
     /**
@@ -186,6 +208,18 @@ class AppContainer(context: Context) {
         ModelPackageImporter(
             context = appContext,
             storage = importedModelStorage,
+        )
+    }
+
+    val textCompanionLookup: com.renyxin.localalbum.core.plugin.modelimport.TextCompanionLookup by lazy {
+        EditionConfiguration.createTextCompanionLookup(appContext)
+    }
+
+    internal val editionMediaUpgradeSupport: Any? by lazy {
+        EditionConfiguration.createMediaUpgradeSupport(
+            appContext = appContext,
+            database = database,
+            textCompanionLookup = textCompanionLookup,
         )
     }
 
@@ -456,6 +490,8 @@ class AppContainer(context: Context) {
         com.renyxin.localalbum.core.image.AnalysisBitmapResolver.initialize(
             mediaDao = database.mediaDao(),
             thumbnailCacheDao = database.thumbnailCacheDao(),
+            backendRegistry = storageBackendRegistry,
+            shareCache = externalShareCache,
         )
         // 启动时刷新存储统计
         modelStorageManager.refresh()
@@ -669,6 +705,7 @@ class AppContainer(context: Context) {
                             ?.let(capabilityRegistry::getProviderModelIds)
                             .orEmpty()
                     },
+                    externalShareCacheProvider = { externalShareCache },
                 )
                 inSwapper.initialize(ctx, pluginContext)
                 extensionPluginRegistry.registerBuiltin(inSwapper, inSwapper.getManifest())
@@ -747,7 +784,60 @@ class AppContainer(context: Context) {
         analysisPipeline = { pluginAnalysisPipeline },
     )
 
-    val albumRepository = AlbumRepository(
+    private val delegatingExternalTrashPurgePort =
+        object : com.renyxin.localalbum.core.portable.ExternalTrashPurgePort {
+            override suspend fun purgeExternalTrashItems(
+                extPaths: List<String>,
+            ): com.renyxin.localalbum.core.portable.ExternalTrashPurgePort.PurgeOutcome =
+                portableSnapshotSyncEngine.purgeExternalTrashItems(extPaths)
+        }
+
+    val portableArchiveExporter by lazy {
+        com.renyxin.localalbum.data.backup.PortableArchiveExporter(
+            database = database,
+            isLite = editionFeatures.editionId == "lite",
+        )
+    }
+
+    val portableArchiveImporter by lazy {
+        com.renyxin.localalbum.data.backup.PortableArchiveImporter(
+            database = database,
+            isLite = editionFeatures.editionId == "lite",
+        )
+    }
+
+    val coldArchiveMigrator by lazy {
+        com.renyxin.localalbum.core.portable.ColdArchiveMigrator(
+            database = database,
+            mediaDeletionCoordinator = mediaDeletionCoordinator,
+            prefsStore = externalVolumePreferencesStore,
+            syncEngineSupplier = { portableSnapshotSyncEngine },
+            isLite = editionFeatures.editionId == "lite",
+        )
+    }
+
+    private val portableMobileFallbackRunnerInstance: com.renyxin.localalbum.core.portable.PortableMobileFallbackRunner? by lazy {
+        EditionConfiguration.createMobileFallbackRunner(
+            appContext = appContext,
+            database = database,
+            storageBackendRegistry = storageBackendRegistry,
+            capabilityRegistry = capabilityRegistry,
+            prefsStore = externalVolumePreferencesStore,
+            externalShareCache = externalShareCache,
+            syncEngineSupplier = { portableSnapshotSyncEngine },
+        )
+    }
+
+    private val delegatingMobileFallbackRunner =
+        com.renyxin.localalbum.core.portable.PortableMobileFallbackRunner { libraryId ->
+            portableMobileFallbackRunnerInstance?.runManualFallback(libraryId)
+                ?: com.renyxin.localalbum.core.portable.MobileFallbackOutcome(
+                    success = false,
+                    errorMessage = "当前版本不支持本机兜底识别",
+                )
+        }
+
+    val albumRepository: AlbumRepository = AlbumRepository(
         settingsRepository = settingsRepository,
         mediaDao = database.mediaDao(),
         database = database,
@@ -793,11 +883,48 @@ class AppContainer(context: Context) {
         },
         allowFaceClusterMaintenance = editionFeatures.allowFaceClusterMaintenance,
         context = appContext,
+        textCompanionLookup = if (editionFeatures.enableSemanticSearch) {
+            textCompanionLookup
+        } else {
+            com.renyxin.localalbum.core.plugin.modelimport.NoOpTextCompanionLookup
+        },
+        externalShareCache = externalShareCache,
+        externalTrashPurgePort = delegatingExternalTrashPurgePort,
+        smbCredentialStore = smbCredentialStore,
+        onVolumeRemoved = { libraryId -> volumeMountMonitor.onVolumeRemoved(libraryId) },
+        onPortableDeltasEnqueued = { libraryIds ->
+            portableSnapshotSyncEngine.flushPendingIfOnlineAndWritable(libraryIds)
+        },
+        storageBackendRegistry = storageBackendRegistry,
+        portableLibraryProbe = portableLibraryProbe,
+        portableMobileFallbackRunner = delegatingMobileFallbackRunner,
+        coldArchiveMigrator = coldArchiveMigrator,
+        portableArchiveExporter = portableArchiveExporter,
+        portableArchiveImporter = portableArchiveImporter,
+        onSyncVolumeNow = { libraryId ->
+            volumeMountMonitor.triggerProbeNow(libraryId)
+        },
+        smbConnectionPool = smbConnectionPool,
     ).also { repo ->
         libraryPipelineCoordinator.onSnapshotPublished = {
             runCatching { repo.reloadAlbumTreeFromSnapshot() }
         }
     }
+
+    val portableSnapshotSyncEngine =
+        com.renyxin.localalbum.core.portable.PortableSnapshotSyncEngine(
+            database = database,
+            storageBackendRegistry = storageBackendRegistry,
+            mediaDeletionCoordinator = mediaDeletionCoordinator,
+            prefsStore = externalVolumePreferencesStore,
+            isLite = editionFeatures.editionId == "lite",
+            onVolumeUiRefresh = { libraryId ->
+                albumRepository.onExternalVolumeMounted(libraryId)
+            },
+            onLeaseObserved = { libraryId, lease ->
+                albumRepository.updatePortableLease(libraryId, lease)
+            },
+        )
 
     val modelSelectionCoordinator: ModelSelectionCoordinator by lazy {
         ModelSelectionCoordinator(
@@ -811,6 +938,28 @@ class AppContainer(context: Context) {
             invalidateRecommendations = { albumRepository.invalidateRecommendations() },
             onPipelineRebuilt = { libraryPipelineCoordinator.reconcileActiveAnalysisScopes() },
         )
+    }
+
+    val volumeMountMonitor: com.renyxin.localalbum.core.portable.VolumeMountMonitor =
+        com.renyxin.localalbum.core.portable.VolumeMountMonitor(
+        context = appContext,
+        database = database,
+        prefsStore = externalVolumePreferencesStore,
+        storageBackendRegistry = storageBackendRegistry,
+        smbConnectionPool = smbConnectionPool,
+        monitorScope = appScope,
+        onVolumeUiRefresh = { libraryId ->
+            albumRepository.onExternalVolumeMounted(libraryId)
+        },
+        onVolumeDisconnected = { libraryId, clearExternalThumbs ->
+            albumRepository.onExternalVolumeDisconnected(libraryId, clearExternalThumbs)
+        },
+    ).apply {
+        setFullSyncDelegate(portableSnapshotSyncEngine)
+    }
+
+    fun startVolumeMountMonitoring() {
+        volumeMountMonitor.start()
     }
 
     /**
@@ -1054,6 +1203,9 @@ class AppContainer(context: Context) {
      * 系统内存压力回调：释放未被引用的 AI 模型与内存向量缓存，避免后台或低内存场景 OOM。
      */
     fun onTrimMemory(level: Int) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+            runCatching { textCompanionLookup.trimMemory(level) }
+        }
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
         ) {
@@ -1071,6 +1223,8 @@ class AppContainer(context: Context) {
         // 并与 dispose() 的 isDisposed 语义保持一致。
         if (isDisposed) return
         isDisposed = true
+        runCatching { volumeMountMonitor.close() }
+        runCatching { smbConnectionPool.close() }
         albumRepository.dispose()
         extensionPluginRegistry.shutdown()
         kotlinx.coroutines.runBlocking {

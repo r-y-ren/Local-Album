@@ -1,0 +1,737 @@
+"""Unit tests for 100% offline local ONNX Runtime backend helpers & discovery."""
+
+from __future__ import annotations
+
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+import numpy as np
+
+from localalbum_scanner.onnx_backends import (
+    ARCFACE_DST_112,
+    compute_sensevoice_fbank_lfr,
+    ctc_decode,
+    decode_scrfd_outputs,
+    decode_sensevoice_ctc,
+    decode_wd_tagger_probs,
+    discover_model_packages,
+    estimate_similarity_transform,
+    list_all_model_packages,
+    load_local_onnx_backends,
+    merge_vad_frame_probs,
+    parse_kaldi_am_mvn,
+    parse_sensevoice_tokens,
+    parse_tag_translations_csv,
+    parse_wd_tags_csv,
+    scrfd_nms,
+    select_execution_providers,
+)
+
+
+def _write_pkg_zip(path: Path, manifest: dict) -> None:
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("manifest.json", json.dumps(manifest))
+
+
+def test_select_execution_providers_prefers_requested_with_cpu_fallback() -> None:
+    assert select_execution_providers("cuda", ["CUDAExecutionProvider", "CPUExecutionProvider"]) == [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    assert select_execution_providers("cuda", ["CPUExecutionProvider"]) == ["CPUExecutionProvider"]
+    assert select_execution_providers("mps", ["CoreMLExecutionProvider", "CPUExecutionProvider"]) == [
+        "CoreMLExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    assert select_execution_providers("cpu", ["CUDAExecutionProvider", "CPUExecutionProvider"]) == [
+        "CPUExecutionProvider"
+    ]
+
+
+def test_discover_model_packages_skips_tflite_and_picks_largest_semantic(tmp_path: Path) -> None:
+    _write_pkg_zip(
+        tmp_path / "clip-b16.zip",
+        {
+            "slotId": "semantic",
+            "architectureFamily": "clip_dual_encoder_onnx",
+            "runtime": "onnx",
+            "providerId": "imported:semantic:eva02_b16",
+            "modelId": "eva02-clip-b16-224",
+            "modelVersion": 1,
+            "contract": {"embeddingDim": 512, "imageSize": 224},
+        },
+    )
+    _write_pkg_zip(
+        tmp_path / "clip-l14.zip",
+        {
+            "slotId": "semantic",
+            "architectureFamily": "clip_dual_encoder_onnx",
+            "runtime": "onnx",
+            "providerId": "imported:semantic:eva02_l14",
+            "modelId": "eva02-clip-l14-336",
+            "modelVersion": 5,
+            "contract": {"embeddingDim": 768, "imageSize": 336},
+        },
+    )
+    _write_pkg_zip(
+        tmp_path / "mobilenet.zip",
+        {
+            "slotId": "scene",
+            "architectureFamily": "image_classifier_tflite",
+            "runtime": "tflite",
+            "providerId": "imported:scene:mobilenet",
+            "modelId": "mobilenet-v3-large",
+            "modelVersion": 1,
+        },
+    )
+    _write_pkg_zip(
+        tmp_path / "face.zip",
+        {
+            "slotId": "face",
+            "architectureFamily": "scrfd_arcface_onnx",
+            "runtime": "onnx",
+            "providerId": "imported:face:buffalo_l",
+            "modelId": "insightface-buffalo-l",
+            "modelVersion": 1,
+        },
+    )
+
+    selected, skipped = discover_model_packages(tmp_path)
+    assert set(selected.keys()) == {"semantic", "face"}
+    assert selected["semantic"].model_id == "eva02-clip-l14-336"
+    skipped_names = {s["package"] for s in skipped}
+    assert "mobilenet.zip" in skipped_names
+    assert "clip-b16.zip" in skipped_names
+
+    # Explicit preference overrides default largest-dim selection
+    selected_pref, _ = discover_model_packages(tmp_path, semantic_model="eva02-clip-b16-224")
+    assert selected_pref["semantic"].model_id == "eva02-clip-b16-224"
+
+
+def test_ctc_decode_matches_android_blank_collapse_and_space() -> None:
+    char_dict = ["你", "好", "A"]
+    # Class layout: 0=blank, 1='你', 2='好', 3='A', 4=' ' (trailing space)
+    seq = [0, 1, 1, 0, 2, 4, 3, 3, 0]
+    logits = np.zeros((len(seq), 5), dtype=np.float32)
+    for t, c in enumerate(seq):
+        logits[t, c] = 0.9
+    text, conf = ctc_decode(logits, char_dict, blank_index=0)
+    assert text == "你好 A"
+    assert 0.89 <= conf <= 0.91
+
+
+def test_scrfd_nms_and_decode_single_face_with_keypoints() -> None:
+    # Single stride=16 on 32x32 input -> 2x2 grid * 1 anchor = 4 cells
+    scores = np.array([[0.1], [0.92], [0.2], [0.85]], dtype=np.float32)
+    # Cell 1 is at (x=16, y=0); bbox deltas in stride units
+    bboxes = np.zeros((4, 4), dtype=np.float32)
+    bboxes[1] = [0.5, 0.0, 0.5, 1.0]  # -> [8, 0, 24, 16]
+    bboxes[3] = [0.5, 0.5, 0.5, 0.5]  # cell (16,16) -> [8, 8, 24, 24]
+    kps = np.zeros((4, 10), dtype=np.float32)
+    decoded = decode_scrfd_outputs(
+        [scores, bboxes, kps],
+        input_size=32,
+        strides=(16,),
+        num_anchors=1,
+        det_scale=0.5,
+        orig_width=64,
+        orig_height=64,
+        conf_threshold=0.5,
+        nms_threshold=0.5,
+    )
+    assert len(decoded) == 2
+    box0, score0, kp0 = decoded[0]
+    assert score0 > 0.9
+    assert np.allclose(box0, [16.0, 0.0, 48.0, 32.0], atol=1e-4)
+    assert kp0 is not None and kp0.shape == (5, 2)
+
+    # Identical overlapping boxes collapse to 1
+    dup = np.array([[10, 10, 50, 50], [11, 11, 50, 50]], dtype=np.float32)
+    assert scrfd_nms(dup, np.array([0.9, 0.8], dtype=np.float32), iou_threshold=0.4) == [0]
+
+
+def test_estimate_similarity_transform_recovers_scale_rotation_translation() -> None:
+    theta = np.deg2rad(15.0)
+    scale = 2.0
+    rot = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]], dtype=np.float32)
+    shift = np.array([40.0, -12.0], dtype=np.float32)
+    src = (ARCFACE_DST_112 @ rot.T) * scale + shift
+    mat = estimate_similarity_transform(src, ARCFACE_DST_112)
+    ones = np.ones((5, 1), dtype=np.float32)
+    mapped = np.hstack([src, ones]) @ mat.T
+    assert np.allclose(mapped, ARCFACE_DST_112, atol=1e-3)
+
+
+def test_load_local_onnx_backends_never_attaches_vlm_and_handles_missing_ort(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    bundle = load_local_onnx_backends(tmp_path, device="cpu")
+    assert bundle.backends.semantic is None
+    assert bundle.backends.face is None
+    assert bundle.backends.ocr is None
+    assert bundle.backends.vlm is None
+    assert any("onnxruntime" in s["reason"] for s in bundle.skipped)
+
+
+def test_wd_tagger_csv_translations_and_decode() -> None:
+    tags_csv = (
+        "tag_id,name,category,count\n"
+        "0,general,9,1000\n"
+        "1,explicit,9,200\n"
+        "2,1girl,0,5000\n"
+        "3,long_hair,0,4000\n"
+        "4,hatsune_miku,4,3000\n"
+        "5,blue_sky,0,1500\n"
+    )
+    zh_csv = (
+        "en_tag,zh_tag\n"
+        "1girl,单人女性|女孩\n"
+        "long_hair,长发\n"
+        "hatsune_miku,初音未来\n"
+    )
+    tags = parse_wd_tags_csv(tags_csv)
+    assert len(tags) == 6
+    trans = parse_tag_translations_csv(zh_csv)
+    probs = np.array([0.1, 0.91, 0.95, 0.62, 0.89, 0.20], dtype=np.float32)
+    res = decode_wd_tagger_probs(
+        probs,
+        tags,
+        general_threshold=0.35,
+        character_threshold=0.85,
+        translations=trans,
+    )
+    assert "rating:explicit" in res.labels
+    assert "成人限制" in res.labels
+    assert "hatsune miku" in res.labels
+    assert "初音未来" in res.labels
+    assert "1girl" in res.labels
+    assert "单人女性" in res.labels
+    assert "女孩" in res.labels
+    assert "long hair" in res.labels
+    assert "长发" in res.labels
+    assert "blue sky" not in res.labels
+    assert res.media_domain == "illustration"
+    assert res.confidence >= 0.94
+
+    # Auto-sigmoid when raw logits outside [0, 1]
+    logits = np.array([-3.0, 3.0, 4.0, -2.0, -4.0, -5.0], dtype=np.float32)
+    res_sig = decode_wd_tagger_probs(logits, tags, general_threshold=0.5, character_threshold=0.8)
+    assert "1girl" in res_sig.labels
+    assert "long hair" not in res_sig.labels
+
+
+def test_sensevoice_fbank_lfr_mvn_tokens_ctc_and_vad() -> None:
+    sr = 16000
+    t = np.linspace(0.0, 0.5, sr // 2, endpoint=False, dtype=np.float32)
+    wave_sig = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
+    mvn_txt = (
+        "<Nnet>\n"
+        "<AddShift> 560 560\n<LearnRateCoef> 0 [ " + " ".join(["0.0"] * 560) + " ]\n"
+        "<Rescale> 560 560\n<LearnRateCoef> 0 [ " + " ".join(["1.0"] * 560) + " ]\n"
+        "</Nnet>\n"
+    )
+    parsed_mvn = parse_kaldi_am_mvn(mvn_txt)
+    assert parsed_mvn is not None
+    means, scales = parsed_mvn
+    lfr = compute_sensevoice_fbank_lfr(wave_sig, cmvn_means=means, cmvn_vars=scales)
+    assert lfr.ndim == 2 and lfr.shape[1] == 560 and lfr.shape[0] > 0
+    assert np.all(np.isfinite(lfr))
+
+    tokens = parse_sensevoice_tokens(
+        "<blk> 0\n<|zh|> 1\n<|NEUTRAL|> 2\n<|Speech|> 3\n<|withitn|> 4\n你 5\n好 6\n▁world 7\n"
+    )
+    seq = [1, 2, 3, 4, 0, 5, 5, 0, 6, 7, 0]
+    logits = np.full((len(seq), len(tokens)), -10.0, dtype=np.float32)
+    for ti, ci in enumerate(seq):
+        logits[ti, ci] = 5.0
+    assert decode_sensevoice_ctc(logits, tokens, blank_id=0) == "你好 world"
+
+    # VAD probabilities: 1s speech, 0.6s silence, 0.1s blip (ignored), 0.5s speech
+    probs = [0.9] * 32 + [0.05] * 20 + [0.9] * 3 + [0.05] * 20 + [0.85] * 16
+    spans = merge_vad_frame_probs(
+        probs,
+        window_ms=32.0,
+        total_duration_ms=int(len(probs) * 32),
+        threshold=0.5,
+        min_speech_ms=250,
+        min_silence_ms=350,
+        speech_pad_ms=64,
+        max_segment_ms=2000,
+    )
+    assert len(spans) == 2
+    assert spans[0][0] == 0 and spans[0][1] >= 900
+    assert spans[1][0] > spans[0][1]
+
+
+def test_discover_prefers_tagger_supports_asr_disable_and_console_hot_reload(tmp_path: Path) -> None:
+    _write_pkg_zip(
+        tmp_path / "cls.zip",
+        {
+            "slotId": "scene",
+            "architectureFamily": "image_classifier_onnx",
+            "runtime": "onnx",
+            "providerId": "imported:scene:basic",
+            "modelId": "basic-cls",
+            "modelVersion": 2,
+        },
+    )
+    _write_pkg_zip(
+        tmp_path / "wd.zip",
+        {
+            "slotId": "scene",
+            "architectureFamily": "multilabel_tagger_onnx",
+            "runtime": "onnx",
+            "providerId": "imported:scene:wd_v3",
+            "modelId": "wd-eva02-large-tagger-v3",
+            "modelVersion": 1,
+        },
+    )
+    _write_pkg_zip(
+        tmp_path / "sv.zip",
+        {
+            "slotId": "asr",
+            "architectureFamily": "sensevoice_vad_onnx",
+            "runtime": "onnx",
+            "providerId": "imported:asr:sensevoice",
+            "modelId": "sensevoice-small-vad",
+            "modelVersion": 1,
+        },
+    )
+    _write_pkg_zip(
+        tmp_path / "companion_only.zip",
+        {
+            "schemaVersion": 2,
+            "slotId": "semantic",
+            "mode": "text_only_companion",
+            "architectureFamily": "clip_dual_encoder_onnx",
+            "runtime": "onnx",
+            "providerId": "imported:semantic:comp",
+            "modelId": "comp-only",
+            "modelVersion": 1,
+        },
+    )
+
+    listed = list_all_model_packages(tmp_path)
+    assert len(listed) == 4
+    by_id = {p["modelId"]: p for p in listed}
+    assert by_id["comp-only"]["supported"] is False
+    assert by_id["wd-eva02-large-tagger-v3"]["supported"] is True
+    assert by_id["sensevoice-small-vad"]["supported"] is True
+
+    selected, _ = discover_model_packages(tmp_path)
+    assert selected["scene"].model_id == "wd-eva02-large-tagger-v3"
+    assert selected["asr"].model_id == "sensevoice-small-vad"
+    assert "semantic" not in selected
+
+    selected_disabled, _ = discover_model_packages(
+        tmp_path,
+        selected_models={"core:scene": "basic-cls"},
+        disabled_slots={"video:asr"},
+    )
+    assert selected_disabled["scene"].model_id == "basic-cls"
+    assert "asr" not in selected_disabled
+
+    # Verify WebConsoleService model-packages & reload routes and offline-only HTML
+    from localalbum_scanner.lan_server import LocalTestClient
+    from localalbum_scanner.web_app import WebConsoleService, create_console_router
+
+    reloaded_cfgs: list[dict] = []
+
+    def _fake_reload(cfg: dict) -> dict:
+        reloaded_cfgs.append(cfg)
+        return {"modelDir": str(tmp_path), "loaded": [{"slot": "video:asr", "modelId": "sensevoice-small-vad"}], "skipped": [], "availableProviders": ["CPUExecutionProvider"]}
+
+    svc = WebConsoleService(on_models_reload=_fake_reload, initial_model_dir=str(tmp_path))
+    with LocalTestClient(create_console_router(svc)) as client:
+        html = client.get("/").text
+        assert "LocalAlbum PC Companion" in html
+        assert "vlm-key" not in html
+        assert "vlm-url" not in html
+        pkgs_resp = client.get("/api/console/model-packages")
+        assert pkgs_resp.status_code == 200
+        assert pkgs_resp.json()["offlineOnly"] is True
+        assert len(pkgs_resp.json()["packages"]) == 4
+
+        rel_resp = client.post(
+            "/api/console/models/reload",
+            json={
+                "device": "cuda",
+                "modelDir": str(tmp_path),
+                "slots": {"core:scene": {"enabled": True, "modelId": "wd-eva02-large-tagger-v3"}},
+                "asr": {"enabled": True, "model": "sensevoice-small-vad"},
+            },
+        )
+        assert rel_resp.status_code == 200
+        body = rel_resp.json()
+        assert body["reloaded"] is True
+        assert body["offlineOnly"] is True
+        assert len(reloaded_cfgs) == 1
+        assert reloaded_cfgs[0]["device"] == "cuda"
+        assert reloaded_cfgs[0]["slots"]["core:scene"]["modelId"] == "wd-eva02-large-tagger-v3"
+
+
+def test_lossless_unigram_vocab_pruning_and_packager(tmp_path: Path) -> None:
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "export_pc_model_suite.py"
+    spec = importlib.util.spec_from_file_location("export_pc_model_suite", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    orig_vocab = [
+        ["<s>", 0.0],
+        ["<pad>", 0.0],
+        ["</s>", 0.0],
+        ["<unk>", 0.0],
+        ["▁hello", -1.2],
+        ["▁世界", -1.5],
+        ["こんにちは", -2.0],
+        ["カタカナ", -2.1],
+        ["مرحبا", -2.5],       # Arabic -> pruned
+        ["สวัสดี", -2.6],      # Thai -> pruned
+        ["привет", -2.7],      # Cyrillic -> pruned
+        ["नमस्ते", -2.8],       # Devanagari -> pruned
+        ["<0xE4>", -5.0],      # byte fallback -> kept
+        ["<mask>", 0.0],       # special -> kept
+    ]
+    tok_json = {
+        "added_tokens": [
+            {"id": 0, "content": "<s>", "special": True},
+            {"id": 1, "content": "<pad>", "special": True},
+            {"id": 2, "content": "</s>", "special": True},
+            {"id": 3, "content": "<unk>", "special": True},
+            {"id": 13, "content": "<mask>", "special": True},
+        ],
+        "post_processor": {
+            "type": "TemplateProcessing",
+            "special_tokens": {
+                "<s>": {"id": "<s>", "ids": [0], "tokens": ["<s>"]},
+                "</s>": {"id": "</s>", "ids": [2], "tokens": ["</s>"]},
+            },
+        },
+        "model": {"type": "Unigram", "unk_id": 3, "vocab": orig_vocab},
+    }
+    rng = np.random.default_rng(42)
+    weights = rng.standard_normal((len(orig_vocab), 8), dtype=np.float32)
+
+    pruned_tok, kept_ids, stats = mod.prune_unigram_tokenizer_json(tok_json)
+    pruned_w = mod.slice_embedding_matrix(weights, kept_ids)
+
+    assert stats["originalVocabSize"] == 14
+    assert stats["prunedVocabSize"] == 10
+    assert stats["removedTokens"] == 4
+    kept_pieces = [p[0] for p in pruned_tok["model"]["vocab"]]
+    assert kept_pieces[:4] == ["<s>", "<pad>", "</s>", "<unk>"]
+    assert "▁hello" in kept_pieces and "▁世界" in kept_pieces
+    assert "こんにちは" in kept_pieces and "カタカナ" in kept_pieces
+    assert "<0xE4>" in kept_pieces and "<mask>" in kept_pieces
+    assert "مرحبا" not in kept_pieces and "สวัสดี" not in kept_pieces
+    # Special token <mask> remapped from old id 13 -> new id 9
+    mask_entry = [a for a in pruned_tok["added_tokens"] if a["content"] == "<mask>"][0]
+    assert mask_entry["id"] == kept_pieces.index("<mask>")
+    # Bit-for-bit lossless retention of every kept embedding vector
+    for new_i, old_i in enumerate(kept_ids):
+        assert np.array_equal(pruned_w[new_i], weights[old_i])
+
+    # Smoke-test offline packaging subcommands (`wd-tagger`, `antelopev2`, `sensevoice`)
+    out_dir = tmp_path / "out"
+    wd_src = tmp_path / "wd_src"
+    wd_src.mkdir()
+    (wd_src / "model.onnx").write_bytes(b"fake-onnx")
+    (wd_src / "selected_tags.csv").write_text("tag_id,name,category,count\n0,1girl,0,100\n", encoding="utf-8")
+    zh = tmp_path / "zh.csv"
+    zh.write_text("en_tag,zh_tag\n1girl,女孩\n", encoding="utf-8")
+    assert mod.main(["--out-dir", str(out_dir), "wd-tagger", "--src-dir", str(wd_src), "--zh-csv", str(zh)]) == 0
+    assert (out_dir / "wd-eva02-large-tagger-v3.zip").is_file()
+
+    ant_src = tmp_path / "ant_src"
+    ant_src.mkdir()
+    (ant_src / "scrfd_10g_bnkps.onnx").write_bytes(b"det")
+    (ant_src / "glintr100.onnx").write_bytes(b"rec")
+    assert mod.main(["--out-dir", str(out_dir), "antelopev2", "--src-dir", str(ant_src)]) == 0
+    assert (out_dir / "insightface-antelopev2.zip").is_file()
+
+    sv_src = tmp_path / "sv_src"
+    sv_src.mkdir()
+    (sv_src / "model.int8.onnx").write_bytes(b"asr")
+    (sv_src / "tokens.txt").write_text("<blk> 0\n你 1\n", encoding="utf-8")
+    (sv_src / "silero_vad.onnx").write_bytes(b"vad")
+    assert mod.main(["--out-dir", str(out_dir), "sensevoice", "--src-dir", str(sv_src)]) == 0
+    assert (out_dir / "sensevoice-small-vad.zip").is_file()
+
+    listed_out = {p["modelId"]: p for p in list_all_model_packages(out_dir)}
+    assert listed_out["wd-eva02-large-tagger-v3"]["supported"] is True
+    assert listed_out["insightface-antelopev2"]["supported"] is True
+    assert listed_out["sensevoice-small-vad"]["supported"] is True
+
+    # Test --download + --hf-endpoint paths via monkeypatched _hf_download
+    dl_calls: list[tuple[str, str]] = []
+
+    def _fake_hf_download(repo_id: str, filename: str, local_dir: Path) -> Path:
+        dl_calls.append((repo_id, filename))
+        dest = local_dir / filename
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if filename.endswith(".csv"):
+            dest.write_text("tag_id,name,category,count\n0,1girl,0,100\n", encoding="utf-8")
+        elif filename.endswith("tokens.txt"):
+            dest.write_text("<blk> 0\n你 1\n", encoding="utf-8")
+        else:
+            dest.write_bytes(b"fake-onnx")
+        return dest
+
+    old_dl = mod._hf_download
+    mod._hf_download = _fake_hf_download
+    try:
+        dl_out = tmp_path / "dl_pkgs"
+        assert mod.main(["--out-dir", str(dl_out), "--hf-endpoint", "https://hf-mirror.com", "antelopev2", "--download"]) == 0
+        assert mod.main(["--out-dir", str(dl_out), "sensevoice", "--download"]) == 0
+        assert (dl_out / "insightface-antelopev2.zip").is_file()
+        assert (dl_out / "sensevoice-small-vad.zip").is_file()
+        assert any(r == "immich-app/antelopev2" and f == "detection/model.onnx" for r, f in dl_calls)
+        assert any(r == "onnx-community/silero-vad" and f == "onnx/model.onnx" for r, f in dl_calls)
+    finally:
+        mod._hf_download = old_dl
+
+
+def test_phone_ignore_sync_fs_picker_nomedia_progress_and_launcher(tmp_path: Path) -> None:
+    import importlib.util
+    from PIL import Image
+
+    from localalbum_scanner.cli import run_scan_command
+    from localalbum_scanner.lan_server import LanUpgradeService, LocalTestClient
+    from localalbum_scanner.web_app import WebConsoleService, create_combined_router
+
+    lan_svc = LanUpgradeService()
+    console_svc = WebConsoleService()
+    router = create_combined_router(lan_svc, console_svc)
+
+    # Create sample directory with media + csv + subdir (picker must NEVER list media!)
+    pick_root = tmp_path / "picker"
+    sub_lib = pick_root / "MyT7"
+    (sub_lib / ".localalbum").mkdir(parents=True)
+    (sub_lib / ".localalbum" / "library.json").write_text("{}", encoding="utf-8")
+    (pick_root / "secret_photo.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+    (pick_root / "tags_zh.csv").write_text("en,zh\ncat,猫\n", encoding="utf-8")
+
+    with LocalTestClient(router) as client:
+        # HTML offline privacy guard + updated console markers
+        html = client.get("/").text
+        assert "LocalAlbum PC Companion" in html
+        assert "vlm-key" not in html
+        assert "vlm-url" not in html
+        assert "API Key" not in html
+
+        # 1) Phone ignore-rule sync over LAN endpoint
+        init_rules = client.get("/api/console/ignore-rules").json()
+        assert init_rules["source"] == "phone_default"
+        assert init_rules["respectNomedia"] is True
+        assert init_rules["followPhoneRules"] is True
+
+        sync_resp = client.put(
+            "/api/lan/v1/ignore-rules",
+            json={
+                "deviceName": "PLC110",
+                "respectNomedia": True,
+                "ignoreDirNames": [".thumbnails", "Cache"],
+                "ignorePatterns": ["^IMG_TMP_", "[invalid_regex"],
+            },
+        )
+        assert sync_resp.status_code == 200
+        synced = client.get("/api/console/ignore-rules").json()
+        assert synced["source"] == "phone_sync"
+        assert synced["phoneDeviceName"] == "PLC110"
+        assert synced["ignorePatterns"] == ["^IMG_TMP_"]
+
+        # Disable followPhoneRules and customize -> phone sync keeps snapshot without overwriting
+        client.put(
+            "/api/console/ignore-rules",
+            json={"followPhoneRules": False, "ignorePatterns": ["^CUSTOM_"]},
+        )
+        r2 = client.put(
+            "/api/lan/v1/ignore-rules",
+            json={"deviceName": "PLC110", "ignorePatterns": ["^PHONE_V2_"]},
+        ).json()
+        assert r2["applied"] is False
+        assert client.get("/api/console/ignore-rules").json()["ignorePatterns"] == ["^CUSTOM_"]
+
+        # Reset restores latest phone snapshot and re-enables followPhoneRules
+        reset = client.post("/api/console/ignore-rules/reset", json={"preferSynced": True}).json()
+        assert reset["source"] == "phone_sync"
+        assert reset["followPhoneRules"] is True
+        assert reset["ignorePatterns"] == ["^PHONE_V2_"]
+
+        # 2) Visual directory picker NEVER lists images/videos
+        roots_resp = client.get("/api/console/fs/roots")
+        assert roots_resp.status_code == 200
+        dirs_only = client.get(f"/api/console/fs/dirs?path={pick_root}").json()
+        names_only = [e["name"] for e in dirs_only["entries"]]
+        assert names_only == ["MyT7"]
+        assert dirs_only["entries"][0]["hasLocalAlbum"] is True
+
+        with_csv = client.get(f"/api/console/fs/dirs?path={pick_root}&includeCsv=1").json()
+        names_csv = [e["name"] for e in with_csv["entries"]]
+        assert "MyT7" in names_csv and "tags_zh.csv" in names_csv
+        assert "secret_photo.jpg" not in names_csv
+
+        # 3) Live LAN telemetry attached to /api/console/progress + reset
+        img_buf = tmp_path / "tiny.png"
+        Image.new("RGB", (8, 8), (12, 34, 56)).save(img_buf)
+        up = client.post(
+            "/api/lan/v1/upgrade/image",
+            files={"file": ("tiny.png", img_buf.read_bytes(), "image/png")},
+        )
+        assert up.status_code == 200
+        prog = client.get("/api/console/progress").json()
+        assert prog["lanActivity"]["imagesCompleted"] == 1
+        assert prog["lanActivity"]["activeUploadSessions"] == 0
+        rst = client.post("/api/console/lan-stats/reset").json()
+        assert rst["lanActivity"]["imagesCompleted"] == 0
+
+    # 4) .nomedia auto-detection & detailed stage callbacks in run_scan_command
+    scan_root = tmp_path / "scan_lib"
+    (scan_root / "keep").mkdir(parents=True)
+    (scan_root / "hidden_nm").mkdir(parents=True)
+    (scan_root / "hidden_nm" / ".nomedia").write_bytes(b"")
+    Image.new("RGB", (16, 16), (255, 0, 0)).save(scan_root / "keep" / "ok.jpg")
+    Image.new("RGB", (16, 16), (0, 255, 0)).save(scan_root / "hidden_nm" / "skip.jpg")
+    Image.new("RGB", (16, 16), (0, 0, 255)).save(scan_root / "keep" / "TMP_skip.jpg")
+
+    emitted: list[dict] = []
+    summary = run_scan_command(
+        scan_root,
+        mode="full",
+        ignore_patterns=["^TMP_"],
+        respect_nomedia=True,
+        detail_callback=lambda f, p, t, s, d: emitted.append({"stage": s, **d}),
+    )
+    assert summary["mediaCount"] == 1
+    assert any(e.get("ignoredByNomedia") == 1 and e.get("ignoredByRule") == 1 for e in emitted)
+    assert any(e["stage"] == "publish" and e.get("stages") for e in emitted)
+
+    # 5) Root one-line launcher LocalAlbum.py option resolution
+    launcher_path = Path(__file__).resolve().parents[2] / "LocalAlbum.py"
+    spec = importlib.util.spec_from_file_location("localalbum_launcher", launcher_path)
+    assert spec is not None and spec.loader is not None
+    lmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lmod)
+    parsed = lmod._build_parser().parse_args(["--no-browser", "--config", str(tmp_path / "cfg.json")])
+    opts = lmod.resolve_launch_options(parsed)
+    assert opts["device"] in ("cpu", "cuda", "directml", "mps")
+    assert opts["static_dir"].is_dir()
+
+
+def test_lan_client_status_reporting_feeds_unified_console_progress(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from localalbum_scanner.lan_server import LanUpgradeService, LocalTestClient
+    from localalbum_scanner.pipeline import OcrResult, PipelineBackends
+    from localalbum_scanner.web_app import WebConsoleService, create_combined_router
+
+    class _MiniOcrBackend:
+        provider_id = "pc:ocr:test"
+        model_id = "test-ocr"
+        model_version = 1
+
+        def recognize_text(self, image_paths: list[Path]) -> list[OcrResult]:
+            return [OcrResult(text="OK", regions=["OK"], confidence=0.95) for _ in image_paths]
+
+    lan_svc = LanUpgradeService(backends=PipelineBackends(ocr=_MiniOcrBackend()))
+    console_svc = WebConsoleService()
+    router = create_combined_router(lan_svc, console_svc)
+
+    with LocalTestClient(router) as client:
+        # 1) Start session with device totals -> console lanActivity switches to active & shows counts
+        r1 = client.post(
+            "/api/lan/v1/upgrade/status",
+            json={
+                "phase": "start",
+                "deviceName": "PLC110",
+                "clientTotal": 10,
+                "clientImagesTotal": 8,
+                "clientVideosTotal": 2,
+                "phaseLabel": "开始手机 AI 升级",
+            },
+        )
+        assert r1.status_code == 200
+        a1 = r1.json()
+        assert a1["active"] is True
+        assert a1["status"] == "running"
+        assert a1["deviceName"] == "PLC110"
+        assert a1["clientTotal"] == 10
+        assert a1["imageTotal"] == 8
+        assert a1["videoTotal"] == 2
+
+        # 2) Companion download byte progress advances overall progress during download
+        r2 = client.post(
+            "/api/lan/v1/upgrade/status",
+            json={
+                "phase": "sync_companion",
+                "companionBytesRead": 400 * 1024 * 1024,
+                "companionBytesTotal": 800 * 1024 * 1024,
+                "phaseLabel": "下载文本伴侣包 400 / 800 MB",
+            },
+        )
+        assert r2.status_code == 200
+        a2 = r2.json()
+        assert a2["jobPhase"] == "sync_companion"
+        assert 0.05 < a2["progress"] < 0.25
+        comp_stage = next(s for s in a2["stages"] if s["id"] == "companion")
+        assert comp_stage["status"] == "active"
+        assert comp_stage["completed"] == 400.0
+        assert comp_stage["total"] == 800.0
+
+        # 3) Process an image -> image timing + cross-batch count reflected on /api/console/progress
+        img_buf = tmp_path / "sample.png"
+        Image.new("RGB", (8, 8), (120, 45, 200)).save(img_buf)
+        up = client.post(
+            "/api/lan/v1/upgrade/image",
+            files={"file": ("sample.png", img_buf.read_bytes(), "image/png")},
+            data={
+                "clientTotal": "10",
+                "clientCompleted": "1",
+                "clientImagesTotal": "8",
+                "clientVideosTotal": "2",
+                "deviceName": "PLC110",
+            },
+        )
+        assert up.status_code == 200
+        prog = client.get("/api/console/progress").json()
+        lan = prog["lanActivity"]
+        assert lan["processedCount"] == 1
+        assert lan["totalCount"] == 10
+        assert abs(lan["progress"] - 0.1) < 1e-4
+        assert any(s["id"] == "core:ocr" and s["completed"] == 1 for s in lan["stages"])
+
+        # 4) Complete notification marks hero state completed cleanly
+        r4 = client.post(
+            "/api/lan/v1/upgrade/status",
+            json={
+                "phase": "completed",
+                "status": "completed",
+                "clientTotal": 10,
+                "clientCompleted": 10,
+                "clientImagesCompleted": 8,
+                "clientVideosCompleted": 2,
+                "phaseLabel": "全部升级完成",
+            },
+        )
+        assert r4.status_code == 200
+        a4 = r4.json()
+        assert a4["active"] is False
+        assert a4["status"] == "completed"
+        assert a4["progress"] == 1.0
+
+    # Ensure UI includes unified switcher & preserves SSE markers
+    static_dir = Path(__file__).resolve().parents[1] / "web" / "static"
+    html_text = (static_dir / "index.html").read_text(encoding="utf-8")
+    js_text = (static_dir / "app.js").read_text(encoding="utf-8")
+    assert 'data-progress-source="lan"' in html_text
+    assert 'addEventListener("progress"' in js_text
+    assert "resolveProgressSource" in js_text
+    assert "syncProgressUi(state.lastProgressSnap)" in js_text
+
+

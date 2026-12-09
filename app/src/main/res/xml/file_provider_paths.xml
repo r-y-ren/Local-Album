@@ -2,4 +2,5 @@
 <paths>
     <external-path name="external" path="." />
     <root-path name="storage" path="storage" />
+    <cache-path name="ext_share" path="ext_share/" />
 </paths>

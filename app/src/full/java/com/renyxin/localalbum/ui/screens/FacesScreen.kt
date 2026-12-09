@@ -8,6 +8,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +30,11 @@ import androidx.paging.compose.itemKey
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.AssistChip
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Group
@@ -41,6 +48,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -57,6 +65,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import com.renyxin.localalbum.core.storage.MediaCoilModel
+import com.renyxin.localalbum.core.storage.MediaLocator
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -87,7 +97,7 @@ import kotlinx.coroutines.flow.Flow
  * - 点击进入该人物的照片列表（支持多人合照归属所有出镜人物），长按照片可从该人物移除
  * - 刷新按钮触发轻量人物原型维护而非全库重扫
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun FacesScreen(
     faceClusters: List<FaceCluster>,
@@ -99,6 +109,8 @@ fun FacesScreen(
     onSetName: (String, String?) -> Unit,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
+    onAddIdentityTag: (String, String) -> Unit = { _, _ -> },
+    onRemoveIdentityTag: (String, String) -> Unit = { _, _ -> },
     hiddenFaceClusters: List<FaceCluster> = emptyList(),
     onSetHidden: (String, Boolean) -> Unit = { _, _ -> },
     onMergeClusters: (String, String) -> Unit = { _, _ -> },
@@ -183,13 +195,20 @@ fun FacesScreen(
             if (selectedClusterId != null) {
                 val clusterId = selectedClusterId!!
                 val clusterPaging = remember(clusterId) { pagedMediaForCluster(clusterId) }
-                FaceClusterDetailContent(
-                    clusterId = clusterId,
-                    clusterPhotos = clusterPaging,
-                    onMediaClick = onMediaClick,
-                    onMediaLongClick = { item -> removeConfirmPair = clusterId to item },
-                    modifier = Modifier.fillMaxSize(),
-                )
+                Column(modifier = Modifier.fillMaxSize()) {
+                    FaceClusterDetailHeader(
+                        clusterId = clusterId,
+                        cluster = selectedCluster,
+                        onEditIdentity = { namingClusterId = clusterId },
+                    )
+                    FaceClusterDetailContent(
+                        clusterId = clusterId,
+                        clusterPhotos = clusterPaging,
+                        onMediaClick = onMediaClick,
+                        onMediaLongClick = { item -> removeConfirmPair = clusterId to item },
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                    )
+                }
             } else if (shouldShowAnalysisProgressGrid(
                 showAnalysisProgressUi = showAnalysisProgressUi,
                 isPipelineRunning = isPipelineRunning,
@@ -206,6 +225,7 @@ fun FacesScreen(
                             faceStats = faceStats,
                             onClusterClick = { cluster -> selectedClusterId = cluster.clusterId },
                             onClusterLongClick = { cluster -> menuClusterId = cluster.clusterId },
+                            onEditIdentity = { cluster -> namingClusterId = cluster.clusterId },
                             modifier = Modifier.weight(0.58f),
                         )
                     }
@@ -223,6 +243,7 @@ fun FacesScreen(
                     faceStats = faceStats,
                     onClusterClick = { cluster -> selectedClusterId = cluster.clusterId },
                     onClusterLongClick = { cluster -> menuClusterId = cluster.clusterId },
+                    onEditIdentity = { cluster -> namingClusterId = cluster.clusterId },
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -270,45 +291,23 @@ fun FacesScreen(
         )
     }
 
-    // 命名对话框
+    // 人物命名与多身份标签编辑对话框
     namingClusterId?.let { clusterId ->
         val cluster = faceClusters.find { it.clusterId == clusterId }
-        var nameInput by remember(clusterId) {
-            mutableStateOf(cluster?.personName ?: "")
-        }
-        AlertDialog(
-            onDismissRequest = { namingClusterId = null },
-            icon = {
-                Icon(
-                    Icons.Default.Person,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-            },
-            title = { Text("为人物命名") },
-            text = {
-                OutlinedTextField(
-                    value = nameInput,
-                    onValueChange = { nameInput = it },
-                    label = { Text("人物名称") },
-                    placeholder = { Text("输入名称（留空取消命名，命名后可直接搜索）") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(LocalAlbumRadius.Button),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val finalName = nameInput.trim().ifBlank { null }
-                    onSetName(clusterId, finalName)
-                    namingClusterId = null
-                }) {
-                    Text("确定", color = MaterialTheme.colorScheme.primary)
+        FaceIdentityEditorDialog(
+            clusterId = clusterId,
+            initialName = cluster?.personName.orEmpty(),
+            identityTags = cluster?.identityTags.orEmpty(),
+            onDismiss = { namingClusterId = null },
+            onConfirmNameAndPendingTag = { finalName, pendingTag ->
+                onSetName(clusterId, finalName)
+                if (!pendingTag.isNullOrBlank()) {
+                    onAddIdentityTag(clusterId, pendingTag)
                 }
+                namingClusterId = null
             },
-            dismissButton = {
-                TextButton(onClick = { namingClusterId = null }) { Text("取消") }
-            },
+            onAddTag = { tag -> onAddIdentityTag(clusterId, tag) },
+            onRemoveTag = { tag -> onRemoveIdentityTag(clusterId, tag) },
         )
     }
 
@@ -356,11 +355,14 @@ fun FacesScreen(
                                 modifier = Modifier.padding(10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                val thumb = target.representativeThumb ?: target.filePaths.firstOrNull()
+                                val thumb = resolveClusterFaceThumb(
+                                    representativeThumb = target.representativeThumb,
+                                    fallbackPath = target.filePaths.firstOrNull(),
+                                )
                                 if (thumb != null) {
                                     AsyncImage(
                                         model = ImageRequest.Builder(LocalContext.current)
-                                            .data(java.io.File(thumb))
+                                            .data(MediaCoilModel.forPath(thumb, MediaCoilModel.SIZE_FACES))
                                             .size(128)
                                             .build(),
                                         contentDescription = null,
@@ -413,11 +415,14 @@ fun FacesScreen(
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                val thumb = cluster.representativeThumb ?: cluster.filePaths.firstOrNull()
+                                val thumb = resolveClusterFaceThumb(
+                                    representativeThumb = cluster.representativeThumb,
+                                    fallbackPath = cluster.filePaths.firstOrNull(),
+                                )
                                 if (thumb != null) {
                                     AsyncImage(
                                         model = ImageRequest.Builder(LocalContext.current)
-                                            .data(java.io.File(thumb))
+                                            .data(MediaCoilModel.forPath(thumb, MediaCoilModel.SIZE_FACES))
                                             .size(128)
                                             .build(),
                                         contentDescription = null,
@@ -476,6 +481,7 @@ private fun FaceClusterGrid(
     faceStats: FaceStats,
     onClusterClick: (FaceCluster) -> Unit,
     onClusterLongClick: (FaceCluster) -> Unit = {},
+    onEditIdentity: (FaceCluster) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Column(modifier = modifier) {
@@ -504,10 +510,219 @@ private fun FaceClusterGrid(
                     cluster = cluster,
                     onClick = { onClusterClick(cluster) },
                     onLongClick = { onClusterLongClick(cluster) },
+                    onEditIdentity = { onEditIdentity(cluster) },
                 )
             }
         }
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FaceClusterDetailHeader(
+    clusterId: String,
+    cluster: FaceCluster?,
+    onEditIdentity: () -> Unit,
+) {
+    val tags = cluster?.identityTags.orEmpty()
+    val nameText = cluster?.personName?.let { "名称：$it" } ?: "未命名人物（点击命名）"
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Small),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = nameText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onEditIdentity)
+                        .padding(vertical = 4.dp),
+                )
+                TextButton(onClick = onEditIdentity) {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("编辑标签")
+                }
+            }
+            if (tags.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    tags.forEach { tag ->
+                        IdentityTagPill(
+                            text = tag,
+                            onClick = onEditIdentity,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FaceIdentityEditorDialog(
+    clusterId: String,
+    initialName: String,
+    identityTags: List<String>,
+    onDismiss: () -> Unit,
+    onConfirmNameAndPendingTag: (finalName: String?, pendingTag: String?) -> Unit,
+    onAddTag: (String) -> Unit,
+    onRemoveTag: (String) -> Unit,
+) {
+    var nameInput by remember(clusterId) { mutableStateOf(initialName) }
+    var tagInput by remember(clusterId) { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                Icons.Default.Person,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+        },
+        title = { Text("为人物命名") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "设置名称与身份标签 / 别名，均可直接搜索。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = nameInput,
+                    onValueChange = { nameInput = it },
+                    label = { Text("人物名称") },
+                    placeholder = { Text("输入名称（留空取消命名）") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = "身份标签 / 别名（点 × 移除）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (identityTags.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        identityTags.forEach { tag ->
+                            InputChip(
+                                selected = true,
+                                onClick = {},
+                                label = { Text(tag, maxLines = 1, softWrap = false) },
+                                trailingIcon = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(24.dp)
+                                            .clip(CircleShape)
+                                            .clickable { onRemoveTag(tag) },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "移除标签 $tag",
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+                val suggestedTags = remember(identityTags) {
+                    val existing = identityTags.mapTo(HashSet()) { it.trim() }
+                    listOf("家人", "朋友", "同事", "同学").filterNot { it in existing }
+                }
+                if (suggestedTags.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        suggestedTags.forEach { preset ->
+                            AssistChip(
+                                onClick = { onAddTag(preset) },
+                                label = { Text("+ $preset", maxLines = 1, softWrap = false) },
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = tagInput,
+                        onValueChange = { tagInput = it },
+                        label = { Text("添加身份标签") },
+                        placeholder = { Text("如：家人、同事") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                val trimmed = tagInput.trim()
+                                if (trimmed.isNotEmpty()) {
+                                    onAddTag(trimmed)
+                                    tagInput = ""
+                                }
+                            },
+                        ),
+                        shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        enabled = tagInput.isNotBlank(),
+                        onClick = {
+                            val trimmed = tagInput.trim()
+                            if (trimmed.isNotEmpty()) {
+                                onAddTag(trimmed)
+                                tagInput = ""
+                            }
+                        },
+                    ) {
+                        Text("添加")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val finalName = nameInput.trim().ifBlank { null }
+                val pendingTag = tagInput.trim().ifBlank { null }
+                onConfirmNameAndPendingTag(finalName, pendingTag)
+            }) {
+                Text("确定", color = MaterialTheme.colorScheme.primary)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
 }
 
 /**
@@ -552,12 +767,13 @@ private fun FaceClusterDetailContent(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun FaceClusterCard(
     cluster: FaceCluster,
     onClick: () -> Unit,
     onLongClick: () -> Unit = {},
+    onEditIdentity: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -587,25 +803,14 @@ private fun FaceClusterCard(
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
             ) {
-                val thumbPath = cluster.representativeThumb
+                val thumbPath = resolveClusterFaceThumb(
+                    representativeThumb = cluster.representativeThumb,
+                    fallbackPath = cluster.filePaths.firstOrNull(),
+                )
                 if (thumbPath != null) {
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(java.io.File(thumbPath))
-                            .crossfade(true)
-                            .size(256)
-                            .build(),
-                        contentDescription = displayName,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(CircleShape),
-                        contentScale = ContentScale.Crop,
-                    )
-                } else if (cluster.filePaths.isNotEmpty()) {
-                    // 回退到照片本身
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(java.io.File(cluster.filePaths.first()))
+                            .data(MediaCoilModel.forPath(thumbPath, MediaCoilModel.SIZE_FACES))
                             .crossfade(true)
                             .size(256)
                             .build(),
@@ -618,7 +823,7 @@ private fun FaceClusterCard(
                 } else {
                     Icon(
                         Icons.Default.Face,
-                        contentDescription = null,
+                        contentDescription = displayName,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier
                             .align(Alignment.Center)
@@ -627,19 +832,80 @@ private fun FaceClusterCard(
                 }
             }
 
-            Text(
-                text = displayName,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(LocalAlbumRadius.Compact))
+                    .clickable(onClick = onEditIdentity)
+                    .heightIn(min = 32.dp)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = displayName,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Icon(
+                    imageVector = Icons.Default.Edit,
+                    contentDescription = "编辑人物名称与标签",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+            if (cluster.identityTags.isNotEmpty()) {
+                val visibleTags = cluster.identityTags.take(4)
+                val overflowCount = cluster.identityTags.size - visibleTags.size
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    visibleTags.forEach { tag ->
+                        IdentityTagPill(
+                            text = tag,
+                            onClick = onEditIdentity,
+                        )
+                    }
+                    if (overflowCount > 0) {
+                        IdentityTagPill(
+                            text = "+$overflowCount",
+                            onClick = onEditIdentity,
+                        )
+                    }
+                }
+            }
             Text(
                 text = "${cluster.faceCount} 张照片",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.outline,
             )
         }
+    }
+}
+
+@Composable
+private fun IdentityTagPill(
+    text: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
     }
 }
 
@@ -675,4 +941,19 @@ private fun EmptyFacesState(modifier: Modifier = Modifier) {
         description = "扫描完成后，系统会自动检测照片中的人脸并在此分组展示。",
         modifier = modifier,
     )
+}
+
+private fun resolveClusterFaceThumb(
+    representativeThumb: String?,
+    fallbackPath: String?,
+): String? {
+    val thumb = representativeThumb?.takeIf { it.isNotBlank() }
+    if (thumb == null) return fallbackPath?.takeIf { it.isNotBlank() }
+    if (thumb.startsWith(".localalbum/") && fallbackPath != null && MediaLocator.isExternalPath(fallbackPath)) {
+        val parts = MediaLocator.parseExternalPath(fallbackPath)
+        if (parts != null) {
+            return runCatching { MediaLocator.toExternalPath(parts.libraryId, thumb) }.getOrDefault(thumb)
+        }
+    }
+    return thumb
 }

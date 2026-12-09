@@ -390,7 +390,12 @@ private fun FailedTaskRow(
                 } else {
                     coil.compose.AsyncImage(
                         model = coil.request.ImageRequest.Builder(LocalContext.current)
-                            .data(java.io.File(item.filePath))
+                            .data(
+                                com.renyxin.localalbum.core.storage.MediaCoilModel.forPath(
+                                    item.filePath,
+                                    com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity.SIZE_GRID,
+                                ),
+                            )
                             .size(128)
                             .build(),
                         contentDescription = item.fileName,

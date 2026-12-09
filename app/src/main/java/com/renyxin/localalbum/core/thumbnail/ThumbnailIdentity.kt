@@ -1,5 +1,6 @@
 package com.renyxin.localalbum.core.thumbnail
 
+import com.renyxin.localalbum.core.storage.MediaLocator
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -40,7 +41,11 @@ data class ThumbnailIdentity(
 
         /** 全缩略图子系统唯一允许的路径规范化入口。 */
         fun canonicalizePath(path: String): String {
-            val file = File(path.trim())
+            val trimmed = path.trim()
+            if (MediaLocator.isExternalPath(trimmed)) {
+                return trimmed
+            }
+            val file = File(trimmed)
             return runCatching { file.canonicalFile.path }.getOrElse { file.absoluteFile.normalize().path }
         }
 

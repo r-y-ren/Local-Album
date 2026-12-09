@@ -2,7 +2,10 @@ package com.renyxin.localalbum.core.exif
 
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import com.renyxin.localalbum.core.storage.MediaLocator
+import com.renyxin.localalbum.core.storage.StorageBackendRegistry
 import java.io.File
+import java.io.InputStream
 import java.util.Locale
 import kotlin.math.abs
 
@@ -34,6 +37,7 @@ object ExifExtractor {
     )
 
     fun extract(filePath: String): ExifInfo? {
+        if (MediaLocator.isExternalPath(filePath)) return null
         val file = File(filePath)
         if (!file.exists()) return null
 
@@ -42,45 +46,81 @@ object ExifExtractor {
 
         return runCatching {
             val exif = ExifInterface(filePath)
-            ExifInfo(
-                fileName = fileName,
-                fileSize = fileSize,
-                imageWidth = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, -1)
-                    .takeIf { it > 0 },
-                imageHeight = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, -1)
-                    .takeIf { it > 0 },
-                make = exif.getAttribute(ExifInterface.TAG_MAKE),
-                model = exif.getAttribute(ExifInterface.TAG_MODEL),
-                // EXIF 有理数（形如 "22/10"）在此换算为可读值，避免信息面板显示原始分数（审计 F-P2-5）。
-                aperture = formatRationalField(exif.getAttribute(ExifInterface.TAG_F_NUMBER)),
-                focalLength = formatRationalField(exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH)),
-                iso = exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY),
-                exposureTime = formatExposure(exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)),
-                dateTimeOriginal = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
-                gpsLatitude = formatGpsCoordinate(
-                    raw = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE),
-                    ref = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE_REF),
-                    negativeRef = "S",
-                ),
-                gpsLongitude = formatGpsCoordinate(
-                    raw = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE),
-                    ref = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF),
-                    negativeRef = "W",
-                ),
-                gpsAltitude = formatGpsAltitude(
-                    raw = exif.getAttribute(ExifInterface.TAG_GPS_ALTITUDE),
-                    ref = exif.getAttribute(ExifInterface.TAG_GPS_ALTITUDE_REF),
-                ),
-                software = exif.getAttribute(ExifInterface.TAG_SOFTWARE),
-                orientation = exif.getAttribute(ExifInterface.TAG_ORIENTATION),
-                whiteBalance = exif.getAttribute(ExifInterface.TAG_WHITE_BALANCE),
-                colorSpace = exif.getAttribute(ExifInterface.TAG_COLOR_SPACE),
-                sceneCaptureType = exif.getAttribute(ExifInterface.TAG_SCENE_CAPTURE_TYPE),
-            )
+            buildExifInfo(fileName = fileName, fileSize = fileSize, exif = exif)
         }.onFailure { e ->
             Log.w("ExifExtractor", "Failed to read EXIF from $filePath: ${e.message}")
         }.getOrNull()
     }
+
+    fun extract(
+        inputStream: InputStream,
+        fileName: String,
+        fileSize: Long,
+    ): ExifInfo? = runCatching {
+        val exif = ExifInterface(inputStream)
+        buildExifInfo(fileName = fileName, fileSize = fileSize, exif = exif)
+    }.onFailure { e ->
+        Log.w("ExifExtractor", "Failed to read EXIF from stream ($fileName): ${e.message}")
+    }.getOrNull()
+
+    suspend fun extractFromPath(
+        filePath: String,
+        backendRegistry: StorageBackendRegistry? = null,
+    ): ExifInfo? {
+        if (!MediaLocator.isExternalPath(filePath)) {
+            return extract(filePath)
+        }
+        val registry = backendRegistry ?: return null
+        val (backend, relPath) = registry.getForExternalPath(filePath) ?: return null
+        val stat = runCatching { backend.stat(relPath) }.getOrNull()
+        val fileName = relPath.substringAfterLast('/')
+        val fileSize = stat?.byteSize ?: 0L
+        return runCatching {
+            backend.openInputStream(relPath).buffered().use { stream ->
+                extract(stream, fileName = fileName, fileSize = fileSize)
+            }
+        }.getOrNull()
+    }
+
+    private fun buildExifInfo(
+        fileName: String,
+        fileSize: Long,
+        exif: ExifInterface,
+    ): ExifInfo = ExifInfo(
+        fileName = fileName,
+        fileSize = fileSize,
+        imageWidth = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, -1)
+            .takeIf { it > 0 },
+        imageHeight = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, -1)
+            .takeIf { it > 0 },
+        make = exif.getAttribute(ExifInterface.TAG_MAKE),
+        model = exif.getAttribute(ExifInterface.TAG_MODEL),
+        // EXIF 有理数（形如 "22/10"）在此换算为可读值，避免信息面板显示原始分数（审计 F-P2-5）。
+        aperture = formatRationalField(exif.getAttribute(ExifInterface.TAG_F_NUMBER)),
+        focalLength = formatRationalField(exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH)),
+        iso = exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY),
+        exposureTime = formatExposure(exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)),
+        dateTimeOriginal = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
+        gpsLatitude = formatGpsCoordinate(
+            raw = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE),
+            ref = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE_REF),
+            negativeRef = "S",
+        ),
+        gpsLongitude = formatGpsCoordinate(
+            raw = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE),
+            ref = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF),
+            negativeRef = "W",
+        ),
+        gpsAltitude = formatGpsAltitude(
+            raw = exif.getAttribute(ExifInterface.TAG_GPS_ALTITUDE),
+            ref = exif.getAttribute(ExifInterface.TAG_GPS_ALTITUDE_REF),
+        ),
+        software = exif.getAttribute(ExifInterface.TAG_SOFTWARE),
+        orientation = exif.getAttribute(ExifInterface.TAG_ORIENTATION),
+        whiteBalance = exif.getAttribute(ExifInterface.TAG_WHITE_BALANCE),
+        colorSpace = exif.getAttribute(ExifInterface.TAG_COLOR_SPACE),
+        sceneCaptureType = exif.getAttribute(ExifInterface.TAG_SCENE_CAPTURE_TYPE),
+    )
 
     // ---- EXIF 有理数解析（审计 F-P2-5） ----
 

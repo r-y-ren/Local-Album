@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Unified packager and security/contract validator for LocalAlbum .zip model packages (v1).
+"""Unified packager and security/contract validator for LocalAlbum .zip model packages (v1 & v2).
 
 Supports all 4 LocalAlbum full-edition capability slots:
-  - semantic (clip_dual_encoder_onnx, onnx)
+  - semantic (clip_dual_encoder_onnx, onnx; v1 dual-encoder & v2 text_only_companion)
   - scene    (image_classifier_onnx / image_classifier_tflite, onnx / tflite)
   - face     (scrfd_arcface_onnx, onnx)
   - ocr      (ppocr_db_ctc_onnx, onnx)
@@ -34,6 +34,21 @@ from onnx import AttributeProto, TensorProto
 
 
 SCHEMA_VERSION = 1
+SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2})
+
+MODE_FULL_DUAL_ENCODER = "full_dual_encoder"
+MODE_TEXT_ONLY_COMPANION = "text_only_companion"
+ALLOWED_SEMANTIC_MODES = frozenset({MODE_FULL_DUAL_ENCODER, MODE_TEXT_ONLY_COMPANION})
+
+TOKENIZER_BYTE_BPE = "byte_bpe"
+TOKENIZER_WORDPIECE = "wordpiece"
+TOKENIZER_SENTENCEPIECE = "sentencepiece"
+ALLOWED_TOKENIZER_TYPES = frozenset(
+    {TOKENIZER_BYTE_BPE, TOKENIZER_WORDPIECE, TOKENIZER_SENTENCEPIECE}
+)
+ALLOWED_POOLING_MODES = frozenset({"eos", "cls", "mean", "first_output"})
+ALLOWED_INPUT_DTYPES = frozenset({"int64", "int32"})
+RESERVED_METADATA_FILENAMES = frozenset({"manifest.json", "import_meta.json"})
 
 MAX_ZIP_ENTRIES = 64
 MAX_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
@@ -48,6 +63,9 @@ TEXT_ASSET_ROLES = frozenset(
     {
         "vocab",
         "merges",
+        "tokenizerJson",
+        "vocabTxt",
+        "spModel",
         "tokenizerConfig",
         "labels",
         "dictionary",
@@ -186,11 +204,12 @@ class ValidationReport:
     ort_outputs: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "valid": True,
             "zip_path": self.zip_path,
             "entry_count": self.entry_count,
             "total_uncompressed_bytes": self.total_uncompressed_bytes,
+            "schemaVersion": self.manifest["schemaVersion"],
             "slotId": self.manifest["slotId"],
             "architectureFamily": self.manifest["architectureFamily"],
             "providerId": self.manifest["providerId"],
@@ -202,6 +221,9 @@ class ValidationReport:
             "ort_verified": self.ort_verified,
             "ort_outputs": self.ort_outputs,
         }
+        if self.manifest.get("mode") is not None:
+            out["mode"] = self.manifest["mode"]
+        return out
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -748,17 +770,34 @@ def _require_bool(mapping: dict[str, Any], key: str, *, default: bool) -> bool:
 
 
 def validate_manifest_schema(manifest: Any) -> dict[str, Any]:
-    """Validate top-level manifest.json v1 schema and return normalized dict."""
+    """Validate top-level manifest.json v1/v2 schema and return normalized dict."""
     if not isinstance(manifest, dict):
         raise PackageValidationError("manifest.json root must be a JSON object")
 
     schema_version = manifest.get("schemaVersion")
-    if not _is_strict_int(schema_version) or schema_version != SCHEMA_VERSION:
-        raise PackageValidationError(f"manifest.schemaVersion must be {SCHEMA_VERSION}, got {schema_version!r}")
+    if not _is_strict_int(schema_version) or schema_version not in SUPPORTED_SCHEMA_VERSIONS:
+        raise PackageValidationError(
+            f"manifest.schemaVersion must be one of {sorted(SUPPORTED_SCHEMA_VERSIONS)}, got {schema_version!r}"
+        )
 
     slot_id = manifest.get("slotId")
     if slot_id not in SLOT_ARCHITECTURES:
         raise PackageValidationError(f"Invalid manifest.slotId: {slot_id!r}")
+
+    mode = manifest.get("mode")
+    if mode is not None:
+        if not isinstance(mode, str) or mode not in ALLOWED_SEMANTIC_MODES:
+            raise PackageValidationError(
+                f"Invalid manifest.mode {mode!r}; expected one of {sorted(ALLOWED_SEMANTIC_MODES)}"
+            )
+        if slot_id != "semantic":
+            raise PackageValidationError(
+                f"manifest.mode={mode!r} is only supported for slotId='semantic', got {slot_id!r}"
+            )
+        if schema_version == 1 and mode == MODE_TEXT_ONLY_COMPANION:
+            raise PackageValidationError(
+                "manifest.mode='text_only_companion' requires schemaVersion >= 2"
+            )
 
     arch = manifest.get("architectureFamily")
     allowed_arches = SLOT_ARCHITECTURES[slot_id]
@@ -812,6 +851,10 @@ def validate_manifest_schema(manifest: Any) -> dict[str, Any]:
         if not isinstance(k, str) or not k:
             raise PackageValidationError(f"Invalid manifest.files key: {k!r}")
         norm_rel = validate_relative_posix_path(v)
+        if norm_rel in RESERVED_METADATA_FILENAMES:
+            raise PackageValidationError(
+                f"Reserved metadata filename {norm_rel!r} is forbidden in manifest.files"
+            )
         if norm_rel in seen_targets:
             raise PackageValidationError(f"Duplicate archive target path in manifest.files: {norm_rel!r}")
         seen_targets.add(norm_rel)
@@ -864,61 +907,378 @@ def _validate_text_asset_size(raw_bytes: bytes, *, role: str) -> None:
         )
 
 
+def _parse_vocab_txt_lines(raw_bytes: bytes) -> list[str]:
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PackageValidationError(f"Invalid UTF-8 in vocabTxt: {exc}") from exc
+    lines = text.splitlines()
+    while lines and lines[-1] == "":
+        lines.pop()
+    if not lines:
+        raise PackageValidationError("semantic vocabTxt is empty")
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            raise PackageValidationError(f"Blank token line in vocabTxt at 1-based index {idx + 1}")
+    return lines
+
+
+def _parse_tokenizer_json(raw_bytes: bytes, *, tokenizer_type: str) -> tuple[str, int]:
+    try:
+        obj = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise PackageValidationError(f"Invalid tokenizerJson: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise PackageValidationError("tokenizerJson root must be a JSON object")
+    model = obj.get("model")
+    if not isinstance(model, dict) or not model:
+        raise PackageValidationError("tokenizerJson missing non-empty 'model' object")
+    vocab = model.get("vocab")
+    if isinstance(vocab, dict):
+        if not vocab:
+            raise PackageValidationError("tokenizerJson model.vocab object must not be empty")
+        for tok, tid in vocab.items():
+            if not isinstance(tok, str) or not _is_strict_int(tid) or tid < 0:
+                raise PackageValidationError(f"Invalid tokenizerJson vocab entry {tok!r}: {tid!r}")
+        vocab_size = len(vocab)
+    elif isinstance(vocab, list):
+        if not vocab:
+            raise PackageValidationError("tokenizerJson model.vocab list must not be empty")
+        for idx, item in enumerate(vocab):
+            if (
+                not isinstance(item, list)
+                or len(item) != 2
+                or not isinstance(item[0], str)
+                or not _is_finite_number(item[1])
+            ):
+                raise PackageValidationError(
+                    f"Invalid tokenizerJson Unigram vocab entry at index {idx}: {item!r}"
+                )
+        vocab_size = len(vocab)
+    else:
+        raise PackageValidationError(
+            "tokenizerJson model.vocab must be a non-empty JSON object or piece-score list"
+        )
+    if "added_tokens" in obj and obj["added_tokens"] is not None and not isinstance(obj["added_tokens"], list):
+        raise PackageValidationError("tokenizerJson added_tokens must be a list when present")
+    return str(model.get("type") or tokenizer_type), vocab_size
+
+
+def _read_proto_varint(buf: bytes, pos: int, end: int, *, context: str) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    for _ in range(10):
+        if pos >= end:
+            raise PackageValidationError(f"Truncated protobuf varint in {context}")
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+    raise PackageValidationError(f"Overlong protobuf varint in {context}")
+
+
+def _walk_proto_wire(buf: bytes, start: int, end: int, *, context: str) -> list[tuple[int, int, bytes]]:
+    fields: list[tuple[int, int, bytes]] = []
+    pos = start
+    while pos < end:
+        tag, pos = _read_proto_varint(buf, pos, end, context=context)
+        field_num = tag >> 3
+        wire_type = tag & 0x7
+        if field_num <= 0:
+            raise PackageValidationError(f"Invalid protobuf field number 0 in {context}")
+        if wire_type == 0:
+            _, pos = _read_proto_varint(buf, pos, end, context=context)
+            fields.append((field_num, wire_type, b""))
+        elif wire_type == 1:
+            if pos + 8 > end:
+                raise PackageValidationError(f"Truncated 64-bit protobuf field {field_num} in {context}")
+            fields.append((field_num, wire_type, buf[pos : pos + 8]))
+            pos += 8
+        elif wire_type == 2:
+            length, pos = _read_proto_varint(buf, pos, end, context=context)
+            if length < 0 or pos + length > end:
+                raise PackageValidationError(
+                    f"Truncated length-delimited protobuf field {field_num} in {context}"
+                )
+            fields.append((field_num, wire_type, buf[pos : pos + length]))
+            pos += length
+        elif wire_type == 5:
+            if pos + 4 > end:
+                raise PackageValidationError(f"Truncated 32-bit protobuf field {field_num} in {context}")
+            fields.append((field_num, wire_type, buf[pos : pos + 4]))
+            pos += 4
+        else:
+            raise PackageValidationError(
+                f"Invalid or unsupported protobuf wire type {wire_type} on field {field_num} in {context}"
+            )
+    return fields
+
+
+def _inspect_sentencepiece_model_proto(raw_bytes: bytes) -> int:
+    """Validate SentencePiece ModelProto wire framing and verify non-empty pieces."""
+    fields = _walk_proto_wire(raw_bytes, 0, len(raw_bytes), context="spModel")
+    pieces_count = 0
+    for field_num, wire_type, payload in fields:
+        if field_num == 1:
+            if wire_type != 2 or not payload:
+                raise PackageValidationError("Invalid SentencePiece pieces entry in spModel")
+            sp_fields = _walk_proto_wire(payload, 0, len(payload), context="spModel.pieces")
+            piece_payload = next(
+                (p for fnum, wtype, p in sp_fields if fnum == 1 and wtype == 2),
+                None,
+            )
+            if piece_payload is None:
+                raise PackageValidationError("spModel SentencePiece entry missing piece text")
+            try:
+                piece_payload.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise PackageValidationError(f"Invalid UTF-8 piece in spModel: {exc}") from exc
+            pieces_count += 1
+    if pieces_count == 0:
+        raise PackageValidationError("spModel ModelProto contains zero SentencePiece pieces")
+    return pieces_count
+
+
+def _validate_input_bindings(raw_bindings: Any) -> dict[str, Any]:
+    if not isinstance(raw_bindings, dict):
+        raise PackageValidationError("contract.inputBindings must be a JSON object")
+    allowed = {"input_ids", "attention_mask", "token_type_ids", "dtype"}
+    unknown = set(raw_bindings.keys()) - allowed
+    if unknown:
+        raise PackageValidationError(
+            f"contract.inputBindings contains unknown keys: {sorted(unknown)}"
+        )
+
+    if "input_ids" in raw_bindings:
+        input_ids = raw_bindings["input_ids"]
+        if not isinstance(input_ids, str) or not input_ids.strip():
+            raise PackageValidationError("contract.inputBindings.input_ids must be a non-blank string")
+    else:
+        input_ids = "input_ids"
+
+    attention_mask = raw_bindings.get("attention_mask")
+    if attention_mask is not None:
+        if not isinstance(attention_mask, str) or not attention_mask.strip():
+            raise PackageValidationError(
+                "contract.inputBindings.attention_mask must be a non-blank string or null"
+            )
+        if attention_mask == input_ids:
+            raise PackageValidationError(
+                "contract.inputBindings.attention_mask must differ from input_ids"
+            )
+
+    token_type_ids = raw_bindings.get("token_type_ids")
+    if token_type_ids is not None:
+        if not isinstance(token_type_ids, str) or not token_type_ids.strip():
+            raise PackageValidationError(
+                "contract.inputBindings.token_type_ids must be a non-blank string or null"
+            )
+        if token_type_ids in (input_ids, attention_mask):
+            raise PackageValidationError(
+                "contract.inputBindings.token_type_ids must differ from input_ids and attention_mask"
+            )
+
+    dtype = raw_bindings.get("dtype")
+    if dtype is not None:
+        if not isinstance(dtype, str) or dtype not in ALLOWED_INPUT_DTYPES:
+            raise PackageValidationError(
+                f"contract.inputBindings.dtype must be one of {sorted(ALLOWED_INPUT_DTYPES)}, got {dtype!r}"
+            )
+
+    return {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "token_type_ids": token_type_ids,
+        "dtype": dtype,
+    }
+
+
 def _validate_semantic_slot(
     manifest: dict[str, Any],
     read_file_bytes: Any,
     report: ValidationReport,
 ) -> None:
+    schema_version = manifest["schemaVersion"]
+    mode = manifest.get("mode") or MODE_FULL_DUAL_ENCODER
     files = manifest["files"]
-    required_keys = {"visualModel", "textModel", "vocab", "merges"}
-    allowed_keys = required_keys | {"tokenizerConfig"}
-    missing = required_keys - set(files.keys())
-    if missing:
-        raise PackageValidationError(f"semantic files missing required keys: {sorted(missing)}")
-    extra = set(files.keys()) - allowed_keys
-    if extra:
-        raise PackageValidationError(f"semantic files contains unknown keys: {sorted(extra)}")
-
     c = manifest["contract"]
-    image_size = _require_pos_int(c, "imageSize")
-    context_length = _require_pos_int(c, "contextLength", default=77)
-    embedding_dim = _require_pos_int(c, "embeddingDim")
-    _validate_float_vec3(c.get("mean", DEFAULT_CLIP_MEAN), name="mean")
-    _validate_float_vec3(c.get("std", DEFAULT_CLIP_STD), name="std", positive_only=True)
-    sot_id = _require_nonneg_int(c, "sotTokenId", default=49406)
-    eot_id = _require_nonneg_int(c, "eotTokenId", default=49407)
-    _require_bool(c, "l2Normalize", default=True)
 
-    # Vocab & merges & optional tokenizerConfig
-    vocab_bytes = read_file_bytes(files["vocab"])
-    _validate_text_asset_size(vocab_bytes, role="vocab")
-    try:
-        vocab = json.loads(vocab_bytes.decode("utf-8"))
-    except Exception as exc:
-        raise PackageValidationError(f"Invalid vocab JSON: {exc}") from exc
-    if not isinstance(vocab, dict) or not vocab:
-        raise PackageValidationError("semantic vocab must be a non-empty JSON object")
-    vocab_ids: set[int] = set()
-    for tok, tid in vocab.items():
-        if not isinstance(tok, str) or not _is_strict_int(tid) or tid < 0:
-            raise PackageValidationError(f"Invalid vocab entry {tok!r}: {tid!r}")
-        vocab_ids.add(int(tid))
-    if sot_id not in vocab_ids:
-        raise PackageValidationError(f"contract.sotTokenId={sot_id} not present in vocab")
-    if eot_id not in vocab_ids:
-        raise PackageValidationError(f"contract.eotTokenId={eot_id} not present in vocab")
+    if schema_version == 1:
+        v2_only_keys = {
+            "tokenizerType",
+            "maxSeqLen",
+            "lowercase",
+            "nfkcNormalize",
+            "skipEnglishTranslation",
+            "pooling",
+            "inputBindings",
+        }
+        present_v2 = sorted(k for k in v2_only_keys if k in c)
+        if present_v2:
+            raise PackageValidationError(
+                f"v1 semantic contract does not allow v2 fields: {present_v2}"
+            )
+        required_keys = {"visualModel", "textModel", "vocab", "merges"}
+        allowed_keys = required_keys | {"tokenizerConfig"}
+        missing = required_keys - set(files.keys())
+        if missing:
+            raise PackageValidationError(f"semantic files missing required keys: {sorted(missing)}")
+        extra = set(files.keys()) - allowed_keys
+        if extra:
+            raise PackageValidationError(f"semantic files contains unknown keys: {sorted(extra)}")
+        tokenizer_type = TOKENIZER_BYTE_BPE
+        pooling = "eos"
+        image_size = _require_pos_int(c, "imageSize")
+        seq_len = _require_pos_int(c, "contextLength", default=77)
+        embedding_dim = _require_pos_int(c, "embeddingDim")
+        _validate_float_vec3(c.get("mean", DEFAULT_CLIP_MEAN), name="mean")
+        _validate_float_vec3(c.get("std", DEFAULT_CLIP_STD), name="std", positive_only=True)
+        sot_id = _require_nonneg_int(c, "sotTokenId", default=49406)
+        eot_id = _require_nonneg_int(c, "eotTokenId", default=49407)
+        _require_bool(c, "l2Normalize", default=True)
+        bindings = None
+    else:
+        tokenizer_type = c.get("tokenizerType", TOKENIZER_BYTE_BPE)
+        if not isinstance(tokenizer_type, str) or tokenizer_type not in ALLOWED_TOKENIZER_TYPES:
+            raise PackageValidationError(
+                f"contract.tokenizerType must be one of {sorted(ALLOWED_TOKENIZER_TYPES)}, got {tokenizer_type!r}"
+            )
+        pooling = c.get("pooling", "eos")
+        if not isinstance(pooling, str) or pooling not in ALLOWED_POOLING_MODES:
+            raise PackageValidationError(
+                f"contract.pooling must be one of {sorted(ALLOWED_POOLING_MODES)}, got {pooling!r}"
+            )
+        _require_bool(c, "lowercase", default=True)
+        _require_bool(c, "nfkcNormalize", default=False)
+        _require_bool(c, "skipEnglishTranslation", default=False)
+        _require_bool(c, "l2Normalize", default=True)
+        embedding_dim = _require_pos_int(c, "embeddingDim")
 
-    merges_bytes = read_file_bytes(files["merges"])
-    _validate_text_asset_size(merges_bytes, role="merges")
-    try:
-        merges_text = merges_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise PackageValidationError(f"Invalid UTF-8 in merges: {exc}") from exc
-    merge_pairs = [
-        ln for ln in merges_text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
-    ]
-    if not merge_pairs:
-        raise PackageValidationError("semantic merges file contains no merge rules")
+        has_ctx = "contextLength" in c
+        has_max = "maxSeqLen" in c
+        if has_ctx and has_max:
+            ctx_len = _require_pos_int(c, "contextLength")
+            max_seq = _require_pos_int(c, "maxSeqLen")
+            if max_seq > ctx_len:
+                raise PackageValidationError(
+                    f"contract.maxSeqLen={max_seq} cannot exceed contract.contextLength={ctx_len}"
+                )
+            seq_len = max_seq
+        elif has_max:
+            seq_len = _require_pos_int(c, "maxSeqLen")
+        elif has_ctx:
+            seq_len = _require_pos_int(c, "contextLength")
+        else:
+            seq_len = 77
+
+        if mode == MODE_FULL_DUAL_ENCODER:
+            image_size = _require_pos_int(c, "imageSize")
+            _validate_float_vec3(c.get("mean", DEFAULT_CLIP_MEAN), name="mean")
+            _validate_float_vec3(c.get("std", DEFAULT_CLIP_STD), name="std", positive_only=True)
+        else:
+            if "imageSize" in c and c["imageSize"] is not None:
+                image_size = _require_pos_int(c, "imageSize")
+            else:
+                image_size = None
+
+        sot_id = _require_nonneg_int(c, "sotTokenId", default=49406)
+        eot_id = _require_nonneg_int(c, "eotTokenId", default=49407)
+        bindings = _validate_input_bindings(c["inputBindings"]) if c.get("inputBindings") is not None else None
+
+        if mode == MODE_FULL_DUAL_ENCODER and "visualModel" not in files:
+            raise PackageValidationError("semantic full_dual_encoder requires 'visualModel' in files")
+        if mode == MODE_TEXT_ONLY_COMPANION and "visualModel" in files:
+            raise PackageValidationError("semantic text_only_companion forbids 'visualModel' in files")
+        if "textModel" not in files:
+            raise PackageValidationError("semantic files missing required key 'textModel'")
+
+        base_keys = {"textModel", "tokenizerConfig"}
+        if mode == MODE_FULL_DUAL_ENCODER:
+            base_keys.add("visualModel")
+
+        if tokenizer_type == TOKENIZER_BYTE_BPE:
+            req_tok = {"vocab", "merges"}
+            missing = req_tok - set(files.keys())
+            if missing:
+                raise PackageValidationError(
+                    f"byte_bpe semantic files missing required keys: {sorted(missing)}"
+                )
+            allowed_keys = base_keys | req_tok
+        elif tokenizer_type == TOKENIZER_WORDPIECE:
+            tok_keys = {"vocabTxt", "tokenizerJson"}
+            if not (tok_keys & set(files.keys())):
+                raise PackageValidationError(
+                    "wordpiece semantic files require at least one of 'vocabTxt' or 'tokenizerJson'"
+                )
+            allowed_keys = base_keys | tok_keys
+        else:  # sentencepiece
+            tok_keys = {"spModel", "tokenizerJson"}
+            if not (tok_keys & set(files.keys())):
+                raise PackageValidationError(
+                    "sentencepiece semantic files require at least one of 'spModel' or 'tokenizerJson'"
+                )
+            allowed_keys = base_keys | tok_keys
+
+        extra = set(files.keys()) - allowed_keys
+        if extra:
+            raise PackageValidationError(
+                f"semantic files contains keys incompatible with mode={mode!r}, tokenizerType={tokenizer_type!r}: {sorted(extra)}"
+            )
+
+    # Validate tokenizer assets
+    if tokenizer_type == TOKENIZER_BYTE_BPE:
+        vocab_bytes = read_file_bytes(files["vocab"])
+        _validate_text_asset_size(vocab_bytes, role="vocab")
+        try:
+            vocab = json.loads(vocab_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise PackageValidationError(f"Invalid vocab JSON: {exc}") from exc
+        if not isinstance(vocab, dict) or not vocab:
+            raise PackageValidationError("semantic vocab must be a non-empty JSON object")
+        vocab_ids: set[int] = set()
+        for tok, tid in vocab.items():
+            if not isinstance(tok, str) or not _is_strict_int(tid) or tid < 0:
+                raise PackageValidationError(f"Invalid vocab entry {tok!r}: {tid!r}")
+            vocab_ids.add(int(tid))
+        if sot_id not in vocab_ids:
+            raise PackageValidationError(f"contract.sotTokenId={sot_id} not present in vocab")
+        if eot_id not in vocab_ids:
+            raise PackageValidationError(f"contract.eotTokenId={eot_id} not present in vocab")
+
+        merges_bytes = read_file_bytes(files["merges"])
+        _validate_text_asset_size(merges_bytes, role="merges")
+        try:
+            merges_text = merges_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PackageValidationError(f"Invalid UTF-8 in merges: {exc}") from exc
+        merge_pairs = [
+            ln for ln in merges_text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        if not merge_pairs:
+            raise PackageValidationError("semantic merges file contains no merge rules")
+        report.assets["vocab_size"] = len(vocab)
+        report.assets["merges_count"] = len(merge_pairs)
+
+    if "vocabTxt" in files:
+        vtxt_bytes = read_file_bytes(files["vocabTxt"])
+        _validate_text_asset_size(vtxt_bytes, role="vocabTxt")
+        vtxt_lines = _parse_vocab_txt_lines(vtxt_bytes)
+        report.assets["vocab_txt_size"] = len(vtxt_lines)
+
+    if "tokenizerJson" in files:
+        tj_bytes = read_file_bytes(files["tokenizerJson"])
+        _validate_text_asset_size(tj_bytes, role="tokenizerJson")
+        tj_type, tj_vocab_size = _parse_tokenizer_json(tj_bytes, tokenizer_type=tokenizer_type)
+        report.assets["tokenizer_json_type"] = tj_type
+        report.assets["tokenizer_json_vocab_size"] = tj_vocab_size
+
+    if "spModel" in files:
+        sp_bytes = read_file_bytes(files["spModel"])
+        _validate_text_asset_size(sp_bytes, role="spModel")
+        pieces_count = _inspect_sentencepiece_model_proto(sp_bytes)
+        report.assets["sp_model_pieces"] = pieces_count
 
     if "tokenizerConfig" in files:
         tok_bytes = read_file_bytes(files["tokenizerConfig"])
@@ -930,42 +1290,95 @@ def _validate_semantic_slot(
         if not isinstance(tok_cfg, dict):
             raise PackageValidationError("tokenizerConfig must be a JSON object")
 
-    report.assets["vocab_size"] = len(vocab)
-    report.assets["merges_count"] = len(merge_pairs)
-
-    # Visual ONNX
-    vis_summary = inspect_onnx_bytes(read_file_bytes(files["visualModel"]), label=files["visualModel"])
-    if len(vis_summary.inputs) != 1 or len(vis_summary.outputs) != 1:
-        raise PackageValidationError(
-            f"semantic visualModel must have 1 input and 1 output, got {len(vis_summary.inputs)}/{len(vis_summary.outputs)}"
-        )
-    vis_in = vis_summary.inputs[0]
-    vis_out = vis_summary.outputs[0]
-    if vis_in.dtype != "FLOAT" or len(vis_in.dims) != 4:
-        raise PackageValidationError(f"semantic visualModel input must be rank-4 FLOAT NCHW, got {vis_in}")
-    _check_static_dim(vis_in.dims[1], 3, context="visualModel input channels")
-    _check_static_dim(vis_in.dims[2], image_size, context="visualModel input height")
-    _check_static_dim(vis_in.dims[3], image_size, context="visualModel input width")
-    if vis_out.dtype != "FLOAT" or len(vis_out.dims) not in (2, 3):
-        raise PackageValidationError(f"semantic visualModel output must be rank-2/3 FLOAT, got {vis_out}")
-    _check_static_dim(vis_out.dims[-1], embedding_dim, context="visualModel output embeddingDim")
+    # Visual ONNX (only when mode == full_dual_encoder)
+    if mode == MODE_FULL_DUAL_ENCODER:
+        assert image_size is not None
+        vis_summary = inspect_onnx_bytes(read_file_bytes(files["visualModel"]), label=files["visualModel"])
+        if len(vis_summary.inputs) != 1 or len(vis_summary.outputs) != 1:
+            raise PackageValidationError(
+                f"semantic visualModel must have 1 input and 1 output, got {len(vis_summary.inputs)}/{len(vis_summary.outputs)}"
+            )
+        vis_in = vis_summary.inputs[0]
+        vis_out = vis_summary.outputs[0]
+        if vis_in.dtype != "FLOAT" or len(vis_in.dims) != 4:
+            raise PackageValidationError(f"semantic visualModel input must be rank-4 FLOAT NCHW, got {vis_in}")
+        _check_static_dim(vis_in.dims[1], 3, context="visualModel input channels")
+        _check_static_dim(vis_in.dims[2], image_size, context="visualModel input height")
+        _check_static_dim(vis_in.dims[3], image_size, context="visualModel input width")
+        if vis_out.dtype != "FLOAT" or len(vis_out.dims) not in (2, 3):
+            raise PackageValidationError(f"semantic visualModel output must be rank-2/3 FLOAT, got {vis_out}")
+        _check_static_dim(vis_out.dims[-1], embedding_dim, context="visualModel output embeddingDim")
+        report.models["visualModel"] = vis_summary.to_dict()
 
     # Text ONNX
     txt_summary = inspect_onnx_bytes(read_file_bytes(files["textModel"]), label=files["textModel"])
-    if len(txt_summary.inputs) != 1 or len(txt_summary.outputs) != 1:
-        raise PackageValidationError(
-            f"semantic textModel must have 1 input and 1 output, got {len(txt_summary.inputs)}/{len(txt_summary.outputs)}"
-        )
-    txt_in = txt_summary.inputs[0]
-    txt_out = txt_summary.outputs[0]
-    if txt_in.dtype not in ("INT64", "INT32") or len(txt_in.dims) != 2:
-        raise PackageValidationError(f"semantic textModel input must be rank-2 INT64/INT32, got {txt_in}")
-    _check_static_dim(txt_in.dims[1], context_length, context="textModel input contextLength")
-    if txt_out.dtype != "FLOAT" or len(txt_out.dims) != 2:
-        raise PackageValidationError(f"semantic textModel output must be rank-2 FLOAT, got {txt_out}")
-    _check_static_dim(txt_out.dims[-1], embedding_dim, context="textModel output embeddingDim")
+    if schema_version == 1:
+        if len(txt_summary.inputs) != 1 or len(txt_summary.outputs) != 1:
+            raise PackageValidationError(
+                f"semantic textModel must have 1 input and 1 output, got {len(txt_summary.inputs)}/{len(txt_summary.outputs)}"
+            )
+        txt_in = txt_summary.inputs[0]
+        txt_out = txt_summary.outputs[0]
+        if txt_in.dtype not in ("INT64", "INT32") or len(txt_in.dims) != 2:
+            raise PackageValidationError(f"semantic textModel input must be rank-2 INT64/INT32, got {txt_in}")
+        _check_static_dim(txt_in.dims[1], seq_len, context="textModel input contextLength")
+        if txt_out.dtype != "FLOAT" or len(txt_out.dims) != 2:
+            raise PackageValidationError(f"semantic textModel output must be rank-2 FLOAT, got {txt_out}")
+        _check_static_dim(txt_out.dims[-1], embedding_dim, context="textModel output embeddingDim")
+    else:
+        if not (1 <= len(txt_summary.inputs) <= 3):
+            raise PackageValidationError(
+                f"v2 semantic textModel must have 1..3 inputs, got {len(txt_summary.inputs)}"
+            )
+        if len(txt_summary.outputs) < 1:
+            raise PackageValidationError("v2 semantic textModel must have at least 1 output")
 
-    report.models["visualModel"] = vis_summary.to_dict()
+        expected_onnx_dtype = bindings["dtype"].upper() if (bindings and bindings["dtype"]) else None
+        model_input_names: list[str] = []
+        for txt_in in txt_summary.inputs:
+            if txt_in.dtype not in ("INT64", "INT32") or len(txt_in.dims) != 2:
+                raise PackageValidationError(
+                    f"v2 semantic textModel input {txt_in.name!r} must be rank-2 INT64/INT32, got {txt_in}"
+                )
+            if expected_onnx_dtype is not None and txt_in.dtype != expected_onnx_dtype:
+                raise PackageValidationError(
+                    f"v2 semantic textModel input {txt_in.name!r} dtype {txt_in.dtype} != inputBindings.dtype {expected_onnx_dtype}"
+                )
+            _check_static_dim(txt_in.dims[1], seq_len, context=f"textModel input {txt_in.name!r} maxSeqLen")
+            model_input_names.append(txt_in.name)
+
+        if len(set(model_input_names)) != len(model_input_names):
+            raise PackageValidationError(f"Duplicate input tensor names in textModel: {model_input_names}")
+
+        model_input_set = set(model_input_names)
+        if bindings is not None:
+            bound_names = {
+                n
+                for n in (bindings["input_ids"], bindings["attention_mask"], bindings["token_type_ids"])
+                if n is not None
+            }
+            missing_in_model = bound_names - model_input_set
+            if missing_in_model:
+                raise PackageValidationError(
+                    f"contract.inputBindings references tensor(s) absent from textModel: {sorted(missing_in_model)}"
+                )
+            unbound_in_model = model_input_set - bound_names
+            if unbound_in_model:
+                raise PackageValidationError(
+                    f"textModel input(s) not bound by contract.inputBindings: {sorted(unbound_in_model)}"
+                )
+        elif len(txt_summary.inputs) > 1:
+            raise PackageValidationError(
+                f"v2 semantic textModel has {len(txt_summary.inputs)} inputs; contract.inputBindings is required"
+            )
+
+        txt_out = txt_summary.outputs[0]
+        if txt_out.dtype != "FLOAT" or len(txt_out.dims) not in (2, 3):
+            raise PackageValidationError(
+                f"v2 semantic textModel primary output must be rank-2 or rank-3 FLOAT, got {txt_out}"
+            )
+        _check_static_dim(txt_out.dims[-1], embedding_dim, context="textModel output embeddingDim")
+
     report.models["textModel"] = txt_summary.to_dict()
 
 
@@ -1274,28 +1687,79 @@ def _run_ort_dummy_inference(
     outputs_info: dict[str, Any] = {}
 
     if slot == "semantic":
-        img_sz = int(c["imageSize"])
-        ctx_len = int(c.get("contextLength", 77))
+        schema_version = manifest["schemaVersion"]
+        mode = manifest.get("mode") or MODE_FULL_DUAL_ENCODER
+        seq_len = int(c.get("maxSeqLen", c.get("contextLength", 77)))
         emb_dim = int(c["embeddingDim"])
 
-        vis_sess = create_session(read_file_bytes(files["visualModel"]))
-        vis_in = vis_sess.get_inputs()[0]
-        vis_res = vis_sess.run(None, {vis_in.name: np.zeros((1, 3, img_sz, img_sz), dtype=np.float32)})
-        vis_shape = list(vis_res[0].shape)
-        if len(vis_shape) not in (2, 3) or vis_shape[-1] != emb_dim:
-            raise PackageValidationError(f"ORT visualModel dummy output shape {vis_shape} != expected embeddingDim {emb_dim}")
+        if mode == MODE_FULL_DUAL_ENCODER and "visualModel" in files:
+            img_sz = int(c["imageSize"])
+            vis_sess = create_session(read_file_bytes(files["visualModel"]))
+            vis_in = vis_sess.get_inputs()[0]
+            vis_res = vis_sess.run(None, {vis_in.name: np.zeros((1, 3, img_sz, img_sz), dtype=np.float32)})
+            vis_shape = list(vis_res[0].shape)
+            if len(vis_shape) not in (2, 3) or vis_shape[-1] != emb_dim:
+                raise PackageValidationError(
+                    f"ORT visualModel dummy output shape {vis_shape} != expected embeddingDim {emb_dim}"
+                )
+            outputs_info["visualModel"] = vis_shape
 
         txt_sess = create_session(read_file_bytes(files["textModel"]))
-        txt_in = txt_sess.get_inputs()[0]
-        txt_dtype = np.int32 if "int32" in txt_in.type.lower() else np.int64
-        txt_arr = np.zeros((1, ctx_len), dtype=txt_dtype)
-        txt_arr[0, 0] = int(c.get("sotTokenId", 49406))
-        txt_arr[0, 1] = int(c.get("eotTokenId", 49407))
-        txt_res = txt_sess.run(None, {txt_in.name: txt_arr})
+        sess_inputs = {inp.name: inp for inp in txt_sess.get_inputs()}
+        if not (1 <= len(sess_inputs) <= 3):
+            raise PackageValidationError(
+                f"ORT textModel expected 1..3 inputs, got {len(sess_inputs)}"
+            )
+
+        bindings = c.get("inputBindings")
+        if bindings is not None:
+            id_name = bindings.get("input_ids", "input_ids")
+            mask_name = bindings.get("attention_mask")
+            type_name = bindings.get("token_type_ids")
+            bound_set = {n for n in (id_name, mask_name, type_name) if n is not None}
+            if set(sess_inputs.keys()) != bound_set:
+                raise PackageValidationError(
+                    f"ORT textModel inputs {sorted(sess_inputs.keys())} do not match inputBindings {sorted(bound_set)}"
+                )
+        else:
+            if len(sess_inputs) != 1:
+                raise PackageValidationError(
+                    f"ORT textModel has {len(sess_inputs)} inputs; inputBindings is required"
+                )
+            id_name = next(iter(sess_inputs.keys()))
+            mask_name = None
+            type_name = None
+
+        def _ort_int_dtype(inp: Any) -> Any:
+            return np.int32 if "int32" in str(getattr(inp, "type", "")).lower() else np.int64
+
+        ids_arr = np.zeros((1, seq_len), dtype=_ort_int_dtype(sess_inputs[id_name]))
+        if c.get("tokenizerType", TOKENIZER_BYTE_BPE) == TOKENIZER_BYTE_BPE:
+            ids_arr[0, 0] = int(c.get("sotTokenId", 49406))
+            if seq_len > 1:
+                ids_arr[0, 1] = int(c.get("eotTokenId", 49407))
+        else:
+            ids_arr[0, 0] = 1
+            if seq_len > 1:
+                ids_arr[0, 1] = 2
+
+        feed: dict[str, np.ndarray] = {id_name: ids_arr}
+        if mask_name is not None:
+            mask_arr = np.zeros((1, seq_len), dtype=_ort_int_dtype(sess_inputs[mask_name]))
+            mask_arr[0, : min(2, seq_len)] = 1
+            feed[mask_name] = mask_arr
+        if type_name is not None:
+            feed[type_name] = np.zeros((1, seq_len), dtype=_ort_int_dtype(sess_inputs[type_name]))
+
+        txt_res = txt_sess.run(None, feed)
         txt_shape = list(txt_res[0].shape)
-        if len(txt_shape) != 2 or txt_shape[-1] != emb_dim:
-            raise PackageValidationError(f"ORT textModel dummy output shape {txt_shape} != expected [1, {emb_dim}]")
-        outputs_info["visualModel"] = vis_shape
+        allowed_ranks = (2,) if schema_version == 1 else (2, 3)
+        if len(txt_shape) not in allowed_ranks or txt_shape[-1] != emb_dim:
+            raise PackageValidationError(
+                f"ORT textModel dummy output shape {txt_shape} incompatible with embeddingDim {emb_dim}"
+            )
+        if not np.all(np.isfinite(txt_res[0])):
+            raise PackageValidationError("ORT textModel dummy output contains non-finite values")
         outputs_info["textModel"] = txt_shape
 
     elif slot == "scene":
@@ -1629,28 +2093,102 @@ def _build_manifest_and_sources_from_args(args: argparse.Namespace) -> tuple[dic
 
     contract: dict[str, Any] = json.loads(args.contract_json) if args.contract_json else {}
 
+    v2_flags_used = any(
+        (
+            args.mode == MODE_TEXT_ONLY_COMPANION,
+            args.tokenizer_type in (TOKENIZER_WORDPIECE, TOKENIZER_SENTENCEPIECE),
+            args.tokenizer_json is not None,
+            args.vocab_txt is not None,
+            args.sp_model is not None,
+            args.max_seq_len is not None,
+            args.lowercase is not None,
+            args.nfkc_normalize is not None,
+            args.skip_english_translation is not None,
+            args.pooling is not None,
+            args.input_bindings is not None,
+        )
+    )
+    schema_version = args.schema_version if args.schema_version is not None else (2 if v2_flags_used else SCHEMA_VERSION)
+
     if slot == "semantic":
-        add_role("visualModel", args.visual_model, required=True)
+        mode = args.mode or MODE_FULL_DUAL_ENCODER
+        tokenizer_type = args.tokenizer_type or contract.get("tokenizerType") or TOKENIZER_BYTE_BPE
+        if mode != MODE_TEXT_ONLY_COMPANION:
+            add_role("visualModel", args.visual_model, required=True)
+        elif args.visual_model:
+            add_role("visualModel", args.visual_model, required=False)
         add_role("textModel", args.text_model, required=True)
-        add_role("vocab", args.vocab, required=True)
-        add_role("merges", args.merges, required=True)
+
+        if tokenizer_type == TOKENIZER_BYTE_BPE:
+            add_role("vocab", args.vocab, required=True)
+            add_role("merges", args.merges, required=True)
+        elif tokenizer_type == TOKENIZER_WORDPIECE:
+            add_role("vocabTxt", args.vocab_txt, required=False)
+            add_role("tokenizerJson", args.tokenizer_json, required=False)
+            if not args.vocab_txt and not args.tokenizer_json:
+                raise PackageValidationError(
+                    "WordPiece semantic package requires --vocab-txt and/or --tokenizer-json"
+                )
+        elif tokenizer_type == TOKENIZER_SENTENCEPIECE:
+            add_role("spModel", args.sp_model, required=False)
+            add_role("tokenizerJson", args.tokenizer_json, required=False)
+            if not args.sp_model and not args.tokenizer_json:
+                raise PackageValidationError(
+                    "SentencePiece semantic package requires --sp-model and/or --tokenizer-json"
+                )
         add_role("tokenizerConfig", args.tokenizer_config, required=False)
+
         if args.image_size is not None:
             contract["imageSize"] = args.image_size
         if args.context_length is not None:
             contract["contextLength"] = args.context_length
+        if args.max_seq_len is not None:
+            contract["maxSeqLen"] = args.max_seq_len
         if args.embedding_dim is not None:
             contract["embeddingDim"] = args.embedding_dim
         if args.mean is not None:
             contract["mean"] = args.mean
         if args.std is not None:
             contract["std"] = args.std
-        contract.setdefault("contextLength", 77)
-        contract.setdefault("mean", list(DEFAULT_CLIP_MEAN))
-        contract.setdefault("std", list(DEFAULT_CLIP_STD))
-        contract.setdefault("sotTokenId", 49406)
-        contract.setdefault("eotTokenId", 49407)
-        contract.setdefault("l2Normalize", True)
+        if args.tokenizer_type is not None:
+            contract["tokenizerType"] = args.tokenizer_type
+        if args.lowercase is not None:
+            contract["lowercase"] = args.lowercase
+        if args.nfkc_normalize is not None:
+            contract["nfkcNormalize"] = args.nfkc_normalize
+        if args.skip_english_translation is not None:
+            contract["skipEnglishTranslation"] = args.skip_english_translation
+        if args.pooling is not None:
+            contract["pooling"] = args.pooling
+        if args.input_bindings is not None:
+            try:
+                contract["inputBindings"] = json.loads(args.input_bindings)
+            except json.JSONDecodeError as exc:
+                raise PackageValidationError(f"Invalid --input-bindings JSON: {exc}") from exc
+
+        if schema_version == 1:
+            contract.setdefault("contextLength", 77)
+            contract.setdefault("mean", list(DEFAULT_CLIP_MEAN))
+            contract.setdefault("std", list(DEFAULT_CLIP_STD))
+            contract.setdefault("sotTokenId", 49406)
+            contract.setdefault("eotTokenId", 49407)
+            contract.setdefault("l2Normalize", True)
+        else:
+            default_seq = contract.get("maxSeqLen") or contract.get("contextLength") or 77
+            contract.setdefault("contextLength", default_seq)
+            contract.setdefault("maxSeqLen", contract["contextLength"])
+            contract.setdefault("tokenizerType", tokenizer_type)
+            contract.setdefault("lowercase", True)
+            contract.setdefault("nfkcNormalize", False)
+            contract.setdefault("skipEnglishTranslation", False)
+            contract.setdefault("l2Normalize", True)
+            contract.setdefault("pooling", "eos")
+            if mode == MODE_FULL_DUAL_ENCODER:
+                contract.setdefault("mean", list(DEFAULT_CLIP_MEAN))
+                contract.setdefault("std", list(DEFAULT_CLIP_STD))
+            if tokenizer_type == TOKENIZER_BYTE_BPE:
+                contract.setdefault("sotTokenId", 49406)
+                contract.setdefault("eotTokenId", 49407)
 
     elif slot == "scene":
         add_role("model", args.model, required=True)
@@ -1721,7 +2259,7 @@ def _build_manifest_and_sources_from_args(args: argparse.Namespace) -> tuple[dic
 
     files_rel = finalize_files_map()
     manifest = {
-        "schemaVersion": SCHEMA_VERSION,
+        "schemaVersion": schema_version,
         "slotId": slot,
         "architectureFamily": arch,
         "providerId": args.provider_id,
@@ -1732,6 +2270,10 @@ def _build_manifest_and_sources_from_args(args: argparse.Namespace) -> tuple[dic
         "files": files_rel,
         "contract": contract,
     }
+    if slot == "semantic" and (schema_version >= 2 or args.mode is not None):
+        manifest["mode"] = args.mode or MODE_FULL_DUAL_ENCODER
+    elif args.mode is not None:
+        manifest["mode"] = args.mode
     if args.description:
         manifest["description"] = args.description
     return manifest, sources
@@ -1751,6 +2293,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     pack_p.add_argument("--source-dir", help="Base directory for manifest.files when using --manifest")
     pack_p.add_argument("--file", action="append", help="Override file mapping role=path (or zip::member)")
     pack_p.add_argument("--slot", choices=sorted(SLOT_ARCHITECTURES.keys()))
+    pack_p.add_argument("--schema-version", type=int, choices=sorted(SUPPORTED_SCHEMA_VERSIONS), default=None)
+    pack_p.add_argument("--mode", choices=sorted(ALLOWED_SEMANTIC_MODES), default=None)
     pack_p.add_argument("--architecture")
     pack_p.add_argument("--provider-id")
     pack_p.add_argument("--model-id")
@@ -1765,6 +2309,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     pack_p.add_argument("--text-model")
     pack_p.add_argument("--vocab")
     pack_p.add_argument("--merges")
+    pack_p.add_argument("--tokenizer-json")
+    pack_p.add_argument("--vocab-txt")
+    pack_p.add_argument("--sp-model")
     pack_p.add_argument("--tokenizer-config")
     pack_p.add_argument("--model")
     pack_p.add_argument("--labels")
@@ -1777,9 +2324,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     # Common contract flags
     pack_p.add_argument("--image-size", type=int)
     pack_p.add_argument("--context-length", type=int)
+    pack_p.add_argument("--max-seq-len", type=int)
     pack_p.add_argument("--embedding-dim", type=int)
     pack_p.add_argument("--mean", type=float, nargs=3)
     pack_p.add_argument("--std", type=float, nargs=3)
+    pack_p.add_argument("--tokenizer-type", choices=sorted(ALLOWED_TOKENIZER_TYPES), default=None)
+    pack_p.add_argument("--lowercase", action=argparse.BooleanOptionalAction, default=None)
+    pack_p.add_argument("--nfkc-normalize", action=argparse.BooleanOptionalAction, default=None)
+    pack_p.add_argument("--skip-english-translation", action=argparse.BooleanOptionalAction, default=None)
+    pack_p.add_argument("--pooling", choices=sorted(ALLOWED_POOLING_MODES), default=None)
+    pack_p.add_argument("--input-bindings", help="JSON string for semantic textModel inputBindings")
     pack_p.add_argument("--input-width", type=int)
     pack_p.add_argument("--input-height", type=int)
     pack_p.add_argument("--num-classes", type=int)

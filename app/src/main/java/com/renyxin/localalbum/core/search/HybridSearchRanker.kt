@@ -18,6 +18,7 @@ object HybridSearchRanker {
         val displayScore: Float,
         val semanticSimilarity: Float? = null,
         val matchedKeyword: Boolean = false,
+        val bestTimestampMs: Long? = null,
     )
 
     fun fuse(
@@ -27,18 +28,42 @@ object HybridSearchRanker {
         semanticWeight: Float = 1.0f,
         keywordWeight: Float = 0.85f,
         limit: Int = 100,
+    ): List<RankedHit> = fuseMultiSpace(
+        semanticLists = if (semanticHits.isEmpty()) emptyList() else listOf(semanticHits),
+        keywordPaths = keywordPaths,
+        k = k,
+        semanticWeight = semanticWeight,
+        keywordWeight = keywordWeight,
+        limit = limit,
+    )
+
+    fun fuseMultiSpace(
+        semanticLists: List<List<Pair<String, Float>>>,
+        keywordPaths: List<String>,
+        k: Int = 60,
+        semanticWeight: Float = 1.0f,
+        keywordWeight: Float = 0.85f,
+        limit: Int = 100,
+        timestampByPath: Map<String, Long> = emptyMap(),
     ): List<RankedHit> {
-        if (semanticHits.isEmpty() && keywordPaths.isEmpty()) return emptyList()
+        val nonEmptySemantic = semanticLists.filter { it.isNotEmpty() }
+        if (nonEmptySemantic.isEmpty() && keywordPaths.isEmpty()) return emptyList()
         val effectiveK = k.coerceAtLeast(1)
 
         val rrfByPath = LinkedHashMap<String, Float>()
         val simByPath = HashMap<String, Float>()
         val kwRankByPath = HashMap<String, Int>()
 
-        semanticHits.forEachIndexed { idx, (path, sim) ->
-            if (path in simByPath) return@forEachIndexed
-            simByPath[path] = sim
-            rrfByPath[path] = (rrfByPath[path] ?: 0f) + semanticWeight / (effectiveK + idx + 1).toFloat()
+        for (list in nonEmptySemantic) {
+            val seenInList = HashSet<String>(list.size)
+            list.forEachIndexed { idx, (path, sim) ->
+                if (!seenInList.add(path)) return@forEachIndexed
+                val prevSim = simByPath[path]
+                if (prevSim == null || sim > prevSim) {
+                    simByPath[path] = sim
+                }
+                rrfByPath[path] = (rrfByPath[path] ?: 0f) + semanticWeight / (effectiveK + idx + 1).toFloat()
+            }
         }
 
         keywordPaths.forEachIndexed { idx, path ->
@@ -47,7 +72,9 @@ object HybridSearchRanker {
             rrfByPath[path] = (rrfByPath[path] ?: 0f) + keywordWeight / (effectiveK + idx + 1).toFloat()
         }
 
-        val maxPossibleRrf = (semanticWeight + keywordWeight) / (effectiveK + 1).toFloat()
+        val maxPossibleRrf =
+            (semanticWeight * nonEmptySemantic.size.coerceAtLeast(1) + keywordWeight) /
+                (effectiveK + 1).toFloat()
 
         return rrfByPath.entries
             .map { (path, rrf) ->
@@ -65,6 +92,7 @@ object HybridSearchRanker {
                     displayScore = display,
                     semanticSimilarity = sim,
                     matchedKeyword = kwRank != null,
+                    bestTimestampMs = timestampByPath[path],
                 )
             }
             .sortedWith(
@@ -73,5 +101,46 @@ object HybridSearchRanker {
                     .thenBy { it.filePath },
             )
             .take(limit.coerceAtLeast(1))
+    }
+
+    fun fuseMultiSpaceResults(
+        semanticLists: List<List<SemanticSearcher.SearchResult>>,
+        keywordPaths: List<String>,
+        k: Int = 60,
+        semanticWeight: Float = 1.0f,
+        keywordWeight: Float = 0.85f,
+        limit: Int = 100,
+    ): List<RankedHit> {
+        val bestTimestampRankByPath = HashMap<String, Triple<Int, Float, Long>>()
+        val pairLists = semanticLists.map { list ->
+            val seen = HashSet<String>(list.size)
+            val pairs = ArrayList<Pair<String, Float>>(list.size)
+            var dedupRank = 0
+            for (res in list) {
+                if (!seen.add(res.filePath)) continue
+                pairs.add(res.filePath to res.similarity)
+                val ts = res.matchedTimestampMs
+                if (ts != null) {
+                    val existing = bestTimestampRankByPath[res.filePath]
+                    if (existing == null ||
+                        dedupRank < existing.first ||
+                        (dedupRank == existing.first && res.similarity > existing.second)
+                    ) {
+                        bestTimestampRankByPath[res.filePath] = Triple(dedupRank, res.similarity, ts)
+                    }
+                }
+                dedupRank++
+            }
+            pairs
+        }
+        return fuseMultiSpace(
+            semanticLists = pairLists,
+            keywordPaths = keywordPaths,
+            k = k,
+            semanticWeight = semanticWeight,
+            keywordWeight = keywordWeight,
+            limit = limit,
+            timestampByPath = bestTimestampRankByPath.mapValues { it.value.third },
+        )
     }
 }

@@ -1022,6 +1022,136 @@ class MediaSource(
         }
     }
 
+    /**
+     * Generates/stages a thumbnail for an `ext://` external media item without calling local
+     * [RandomAccessFile] or `Os.stat`. Prefers pre-generated `.localalbum/thumbs/<sizeClass>/ab/cd/<mediaKey>.webp`
+     * on [backend], falling back to streaming decode from the remote source.
+     */
+    suspend fun generateExternalThumbnailResult(
+        backend: com.renyxin.localalbum.core.storage.StorageBackend,
+        relPath: String,
+        mediaKey: String?,
+        type: MediaType,
+        identity: ThumbnailIdentity,
+        taskId: Long,
+        leaseToken: String,
+        publicationNonce: String = UUID.randomUUID().toString(),
+    ): ThumbnailGenerationResult {
+        val dir = thumbDir ?: return ThumbnailGenerationResult.Failure("thumb_dir_unavailable", isPermanent = false)
+        val identityHash = identity.sha256()
+        val leaseHash = sha256Hex(leaseToken).take(16)
+        val staged = File(
+            dir,
+            ".staged_${taskId}_${leaseHash}_${identityHash}_${publicationNonce}.tmp",
+        )
+        val startedAt = SystemClock.elapsedRealtime()
+        val targetPx = ThumbnailSpec.targetPx(identity.sizeClass)
+
+        fun fail(
+            code: String,
+            isPermanent: Boolean,
+            error: Throwable? = null,
+        ): ThumbnailGenerationResult.Failure {
+            staged.delete()
+            Log.w(
+                TAG,
+                "external thumbnail failed type=${type.name} size=${identity.sizeClass} " +
+                    "code=$code permanent=$isPermanent err=${error?.javaClass?.simpleName}",
+            )
+            return ThumbnailGenerationResult.Failure(code, isPermanent)
+        }
+
+        return try {
+            val remoteStat = runCatching { backend.stat(relPath) }.getOrNull()
+            if (remoteStat == null) {
+                val exists = runCatching { backend.exists(relPath) }.getOrDefault(false)
+                if (!exists) return fail("source_missing", isPermanent = false)
+            }
+            val sig = PhysicalSourceSignature(
+                canonicalPath = identity.canonicalPath,
+                mediaType = type.name,
+                modifiedAtMs = (remoteStat?.modifiedAtMs ?: 0L).coerceAtLeast(0L),
+                fileSize = (remoteStat?.byteSize ?: 0L).coerceAtLeast(0L),
+                fileKey = null,
+                fingerprintHead = null,
+            )
+
+            // 1. Try pre-generated portable WebP thumbnail first
+            if (!mediaKey.isNullOrBlank()) {
+                val thumbRel = runCatching {
+                    com.renyxin.localalbum.core.storage.MediaLocator.thumbRelPath(identity.sizeClass, mediaKey)
+                }.getOrNull()
+                if (thumbRel != null) {
+                    val pulled = runCatching {
+                        backend.openInputStream(thumbRel).use { input ->
+                            FileOutputStream(staged).use { output -> input.copyTo(output) }
+                        }
+                        staged.isFile && staged.length() > 0L && validateGeneratedThumbnail(staged)
+                    }.getOrDefault(false)
+                    if (pulled) {
+                        val elapsed = SystemClock.elapsedRealtime() - startedAt
+                        return ThumbnailGenerationResult.Success(
+                            GeneratedThumbnail(staged.absolutePath, sig, sig, 0L, 0L, elapsed),
+                        )
+                    }
+                    staged.delete()
+                }
+            }
+
+            // 2. Fallback: decode directly from StorageBackend stream / StorageMediaDataSource
+            val decodeStartedAt = SystemClock.elapsedRealtime()
+            val bitmap: Bitmap = when (type) {
+                MediaType.IMAGE -> {
+                    val tmpSrc = File(dir, ".ext_src_${taskId}_${publicationNonce}.tmp")
+                    try {
+                        backend.openInputStream(relPath).use { input ->
+                            FileOutputStream(tmpSrc).use { output -> input.copyTo(output) }
+                        }
+                        com.renyxin.localalbum.core.image.RobustImageDecode
+                            .decodeFileWithExif(tmpSrc, targetPx)
+                            ?: return fail("decode_failed", isPermanent = true)
+                    } finally {
+                        tmpSrc.delete()
+                    }
+                }
+                MediaType.VIDEO -> {
+                    val reader = backend.openRandomAccess(relPath)
+                    com.renyxin.localalbum.core.storage.StorageMediaDataSource(reader).use { ds ->
+                        val retriever = MediaMetadataRetriever()
+                        try {
+                            retriever.setDataSource(ds)
+                            extractBestVideoFrame(retriever, canonicalPath = null, targetPx = targetPx)
+                                ?: return fail("video_decode_failed", isPermanent = true)
+                        } finally {
+                            runCatching { retriever.release() }
+                        }
+                    }
+                }
+            }
+            val decodeMs = SystemClock.elapsedRealtime() - decodeStartedAt
+            val encodeStartedAt = SystemClock.elapsedRealtime()
+            encodeThumbnail(bitmap, staged, identity.sizeClass)
+            val encodeMs = SystemClock.elapsedRealtime() - encodeStartedAt
+            if (!staged.isFile || staged.length() <= 0L || !validateGeneratedThumbnail(staged)) {
+                return fail("staging_validation_failed", isPermanent = false)
+            }
+            ThumbnailGenerationResult.Success(
+                GeneratedThumbnail(
+                    staged.absolutePath,
+                    sig,
+                    sig,
+                    decodeMs,
+                    encodeMs,
+                    SystemClock.elapsedRealtime() - startedAt,
+                ),
+            )
+        } catch (oom: OutOfMemoryError) {
+            fail("out_of_memory", isPermanent = false, error = oom)
+        } catch (error: Throwable) {
+            fail("external_thumb_failed", isPermanent = false, error = error)
+        }
+    }
+
     private fun generateViaContentResolver(
         contentUri: String,
         canonicalPath: String,
