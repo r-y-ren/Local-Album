@@ -13,8 +13,9 @@
 
 ## Testing
 
-- [ ] `./gradlew testDebugUnitTest` passes
-- [ ] `./gradlew assembleDebug` builds successfully
+- [ ] `./gradlew testFullDebugUnitTest testLiteDebugUnitTest` passes
+- [ ] `./gradlew assembleFullDebug assembleLiteDebug` builds successfully
+- [ ] `PYTHONPATH=pc_scanner/src python3 -m pytest pc_scanner/tests -q` passes when the PC companion changed
 - [ ] Added/updated unit tests for new code
 
 ## Checklist

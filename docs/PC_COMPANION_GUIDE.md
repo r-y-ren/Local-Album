@@ -1,6 +1,8 @@
 # LocalAlbum 电脑伴侣与远程 AI 升级使用指南
 
-LocalAlbum 电脑伴侣控制台（`LocalAlbum PC Companion`）用于在局域网 / USB / 私有组网环境下，把**本机与外置存储的 AI 识别算力卸载到电脑本地离线 ONNX Runtime（CPU / CUDA / DirectML / MPS）**，全程**不依赖任何云端接口、不留存用户个人媒体文件**。
+[English](PC_COMPANION_GUIDE.en.md)
+
+LocalAlbum 电脑伴侣控制台把本机相册和外置存储上的 AI 识别放到你自己的电脑上跑。推理使用本机离线 ONNX Runtime（CPU / CUDA / DirectML / MPS），不调用云端推理接口，也不在电脑上留存媒体文件。
 
 > 适用范围：**仅 Full 版**支持接入电脑伴侣远程 AI 升级与自然语言文本伴侣包（`text_package.zip`）；Lite 版专注轻量媒体浏览与索引，不含语义/人脸/OCR 批量增强。
 

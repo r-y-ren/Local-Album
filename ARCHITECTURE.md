@@ -1,9 +1,14 @@
 # LocalAlbum 架构文档（ARCHITECTURE）
 
-> 面向开发者的技术架构说明。用户功能、构建步骤与模型下载见 [README.md](README.md)；
-> 安全与质量审查结论见 [plans/code-review-report.md](plans/code-review-report.md)。
+> 面向开发者的模块地图。产品行为、构建步骤和数据边界见 [README.md](README.md)；电脑伴侣的操作说明见 [docs/PC_COMPANION_GUIDE.md](docs/PC_COMPANION_GUIDE.md)（[English](docs/PC_COMPANION_GUIDE.en.md)）。
 >
-> 本文档为 Phase 1 摸底草稿：结论来自静态阅读与结构扫描；构建/测试基线以最近一次审查记录为准。
+> §2 的工具链版本与 `AppDatabase` 的 schema（当前 **37**）以仓库为准。后面若干子系统段落写于电脑伴侣和便携库落地之前，包级职责仍可当作导航，具体行为以代码为准。历史审查结论见 [plans/code-review-report.md](plans/code-review-report.md)。
+
+## English summary
+
+LocalAlbum is one Android module, `:app`, built as `full` and `lite` product flavors, plus an optional Python companion (`LocalAlbum.py`, `pc_scanner/`). The phone indexes local photos and videos and can run on-device models. Full can also send that work to the companion over loopback, LAN, USB forwarding, or a private tunnel, and it can mount read-only `.localalbum/` snapshots from a USB drive or NAS. The UI is Jetpack Compose, the database is Room, and inference goes through ONNX Runtime, TensorFlow Lite, and PyTorch Mobile behind a native emutls shim. There is no Hilt or Koin; `AppContainer` wires the process graph.
+
+The rest of this document is in Chinese.
 
 ## 1. 仓库与模块划分
 
@@ -49,14 +54,14 @@
 
 | 库                                                | 版本                              | 用途                                 |
 | ------------------------------------------------- | --------------------------------- | ------------------------------------ |
-| Jetpack Compose                                   | BOM 2024.09.02（compiler 1.5.14） | 全部 UI                              |
-| Material 3 / View Material                        | 1.3.0 / 1.14.0                    | 组件体系（View Material 仅个别组件） |
+| Jetpack Compose                                   | BOM 2026.09.00（编译器插件随 Kotlin 2.2.21） | 全部 UI                              |
+| Material 3 / View Material                        | BOM 管理 / 1.14.0                 | 组件体系（View Material 仅个别组件） |
 | material-icons-extended                           | BOM 管理                          | 图标                                 |
-| lifecycle-runtime / -viewmodel / -runtime-compose | 2.8.5                             | ViewModel、生命周期感知收集          |
-| activity-compose                                  | 1.9.2                             | Compose Activity                     |
-| kotlinx-coroutines-android                        | 1.8.1                             | 异步与并发                           |
+| lifecycle-runtime / -viewmodel / -runtime-compose | 2.11.0                            | ViewModel、生命周期感知收集          |
+| activity-compose                                  | 1.13.0                            | Compose Activity                     |
+| kotlinx-coroutines-android                        | 1.11.0                            | 异步与并发                           |
 | DataStore preferences                             | 1.1.1                             | 设置持久化（`SettingsStore`）        |
-| Coil（+coil-video）                               | 2.6.0                             | 图片加载与视频帧解码                 |
+| Coil（+coil-video）                               | 2.7.0                             | 图片加载与视频帧解码                 |
 | Media3（exoplayer/ui/common）                     | 1.4.1                             | 视频播放                             |
 | exifinterface                                     | 1.3.7                             | EXIF 读取                            |
 
@@ -64,7 +69,7 @@
 
 | 库                                                                    | 版本            | 用途                                                             |
 | --------------------------------------------------------------------- | --------------- | ---------------------------------------------------------------- |
-| Room（runtime/ktx/paging/compiler）                                   | 2.6.1           | 主数据库（schema v32，KSP 编译，schema 已导出到 `app/schemas/`） |
+| Room（runtime/ktx/paging/compiler）                                   | 2.8.5           | 主数据库（schema v37，KSP 编译，schema 已导出到 `app/schemas/`） |
 | Paging 3（runtime/compose）                                           | 3.3.2           | 时间线、相册详情、回收站分页                                     |
 | WorkManager                                                           | 2.9.1           | 持久化后台任务队列                                               |
 | ML Kit（text-recognition + chinese：Full-only；face-detection：共享） | 16.0.1 / 16.1.7 | OCR 与备选人脸检测                                               |
@@ -73,7 +78,7 @@
 
 | 运行时                 | 版本   | 用途                                          |
 | ---------------------- | ------ | --------------------------------------------- |
-| TensorFlow Lite        | 2.14.0 | MobileNet 场景分类等 TFLite 模型              |
+| TensorFlow Lite        | 2.17.0 | MobileNet 场景分类等 TFLite 模型              |
 | ONNX Runtime           | 1.19.2 | EVA02-CLIP、PaddleOCR、InsightFace、InSwapper |
 | PyTorch Mobile（lite） | 1.13.1 | `.ptl` 插件模型                               |
 | OpenCV（:opencv 模块） | 5.0.0  | 仿射变换 + 泊松融合（换脸流水线）             |
@@ -221,8 +226,8 @@ flowchart TD
 
 ### 5.5 模型管理（`core/plugin/model`）
 
-- `ModelManager(Impl)`：模型注册 → 下载（`ModelDownloadManagerV2`）→ 加载 → 推理 → 卸载 全生命周期；`InferenceMemoryPool`/`InferenceScheduler` 控制推理资源。
-- `ModelCatalog`：`CompositeModelCatalog` 合并本地资产目录与 HuggingFace 远程源；`ModelStorageManager` 统计占用与清理；`ModelVersionTracker` 版本追踪。
+- `ModelManager(Impl)`：模型注册 → 下载（`ModelDownloadManagerV2`）→ 加载 → 推理 → 卸载。未接入调用链的 `InferenceScheduler`、`ModelVersionTracker` 与 `InferenceMemoryPool` 已删除。
+- `ModelCatalog`：`CompositeModelCatalog` 合并本地资产目录与 HuggingFace 远程源；`ModelStorageManager` 统计占用与清理。远程目录目前接在容器里，产品路径以本地 `.zip` 导入和电脑伴侣模型包为主。
 - 三运行时（ONNX/TFLite/PyTorch）经 `ModelRuntime` 抽象接入；模型资产 825MB+，大二进制不入库（`scripts/download_models.sh` 下载，Full/Lite 按 source set 隔离）。
 
 ### 5.6 扩展插件（`core/plugin/extension`）
@@ -244,7 +249,7 @@ flowchart TD
 
 ### 5.9 数据持久化（`data/db`）
 
-- `AppDatabase`：schema v32，迁移链 8→32（README 声明；仓库含 21→32 迁移单测），schema 导出至 `app/schemas/`。
+- `AppDatabase`：schema **v37**，迁移链以 `AppDatabase` 与 `app/schemas/` 为准（历史记录曾停在 v32）。
 - 关键机制：扫描/导入 staging 隔离、单事务提交、deletion tombstone、增强 outbox（`EnhancementOutboxEntity`）、缩略图任务/缓存双表。
 
 ### 5.10 后台任务（`data/worker`）
@@ -286,9 +291,9 @@ flowchart TD
 ## 7. 构建与发布
 
 - 签名：`keystore.properties` 注入（不入库）；release 未提供密钥时产出未签名 APK（CI 兼容）；V1/V2/V3 全开。
-- 产物命名：`LocalAlbum-v{versionName}-c{versionCode}-{variant}.apk`（**依赖 AGP 内部 API** `ApkVariantOutputImpl`/`AppExtension`，Phase 2 评估替代方案）。
+- 产物命名：`LocalAlbum-v{versionName}-c{versionCode}-{variant}.apk`，经 AGP 9 `ApplicationAndroidComponentsExtension` 的 `outputFileName` 设置，不再依赖旧的 `ApkVariantOutputImpl`。
 - BuildConfig 注入 `BUILD_TIME` 与 `GIT_HASH`（当前经 `Runtime.exec("git")`，Windows 环境有脆弱性）。
-- R8：release 开启 minify + shrinkResources；`noCompress "onnx"` 支持 mmap 加载；abiFilters 限两 ABI；core library desugaring 2.0.4。
+- R8：release 开启 minify + shrinkResources，并用 `-dontoptimize` 避开 Kotlin 2.2 suspend 被误编译后的启动 `VerifyError`（见 `app/proguard-rules.pro`）。`noCompress "onnx"` 支持 mmap 加载；abiFilters 限两 ABI；core library desugaring 2.1.5。
 - 资源：无 layout XML（纯 Compose），res 仅 mipmap 图标、values、night 主题与 `file_provider_paths`。
 - Lint：`NewApi` 全局禁用；`opencv` 模块关闭 deprecation/removal 告警（上游生成代码）。
 
@@ -336,5 +341,6 @@ flowchart TD
 | Lite edition   | full/lite flavor + edition 贡献接口 + CI matrix                                                                                                                                                                                                                                                                                                            |
 | Lite phase 7   | 自动增强 fail-closed 策略（policyVersion=2，准入证据哈希绑定）                                                                                                                                                                                                                                                                                             |
 | Lite phase 9   | 宿主 Release 证据链（`plans/evidence/`、CI release-evidence 任务）                                                                                                                                                                                                                                                                                         |
-| Schema v31→v32 | `MediaChangeEventEntity` 持久化变更日志支持 ScanWorker 恢复语义；`app/schemas/` 仅保留 31/32 两个导出版本                                                                                                                                                                                                                                                  |
+| Schema v31→v32 | `MediaChangeEventEntity` 持久化变更日志支持 ScanWorker 恢复语义。导出 schema 现为 `app/schemas/` 下的 31–37                                                                                                                                                                                                                                                |
+| 0.3.x          | 电脑伴侣网页控制台、便携库 `.localalbum/` 快照、局域网 / USB 升级、冷归档；Room schema 现为 **v37**。用户路径见 README，不在本节展开                                                                                                                                                                                                                         |
 | 2026-08 治理   | 依赖精简（删 4 条无用依赖 + Version Catalog 化零漂移）、死代码清理（14 文件约 2300 行 + 50 个未引用 string）、`ModelDownloadManagerV2` 单例收敛 + Mutex 加固、`SettingsRepository` combine 类型安全化、`ScanBenchmarkConfig` 拆分、`LocalAlbumApp.kt` 拆分（2838→881 行）、核心链路 KDoc 15 项 + 魔法值常量化 12 组；审计/清单报告见 `plans/phase2~4` 系列 |

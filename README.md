@@ -11,110 +11,113 @@
   <a href="https://github.com/r-y-ren/Local-Album/releases/latest"><img src="https://img.shields.io/github/v/release/r-y-ren/Local-Album?label=Download" alt="Latest Release" /></a>
 </p>
 
-> Android 10+ 的本地智能相册，支持**端侧独立运行**与**PC 电脑伴侣离线算力协同**。所有照片索引、AI 识别、搜索与外置库挂载都在本地完成，零云端上传、零媒体留存。
+<p align="center">
+  <a href="#中文">中文</a> · <a href="#english">English</a>
+</p>
 
-[下载正式版 (GitHub Releases)](https://github.com/r-y-ren/Local-Album/releases/latest) · [网页端与手机端详细操作指南](docs/PC_COMPANION_GUIDE.md) · [中文](#中文) · [English](#english) · [模型包规范](docs/MODEL_PACKAGE_SPEC.md) · [架构文档](ARCHITECTURE.md)
+LocalAlbum 是面向 Android 10 及以上的本地相册。它在手机上索引已有的照片和视频，并在本机完成搜索、整理和 AI 识别。需要更大的模型，或要转写视频里的语音时，可以把这部分计算交给你自己的电脑：同一 Wi-Fi、一根 USB 线，或 Tailscale 这类私有网络都可以。没有账号，照片也不会上传到公网。
 
----
+LocalAlbum is a photo library for Android 10 and later. It indexes the pictures and videos already on the phone and searches, organizes, and recognizes them there. Heavier models and video speech-to-text can run on a computer you control, over the same Wi-Fi, a USB cable, or a private network such as Tailscale. There is no account, and photos are not uploaded to a public cloud.
 
-## 新手 3 步快速上手
+[下载正式版 / Download](https://github.com/r-y-ren/Local-Album/releases/latest) · [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md) · [PC companion guide](docs/PC_COMPANION_GUIDE.en.md) · [模型包规范 / Model packages](docs/MODEL_PACKAGE_SPEC.md) · [架构 / Architecture](ARCHITECTURE.md)
 
-先按你的需求选择一种用法：
+当前版本 **0.3.1**。界面文案是中文；下面的英文说明会在每个入口旁标出应用里的原文字样。
 
-| 场景 | 适用人群 | 下载/启动方式 | 核心操作步骤 |
-| --- | --- | --- | --- |
-| **A. 纯手机端离线相册** | 只用手机管理本地照片、轻量浏览或端侧识图 | 安装 `fullRelease`（全功能 AI）或 `liteRelease`（轻量索引） | 1. 授予存储权限<br>2. **设置 → 扫描文件夹根目录** 添加 `DCIM` / `Pictures`<br>3. 等待后台扫描完成即可搜索与整理 |
-| **B. 手机 + 电脑网页伴侣协同**（推荐） | 想用电脑 GPU/CPU 跑更大模型、处理视频 ASR、或直接扫描移动硬盘/NAS | 手机装 `fullRelease`；电脑端运行 `python LocalAlbum.py` | 1. 电脑启动 `python LocalAlbum.py`，浏览器打开 `http://127.0.0.1:8765`<br>2. 复制控制台顶部 **LAN 地址**（或点「手机连接」开启 USB 转发填 `http://127.0.0.1:8765`）<br>3. 手机 **设置 → 局域网电脑全量 AI 升级** 填入地址，点击 **「LAN 全量升级」** |
-
-> 更完整的模型导出、WSL2 端口转发、外置存储 / NAS 探测挂载与冷归档说明，请查看 **[网页端与手机端使用指南（PC_COMPANION_GUIDE.md）](docs/PC_COMPANION_GUIDE.md)**。
+The current release is **0.3.1**. The in-app UI is Chinese. The English guide below prints each control’s on-screen label next to its English name.
 
 ---
 
 ## 效果预览 / Screenshots
 
-### 手机端（Android 10+）
+### 手机端 / Android
 
-|                                  照片主页（来源筛选 + 双端标记）                                  |                                   相册（本机 + 外置卷）                                   |                                   外置存储 / NAS 与冷归档                                   |                                   局域网电脑 AI 升级设置                                    |
-| :-----------------------------------------------------------------------------------------------: | :---------------------------------------------------------------------------------------: | :-----------------------------------------------------------------------------------------: | :-----------------------------------------------------------------------------------------: |
-|       <img src="Renderings/Photo%20Page.jpg" alt="照片主页" width="210" />                        |       <img src="Renderings/Albums%20Portable.jpg" alt="外置相册" width="210" />           |        <img src="Renderings/Portable%20Volumes.jpg" alt="外置存储与共享卷" width="210" />   |       <img src="Renderings/Companion%20Upgrade.jpg" alt="局域网电脑 AI 升级" width="210" /> |
-|                                          **精选推荐**                                             |                                     **重复照片检测**                                      |                                        **人物聚类**                                         |                                      **语义搜索（结果）**                                   |
-| <img src="Renderings/Curated%20Recommendations.jpg" alt="精选推荐" width="210" />                 | <img src="Renderings/Duplicate%20photo%20detection.jpg" alt="重复照片检测" width="210" /> |        <img src="Renderings/Face%20clustering.jpg" alt="人脸聚类" width="210" />            |       <img src="Renderings/Semantic%20search_1.jpg" alt="语义搜索结果" width="210" />       |
+| 照片主页<br>Photo home | 相册<br>Albums | 外置存储与冷归档<br>Portable volumes | 电脑 AI 升级<br>PC AI upgrade |
+| :--: | :--: | :--: | :--: |
+| <img src="Renderings/Photo%20Page.jpg" alt="Photo home with source filter" width="210" /> | <img src="Renderings/Albums%20Portable.jpg" alt="Albums including a portable volume" width="210" /> | <img src="Renderings/Portable%20Volumes.jpg" alt="Portable storage and cold archive" width="210" /> | <img src="Renderings/Companion%20Upgrade.jpg" alt="LAN companion upgrade settings" width="210" /> |
+| **精选推荐**<br>Featured | **重复照片**<br>Exact duplicates | **人物**<br>People | **语义搜索**<br>Semantic search |
+| <img src="Renderings/Curated%20Recommendations.jpg" alt="Featured recommendations" width="210" /> | <img src="Renderings/Duplicate%20photo%20detection.jpg" alt="Exact duplicate detection" width="210" /> | <img src="Renderings/Face%20clustering.jpg" alt="People clusters" width="210" /> | <img src="Renderings/Semantic%20search_1.jpg" alt="Semantic search results" width="210" /> |
 
-### 电脑伴侣控制台（`python LocalAlbum.py`，100% 本地离线 ONNX）
+### 电脑伴侣 / PC companion (`python LocalAlbum.py`)
 
-| 概览与统一进度（自动 / 便携库 / 手机远程） | 5 槽位离线模型管理与热重载 | 手机连接（Wi-Fi / USB ADB 一键转发） |
+| 概览与进度<br>Dashboard | 离线模型<br>Models | 手机连接<br>Phone connection |
 | :--: | :--: | :--: |
-| <img src="Renderings/Web%20Console%20Dashboard.jpg" alt="网页伴侣概览与进度" width="300" /> | <img src="Renderings/Web%20Console%20Models.jpg" alt="网页伴侣离线模型" width="300" /> | <img src="Renderings/Web%20Console%20Connect.jpg" alt="网页伴侣手机连接" width="300" /> |
+| <img src="Renderings/Web%20Console%20Dashboard.jpg" alt="Web console dashboard and progress" width="300" /> | <img src="Renderings/Web%20Console%20Models.jpg" alt="Offline model slots" width="300" /> | <img src="Renderings/Web%20Console%20Connect.jpg" alt="Wi-Fi and USB connection" width="300" /> |
 
 ---
 
 ## 中文
 
-### 核心功能一览
+### 它解决什么问题
 
-- **本地媒体库**：在 **设置 → 扫描文件夹根目录** 添加路径后，使用 MediaStore 与文件系统双通道并行索引图片与视频；支持全量/增量扫描、多级目录相册、自定义标签、收藏、回收站与前台增量监听。
-- **电脑伴侣控制台（PC 端网页 UI）**：在电脑运行 `python LocalAlbum.py` 自动打开可视化网页，通过本地 ONNX Runtime（CPU / CUDA / DirectML / MPS）执行图片与视频 AI 分析：
-  - **接管手机相册 AI 识别**：手机设置填入伴侣地址后，一键发起分批识别；在 **设置 → 扫描文件夹根目录** 可按需打开 **「仅由电脑执行 AI 识别」**，手机仅做轻量入库与缩略图。
-  - **直扫外置硬盘 / NAS 便携库**：在网页「便携库目录」添加移动硬盘或 SMB 挂载目录，生成只读 `.localalbum/` 快照后手机端秒级探测挂载，支持断连隐藏与重连恢复。
-  - **文本伴侣包缓存**：更换或首次使用电脑语义模型时自动同步一次纯文本伴侣包（`text_package.zip`），之后升级自动命中本地缓存跳过下载。
-- **检索与整理**：支持文件名、相机参数、场景、标签、OCR 文字与视频语音转写结果的全文检索（FTS4），以及 Full 版端侧/伴侣协同自然语言语义搜索、人物聚类、字节级重复照片检测与本机→外置卷冷归档。
-- **端侧模型扩展**：Full 版「AI 插件管理」支持离线导入 `.zip` 模型包切换能力 Provider（规范见 [`docs/MODEL_PACKAGE_SPEC.md`](docs/MODEL_PACKAGE_SPEC.md)）。
-- **备份与恢复**：支持导出/导入跨设备便携归档（无损合并）或整库 JSON 备份（staging + 单事务提交）。
+手机相册通常要在两件事里选一件：把照片交给云端，换来搜索和人物分组；或者把照片留在本地，然后自己记住每张图在哪个文件夹。LocalAlbum 走第三条路。索引、缩略图、全文检索和 AI 结果都写在你的设备或你自己的硬盘 / NAS 上。Full 版可以单独在手机上跑端侧模型，也可以把重活交给电脑上的离线 ONNX Runtime（CPU、CUDA、DirectML 或 MPS）。
 
-### Full / Lite 版本区别
+同一套代码编出两个安装包：
 
-项目通过同一应用模块中的 `full` / `lite` product flavor 维护两个编译期版本：
-
-| 能力模块 | Full 版 | Lite 版 |
+| | Full | Lite |
 | --- | --- | --- |
-| 基础相册、时间线、收藏、回收站、重复照片、备份恢复 | 支持 | 支持 |
-| 外置存储 / NAS 便携库挂载、冷归档迁移 | 支持 | 支持（手动场景/质量增强） |
-| 人物聚类、自然语言语义搜索、OCR 全文识别 | 支持 | 不编译 |
-| 电脑伴侣远程 AI 升级（Wi-Fi / USB / 私网）与文本伴侣包缓存 | 支持 | 不接入 |
-| 实验性换脸（InSwapper） | 按需加载 | 按需加载 |
+| 适合 | 要人物、自然语言搜图、OCR，或想用电脑算力 | 主要浏览、按文件名和标签查找、手动整理 |
+| 安装包 | `fullRelease` | `liteRelease`（包名带 `.lite`，版本名带 `-lite`） |
 
-Lite 的自动分析增强计划默认为空（策略见 [`ScanFeaturePolicy.kt`](app/src/main/java/com/renyxin/localalbum/core/pipeline/ScanFeaturePolicy.kt)）。
+### 三种用法
 
-### 手机端怎么操作（常用入口速查）
-
-| 想做什么 | 打开手机里的哪个页面 | 点哪里 / 怎么配 |
+| 场景 | 你需要准备 | 然后做什么 |
 | --- | --- | --- |
-| **扫描手机本机相册** | **设置 → 扫描文件夹根目录** | 点击 `+ DCIM` / `+ Pictures` 或浏览文件夹，点扫描 |
-| **让电脑帮手机跑 AI** | **设置 → 局域网电脑全量 AI 升级** | 1.（可选）在 **扫描文件夹根目录** 打开 **仅由电脑执行 AI 识别**<br>2. 在 **电脑伴侣服务地址** 填入电脑提示的地址（如 `http://192.168.x.x:8765` 或 USB 转发 `http://127.0.0.1:8765`）<br>3. 点击 **LAN 全量升级**；可在设置卡片内或主界面底部查看实时进度/取消 |
-| **挂载移动硬盘 / NAS** | **设置 → 外置存储与共享卷** | 点 **探测并挂载外置库 / NAS**，选择 **USB** 或 **SMB** 即可导入电脑提前扫描好的 `.localalbum/` 索引 |
-| **释放手机存储空间** | **设置 → 外置存储与共享卷**（或「照片」页长按多选） | 点 **迁移本机照片到外置卷（冷归档）**（或底栏「归档」），自动保留 AI 索引搬运到外置盘 |
+| **只在手机上用** | 安装 Full 或 Lite | 授予照片权限，在 **设置 → 扫描文件夹根目录** 加入 `DCIM` / `Pictures`，等扫描结束 |
+| **手机 + 电脑**（Full，推荐做大批量识别时使用） | 手机装 Full；电脑执行 `python LocalAlbum.py` | 浏览器打开 `http://127.0.0.1:8765`，把控制台给出的地址填进手机 **设置 → 局域网电脑全量 AI 升级**，点 **LAN 全量升级** |
+| **移动硬盘或 NAS** | 电脑先扫一遍该目录 | 手机 **设置 → 外置存储与共享卷** 里探测并挂载。原图可以迁到外置盘，AI 结果留在索引里 |
 
-### 电脑伴侣怎么启动与使用
+逐步说明、WSL2 端口转发和文本伴侣包缓存见 [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md)。
 
-1. **安装运行环境**（Python 3.10+）：
-   ```bash
-   pip install -e "./pc_scanner[server,imaging]"
-   # NVIDIA 显卡请加装：pip install onnxruntime-gpu ；仅 CPU 请装：pip install onnxruntime
-   # 视频抽帧与语音转写需要系统 PATH 中有 ffmpeg
-   ```
-2. **准备离线模型包**（放到 `dist/model_packages/`，首次使用运行一次）：
-   ```bash
-   python scripts/export_pc_model_suite.py --out-dir dist/model_packages all
-   ```
-   （含 `xlm-roberta-large-vit-h-14` 无损词表裁剪、`wd-eva02-large-tagger-v3`、`antelopev2`、`sensevoice-small-vad`；现有 `ppocr-v6det-v5rec.zip` 直接放入同目录即可加载。）
-3. **一行启动网页控制台**：
-   ```bash
-   python LocalAlbum.py
-   ```
-   详细网页界面逐项操作与 WSL2 / USB / 私网教程见 **[docs/PC_COMPANION_GUIDE.md](docs/PC_COMPANION_GUIDE.md)**。
+### 功能
 
-### 系统要求与权限
+- **媒体库。** 在选定的文件夹根上，用 MediaStore 和文件系统并行索引图片与视频。支持全量与增量扫描、多级目录相册、自定义相册、标签、收藏、回收站，以及回到前台后的增量监听。
+- **检索。** 文件名、相机参数、场景、标签、OCR 文字和视频转写进入同一套全文索引（FTS4，含中文分词）。Full 版另外支持自然语言语义搜索。
+- **整理。** 人物聚类、字节级完全重复检测（SHA-256）、精选推荐，以及把本机原图迁到外置卷的冷归档。归档后标签、人脸和语义向量仍可搜索。
+- **电脑伴侣。** 网页控制台接管手机相册的 AI 识别，或直接扫描移动硬盘 / SMB 目录并写出只读 `.localalbum/` 快照。更换语义模型时，手机会缓存一次纯文本伴侣包（`text_package.zip`），之后同一模型不再重复下载。可以在扫描根里打开 **仅由电脑执行 AI 识别**，让手机只入库和生成缩略图。
+- **可替换的端侧模型。** Full 版 **AI 插件管理** 可离线导入 `.zip` 模型包，在语义、场景、人脸、OCR 四个槽位间切换。格式见 [模型包规范](docs/MODEL_PACKAGE_SPEC.md)。
+- **备份。** 可导出跨设备便携归档（合并导入），或导出整库 JSON（先写入暂存区，再一次事务提交）。
+
+Lite 的自动分析计划默认是空的，场景和质量只在你手动触发时运行。策略在 [`ScanFeaturePolicy.kt`](app/src/main/java/com/renyxin/localalbum/core/pipeline/ScanFeaturePolicy.kt)。实验性换脸（InSwapper）两个版本都是按需加载，不进入批量扫描。
+
+### 手机上的入口
+
+| 想做的事 | 页面 | 操作 |
+| --- | --- | --- |
+| 扫描本机相册 | **设置 → 扫描文件夹根目录** | 点 `+ DCIM`、`+ Pictures`，或自己选文件夹后开始扫描 |
+| 让电脑跑 AI | **设置 → 局域网电脑全量 AI 升级** | 可选：在扫描根打开 **仅由电脑执行 AI 识别**。填入 `http://192.168.x.x:8765`，或 USB 转发后的 `http://127.0.0.1:8765`。点 **LAN 全量升级**。进度在这张卡片和主界面底部都能看到，也可以取消 |
+| 挂载硬盘或 NAS | **设置 → 外置存储与共享卷** | **探测并挂载外置库 / NAS**，选 USB 或 SMB。照片页可在全部来源、仅本机、仅外置之间切换；断开后外置内容隐藏，接回后恢复 |
+| 把原图挪出手机 | 同一页，或照片页长按多选 | **迁移本机照片到外置卷（冷归档）**，或底栏 **归档** |
+
+### 启动电脑伴侣
+
+需要 Python 3.10+。视频抽帧和语音转写还需要系统 `PATH` 里有 `ffmpeg`。
+
+```bash
+pip install -e "./pc_scanner[server,imaging]"
+# NVIDIA：pip install onnxruntime-gpu
+# 仅 CPU：pip install onnxruntime
+# Windows 集显 / AMD：pip install onnxruntime-directml
+
+python scripts/export_pc_model_suite.py --out-dir dist/model_packages all
+python LocalAlbum.py
+```
+
+导出脚本会准备四个槽位：语义（`xlm-roberta-large-vit-h-14`，中/英/日词表裁剪）、场景（`wd-eva02-large-tagger-v3`）、人脸（`antelopev2`）、视频语音（SenseVoice-Small + Silero VAD）。把已有的 `ppocr-v6det-v5rec.zip` 放进同一目录后，OCR 槽位也就齐了。国内网络可加 `--hf-endpoint https://hf-mirror.com`。
+
+`LocalAlbum.py` 会选择可用的推理设备、在 `8765` 端口被占用时顺延，并打开浏览器。常用参数：`--device auto|cpu|cuda|directml|mps`、`--port`、`--model-dir`、`--no-browser`。网页里可以热重载模型、管理便携库目录、同步手机忽略规则，以及一键打开 USB 端口转发。
+
+### 系统要求
 
 | 项目 | 要求 |
 | --- | --- |
-| Android | Android 10（API 29）及以上（`compileSdk 37` / `targetSdk 35`） |
-| ABI | `arm64-v8a` 真机；`x86_64` 模拟器 |
-| 媒体权限 | Android 13+ 需要“照片和视频”权限（`READ_MEDIA_IMAGES/VIDEO`）；Android 10–12 使用“所有文件访问权限”（`MANAGE_EXTERNAL_STORAGE`） |
-| 网络边界 | 纯离线运行；电脑伴侣客户端仅放行 `localhost`、`.local`/`.lan`、RFC1918 局域网与 `100.64.0.0/10` 私有隧道 IP，主动拒绝公网地址 |
+| Android | 10（API 29）及以上。`compileSdk 37`，`targetSdk 35` |
+| ABI | 真机 `arm64-v8a`，模拟器 `x86_64` |
+| 存储权限 | Android 13+ 使用「照片和视频」（`READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`）。Android 10–12 使用「所有文件访问权限」（`MANAGE_EXTERNAL_STORAGE`） |
+| 网络 | 不连接电脑和 NAS 时可以断网使用。连接伴侣时，客户端只接受回环、`.local` / `.lan`、RFC1918 局域网，以及 `100.64.0.0/10` 私有隧道地址 |
 
 ### 从源码构建
 
-前置条件：JDK 17+、Android SDK 35、NDK `27.0.12077973`、CMake `3.22.1`。
+需要 JDK 17、Android SDK 35、NDK `27.0.12077973`、CMake `3.22.1`。
 
 ```bash
 chmod +x scripts/download_models.sh
@@ -125,47 +128,111 @@ chmod +x scripts/download_models.sh
 PYTHONPATH=pc_scanner/src python3 -m pytest pc_scanner/tests -q
 ```
 
-正式版签名从根目录 `keystore.properties` 读取（勿提交到版本控制）；未配置时可执行编译校验（输出未签名 APK）。
+### 模型文件
 
-### 模块结构速览
+端侧模型体积大，不放进 Git。克隆后运行 [`scripts/download_models.sh`](scripts/download_models.sh)，文件会进入 `app/src/main/assets/models/` 及对应 source set。电脑伴侣的五个槽位用上面的 `export_pc_model_suite.py` 导出到 `dist/model_packages/`。正式签名从根目录 `keystore.properties` 读取，该文件不要提交；没有密钥时仍可编译出未签名 APK。
 
-> 详细模块责任与数据流见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+### 代码地图
 
-| 模块 | 责任 |
+模块边界和数据流的详细说明在 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+| 位置 | 职责 |
 | --- | --- |
-| [`LocalAlbum.py`](LocalAlbum.py) / [`pc_scanner/`](pc_scanner/) | PC 伴侣一行启动入口、Web 控制台、本地 ONNX 推理管道、便携库快照构建与 `/api/lan/v1/` 升级服务 |
-| [`scripts/export_pc_model_suite.py`](scripts/export_pc_model_suite.py) | PC 端 5 槽位离线模型下载/导出、XLM-R 无损词表裁剪与打包脚本 |
-| [`core/index/`](app/src/main/java/com/renyxin/localalbum/core/index/) | MediaStore + 文件系统混合索引、增量扫描与媒体监听 |
-| [`core/portable/`](app/src/main/java/com/renyxin/localalbum/core/portable/) / [`core/storage/`](app/src/main/java/com/renyxin/localalbum/core/storage/) | USB SAF / SMB 外置便携库探测、只读/双通道挂载、Delta 增量同步与冷归档迁移 |
-| [`core/pipeline/`](app/src/main/java/com/renyxin/localalbum/core/pipeline/) | 分阶段 AI 调度、断点续跑与全局进度 |
-| [`full/`](app/src/full/) | Full 独占人物/语义/OCR Stage、`LanMediaUpgradeClient`、`LanUpgradeWorker`、`TextCompanionRegistry` 与对应 UI |
-| [`lite/`](app/src/lite/) | Lite 策略、空 UI/Stage/Worker 桩与轻量索引能力 |
+| [`LocalAlbum.py`](LocalAlbum.py)、[`pc_scanner/`](pc_scanner/) | 伴侣启动入口、网页控制台、本地 ONNX 管道、便携库快照，以及 `/api/lan/v1/` 升级服务 |
+| [`scripts/export_pc_model_suite.py`](scripts/export_pc_model_suite.py) | 电脑端模型下载、词表裁剪和打包 |
+| [`core/index/`](app/src/main/java/com/renyxin/localalbum/core/index/) | MediaStore 与文件系统混合索引、增量扫描 |
+| [`core/portable/`](app/src/main/java/com/renyxin/localalbum/core/portable/)、[`core/storage/`](app/src/main/java/com/renyxin/localalbum/core/storage/) | USB / SMB 挂载、增量同步、冷归档 |
+| [`core/pipeline/`](app/src/main/java/com/renyxin/localalbum/core/pipeline/) | 分阶段 AI 调度、断点续跑、进度 |
+| [`app/src/full/`](app/src/full/) | Full 的人物、语义、OCR、局域网升级和文本伴侣包 |
+| [`app/src/lite/`](app/src/lite/) | Lite 的策略和对应空实现 |
 
-### 数据与隐私说明
+### 数据放在哪里
 
-- 照片与视频仅保留在你的设备或你自管的外置盘/NAS 中，不上传公网、无账号体系。
-- 电脑网页控制台的目录浏览与阶段事件日志已做脱敏（目录选择器不返回媒体文件，进度与状态推送不传个人文件名/路径/OCR 文本）。
-- 重复照片检测严格限定为字节级完全重复（SHA-256）；换脸功能仅作实验用途，请合规使用。
-- 发现安全问题请参阅 [SECURITY.md](SECURITY.md)。
+照片和视频留在手机，或留在你挂载的硬盘 / NAS 上。电脑控制台为手机做识别时不保存媒体文件；进度和目录选择日志不包含个人文件名、路径或 OCR 正文。重复检测只比较文件字节。换脸是实验功能，使用前请确认你有权处理画面中的人。安全问题的报告方式见 [SECURITY.md](SECURITY.md)。
+
+### 延伸阅读
+
+- [电脑伴侣与手机升级指南](docs/PC_COMPANION_GUIDE.md)
+- [模型包规范](docs/MODEL_PACKAGE_SPEC.md)
+- [架构说明](ARCHITECTURE.md)
+- [参与贡献](CONTRIBUTING.md)
+- [变更记录](CHANGELOG.md)
 
 ---
 
 ## English
 
-### Overview & Quick Start
+### What it is for
 
-LocalAlbum is an Android 10+ local smart album supporting both **pure on-device indexing/AI** and an **offline PC companion console (`python LocalAlbum.py`)** powered by local ONNX Runtime (CPU / CUDA / DirectML / MPS). No cloud upload, no media retention on the PC server, and strict private-network-only enforcement.
+A phone gallery usually asks you to pick one of two things: send photos to a cloud service in exchange for search and people grouping, or keep them local and remember which folder holds which picture. LocalAlbum is the third path. The index, thumbnails, full-text search, and AI results stay on the phone or on a drive or NAS you manage. The Full build can run models on the phone, or hand the heavy work to offline ONNX Runtime on your computer (CPU, CUDA, DirectML, or MPS).
 
-- **Phone-only flow**: Install `fullRelease` (full AI + semantic search + people albums) or `liteRelease` (fast indexing + keyword search + manual scene/quality), grant storage access, and add folders under **Settings → 扫描文件夹根目录**.
-- **Phone + PC Companion flow (Full edition)**:
-  1. On PC: install dependencies (`pip install -e "./pc_scanner[server,imaging]"` + `onnxruntime` / `onnxruntime-gpu`), prepare models via `python scripts/export_pc_model_suite.py --out-dir dist/model_packages all`, and launch `python LocalAlbum.py`.
-  2. Copy the Web Console LAN URL (or enable one-click USB ADB forwarding in the **手机连接** tab and use `http://127.0.0.1:8765`).
-  3. On Android (**Settings → 局域网电脑全量 AI 升级**): paste the address and tap **LAN 全量升级** (optionally enable **仅由电脑执行 AI 识别** under scan roots so the phone skips heavy on-device inference). Both the phone UI and the PC dashboard show synchronized live progress; `text_package.zip` is cached locally per `spaceId` so subsequent runs skip re-downloading.
-- **Portable USB / NAS libraries & Cold Archive**: Scan USB drives or SMB shares in the PC console to generate `.localalbum/` snapshots, mount them on Android via **Settings → 外置存储与共享卷**, and archive local media onto external drives without losing AI metadata.
+One repository produces two installable apps:
 
-See **[docs/PC_COMPANION_GUIDE.md](docs/PC_COMPANION_GUIDE.md)** for full step-by-step instructions (with Web & Android screenshots).
+| | Full | Lite |
+| --- | --- | --- |
+| Choose it when | You want people albums, natural-language search, OCR, or a PC to do the inference | You mostly browse, search by name and tags, and organize by hand |
+| Package | `fullRelease` | `liteRelease` (application id suffix `.lite`, version suffix `-lite`) |
 
-### Build & Tests
+### Three ways to use it
+
+| Setup | What to install | What you do |
+| --- | --- | --- |
+| **Phone only** | Full or Lite | Grant photo access. Under **Settings → 扫描文件夹根目录** (scan-folder roots), add `DCIM` / `Pictures` and wait for the scan |
+| **Phone + PC** (Full; the practical choice for a large library) | Full on the phone, then `python LocalAlbum.py` on the computer | Open `http://127.0.0.1:8765`. Paste the console address into **Settings → 局域网电脑全量 AI 升级** (LAN full AI upgrade) and tap **LAN 全量升级** |
+| **USB drive or NAS** | Scan that folder on the PC first | On the phone, open **Settings → 外置存储与共享卷** (portable storage and shared volumes) and mount it. Originals can move to the external volume while tags, faces, and embeddings stay searchable |
+
+Step-by-step setup, WSL2 port forwarding, and the text-companion cache are in the [PC companion guide](docs/PC_COMPANION_GUIDE.en.md).
+
+### Features
+
+- **Library.** MediaStore and the filesystem index images and videos under the folder roots you add. Scans are full or incremental. The library has nested folders, custom albums, tags, favorites, a trash, and a foreground listener for new files.
+- **Search.** Filenames, camera metadata, scenes, tags, OCR text, and video transcripts share one full-text index (FTS4, including Chinese). Full adds natural-language semantic search.
+- **Organization.** People clustering, exact byte-for-byte duplicate detection (SHA-256), featured recommendations, and cold archive: move local originals onto an external volume and keep the AI index. After a file is archived, its tags, faces, and semantic vectors remain searchable.
+- **PC companion.** The web console can take over AI for the phone library, or scan a USB drive or SMB directory and write a read-only `.localalbum/` snapshot. The first time a semantic model is used, the phone caches a text-only companion package (`text_package.zip`) and skips that download on later runs of the same model. **仅由电脑执行 AI 识别** (PC-only AI) on a scan root leaves the phone doing ingest and thumbnails.
+- **Swappable on-device models.** Full’s **AI 插件管理** (AI plugin manager) imports offline `.zip` packages and switches the semantic, scene, face, and OCR slots. The format is specified in the [model package spec](docs/MODEL_PACKAGE_SPEC.md).
+- **Backup.** Export a portable archive that merges on another device, or a full-library JSON snapshot that is staged and then committed in one transaction.
+
+Lite’s automatic analysis plan is empty. Scene and quality run only when you ask for them. The policy lives in [`ScanFeaturePolicy.kt`](app/src/main/java/com/renyxin/localalbum/core/pipeline/ScanFeaturePolicy.kt). Experimental face swap (InSwapper) loads on demand in both editions and is not part of the batch scan.
+
+### On the phone
+
+| Goal | Screen | Action |
+| --- | --- | --- |
+| Index the phone library | **Settings → 扫描文件夹根目录** | Tap `+ DCIM`, `+ Pictures`, or pick a folder, then start the scan |
+| Let the PC run AI | **Settings → 局域网电脑全量 AI 升级** | Optionally enable **仅由电脑执行 AI 识别** on the scan roots. Enter `http://192.168.x.x:8765`, or `http://127.0.0.1:8765` after USB forwarding. Tap **LAN 全量升级**. Progress appears on the card and along the bottom of the main screens, and you can cancel it |
+| Mount a drive or NAS | **Settings → 外置存储与共享卷** | Tap **探测并挂载外置库 / NAS** and choose USB or SMB. The Photos tab can filter all sources, this phone, or portable only. Unplugging hides that library; plugging it back restores it |
+| Free phone storage | The same screen, or a long-press multi-select on Photos | **迁移本机照片到外置卷（冷归档）**, or **归档** in the bottom bar |
+
+### Start the PC companion
+
+Python 3.10 or newer. Video frames and speech-to-text also need `ffmpeg` on `PATH`.
+
+```bash
+pip install -e "./pc_scanner[server,imaging]"
+# NVIDIA: pip install onnxruntime-gpu
+# CPU only: pip install onnxruntime
+# Windows iGPU / AMD: pip install onnxruntime-directml
+
+python scripts/export_pc_model_suite.py --out-dir dist/model_packages all
+python LocalAlbum.py
+```
+
+The exporter fills four slots: semantic (`xlm-roberta-large-vit-h-14`, with a lossless Chinese / English / Japanese vocabulary trim), scene (`wd-eva02-large-tagger-v3`), face (`antelopev2`), and video speech (SenseVoice-Small + Silero VAD). Copy an existing `ppocr-v6det-v5rec.zip` into the same directory to fill the OCR slot. On a network where Hugging Face is slow, add `--hf-endpoint https://hf-mirror.com`.
+
+`LocalAlbum.py` picks an available execution provider, moves off port `8765` if that port is taken, and opens a browser. Useful flags: `--device auto|cpu|cuda|directml|mps`, `--port`, `--model-dir`, and `--no-browser`. In the console you can hot-reload models, manage portable-library folders, sync the phone’s ignore rules, and turn on USB port forwarding.
+
+### Requirements
+
+| Item | Requirement |
+| --- | --- |
+| Android | 10 (API 29) or newer. `compileSdk 37`, `targetSdk 35` |
+| ABIs | `arm64-v8a` on devices, `x86_64` on emulators |
+| Storage permission | Android 13+ uses Photos and videos (`READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`). Android 10–12 uses all-files access (`MANAGE_EXTERNAL_STORAGE`) |
+| Network | The phone works with the network off when you are not using a companion or a NAS. The companion client accepts loopback, `.local` / `.lan`, RFC1918 LAN addresses, and private-tunnel addresses in `100.64.0.0/10` |
+
+### Build from source
+
+JDK 17, Android SDK 35, NDK `27.0.12077973`, and CMake `3.22.1`.
 
 ```bash
 chmod +x scripts/download_models.sh
@@ -176,12 +243,34 @@ chmod +x scripts/download_models.sh
 PYTHONPATH=pc_scanner/src python3 -m pytest pc_scanner/tests -q
 ```
 
-### Documentation
+### Model files
 
-- [PC companion & mobile upgrade guide (Web + Android)](docs/PC_COMPANION_GUIDE.md)
+On-device weights are large and are not stored in Git. After cloning, [`scripts/download_models.sh`](scripts/download_models.sh) places them under `app/src/main/assets/models/` and the flavor source sets that need them. The five PC slots come from `export_pc_model_suite.py` into `dist/model_packages/`, as shown above. Release signing reads `keystore.properties` in the repo root; do not commit that file. A build without it still produces an unsigned APK.
+
+### Where the code lives
+
+[ARCHITECTURE.md](ARCHITECTURE.md) is the module map and data-flow write-up. It is written in Chinese, with a short English summary at the top.
+
+| Path | Responsibility |
+| --- | --- |
+| [`LocalAlbum.py`](LocalAlbum.py), [`pc_scanner/`](pc_scanner/) | Companion launcher, web console, local ONNX pipeline, portable snapshots, and the `/api/lan/v1/` upgrade service |
+| [`scripts/export_pc_model_suite.py`](scripts/export_pc_model_suite.py) | PC model download, vocabulary trim, and packaging |
+| [`core/index/`](app/src/main/java/com/renyxin/localalbum/core/index/) | MediaStore plus filesystem indexing and incremental scans |
+| [`core/portable/`](app/src/main/java/com/renyxin/localalbum/core/portable/), [`core/storage/`](app/src/main/java/com/renyxin/localalbum/core/storage/) | USB / SMB mount, delta sync, cold archive |
+| [`core/pipeline/`](app/src/main/java/com/renyxin/localalbum/core/pipeline/) | Staged AI scheduling, resume, and progress |
+| [`app/src/full/`](app/src/full/) | Full-only people, semantic, OCR, LAN upgrade, and the text companion package |
+| [`app/src/lite/`](app/src/lite/) | Lite policy and the matching stubs |
+
+### Where the data stays
+
+Photos and videos remain on the phone or on a drive or NAS you mounted. While the console is recognizing a phone library it does not keep the media files, and progress and folder-picker logs omit personal filenames, paths, and OCR text. Duplicate detection compares file bytes. Face swap is experimental; use it only on images you have the right to modify. Report security issues as described in [SECURITY.md](SECURITY.md).
+
+### Further reading
+
+- [PC companion and phone upgrade guide](docs/PC_COMPANION_GUIDE.en.md)
 - [Model package specification](docs/MODEL_PACKAGE_SPEC.md)
-- [Architecture overview](ARCHITECTURE.md)
-- [Contributing guide](CONTRIBUTING.md)
+- [Architecture](ARCHITECTURE.md)
+- [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 - [Security policy](SECURITY.md)
 

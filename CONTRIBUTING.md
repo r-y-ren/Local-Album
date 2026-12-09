@@ -5,9 +5,9 @@ Thank you for your interest in contributing! This document outlines the process 
 ## Development Setup
 
 1. **Fork** the repository and clone it locally.
-2. Open the project in **Android Studio** (Hedgehog 2023.1+ recommended).
+2. Open the project in a current stable **Android Studio** that can sync Android Gradle Plugin 9.5.
 3. Wait for Gradle sync to complete.
-4. Run `./gradlew assembleDebug` to verify the build.
+4. Run `./gradlew assembleFullDebug assembleLiteDebug` to verify both editions.
 
 ### Prerequisites
 
@@ -17,7 +17,7 @@ Thank you for your interest in contributing! This document outlines the process 
 
 ### Model Files
 
-Most AI features require ONNX/TFLite model files in [`app/src/main/assets/models/`](app/src/main/assets/models/). Run [`scripts/download_models.sh`](scripts/download_models.sh) after cloning to fetch binary models excluded from Git. See the [README](README.md#下载模型) for the current model and privacy notes.
+Most on-device AI features need ONNX and TFLite files under [`app/src/main/assets/models/`](app/src/main/assets/models/). Those binaries are not in Git. After cloning, run [`scripts/download_models.sh`](scripts/download_models.sh). The PC companion’s five slots are exported separately with [`scripts/export_pc_model_suite.py`](scripts/export_pc_model_suite.py). The [README model-files section](README.md#模型文件) describes both, and where photo data stays.
 
 ### Scope of Extensions
 
@@ -52,12 +52,16 @@ docs: update plugin API documentation
 
 ### Testing
 
-```bash
-# Run unit tests
-./gradlew testDebugUnitTest
+The app is one module with `full` and `lite` product flavors, so test and assemble tasks are flavor-specific.
 
-# Run a specific test class
-./gradlew testDebugUnitTest --tests "com.renyxin.localalbum.core.plugin.PluginRegistryTest"
+```bash
+./gradlew testFullDebugUnitTest testLiteDebugUnitTest
+
+# One test class, on the flavor that contains it
+./gradlew testFullDebugUnitTest --tests "com.renyxin.localalbum.core.plugin.PluginRegistryTest"
+
+# PC companion
+PYTHONPATH=pc_scanner/src python3 -m pytest pc_scanner/tests -q
 ```
 
 Write tests for:
@@ -69,8 +73,8 @@ Write tests for:
 
 ### Pull Request Process
 
-1. Ensure `./gradlew testDebugUnitTest` passes
-2. Ensure `./gradlew assembleDebug` builds without errors
+1. Ensure `./gradlew testFullDebugUnitTest testLiteDebugUnitTest` passes, and `pytest pc_scanner/tests` passes when you touch the companion
+2. Ensure `./gradlew assembleFullDebug assembleLiteDebug` builds without errors
 3. Update documentation if applicable
 4. Add a changelog entry under `[Unreleased]` in `CHANGELOG.md`
 5. Submit PR with a clear description of changes

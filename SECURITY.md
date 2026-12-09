@@ -4,7 +4,8 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.1.x   | :white_check_mark: |
+| 0.3.x   | :white_check_mark: |
+| < 0.3   | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -43,7 +44,8 @@ External APK/Dex plugin loading is hidden and experimental, and is **not** a sup
 
 ## Best Practices for Users
 
-- LocalAlbum performs media indexing and supported AI inference **on-device**. Network access is used only for model downloads and remote model-catalog requests initiated by the app.
+- Indexing and AI run on the phone, or on a PC companion you start yourself. The phone client accepts loopback, `.local` / `.lan`, RFC1918, and `100.64.0.0/10` private-tunnel addresses, and rejects public hosts.
+- Photos and videos stay on the phone or on storage you mount. They are not uploaded to a public service. Model weights move only when you run a documented download or export script, or when the phone fetches a text-companion package from that private companion.
 - Protect JSON exports and imported model files as private data.
 - The app requests media access to index user-selected local media and an optional notification permission to display long-running scan progress.
 - Model files (ONNX/TFLite/PyTorch) are executed locally through the bundled runtimes; download models only from the documented project source.

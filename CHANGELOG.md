@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Rewrote the project introduction so the Chinese and English guides describe the same product: phone-only use, the private-network PC companion, and portable USB/NAS libraries. Added an English companion guide and corrected the security support range.
+
 ## [0.3.1] - 2026-12-03
 
 ### Fixed
