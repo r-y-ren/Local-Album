@@ -48,6 +48,13 @@ class LanUpgradeWorker(
         val inputJobTotal = inputData.getInt(KEY_JOB_TOTAL, 0)
         val completedOffset = inputData.getInt(KEY_COMPLETED_OFFSET, 0)
         val failedOffset = inputData.getInt(KEY_FAILED_OFFSET, 0)
+        val skippedCompanionSpaces = inputData.getStringArray(KEY_SKIPPED_COMPANION_SPACES)
+            ?.mapNotNull { it?.trim()?.takeIf(String::isNotEmpty) }
+            ?.toSet()
+            ?: emptySet()
+        val inputLastCompanionError = inputData.getString(KEY_LAST_COMPANION_ERROR)
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
         val pendingCounts = runCatching { client.queryPendingCounts() }.getOrNull()
         val effectiveTotal = maxOf(
             if (inputJobTotal > 0) inputJobTotal else (pendingCounts?.total ?: 0),
@@ -133,6 +140,7 @@ class LanUpgradeWorker(
                         serverBaseUrl = serverBaseUrl,
                         maxItems = maxItems,
                         runVlm = runVlm,
+                        skipCompanionSpaces = skippedCompanionSpaces,
                         shouldStop = { isStopped },
                         onCompanionProgress = { spaceId, bytesRead, totalBytes ->
                             val pct = if (totalBytes > 0L) {
@@ -278,7 +286,22 @@ class LanUpgradeWorker(
                 val hasNext = summary.hasMorePending && !isStopped &&
                     (summary.upgradedCount > 0 || summary.skippedMissingCount > 0)
                 val nextCompletedOffset = completedOffset + summary.upgradedCount + summary.skippedMissingCount
+                val mergedSkippedCompanions = (skippedCompanionSpaces + summary.failedCompanionSpaces).toList()
+                val effectiveCompanionError = summary.lastCompanionError ?: inputLastCompanionError
                 if (hasNext) {
+                    if (summary.failedCompanionSpaces.isNotEmpty() && !summary.lastCompanionError.isNullOrBlank()) {
+                        client.reportClientStatusBestEffort(
+                            serverBaseUrl = serverBaseUrl,
+                            payload = JSONObject().apply {
+                                put("phase", "upgrading")
+                                put("deviceName", deviceName)
+                                put("clientTotal", finalTotal)
+                                put("clientCompleted", finalDone)
+                                put("clientFailed", finalFailed)
+                                put("phaseLabel", "文本伴侣包注册失败（后续批次将跳过重下）：${summary.lastCompanionError}")
+                            },
+                        )
+                    }
                     appendSuccessor(
                         context = applicationContext,
                         serverBaseUrl = serverBaseUrl,
@@ -290,16 +313,18 @@ class LanUpgradeWorker(
                         failedOffset = finalFailed,
                         jobImagesTotal = jobImagesTotal,
                         jobVideosTotal = jobVideosTotal,
+                        skippedCompanionSpaces = mergedSkippedCompanions,
+                        lastCompanionError = effectiveCompanionError,
                     )
                 } else {
-                    val compWarn = if (summary.failedCompanionSpaces.isNotEmpty() && !summary.lastCompanionError.isNullOrBlank()) {
-                        "；伴侣包同步失败：${summary.lastCompanionError}"
+                    val compWarn = if (mergedSkippedCompanions.isNotEmpty() && !effectiveCompanionError.isNullOrBlank()) {
+                        "；伴侣包同步失败：$effectiveCompanionError"
                     } else {
                         ""
                     }
                     val endPhase = when {
                         isStopped -> "cancelled"
-                        summary.failedCompanionSpaces.isNotEmpty() && summary.totalAttempted == 0 -> "failed"
+                        mergedSkippedCompanions.isNotEmpty() && summary.totalAttempted == 0 -> "failed"
                         else -> "completed"
                     }
                     val endLabel = when {
@@ -321,15 +346,15 @@ class LanUpgradeWorker(
                         },
                     )
                 }
-                val compWarn = if (summary.failedCompanionSpaces.isNotEmpty() && !summary.lastCompanionError.isNullOrBlank()) {
-                    "（注意：文本伴侣包注册失败：${summary.lastCompanionError}）"
+                val compWarn = if (mergedSkippedCompanions.isNotEmpty() && !effectiveCompanionError.isNullOrBlank()) {
+                    "（注意：文本伴侣包注册失败：$effectiveCompanionError）"
                 } else {
                     ""
                 }
                 val doneMsg = when {
                     summary.totalAttempted == 0 && completedOffset == 0 ->
-                        if (summary.failedCompanionSpaces.isNotEmpty() && !summary.lastCompanionError.isNullOrBlank()) {
-                            "文本伴侣包同步失败：${summary.lastCompanionError}"
+                        if (mergedSkippedCompanions.isNotEmpty() && !effectiveCompanionError.isNullOrBlank()) {
+                            "文本伴侣包同步失败：$effectiveCompanionError"
                         } else {
                             "本机暂无待升级的媒体文件（已全部为最新或无本地媒体）"
                         }
@@ -342,7 +367,7 @@ class LanUpgradeWorker(
                     }
                 }
                 if (summary.totalAttempted == 0 && completedOffset == 0 &&
-                    summary.failedCompanionSpaces.isNotEmpty() && !summary.lastCompanionError.isNullOrBlank()
+                    mergedSkippedCompanions.isNotEmpty() && !effectiveCompanionError.isNullOrBlank()
                 ) {
                     Result.failure(workDataOf(KEY_STATUS_MESSAGE to doneMsg))
                 } else {
@@ -438,6 +463,8 @@ class LanUpgradeWorker(
         const val KEY_FAILED_OFFSET = "failed_offset"
         const val KEY_JOB_IMAGES_TOTAL = "job_images_total"
         const val KEY_JOB_VIDEOS_TOTAL = "job_videos_total"
+        const val KEY_SKIPPED_COMPANION_SPACES = "skipped_companion_spaces"
+        const val KEY_LAST_COMPANION_ERROR = "last_companion_error"
         internal const val DEFAULT_MAX_ITEMS_PER_BATCH = 20
 
         private fun progressPercent(completed: Int, total: Int): Int {
@@ -504,6 +531,8 @@ class LanUpgradeWorker(
             failedOffset: Int = 0,
             jobImagesTotal: Int = 0,
             jobVideosTotal: Int = 0,
+            skippedCompanionSpaces: List<String> = emptyList(),
+            lastCompanionError: String? = null,
         ) {
             val request = buildRequest(
                 serverBaseUrl = serverBaseUrl.trim(),
@@ -515,6 +544,8 @@ class LanUpgradeWorker(
                 failedOffset = failedOffset,
                 jobImagesTotal = jobImagesTotal,
                 jobVideosTotal = jobVideosTotal,
+                skippedCompanionSpaces = skippedCompanionSpaces,
+                lastCompanionError = lastCompanionError,
             )
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 UNIQUE_WORK_NAME,
@@ -533,6 +564,8 @@ class LanUpgradeWorker(
             failedOffset: Int = 0,
             jobImagesTotal: Int = 0,
             jobVideosTotal: Int = 0,
+            skippedCompanionSpaces: List<String> = emptyList(),
+            lastCompanionError: String? = null,
         ) = OneTimeWorkRequestBuilder<LanUpgradeWorker>()
             .setConstraints(
                 Constraints.Builder()
@@ -551,6 +584,8 @@ class LanUpgradeWorker(
                     KEY_FAILED_OFFSET to failedOffset,
                     KEY_JOB_IMAGES_TOTAL to jobImagesTotal,
                     KEY_JOB_VIDEOS_TOTAL to jobVideosTotal,
+                    KEY_SKIPPED_COMPANION_SPACES to skippedCompanionSpaces.toTypedArray(),
+                    KEY_LAST_COMPANION_ERROR to (lastCompanionError ?: ""),
                 ),
             )
             .build()

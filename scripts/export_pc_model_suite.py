@@ -402,17 +402,52 @@ def cmd_xlmr_clip(args: argparse.Namespace) -> int:
                 projected = self.text.proj(pooled)
                 return torch.nn.functional.normalize(projected.float(), dim=-1)
 
-        vis_wrapper = _VisualWrapper(model.visual, vis_fp16).eval()
-        txt_wrapper = _TextWrapper(model.text, txt_fp16).eval()
+        companion_prec = getattr(args, "companion_precision", "int8") or "int8"
+        if companion_prec == "same":
+            companion_prec = args.text_precision
+        need_companion = companion_prec != args.text_precision or txt_fp16
+        if need_companion and companion_prec == "fp16":
+            # Android ONNX Runtime 1.19.2 CPUExecutionProvider lacks MLFloat16 kernels for
+            # LayerNormalization/Erf/Softmax/MatMul, so always ship an INT8/FP32 CPU companion.
+            companion_prec = "int8"
+
+        comp_raw = tmp / "text_companion_fp32_raw.onnx"
+        if need_companion:
+            # Export companion text encoder BEFORE _TextWrapper(..., use_fp16=True) mutates model.text in-place.
+            txt_fp32_wrapper = _TextWrapper(model.text, use_fp16=False).eval()
+        else:
+            txt_fp32_wrapper = None
 
         with torch.no_grad():
             dummy_img = torch.randn(1, 3, image_size, image_size, dtype=torch.float32)
-            emb_dim = int(vis_wrapper(dummy_img).shape[-1])
             dummy_ids = torch.zeros(1, max_seq_len, dtype=torch.long)
             dummy_ids[0, 0] = 0
             dummy_ids[0, 1] = 2
             dummy_mask = torch.zeros(1, max_seq_len, dtype=torch.long)
             dummy_mask[0, :2] = 1
+
+        if txt_fp32_wrapper is not None:
+            print(f"[2b/5] Exporting Android-CPU companion text encoder from pristine FP32 (target={companion_prec}) ...")
+            torch.onnx.export(
+                txt_fp32_wrapper,
+                (dummy_ids, dummy_mask),
+                str(comp_raw),
+                input_names=["input_ids", "attention_mask"],
+                output_names=["text_embeddings"],
+                dynamic_axes={
+                    "input_ids": {0: "batch_size"},
+                    "attention_mask": {0: "batch_size"},
+                    "text_embeddings": {0: "batch_size"},
+                },
+                opset_version=17,
+                do_constant_folding=True,
+            )
+
+        vis_wrapper = _VisualWrapper(model.visual, vis_fp16).eval()
+        txt_wrapper = _TextWrapper(model.text, txt_fp16).eval()
+
+        with torch.no_grad():
+            emb_dim = int(vis_wrapper(dummy_img).shape[-1])
             txt_dim = int(txt_wrapper(dummy_ids, dummy_mask).shape[-1])
             assert emb_dim == txt_dim, f"Dim mismatch visual={emb_dim} vs text={txt_dim}"
 
@@ -473,10 +508,28 @@ def cmd_xlmr_clip(args: argparse.Namespace) -> int:
         vis_final = _finalize_onnx(vis_raw, tmp / vis_name, args.visual_precision)
         txt_final = _finalize_onnx(txt_raw, tmp / txt_name, args.text_precision)
 
+        comp_name: str | None = None
+        comp_final: Path | None = None
+        if need_companion:
+            print(f"[4b/5] Finalizing Android-CPU companion text encoder (precision={companion_prec}) ...")
+            comp_name = f"xlmr_vith14_text_pruned_{companion_prec}.onnx"
+            comp_final = _finalize_onnx(comp_raw, tmp / comp_name, companion_prec)
+            print(
+                f"      companion={comp_final.stat().st_size / (1024**2):.1f} MiB ({companion_prec})"
+            )
+
         print(
             f"      visual={vis_final.stat().st_size / (1024**2):.1f} MiB ({args.visual_precision}), "
             f"text={txt_final.stat().st_size / (1024**2):.1f} MiB ({args.text_precision})"
         )
+
+        files_map: dict[str, str] = {
+            "visualModel": vis_name,
+            "textModel": txt_name,
+            "tokenizerJson": "tokenizer.json",
+        }
+        if comp_name is not None:
+            files_map["companionTextModel"] = comp_name
 
         manifest = {
             "schemaVersion": 2,
@@ -492,12 +545,9 @@ def cmd_xlmr_clip(args: argparse.Namespace) -> int:
                 f"OpenCLIP {model_name} ({pretrained}), lossless CN/EN/JP vocab-pruned "
                 f"({stats['originalVocabSize']}->{stats['prunedVocabSize']}), "
                 f"visual={args.visual_precision}, text={args.text_precision}"
+                + (f", companion={companion_prec}" if comp_name else "")
             ),
-            "files": {
-                "visualModel": vis_name,
-                "textModel": txt_name,
-                "tokenizerJson": "tokenizer.json",
-            },
+            "files": files_map,
             "contract": {
                 "imageSize": image_size,
                 "embeddingDim": emb_dim,
@@ -521,15 +571,18 @@ def cmd_xlmr_clip(args: argparse.Namespace) -> int:
             },
         }
         print("[5/5] Packaging ...")
+        members: dict[str, Path | bytes] = {
+            vis_name: vis_final,
+            txt_name: txt_final,
+            "tokenizer.json": pruned_tok_bytes,
+        }
+        if comp_name is not None and comp_final is not None:
+            members[comp_name] = comp_final
         _write_package_zip_or_dir(
             Path(args.out_dir),
             "xlm-roberta-large-vit-h-14",
             manifest,
-            {
-                vis_name: vis_final,
-                txt_name: txt_final,
-                "tokenizer.json": pruned_tok_bytes,
-            },
+            members,
         )
     return 0
 
@@ -793,6 +846,7 @@ def cmd_all(args: argparse.Namespace) -> int:
                 max_seq_len=77,
                 visual_precision=args.visual_precision,
                 text_precision=args.text_precision,
+                companion_precision=args.companion_precision,
                 model_version=1,
                 no_cjk=False,
                 no_jp=False,
@@ -860,6 +914,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_xlmr.add_argument("--max-seq-len", type=int, default=77)
     p_xlmr.add_argument("--visual-precision", choices=["fp16", "fp32", "int8"], default="fp16")
     p_xlmr.add_argument("--text-precision", choices=["fp16", "fp32", "int8"], default="fp16")
+    p_xlmr.add_argument(
+        "--companion-precision",
+        choices=["int8", "fp32", "same"],
+        default="int8",
+        help="Precision of Android-CPU text_package.zip encoder (int8 avoids missing FP16 CPU kernels on ORT 1.19)",
+    )
     p_xlmr.add_argument("--model-version", type=int, default=1)
     p_xlmr.add_argument("--no-cjk", action="store_true")
     p_xlmr.add_argument("--no-jp", action="store_true")
@@ -894,6 +954,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_all = sub.add_parser("all", help="Download & package all 4 new offline models into --out-dir")
     p_all.add_argument("--visual-precision", choices=["fp16", "fp32", "int8"], default="fp16")
     p_all.add_argument("--text-precision", choices=["fp16", "fp32", "int8"], default="fp16")
+    p_all.add_argument("--companion-precision", choices=["int8", "fp32", "same"], default="int8")
     p_all.add_argument("--asr-precision", choices=["int8", "fp32"], default="int8")
     p_all.add_argument("--zh-csv", default=None, help="Optional static EN->ZH CSV for wd-tagger")
     p_all.set_defaults(func=cmd_all)

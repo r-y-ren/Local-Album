@@ -17,7 +17,7 @@ Thank you for your interest in contributing! This document outlines the process 
 
 ### Model Files
 
-Most on-device AI features need ONNX and TFLite files under [`app/src/main/assets/models/`](app/src/main/assets/models/). Those binaries are not in Git. After cloning, run [`scripts/download_models.sh`](scripts/download_models.sh). The PC companion’s five slots are exported separately with [`scripts/export_pc_model_suite.py`](scripts/export_pc_model_suite.py). The [README model-files section](README.md#模型文件) describes both, and where photo data stays.
+Most on-device AI features need ONNX and TFLite files under [`app/src/main/assets/models/`](app/src/main/assets/models/). Those binaries are not in Git. After cloning, run [`scripts/download_models.sh`](scripts/download_models.sh). The PC companion’s semantic, scene, face, and speech slots are exported with [`scripts/export_pc_model_suite.py`](scripts/export_pc_model_suite.py). That export is for building the Release archive. The user-facing install is the archive itself; see the local-test section of the [companion guide](docs/PC_COMPANION_GUIDE.en.md) while this build is unpublished. The [README model-files section](README.md#模型文件) describes both, and where photo data stays.
 
 ### Scope of Extensions
 

@@ -196,6 +196,7 @@ class LanMediaUpgradeClient(
         serverBaseUrl: String,
         capabilities: CapabilitiesResponse,
         forceRefresh: Boolean = false,
+        skipSpaces: Set<String> = emptySet(),
         onDownloadProgress: ((spaceId: String, bytesRead: Long, totalBytes: Long) -> Unit)? = null,
         onAlreadyCached: ((spaceId: String) -> Unit)? = null,
         onRegisterError: ((spaceId: String, errorMessage: String) -> Unit)? = null,
@@ -207,6 +208,7 @@ class LanMediaUpgradeClient(
 
         for (space in capabilities.spaces) {
             if (!space.textPackageAvailable) continue
+            if (!forceRefresh && space.spaceId in skipSpaces) continue
             if (!forceRefresh && registry.hasSpace(space.spaceId)) {
                 onAlreadyCached?.invoke(space.spaceId)
                 continue
@@ -352,6 +354,7 @@ class LanMediaUpgradeClient(
         maxItems: Int = DEFAULT_BATCH_SIZE,
         runVlm: Boolean = true,
         forceRefreshCompanions: Boolean = false,
+        skipCompanionSpaces: Set<String> = emptySet(),
         shouldStop: () -> Boolean = { false },
         onCompanionProgress: ((spaceId: String, bytesRead: Long, totalBytes: Long) -> Unit)? = null,
         onCompanionAlreadyCached: ((spaceId: String) -> Unit)? = null,
@@ -370,6 +373,7 @@ class LanMediaUpgradeClient(
             serverBaseUrl = normalizedBase,
             capabilities = capabilities,
             forceRefresh = forceRefreshCompanions,
+            skipSpaces = skipCompanionSpaces,
             onDownloadProgress = onCompanionProgress,
             onAlreadyCached = onCompanionAlreadyCached,
             onRegisterError = { _, msg -> lastCompanionError = msg },

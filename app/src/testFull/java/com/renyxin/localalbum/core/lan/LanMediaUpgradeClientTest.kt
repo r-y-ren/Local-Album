@@ -1024,4 +1024,115 @@ class LanMediaUpgradeClientTest {
             validateOutputs: (List<ModelRuntimeVerifier.ProbedOutput>) -> Unit,
         ) = error("Unused")
     }
+
+    @Test
+    fun `failing companion download is not repeated across skipped spaces or worker batches`() = runBlocking {
+        workManagerHelper.install(context)
+
+        val img1 = tempFolder.newFile("c_fail_1.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val img2 = tempFolder.newFile("c_fail_2.jpg").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+        val m1 = insertLocalMedia(img1, MediaType.IMAGE)
+        val m2 = insertLocalMedia(img2, MediaType.IMAGE)
+
+        val pkgZip = ModelImportTestFixtures.createValidV2CompanionZip(
+            targetFile = tempFolder.newFile("bad_fp16_companion.zip"),
+            providerId = "imported:semantic:fp16_fail",
+            modelId = "fp16-text",
+            displayName = "FP16 Fail",
+            tokenizerType = "sentencepiece",
+            embeddingDim = 4,
+            maxSeqLen = 16,
+            pooling = "eos",
+            includeTokenTypeIds = false,
+            outputRank = 3,
+        )
+        val failSpaceId = SemanticVectorSpace(
+            providerId = "imported:semantic:fp16_fail",
+            modelId = "fp16-text",
+            modelVersion = 1,
+            dimension = 4,
+        ).spaceId
+        server.activeSpaceId = failSpaceId
+        server.registerTextPackage(failSpaceId, pkgZip.readBytes())
+
+        val failingVerifier = object : ModelRuntimeVerifier {
+            override suspend fun verifyOnnx(
+                modelFile: File,
+                timeoutMs: Long,
+                planInputs: (List<ModelRuntimeVerifier.ProbedTensor>, List<ModelRuntimeVerifier.ProbedTensor>) -> Map<String, ModelRuntimeVerifier.DummyInputSpec>,
+                validateOutputs: (List<ModelRuntimeVerifier.ProbedOutput>) -> Unit,
+            ) {
+                throw IllegalStateException("Unsupported fp16 LayerNormalization kernel")
+            }
+
+            override suspend fun verifyTflite(
+                modelFile: File,
+                timeoutMs: Long,
+                planInput: (List<ModelRuntimeVerifier.ProbedTensor>, List<ModelRuntimeVerifier.ProbedTensor>) -> ModelRuntimeVerifier.DummyInputSpec,
+                validateOutputs: (List<ModelRuntimeVerifier.ProbedOutput>) -> Unit,
+            ) = error("Unused")
+        }
+        val failingRegistry = TextCompanionRegistry(
+            modelsRootDir = tempFolder.newFolder("failing_models"),
+            sessionFactory = fakeCompanionSessionFactory(),
+            zipValidator = ZipModelSecurityValidator(),
+            contractValidator = ModelContractAndSmokeValidator(runtimeVerifier = failingVerifier),
+            tempStagingRootDir = tempFolder.newFolder("failing_staging"),
+        )
+        val client = LanMediaUpgradeClient(
+            context = context,
+            database = db,
+            textCompanionRegistry = failingRegistry,
+        )
+        LanUpgradeWorker.testClientProvider = { client }
+
+        // Direct check: skipSpaces suppresses repeat download
+        val caps = client.fetchCapabilities(server.baseUrl)
+        val (instSkipped, failSkipped) = client.syncTextCompanions(
+            serverBaseUrl = server.baseUrl,
+            capabilities = caps,
+            skipSpaces = setOf(failSpaceId),
+        )
+        assertTrue(instSkipped.isEmpty())
+        assertTrue(failSkipped.isEmpty())
+        assertEquals(0, server.recordedRequests.count { it.path.endsWith("/text_package.zip") })
+
+        // Worker batch 1 downloads once, fails verification, still upgrades img1, and enqueues successor
+        val worker1 = TestListenableWorkerBuilder<LanUpgradeWorker>(context)
+            .setInputData(
+                workDataOf(
+                    LanUpgradeWorker.KEY_SERVER_BASE_URL to server.baseUrl,
+                    LanUpgradeWorker.KEY_MAX_ITEMS_PER_BATCH to 1,
+                ),
+            )
+            .build()
+        val res1 = worker1.doWork()
+        assertTrue(res1 is androidx.work.ListenableWorker.Result.Success)
+        assertEquals(1, server.recordedRequests.count { it.path.endsWith("/text_package.zip") })
+        assertEquals("PC_HIGH", db.mediaDao().getByFilePathLight(m1.filePath)!!.syncTier)
+        assertFalse(failingRegistry.hasSpace(failSpaceId))
+        val infos = workManagerHelper.getWorkInfosForUniqueWork(context, LanUpgradeWorker.UNIQUE_WORK_NAME)
+        assertTrue(infos.any { !it.state.isFinished })
+
+        // Worker batch 2 with carried skipped space does not re-download and finishes img2 with companion warning
+        val worker2 = TestListenableWorkerBuilder<LanUpgradeWorker>(context)
+            .setInputData(
+                workDataOf(
+                    LanUpgradeWorker.KEY_SERVER_BASE_URL to server.baseUrl,
+                    LanUpgradeWorker.KEY_MAX_ITEMS_PER_BATCH to 1,
+                    LanUpgradeWorker.KEY_JOB_TOTAL to 2,
+                    LanUpgradeWorker.KEY_COMPLETED_OFFSET to 1,
+                    LanUpgradeWorker.KEY_SKIPPED_COMPANION_SPACES to arrayOf(failSpaceId),
+                    LanUpgradeWorker.KEY_LAST_COMPANION_ERROR to "Unsupported fp16 LayerNormalization kernel",
+                ),
+            )
+            .build()
+        val res2 = worker2.doWork()
+        assertTrue(res2 is androidx.work.ListenableWorker.Result.Success)
+        assertEquals(1, server.recordedRequests.count { it.path.endsWith("/text_package.zip") })
+        assertEquals("PC_HIGH", db.mediaDao().getByFilePathLight(m2.filePath)!!.syncTier)
+        val msg2 = (res2 as androidx.work.ListenableWorker.Result.Success).outputData
+            .getString(LanUpgradeWorker.KEY_STATUS_MESSAGE).orEmpty()
+        assertTrue("Expected companion failure notice in final message, got: $msg2", msg2.contains("文本伴侣包注册失败"))
+    }
 }

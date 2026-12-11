@@ -21,9 +21,9 @@ LocalAlbum is a photo library for Android 10 and later. It indexes the pictures 
 
 [下载正式版 / Download](https://github.com/r-y-ren/Local-Album/releases/latest) · [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md) · [PC companion guide](docs/PC_COMPANION_GUIDE.en.md) · [模型包规范 / Model packages](docs/MODEL_PACKAGE_SPEC.md) · [架构 / Architecture](ARCHITECTURE.md)
 
-当前版本 **0.3.1**。界面文案是中文；下面的英文说明会在每个入口旁标出应用里的原文字样。
+当前预发布是 **[0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1)**，测试还没有做完。稳定版仍是 [0.3.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.3.1)。界面文案是中文；下面的英文说明会在每个入口旁标出应用里的原文字样。
 
-The current release is **0.3.1**. The in-app UI is Chinese. The English guide below prints each control’s on-screen label next to its English name.
+The current pre-release is **[0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1)** and is not fully tested. The stable release remains [0.3.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.3.1). The in-app UI is Chinese. The English guide below prints each control’s on-screen label next to its English name.
 
 ---
 
@@ -63,10 +63,10 @@ The current release is **0.3.1**. The in-app UI is Chinese. The English guide be
 | 场景 | 你需要准备 | 然后做什么 |
 | --- | --- | --- |
 | **只在手机上用** | 安装 Full 或 Lite | 授予照片权限，在 **设置 → 扫描文件夹根目录** 加入 `DCIM` / `Pictures`，等扫描结束 |
-| **手机 + 电脑**（Full，推荐做大批量识别时使用） | 手机装 Full；电脑执行 `python LocalAlbum.py` | 浏览器打开 `http://127.0.0.1:8765`，把控制台给出的地址填进手机 **设置 → 局域网电脑全量 AI 升级**，点 **LAN 全量升级** |
+| **手机 + 电脑**（Full，推荐做大批量识别时使用） | 同一版本 Release 里的 Full 安装包和网页伴侣 | 解压并启动伴侣，浏览器打开 `http://127.0.0.1:8765`，把地址填进手机 **设置 → 局域网电脑全量 AI 升级**，点 **LAN 全量升级** |
 | **移动硬盘或 NAS** | 电脑先扫一遍该目录 | 手机 **设置 → 外置存储与共享卷** 里探测并挂载。原图可以迁到外置盘，AI 结果留在索引里 |
 
-逐步说明、WSL2 端口转发和文本伴侣包缓存见 [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md)。
+正式版会在同一个 GitHub Release 里提供手机安装包和网页伴侣，不需要克隆仓库。这一版还没上传，用法见 [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md)。
 
 ### 功能
 
@@ -90,21 +90,7 @@ Lite 的自动分析计划默认是空的，场景和质量只在你手动触发
 
 ### 启动电脑伴侣
 
-需要 Python 3.10+。视频抽帧和语音转写还需要系统 `PATH` 里有 `ffmpeg`。
-
-```bash
-pip install -e "./pc_scanner[server,imaging]"
-# NVIDIA：pip install onnxruntime-gpu
-# 仅 CPU：pip install onnxruntime
-# Windows 集显 / AMD：pip install onnxruntime-directml
-
-python scripts/export_pc_model_suite.py --out-dir dist/model_packages all
-python LocalAlbum.py
-```
-
-导出脚本会准备四个槽位：语义（`xlm-roberta-large-vit-h-14`，中/英/日词表裁剪）、场景（`wd-eva02-large-tagger-v3`）、人脸（`antelopev2`）、视频语音（SenseVoice-Small + Silero VAD）。把已有的 `ppocr-v6det-v5rec.zip` 放进同一目录后，OCR 槽位也就齐了。国内网络可加 `--hf-endpoint https://hf-mirror.com`。
-
-`LocalAlbum.py` 会选择可用的推理设备、在 `8765` 端口被占用时顺延，并打开浏览器。常用参数：`--device auto|cpu|cuda|directml|mps`、`--port`、`--model-dir`、`--no-browser`。网页里可以热重载模型、管理便携库目录、同步手机忽略规则，以及一键打开 USB 端口转发。
+预发布 [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1) 里有两份文件：文件名带 `fullRelease` 的手机安装包，以及网页伴侣压缩包。解压伴侣后按 [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md) 启动，把终端里的地址填进手机并点 **LAN 全量升级**。不需要克隆源代码。带 `lite` 的安装包没有这个入口。这一版还没有测试完。
 
 ### 系统要求
 
@@ -130,7 +116,7 @@ PYTHONPATH=pc_scanner/src python3 -m pytest pc_scanner/tests -q
 
 ### 模型文件
 
-端侧模型体积大，不放进 Git。克隆后运行 [`scripts/download_models.sh`](scripts/download_models.sh)，文件会进入 `app/src/main/assets/models/` 及对应 source set。电脑伴侣的五个槽位用上面的 `export_pc_model_suite.py` 导出到 `dist/model_packages/`。正式签名从根目录 `keystore.properties` 读取，该文件不要提交；没有密钥时仍可编译出未签名 APK。
+端侧模型体积大，不放进 Git。克隆后运行 [`scripts/download_models.sh`](scripts/download_models.sh)，文件会进入 `app/src/main/assets/models/` 及对应 source set。要在开发机上准备电脑伴侣的模型，用 `scripts/export_pc_model_suite.py` 导出到 `dist/model_packages/`。正式发给使用者的模型打在 Release 的网页伴侣包里，不走这条命令。正式签名从根目录 `keystore.properties` 读取，该文件不要提交；没有密钥时仍可编译出未签名 APK。
 
 ### 代码地图
 
@@ -178,10 +164,10 @@ One repository produces two installable apps:
 | Setup | What to install | What you do |
 | --- | --- | --- |
 | **Phone only** | Full or Lite | Grant photo access. Under **Settings → 扫描文件夹根目录** (scan-folder roots), add `DCIM` / `Pictures` and wait for the scan |
-| **Phone + PC** (Full; the practical choice for a large library) | Full on the phone, then `python LocalAlbum.py` on the computer | Open `http://127.0.0.1:8765`. Paste the console address into **Settings → 局域网电脑全量 AI 升级** (LAN full AI upgrade) and tap **LAN 全量升级** |
+| **Phone + PC** (Full; the practical choice for a large library) | The Full APK and the web companion package from the same Release | Unpack and start the companion, open `http://127.0.0.1:8765`, paste the address into **Settings → 局域网电脑全量 AI 升级**, and tap **LAN 全量升级** |
 | **USB drive or NAS** | Scan that folder on the PC first | On the phone, open **Settings → 外置存储与共享卷** (portable storage and shared volumes) and mount it. Originals can move to the external volume while tags, faces, and embeddings stay searchable |
 
-Step-by-step setup, WSL2 port forwarding, and the text-companion cache are in the [PC companion guide](docs/PC_COMPANION_GUIDE.en.md).
+The official download is one GitHub Release that contains both the phone app and the web companion. Cloning the repository is not part of that install. This build is not uploaded yet; see the [PC companion guide](docs/PC_COMPANION_GUIDE.en.md).
 
 ### Features
 
@@ -205,21 +191,7 @@ Lite’s automatic analysis plan is empty. Scene and quality run only when you a
 
 ### Start the PC companion
 
-Python 3.10 or newer. Video frames and speech-to-text also need `ffmpeg` on `PATH`.
-
-```bash
-pip install -e "./pc_scanner[server,imaging]"
-# NVIDIA: pip install onnxruntime-gpu
-# CPU only: pip install onnxruntime
-# Windows iGPU / AMD: pip install onnxruntime-directml
-
-python scripts/export_pc_model_suite.py --out-dir dist/model_packages all
-python LocalAlbum.py
-```
-
-The exporter fills four slots: semantic (`xlm-roberta-large-vit-h-14`, with a lossless Chinese / English / Japanese vocabulary trim), scene (`wd-eva02-large-tagger-v3`), face (`antelopev2`), and video speech (SenseVoice-Small + Silero VAD). Copy an existing `ppocr-v6det-v5rec.zip` into the same directory to fill the OCR slot. On a network where Hugging Face is slow, add `--hf-endpoint https://hf-mirror.com`.
-
-`LocalAlbum.py` picks an available execution provider, moves off port `8765` if that port is taken, and opens a browser. Useful flags: `--device auto|cpu|cuda|directml|mps`, `--port`, `--model-dir`, and `--no-browser`. In the console you can hot-reload models, manage portable-library folders, sync the phone’s ignore rules, and turn on USB port forwarding.
+Pre-release [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1) has two files: the APK whose name contains `fullRelease`, and the web companion archive. Unpack the companion and follow the [PC companion guide](docs/PC_COMPANION_GUIDE.en.md), then paste the address from the terminal into the phone and tap **LAN 全量升级**. There is no repository clone. The APK with `lite` in the name has no such screen. This pre-release is not fully tested.
 
 ### Requirements
 
@@ -245,7 +217,7 @@ PYTHONPATH=pc_scanner/src python3 -m pytest pc_scanner/tests -q
 
 ### Model files
 
-On-device weights are large and are not stored in Git. After cloning, [`scripts/download_models.sh`](scripts/download_models.sh) places them under `app/src/main/assets/models/` and the flavor source sets that need them. The five PC slots come from `export_pc_model_suite.py` into `dist/model_packages/`, as shown above. Release signing reads `keystore.properties` in the repo root; do not commit that file. A build without it still produces an unsigned APK.
+On-device weights are large and are not stored in Git. After cloning, [`scripts/download_models.sh`](scripts/download_models.sh) places them under `app/src/main/assets/models/` and the flavor source sets that need them. Preparing companion models on a development machine uses `scripts/export_pc_model_suite.py` into `dist/model_packages/`. The copy users receive is the companion archive on the Release, not that command. Release signing reads `keystore.properties` in the repo root; do not commit that file. A build without it still produces an unsigned APK.
 
 ### Where the code lives
 

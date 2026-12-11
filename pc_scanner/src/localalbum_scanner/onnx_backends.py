@@ -1286,12 +1286,12 @@ class ClipOnnxSemanticBackend:
 
     def build_cached_text_companion_zip(self, cache_root: Path) -> Path | None:
         files = self.pkg.manifest.get("files") or {}
-        text_rel = files.get("textModel")
-        if not text_rel:
+        companion_rel = files.get("companionTextModel") or files.get("textModel")
+        if not companion_rel:
             return None
         sig_size, sig_mtime = self.pkg.stat_signature()
         cache_root.mkdir(parents=True, exist_ok=True)
-        out_path = cache_root / f"{self._space_id}_{sig_size}_{sig_mtime}.zip"
+        out_path = cache_root / f"{self._space_id}_{sig_size}_{sig_mtime}_cpu_v2.zip"
         if out_path.is_file() and out_path.stat().st_size > 0:
             return out_path
 
@@ -1319,7 +1319,7 @@ class ClipOnnxSemanticBackend:
             rel = files.get(key)
             return self.pkg.read_member(str(rel)) if rel else None
 
-        text_bytes = self.pkg.read_member(str(text_rel))
+        text_bytes = self.pkg.read_member(str(companion_rel))
 
         raw_bindings = contract.get("inputBindings")
         if isinstance(raw_bindings, Mapping):

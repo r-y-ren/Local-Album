@@ -5,11 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0-rc.1] - 2026-12-11
+
+Pre-release. The PC companion and the phone upgrade path are not fully tested.
+
+### Added
+
+- PC companion web console, portable USB/NAS libraries, and LAN/USB AI upgrade for the Full edition. The phone Full APK and the companion archive are published together on the GitHub pre-release.
+- Android-CPU text companion export (`companionTextModel`, default INT8) so the phone package does not depend on FP16 CPU kernels missing from ONNX Runtime 1.19.2.
+- A failed text-companion download is remembered for the rest of the upgrade, and later batches skip downloading that space again.
 
 ### Changed
 
-- Rewrote the project introduction so the Chinese and English guides describe the same product: phone-only use, the private-network PC companion, and portable USB/NAS libraries. Added an English companion guide and corrected the security support range.
+- Chinese and English guides now describe the same install: download the Full APK and the companion archive from this pre-release, without cloning the repository.
 
 ## [0.3.1] - 2026-12-03
 

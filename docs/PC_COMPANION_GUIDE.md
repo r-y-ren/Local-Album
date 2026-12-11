@@ -1,135 +1,220 @@
-# LocalAlbum 电脑伴侣与远程 AI 升级使用指南
+# LocalAlbum 电脑伴侣使用指南
 
 [English](PC_COMPANION_GUIDE.en.md)
 
-LocalAlbum 电脑伴侣控制台把本机相册和外置存储上的 AI 识别放到你自己的电脑上跑。推理使用本机离线 ONNX Runtime（CPU / CUDA / DirectML / MPS），不调用云端推理接口，也不在电脑上留存媒体文件。
+电脑伴侣把照片和视频的 AI 识别放到你自己的电脑上跑。推理用本机的 ONNX Runtime（CPU、NVIDIA CUDA、Windows DirectML 或 Apple CoreML），不调用云端推理接口，也不在电脑上保存媒体文件。
 
-> 适用范围：**仅 Full 版**支持接入电脑伴侣远程 AI 升级与自然语言文本伴侣包（`text_package.zip`）；Lite 版专注轻量媒体浏览与索引，不含语义/人脸/OCR 批量增强。
+只有 **Full** 版能连接电脑。文件名里带 `lite` 的安装包没有「局域网电脑全量 AI 升级」。
 
----
+> 当前预发布是 **[v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1)**，测试还没有做完。这个 Release 同时提供手机 Full 安装包和网页伴侣压缩包。下载这两份即可，不需要克隆源代码。
+>
+> 稳定版 0.3.1 没有这一版网页伴侣。请让手机安装包和伴侣压缩包来自同一次预发布。从源码试跑的步骤在文末 [本地测试](#本地测试)。
 
-## 一、界面总览（一目了然）
+网页控制台打开后是这样：
 
-### 电脑网页控制台（`python LocalAlbum.py` 启动后访问 `http://127.0.0.1:8765`）
-
-| 概览与统一进度 | 离线 AI 模型热管理 | 手机连接（Wi-Fi / USB） |
+| 概览与进度 | 离线 AI 模型 | 手机连接 |
 | :--: | :--: | :--: |
 | <img src="../Renderings/Web%20Console%20Dashboard.jpg" alt="概览与进度" width="320" /> | <img src="../Renderings/Web%20Console%20Models.jpg" alt="离线 AI 模型" width="320" /> | <img src="../Renderings/Web%20Console%20Connect.jpg" alt="手机连接" width="320" /> |
 
-### 手机端对应入口（Android Full 版 →「设置」与「照片 / 相册」）
+手机上对应的是：
 
-| 外置存储 / NAS 与冷归档 | 局域网电脑全量 AI 升级 | 本机 + 外置统一浏览 |
+| 外置存储与冷归档 | 局域网电脑全量 AI 升级 | 本机与外置相册 |
 | :--: | :--: | :--: |
 | <img src="../Renderings/Portable%20Volumes.jpg" alt="外置存储与共享卷" width="240" /> | <img src="../Renderings/Companion%20Upgrade.jpg" alt="局域网电脑全量 AI 升级" width="240" /> | <img src="../Renderings/Albums%20Portable.jpg" alt="本机与外置相册" width="240" /> |
 
 ---
 
-## 二、网页伴侣端使用步骤（PC 端）
+## 正式版怎么拿到
 
-### 第 1 步：安装电脑端运行环境
+打开**这一版**的 Release 页面（不是更早版本的页面），下载：
 
-- **Python 3.10+**
-- 安装控制台与图像依赖：
-  ```bash
-  pip install -e "./pc_scanner[server,imaging]"
-  ```
-- 安装 ONNX Runtime 推理后端（按硬件二选一）：
-  - **NVIDIA 显卡（推荐 CUDA）**：`pip install onnxruntime-gpu pillow numpy`（启动时会自动调用 `ort.preload_dlls()` 查找 pip 安装的 CUDA 12 / cuDNN 9 动态库）
-  - **CPU / Windows DirectML**：`pip install onnxruntime pillow numpy`（或 `onnxruntime-directml`）
-- **视频分析提示**：如需处理视频关键帧与语音转写（ASR），请确保系统 `PATH` 中已安装 `ffmpeg`。
+| 文件 | 装在哪里 |
+| --- | --- |
+| 文件名带 `fullRelease` 的 APK | 手机 |
+| 网页伴侣压缩包 | 电脑。解压后能看到 `LocalAlbum.py`，以及 `dist/model_packages/` 里本次附带的离线模型 |
 
-### 第 2 步：一键准备 5 槽位离线 ONNX 模型
+两份文件来自同一次发布，版本才对得上。带 `lite` 的 APK 不能连接电脑。
 
-伴侣默认读取仓库根目录的 `dist/model_packages/`（也可在网页里改为任意文件夹）。首次使用执行：
+电脑还需要 Python 3.10 或更高，用来运行解压后的伴侣。不需要安装 Git。视频转写需要 `ffmpeg`；只用照片可以先不装。USB 连接需要 `adb`；用 Wi-Fi 可以先不装。手机和电脑要在同一个 Wi-Fi，或用一根数据线。会把设备互相隔离的访客网络连不上。
+
+---
+
+## 第 1 步：安装手机
+
+1. 从这一版 Release 下载 Full APK，在手机上打开并安装。系统若询问未知来源，允许这一次。
+2. 打开 LocalAlbum，允许「照片和视频」（Android 13+）或「所有文件访问」（Android 10–12）。
+3. 进入 **设置 → 扫描文件夹根目录**，点 `+ DCIM` 或 `+ Pictures`，等照片页出现缩略图。
+4. 建议打开同一页上的 **仅由电脑执行 AI 识别**。之后手机只入库和生成缩略图，识别留给电脑。
+
+电脑还没启动之前，不必点升级。
+
+---
+
+## 第 2 步：在电脑上启动网页伴侣
+
+1. 从同一个 Release 下载网页伴侣压缩包，解压到一个固定目录，例如「文档」里的 `LocalAlbum`。以后每次都用这个目录。
+2. 安装 [Python 3.10+](https://www.python.org/downloads/)。Windows 安装器勾选 **Add python.exe to PATH**。装完后新开一个终端：
+
+   ```powershell
+   py -3 --version
+   ```
+
+   macOS / Linux 用 `python3 --version`。版本号应是 3.10 或更高。
+
+3. 进入解压后的目录（这个目录里有 `LocalAlbum.py`），建立虚拟环境并安装伴侣。Windows PowerShell：
+
+   ```powershell
+   py -3 -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   python -m pip install -e "./pc_scanner[server,imaging]"
+   ```
+
+   若激活被拦住，先执行 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`，再激活一次。
+
+   macOS 和 Linux：
+
+   ```bash
+   python3 -m venv .venv
+   source .venv/bin/activate
+   python -m pip install -e "./pc_scanner[server,imaging]"
+   ```
+
+4. 提示符出现 `(.venv)` 后，**只装一个** ONNX Runtime：
+
+   | 电脑 | 命令 |
+   | --- | --- |
+   | NVIDIA 显卡 | `python -m pip install onnxruntime-gpu` |
+   | 只有 CPU | `python -m pip install onnxruntime` |
+   | Windows 核显或 AMD，使用 DirectML | `python -m pip install onnxruntime-directml` |
+
+5. 启动：
+
+   ```bash
+   python LocalAlbum.py
+   ```
+
+终端会打印本机地址 `http://127.0.0.1:8765`、局域网地址和推理设备，并打开浏览器。然后确认：
+
+- 「推理设备」是 CUDA、DirectML、Apple MPS 或 CPU。若提示未安装 onnxruntime，回到上一步，在这个 `.venv` 里安装，再启动。
+- 左侧 **离线 AI 模型** 里能看到压缩包里的模型。这一页是空的，先确认解压后的 `dist/model_packages/` 里有文件，并重新从同一个 Release 下载。更大的电脑端模型可以用包内的 `scripts/export_pc_model_suite.py` 导出。
+- 端口被占用时，终端会写明新端口。手机上填这个端口。
+
+这个窗口要一直开着。关掉浏览器不会停止服务，在该终端按 **Ctrl+C** 才会停。
+
+可选参数：`--device auto|cpu|cuda|directml|mps`、`--port`、`--model-dir`、`--no-browser`。
+
+---
+
+## 第 3 步：让手机找到这台电脑
+
+### 同一个 Wi-Fi
+
+1. 手机和电脑连接同一个路由器。
+2. 浏览器打开 **手机连接**，在 **Wi-Fi 局域网连接** 里点 **一键复制**。
+3. Windows 防火墙若询问，允许 Python 访问**专用网络**。
+
+### USB 数据线
+
+第一次传输文本包大约 780 MB 或更大，有线更稳。
+
+1. 手机 **设置 → 关于手机**，连续点「版本号」打开开发者选项，再打开 **USB 调试**，数据线插上后允许这台电脑。
+2. 安装 Android Platform-Tools，使终端里的 `adb devices` 能看到一台 `device`。Windows 可用 `winget install Google.PlatformTools`，macOS 用 `brew install android-platform-tools`，Debian/Ubuntu 用 `sudo apt install adb`。
+3. 回到网页 **手机连接**，点 **刷新设备**，再点 **一键开启 USB 转发**。
+4. 手机里填页面上的 `http://127.0.0.1:8765`（端口以页面为准），不填电脑的局域网 IP。
+
+手机和电脑都在 Tailscale、Headscale 或 WireGuard 里时，可以填电脑的隧道地址，例如 `http://100.x.x.x:8765`。公网域名和公网 IP 会被拒绝。
+
+---
+
+## 第 4 步：开始第一次识别
+
+1. 手机打开 **设置 → 局域网电脑全量 AI 升级**。
+2. 把上一步的地址粘贴到 **电脑伴侣服务地址**。
+3. 点 **LAN 全量升级**。
+
+第一次会先下载 `text_package.zip`（大约 780 MB 或更大）并保存在手机上。同一套语义模型之后会跳过这次下载。
+
+进度在手机这张卡片上，也在电脑 **概览与进度** 里。右上角可切到 **手机远程**；没有本地扫描时，**自动** 也会显示这次升级。
+
+完成后，手机可以按文字、场景或自然语言搜索。文本包已经在手机上时，语义搜索不需要电脑开着。新照片、人物和视频转写，要在电脑服务运行时再升级一次。
+
+可以打开 **家庭 Wi-Fi 且充电时自动升级**，以后在家充电会自己开始。
+
+视频要有文字稿时，另外安装 `ffmpeg` 并新开终端，确认 `ffmpeg -version` 有输出。Windows 可用 `winget install Gyan.FFmpeg`。
+
+---
+
+## 以后每次使用
+
+网页伴侣的目录留着，不用重新下载。
 
 ```bash
-# 从 Hugging Face 下载并导出 4 套新模型（国内网络可追加 --hf-endpoint https://hf-mirror.com）
-python scripts/export_pc_model_suite.py --out-dir dist/model_packages all
-```
-
-然后将已有 OCR 模型包 `ppocr-v6det-v5rec.zip` 也放入 `dist/model_packages/` 即可凑齐完整 5 槽位：
-
-| 槽位 | 默认模型 | 作用说明 |
-| --- | --- | --- |
-| `core:semantic` | `xlm-roberta-large-vit-h-14` | 中/英/日 **无损词表裁剪** 语义搜索（`fp16` 导出），自动生成手机端 `text_package.zip` |
-| `core:scene` | `wd-eva02-large-tagger-v3` | 真人 / 动画多标签识别，支持可选本地静态 `en,zh` 标签对照 CSV 写入中文检索索引 |
-| `core:face` | `antelopev2` / `insightface-buffalo-l` | 512 维人脸检测与特征提取，兼容手机端聚类与人物命名 |
-| `core:ocr` | `ppocr-v6det-v5rec` | 中英文文字检测与 OCR 全文索引 |
-| `video:asr` | `SenseVoice-Small` + `Silero VAD` | 视频静音切片 + 中/英/日/韩/粤语音转写，写入视频时间轴 |
-
-> 模型格式校验规范见 [模型包规范（MODEL_PACKAGE_SPEC.md）](MODEL_PACKAGE_SPEC.md)。
-
-### 第 3 步：一行命令启动控制台
-
-```bash
+cd 解压后的目录
+source .venv/bin/activate          # Windows PowerShell：.\.venv\Scripts\Activate.ps1
 python LocalAlbum.py
 ```
 
-启动成功后终端会输出本机地址 `http://127.0.0.1:8765`、局域网地址 `http://<IP>:8765` 及检测到的 GPU/CPU 状态，并自动在默认浏览器中打开控制台。常用参数（均可选）：
+然后在手机上再点 **LAN 全量升级**，或等充电时自动升级。
 
-| 参数 | 说明 |
+---
+
+## 可选：移动硬盘或 NAS
+
+只帮手机本机照片做识别时，**便携库目录** 留空。
+
+1. 硬盘插在电脑上，或 NAS 目录已经挂到电脑。
+2. 控制台打开 **便携库目录**，点 **浏览…**，选中文件夹，再点 **添加库**。
+3. 回到 **概览与进度**，点 **全量扫描**。以后新增文件用 **增量扫描**。
+4. 扫完后，该目录下会有只读的 `.localalbum/`。
+5. 手机 **设置 → 外置存储与共享卷**，点 **探测并挂载外置库 / NAS**。
+6. 照片页可在 **全部来源 / 仅本机 / 仅外置** 之间切换。拔掉后外置内容隐藏，接回后恢复。
+7. **迁移本机照片到外置卷（冷归档）**，或照片页长按后点 **归档**，把原图挪到外置盘，标签、人脸和语义向量留在索引里。
+
+手机上改过的人物名字，用电脑上的 **压缩快照** 合并回去。
+
+**离线 AI 模型** 里更换模型后，点 **保存并热重载模型**。**忽略规则** 默认跟随手机，并跳过含 `.nomedia` 的目录。模型包字段见 [模型包规范](MODEL_PACKAGE_SPEC.md)。
+
+---
+
+## 做不下去时
+
+| 现象 | 处理 |
 | --- | --- |
-| `--device auto\|cpu\|cuda\|directml\|mps` | 指定推理设备（默认 `auto`，优先 CUDA / DirectML / MPS） |
-| `--port 8765` | 指定端口（默认 `8765`，端口被占用且未手动指定时自动顺延） |
-| `--model-dir <目录>` | 指定离线模型包目录 |
-| `--tag-translations <csv>` | 指定可选本地静态 `en,zh` 标签翻译 CSV |
-| `--no-browser` | 仅在后台启动，不弹出浏览器窗口（适合 SSH / WSL2 无头场景） |
-
-### 第 4 步：网页端 5 个页面怎么用
-
-1. **概览与进度**：
-   - 右上方可一键复制局域网 LAN 地址；顶部 4 张状态卡实时显示已加载模型数、便携库数、手机已处理数量和同步状态。
-   - **主进度卡片**右上角可切换 **「自动」**（默认，无本地扫描时自动展示手机远程升级进度）、**「便携库」**、**「手机远程」**，实时显示进度条、`%`、图片/视频完成度、伴侣包下载 MB 数、各推理阶段耗时卡片与脱敏日志。
-   - 切到其他菜单时，侧边栏左下角仅在有任务进行时弹出同步进度条，任务空闲时自动隐藏。
-2. **便携库目录**：
-   - 如果你有移动硬盘或挂载到电脑的 NAS SMB 共享目录，点 **「浏览…」** 选择目录并执行 **增量扫描** / **全量扫描** / **阶段升级** / **压缩快照**（合并手机上的人物重命名、相册修改等 `deltas/*.ndjson`）。
-   - 如果**只用电脑帮手机本机照片做 AI 识别**，这一页**不需要添加任何目录**。
-3. **离线 AI 模型**：
-   - 按槽位启用或更换本地模型包、切换计算设备或选择 `en,zh` 标签 CSV，点击 **「保存配置并热重载」** 立即生效，无需重启服务。
-4. **忽略规则**：
-   - 默认开启 **「跟随手机端忽略规则」** 与 **「跳过含 `.nomedia` 文件的目录」**；手机一发起请求就会同步手机端设置，也可手动追加正则或恢复默认。
-5. **手机连接（3 种连通方式）**：
-   - **方式 A · 同局域网 Wi-Fi（日常无线推荐）**：手机和电脑连在同一台路由器，复制左侧 **「Wi-Fi 局域网连接」** 中的地址填入手机即可。
-   - **方式 B · USB 有线直连（最快）**：插上数据线并打开手机 USB 调试后，点右侧 **「刷新设备」→「开启 USB 转发」**，手机端直接填 `http://127.0.0.1:8765`（推荐首次同步约 `780+ MB` 文本伴侣包时使用）。
-   - **方式 C · 异地私有组网（可选进阶）**：手机与电脑同处 Tailscale / Headscale（`100.64.0.0/10`）或 WireGuard 等私网隧道时，手机同样可直接填写电脑的隧道内网 IP 远程升级；客户端会主动拒绝公网域名与公网 IP。
-
-> Windows + WSL2 提示：如果伴侣跑在 WSL2 中，需在 Windows 管理员 PowerShell 配置一次 `netsh interface portproxy` 把宿主 `8765` 转发到 WSL2 的虚拟网卡 IP，并放行入站防火墙 `TCP 8765`。
+| Release 上找不到网页伴侣 | 打开预发布 [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1)，不要只看标记为 Latest 的稳定版 |
+| 手机没有「局域网电脑全量 AI 升级」 | 装成了 Lite，或装的是不含伴侣的旧版。改装同一 Release 里带 `fullRelease` 的包 |
+| **离线 AI 模型** 是空的 | 确认 `dist/model_packages/` 有模型文件。没有就重新下载同一个 Release 的压缩包 |
+| 终端写「未安装 onnxruntime」 | 在解压目录的 `.venv` 里只安装一种 ONNX Runtime，然后重新启动 |
+| 地址被拒绝 | 只能填 `127.0.0.1`、`.local` / `.lan`、局域网地址，或 `100.64.0.0/10` 私网。不能填公网地址 |
+| 地址对，但连不上 | 确认 `python LocalAlbum.py` 仍在运行，防火墙允许专用网络，手机不在隔离的访客网络，端口与终端一致 |
+| USB 转发提示没有 adb | 安装 Platform-Tools，新开终端执行 `adb devices`，并在手机上允许 USB 调试 |
+| 视频没有文字稿 | 模型页里要有语音槽位，且同一个终端里 `ffmpeg -version` 能运行 |
+| 第一次升级很慢 | 文本包大约 780 MB 或更大。第一次用 USB 或 5 GHz Wi-Fi，下完会留在手机上 |
 
 ---
 
-## 三、手机端使用步骤（Android Full 版）
+## 本地测试
 
-### 1. 本机相册交由电脑 AI 识别
+这一节给从源码试跑的人。使用者的安装方式是上面的预发布压缩包，不是克隆仓库。
 
-1. 打开手机 App 进入 **「设置」** Tab：
-   - **（推荐省电设置）** 划到 **「扫描文件夹根目录」**，开启 **「仅由电脑执行 AI 识别」**：以后手机扫描本机文件夹只做快速入库与生成缩略图，重度 AI 分析留给电脑处理。
-2. 划到 **「外置存储与共享卷」** 下方的 **「局域网电脑全量 AI 升级」** 卡片：
-   - 在 **「电脑伴侣服务地址」** 粘贴上一步拿到的地址（例如 `http://192.168.8.100:8765` 或 USB 转发后的 `http://127.0.0.1:8765`）。
-   - 按需开启 **「家庭 Wi-Fi 且充电时自动升级」**。
-   - 点击 **「LAN 全量升级」**。
-3. **进度查看与随时取消**：
-   - 升级开始后，卡片内会显示 `已处理 X / Y 项`、`%`、线性进度条及 **「取消」** 按钮（包括下载 `text_package.zip` 字节进度与图片/视频分批推理进度）。
-   - 切到「照片 / 搜索 / 相册」主界面时，屏幕底部也会显示同步的悬浮进度条（点击「取消」可中止；进入多选模式或关闭进度显示开关时自动隐藏）。
+在仓库根目录（能看到 `LocalAlbum.py` 的那一层）：
 
-### 2. 文本伴侣包（`text_package.zip`）缓存说明
+```bash
+python3 -m venv .venv
+source .venv/bin/activate          # Windows：py -3 -m venv .venv，然后 .\.venv\Scripts\Activate.ps1
+python -m pip install -e "./pc_scanner[server,imaging]"
+python -m pip install onnxruntime    # NVIDIA 改为 onnxruntime-gpu；DirectML 改为 onnxruntime-directml
+python -m pip install torch open_clip_torch transformers huggingface_hub
+```
 
-- 电脑端使用新的语义模型时，手机首次连接会从 `/api/lan/v1/models/<spaceId>/text_package.zip` 下载对应的纯文本编码器并在本地校验注册到 `files/models/<spaceId>/`，让手机脱离电脑后仍可直接自然语言搜图。
-- **已存在时不会重下**：每次升级都会先检查 `registry.hasSpace(spaceId)`；命中缓存后会直接提示「手机端已存在伴侣包，跳过下载」。只有当你在电脑端切换为另一个语义模型时才会重新拉取一次。
+导出四个模型前，先放上 OCR 包。它不由导出脚本生成，目前附在 [v0.3.0 Release](https://github.com/r-y-ren/Local-Album/releases/download/v0.3.0/ppocr-v6det-v5rec.zip)，大约 21 MB：
 
-### 3. 外置存储 / NAS 便携库挂载与冷归档
+```bash
+mkdir -p dist/model_packages
+curl -fL -o dist/model_packages/ppocr-v6det-v5rec.zip \
+  https://github.com/r-y-ren/Local-Album/releases/download/v0.3.0/ppocr-v6det-v5rec.zip
+python scripts/export_pc_model_suite.py --out-dir dist/model_packages all
+```
 
-1. 电脑端对 USB 移动硬盘或 NAS 目录跑完一次扫描后，目录根目录会写入只读 `.localalbum/` 索引。
-2. 在手机 **「设置 → 外置存储与共享卷」**：
-   - 点 **「探测并挂载外置库 / NAS」**，选择 **USB** 或 **SMB** 挂载该卷。挂载后可在「照片」或「相册」顶部切换 `全部来源 / 仅本机 / 仅外置` 统一浏览和搜索，拔出自动隐藏离线内容、插回即刻恢复。
-   - 点 **「迁移本机照片到外置卷（冷归档）」**（或在「照片」页长按多选点底栏「归档」），可以把本机占空间的原图迁移到外置盘/NAS，并无损保留 AI 标签、人脸和语义向量。
+Hugging Face 不好打开时，给导出命令加上 `--hf-endpoint https://hf-mirror.com`。Windows PowerShell 下载时用 `curl.exe`。四个模型都打印 `[OK] Wrote model package` 后再执行 `python LocalAlbum.py`。语义模型可能超过 2 GB，那时会写成带 `manifest.json` 的目录，控制台可以加载。请预留大约 20 GB 磁盘。导出失败时先不要在手机上点升级。
 
----
-
-## 四、常见问题
-
-1. **更换语义模型后首次下载伴侣包比较慢怎么办？**
-   - `xlm-roberta-large-vit-h-14` 无损词表裁剪后的 `text_package.zip` 约 `780+ MB`；如当前通过远程私网中继较慢，建议首次连接同路由器 5GHz Wi-Fi 或用 USB 数据线（`127.0.0.1:8765`）下载注册一次，落盘缓存后以后不再下载。
-2. **填入地址后报错或提示拒绝连接？**
-   - 出于媒体隐私保护，手机端 [LanMediaUpgradeClient.kt](../app/src/full/java/com/renyxin/localalbum/core/lan/LanMediaUpgradeClient.kt) 只允许访问本机回环、`.local`/`.lan`、RFC1918 私网、Tailscale/CGNAT 私网（`100.64.0.0/10`）与私有 IPv6，不支持公网域名/IP；同时请确保手机未开启拦截私网流量的代理且处于未计费 Wi-Fi 下。
-3. **视频没有识别出语音字幕（ASR）？**
-   - 请确认电脑端 **「离线 AI 模型」** 页面 `video:asr` 已加载（如 `sensevoice-small-vad`），且终端环境中可执行 `ffmpeg`。
+手机端在发布前用当前源码编出的 Full 包，或你自己安装的测试包。不要拿已发布的旧 APK 来对这套本地伴侣。连上之后的操作与上面第 3、4 步相同。

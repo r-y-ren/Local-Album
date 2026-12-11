@@ -27,7 +27,7 @@ If applicable, add screenshots to help explain your problem.
 
 - Device: [e.g. Pixel 8]
 - Android Version: [e.g. Android 14]
-- App Version: [e.g. 0.3.1, and full or lite]
+- App Version: [e.g. 0.4.0-rc.1, and full or lite]
 
 **Additional context**
 Add any other context about the problem here.

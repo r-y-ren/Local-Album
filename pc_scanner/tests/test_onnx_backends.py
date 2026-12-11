@@ -735,3 +735,91 @@ def test_lan_client_status_reporting_feeds_unified_console_progress(tmp_path: Pa
     assert "syncProgressUi(state.lastProgressSnap)" in js_text
 
 
+def test_clip_backend_builds_cached_text_companion_preferring_companion_text_model(
+    tmp_path: Path,
+) -> None:
+    from localalbum_scanner.onnx_backends import (
+        ClipOnnxSemanticBackend,
+        compute_space_id,
+    )
+
+    import onnx
+    from onnx import TensorProto, helper
+
+    def _tiny_text_onnx(doc_tag: str) -> bytes:
+        inp_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["batch_size", 77])
+        attn = helper.make_tensor_value_info("attention_mask", TensorProto.INT64, ["batch_size", 77])
+        out = helper.make_tensor_value_info("text_embeddings", TensorProto.FLOAT, ["batch_size", 1024])
+        node = helper.make_node("Cast", inputs=["input_ids"], outputs=["cast_out"], to=TensorProto.FLOAT)
+        graph = helper.make_graph([node], f"g_{doc_tag}", [inp_ids, attn], [out], doc_string=doc_tag)
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+        return model.SerializeToString()
+
+    pkg_dir = tmp_path / "xlmr-test-pkg"
+    pkg_dir.mkdir(parents=True)
+    fp16_bytes = _tiny_text_onnx("fp16_desktop")
+    int8_bytes = _tiny_text_onnx("int8_mobile_cpu")
+    tok_bytes = b'{"version": "1.0", "model": {"type": "Unigram"}}'
+    (pkg_dir / "text_fp16.onnx").write_bytes(fp16_bytes)
+    (pkg_dir / "text_companion_int8.onnx").write_bytes(int8_bytes)
+    (pkg_dir / "visual_fp16.onnx").write_bytes(b"ONNX-VISUAL")
+    (pkg_dir / "tokenizer.json").write_bytes(tok_bytes)
+    manifest = {
+        "schemaVersion": 2,
+        "slotId": "core:semantic",
+        "providerId": "imported:semantic:test_xlmr",
+        "modelId": "xlmr-test",
+        "displayName": "XLM-R Test",
+        "modelVersion": 1,
+        "runtime": "onnx",
+        "architectureFamily": "clip_dual_encoder_onnx",
+        "contract": {
+            "embeddingDim": 1024,
+            "tokenizerType": "sentencepiece",
+            "pooling": "eos",
+            "maxSeqLen": 77,
+            "inputBindings": {"input_ids": "input_ids", "attention_mask": "attention_mask", "dtype": "int64"},
+        },
+        "files": {
+            "visualModel": "visual_fp16.onnx",
+            "textModel": "text_fp16.onnx",
+            "companionTextModel": "text_companion_int8.onnx",
+            "tokenizerJson": "tokenizer.json",
+        },
+    }
+    (pkg_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    selected, _skipped = discover_model_packages(tmp_path)
+    pkg = selected["semantic"]
+
+    backend = ClipOnnxSemanticBackend.__new__(ClipOnnxSemanticBackend)
+    backend.pkg = pkg
+    backend.provider_id = pkg.provider_id
+    backend.model_id = pkg.model_id
+    backend.model_version = pkg.model_version
+    backend.embedding_dim = 1024
+    backend.codec_id = "float32_le"
+    backend.format_version = 1
+    backend.l2_normalize = True
+    backend._space_id = compute_space_id(
+        provider_id=pkg.provider_id,
+        model_id=pkg.model_id,
+        model_version=pkg.model_version,
+        dimension=1024,
+        codec_id="float32_le",
+        format_version=1,
+    )
+
+    cache_dir = tmp_path / "companion_cache"
+    out_zip = backend.build_cached_text_companion_zip(cache_dir)
+    assert out_zip is not None
+    assert out_zip.name.endswith("_cpu_v2.zip")
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        inner_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert inner_manifest["files"]["textModel"] == "text_model.onnx"
+        assert "companionTextModel" not in inner_manifest["files"]
+        assert zf.read("text_model.onnx") == int8_bytes
+        assert zf.read("tokenizer.json") == tok_bytes
+
+
+
