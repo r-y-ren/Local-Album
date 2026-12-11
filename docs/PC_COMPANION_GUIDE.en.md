@@ -4,7 +4,7 @@
 
 The companion runs photo and video AI on a computer you control, using local ONNX Runtime (CPU, NVIDIA CUDA, Windows DirectML, or Apple CoreML). It does not call a cloud inference API, and it does not keep your media files.
 
-Only the **Full** edition can connect. An APK whose name contains `lite` has no **局域网电脑全量 AI 升级** (LAN full AI upgrade) screen. The Android UI is Chinese; the labels below are the words on screen.
+**Minimum phone client: Full `0.4.0-rc.1` (versionCode 8).** Older Full builds, including stable 0.3.1, and every Lite build have no **局域网电脑全量 AI 升级** (LAN full AI upgrade) screen and cannot connect to this companion. The Android UI is Chinese; the labels below are the words on screen.
 
 > The current pre-release is **[v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1)** and is not fully tested. That Release carries the Full phone APK and the web companion archive. Download those two files. Cloning the source tree is not required.
 >
@@ -30,7 +30,7 @@ On **this version’s** Release page, not an older one, download:
 
 | File | Where it goes |
 | --- | --- |
-| The APK whose name contains `fullRelease` | The phone |
+| The APK whose name contains `fullRelease` and whose version is at least `0.4.0-rc.1` | The phone |
 | The web companion archive | The computer. After unpacking it, `LocalAlbum.py` is in that folder, and this pre-release’s offline models are in `dist/model_packages/` |
 
 Both files come from the same Release. The `lite` APK cannot connect to the computer.
@@ -41,7 +41,7 @@ The computer also needs Python 3.10 or newer to run the unpacked companion. Git 
 
 ## Step 1. Install the phone app
 
-1. Download the Full APK from this version’s Release and install it on the phone. If Android asks about an unknown source, allow it once.
+1. Download the Full APK (`0.4.0-rc.1` or newer) from this version’s Release and install it on the phone. If Android asks about an unknown source, allow it once. After install, confirm the app version is at least `0.4.0-rc.1`.
 2. Open LocalAlbum and allow Photos and videos (Android 13+) or all-files access (Android 10–12).
 3. Open **设置 → 扫描文件夹根目录** (Settings → scan-folder roots), tap `+ DCIM` or `+ Pictures`, and wait for thumbnails.
 4. Turn on **仅由电脑执行 AI 识别** (PC-only AI) on that screen if the phone should only ingest files and build thumbnails.
@@ -176,7 +176,7 @@ After a model change, click **保存并热重载模型** (Save and hot-reload mo
 | What you see | What to do |
 | --- | --- |
 | The Release has no companion archive | Open the pre-release [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1). The release marked Latest is the stable build and does not include this companion |
-| The phone has no LAN-upgrade card | Lite is installed, or the APK is an older release. Install the `fullRelease` APK from the same Release as the companion |
+| The phone has no LAN-upgrade card | The client is older than Full `0.4.0-rc.1`, or Lite is installed. Install the `fullRelease` APK from the same Release as the companion |
 | **离线 AI 模型** is empty | Check that `dist/model_packages/` contains model files. If it does not, download the companion archive from the same Release again |
 | The banner says onnxruntime is missing | Install one ONNX Runtime in the unpacked folder’s `.venv`, then start again |
 | The address is rejected | Use `127.0.0.1`, `.local` / `.lan`, a LAN address, or `100.64.0.0/10`. Public addresses are refused |

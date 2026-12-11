@@ -63,10 +63,10 @@ The current pre-release is **[0.4.0-rc.1](https://github.com/r-y-ren/Local-Album
 | 场景 | 你需要准备 | 然后做什么 |
 | --- | --- | --- |
 | **只在手机上用** | 安装 Full 或 Lite | 授予照片权限，在 **设置 → 扫描文件夹根目录** 加入 `DCIM` / `Pictures`，等扫描结束 |
-| **手机 + 电脑**（Full，推荐做大批量识别时使用） | 同一版本 Release 里的 Full 安装包和网页伴侣 | 解压并启动伴侣，浏览器打开 `http://127.0.0.1:8765`，把地址填进手机 **设置 → 局域网电脑全量 AI 升级**，点 **LAN 全量升级** |
+| **手机 + 电脑**（Full `0.4.0-rc.1` 及以上） | 同一版本 Release 里的 Full 安装包和网页伴侣 | 解压并启动伴侣，浏览器打开 `http://127.0.0.1:8765`，把地址填进手机 **设置 → 局域网电脑全量 AI 升级**，点 **LAN 全量升级** |
 | **移动硬盘或 NAS** | 电脑先扫一遍该目录 | 手机 **设置 → 外置存储与共享卷** 里探测并挂载。原图可以迁到外置盘，AI 结果留在索引里 |
 
-正式版会在同一个 GitHub Release 里提供手机安装包和网页伴侣，不需要克隆仓库。这一版还没上传，用法见 [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md)。
+预发布 [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1) 同时提供 Full 安装包和网页伴侣，不需要克隆仓库。手机客户端至少要 Full `0.4.0-rc.1`。用法见 [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md)。
 
 ### 功能
 
@@ -84,13 +84,13 @@ Lite 的自动分析计划默认是空的，场景和质量只在你手动触发
 | 想做的事 | 页面 | 操作 |
 | --- | --- | --- |
 | 扫描本机相册 | **设置 → 扫描文件夹根目录** | 点 `+ DCIM`、`+ Pictures`，或自己选文件夹后开始扫描 |
-| 让电脑跑 AI | **设置 → 局域网电脑全量 AI 升级** | 可选：在扫描根打开 **仅由电脑执行 AI 识别**。填入 `http://192.168.x.x:8765`，或 USB 转发后的 `http://127.0.0.1:8765`。点 **LAN 全量升级**。进度在这张卡片和主界面底部都能看到，也可以取消 |
+| 让电脑跑 AI（Full `0.4.0-rc.1` 起） | **设置 → 局域网电脑全量 AI 升级** | 可选：在扫描根打开 **仅由电脑执行 AI 识别**。填入 `http://192.168.x.x:8765`，或 USB 转发后的 `http://127.0.0.1:8765`。点 **LAN 全量升级**。进度在这张卡片和主界面底部都能看到，也可以取消 |
 | 挂载硬盘或 NAS | **设置 → 外置存储与共享卷** | **探测并挂载外置库 / NAS**，选 USB 或 SMB。照片页可在全部来源、仅本机、仅外置之间切换；断开后外置内容隐藏，接回后恢复 |
 | 把原图挪出手机 | 同一页，或照片页长按多选 | **迁移本机照片到外置卷（冷归档）**，或底栏 **归档** |
 
 ### 启动电脑伴侣
 
-预发布 [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1) 里有两份文件：文件名带 `fullRelease` 的手机安装包，以及网页伴侣压缩包。解压伴侣后按 [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md) 启动，把终端里的地址填进手机并点 **LAN 全量升级**。不需要克隆源代码。带 `lite` 的安装包没有这个入口。这一版还没有测试完。
+预发布 [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1) 里有两份文件：版本不低于 `0.4.0-rc.1`、文件名带 `fullRelease` 的手机安装包，以及网页伴侣压缩包。解压伴侣后按 [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md) 启动，把终端里的地址填进手机并点 **LAN 全量升级**。不需要克隆源代码。Lite 和更早的 Full 没有这个入口。这一版还没有测试完。
 
 ### 系统要求
 
@@ -99,6 +99,7 @@ Lite 的自动分析计划默认是空的，场景和质量只在你手动触发
 | Android | 10（API 29）及以上。`compileSdk 37`，`targetSdk 35` |
 | ABI | 真机 `arm64-v8a`，模拟器 `x86_64` |
 | 存储权限 | Android 13+ 使用「照片和视频」（`READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`）。Android 10–12 使用「所有文件访问权限」（`MANAGE_EXTERNAL_STORAGE`） |
+| 电脑伴侣 | 手机客户端最低 Full `0.4.0-rc.1`（versionCode 8）。Lite 与更早的 Full 不能连接 |
 | 网络 | 不连接电脑和 NAS 时可以断网使用。连接伴侣时，客户端只接受回环、`.local` / `.lan`、RFC1918 局域网，以及 `100.64.0.0/10` 私有隧道地址 |
 
 ### 从源码构建
@@ -164,10 +165,10 @@ One repository produces two installable apps:
 | Setup | What to install | What you do |
 | --- | --- | --- |
 | **Phone only** | Full or Lite | Grant photo access. Under **Settings → 扫描文件夹根目录** (scan-folder roots), add `DCIM` / `Pictures` and wait for the scan |
-| **Phone + PC** (Full; the practical choice for a large library) | The Full APK and the web companion package from the same Release | Unpack and start the companion, open `http://127.0.0.1:8765`, paste the address into **Settings → 局域网电脑全量 AI 升级**, and tap **LAN 全量升级** |
+| **Phone + PC** (Full `0.4.0-rc.1` or newer) | The Full APK and the web companion package from the same Release | Unpack and start the companion, open `http://127.0.0.1:8765`, paste the address into **Settings → 局域网电脑全量 AI 升级**, and tap **LAN 全量升级** |
 | **USB drive or NAS** | Scan that folder on the PC first | On the phone, open **Settings → 外置存储与共享卷** (portable storage and shared volumes) and mount it. Originals can move to the external volume while tags, faces, and embeddings stay searchable |
 
-The official download is one GitHub Release that contains both the phone app and the web companion. Cloning the repository is not part of that install. This build is not uploaded yet; see the [PC companion guide](docs/PC_COMPANION_GUIDE.en.md).
+Pre-release [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1) contains both the Full APK and the web companion. Cloning the repository is not part of that install. The phone client must be Full `0.4.0-rc.1` or newer. See the [PC companion guide](docs/PC_COMPANION_GUIDE.en.md).
 
 ### Features
 
@@ -185,13 +186,13 @@ Lite’s automatic analysis plan is empty. Scene and quality run only when you a
 | Goal | Screen | Action |
 | --- | --- | --- |
 | Index the phone library | **Settings → 扫描文件夹根目录** | Tap `+ DCIM`, `+ Pictures`, or pick a folder, then start the scan |
-| Let the PC run AI | **Settings → 局域网电脑全量 AI 升级** | Optionally enable **仅由电脑执行 AI 识别** on the scan roots. Enter `http://192.168.x.x:8765`, or `http://127.0.0.1:8765` after USB forwarding. Tap **LAN 全量升级**. Progress appears on the card and along the bottom of the main screens, and you can cancel it |
+| Let the PC run AI (Full `0.4.0-rc.1` or newer) | **Settings → 局域网电脑全量 AI 升级** | Optionally enable **仅由电脑执行 AI 识别** on the scan roots. Enter `http://192.168.x.x:8765`, or `http://127.0.0.1:8765` after USB forwarding. Tap **LAN 全量升级**. Progress appears on the card and along the bottom of the main screens, and you can cancel it |
 | Mount a drive or NAS | **Settings → 外置存储与共享卷** | Tap **探测并挂载外置库 / NAS** and choose USB or SMB. The Photos tab can filter all sources, this phone, or portable only. Unplugging hides that library; plugging it back restores it |
 | Free phone storage | The same screen, or a long-press multi-select on Photos | **迁移本机照片到外置卷（冷归档）**, or **归档** in the bottom bar |
 
 ### Start the PC companion
 
-Pre-release [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1) has two files: the APK whose name contains `fullRelease`, and the web companion archive. Unpack the companion and follow the [PC companion guide](docs/PC_COMPANION_GUIDE.en.md), then paste the address from the terminal into the phone and tap **LAN 全量升级**. There is no repository clone. The APK with `lite` in the name has no such screen. This pre-release is not fully tested.
+Pre-release [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1) has two files: a `fullRelease` APK at version `0.4.0-rc.1` or newer, and the web companion archive. Unpack the companion and follow the [PC companion guide](docs/PC_COMPANION_GUIDE.en.md), then paste the address from the terminal into the phone and tap **LAN 全量升级**. There is no repository clone. Lite and older Full builds have no such screen. This pre-release is not fully tested.
 
 ### Requirements
 
@@ -200,6 +201,7 @@ Pre-release [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0
 | Android | 10 (API 29) or newer. `compileSdk 37`, `targetSdk 35` |
 | ABIs | `arm64-v8a` on devices, `x86_64` on emulators |
 | Storage permission | Android 13+ uses Photos and videos (`READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`). Android 10–12 uses all-files access (`MANAGE_EXTERNAL_STORAGE`) |
+| PC companion | Phone client minimum is Full `0.4.0-rc.1` (versionCode 8). Lite and older Full builds cannot connect |
 | Network | The phone works with the network off when you are not using a companion or a NAS. The companion client accepts loopback, `.local` / `.lan`, RFC1918 LAN addresses, and private-tunnel addresses in `100.64.0.0/10` |
 
 ### Build from source
