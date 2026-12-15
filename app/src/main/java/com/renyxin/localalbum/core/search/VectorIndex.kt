@@ -5,6 +5,8 @@ import com.renyxin.localalbum.data.db.dao.VideoSegmentEmbeddingDao
 import com.renyxin.localalbum.data.db.entity.MediaEmbedding
 import kotlinx.coroutines.sync.withLock
 import java.util.PriorityQueue
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.sqrt
 
 /**
  * 向量检索的稳定抽象。
@@ -243,12 +245,12 @@ class ExactPagedVectorIndex(
 }
 
 /**
- * 有界内存 Int8 紧凑量化向量索引（包装 [ExactPagedVectorIndex] 精确回退基线）。
+ * 有界内存 Int8 紧凑量化向量索引（图像与视频分段双轨 Tier-1 内存矩阵 + Tier-2 零分配 SQ8 流式精确扫描）。
  *
- * - 首次按 `spaceId` 查询时通过 `getPagedAfterInSpace` 分页流式构建连续 `ByteArray(N * dim)` 矩阵，
+ * - 图像与视频分段均在预算内构建连续 `ByteArray(N * dim)` 紧凑矩阵，
  *   每个 DAO 最多 LRU 缓存 3 个空间（[DEFAULT_MAX_CACHED_SPACES_PER_DAO]），避免多空间 RRF 颠簸；
- * - 超过 [maxCachedVectors] 或内存不足时自动优雅退回 [fallback] 分页流式扫描；
- * - 每次搜索校验 `(spaceId, rowCount, invalidationVersion)`，在语义阶段写入/删除/空间切换时即时失效。
+ * - 超过向量数/内存预算或发生 OOM 时自动平滑切到零分配 SQ8 分页流式扫描，同时保留 [fallback] 兼容性；
+ * - 每次搜索校验 `(spaceId, dbRowCount, invalidationVersion)`，在语义写入/删除/离线切换时即时失效。
  */
 class CompactQuantizedVectorIndex(
     private val embeddingDao: EmbeddingDao,
@@ -257,17 +259,26 @@ class CompactQuantizedVectorIndex(
     private val maxCachedVectors: Int = DEFAULT_MAX_CACHED_VECTORS,
     private val onInvalidEmbedding: (String, Throwable?) -> Unit = { _, _ -> },
     private val videoSegmentEmbeddingDao: VideoSegmentEmbeddingDao? = null,
+    private val maxCachedVideoSegments: Int = DEFAULT_MAX_CACHED_VIDEO_SEGMENTS,
+    private val maxImageMatrixBytes: Long = DEFAULT_MAX_IMAGE_MATRIX_BYTES,
+    private val maxVideoMatrixBytes: Long = DEFAULT_MAX_VIDEO_MATRIX_BYTES,
 ) : VectorIndex {
 
     companion object {
-        const val DEFAULT_MAX_CACHED_VECTORS = 50_000
+        const val DEFAULT_MAX_CACHED_VECTORS = 120_000
+        const val DEFAULT_MAX_CACHED_VIDEO_SEGMENTS = 120_000
         const val DEFAULT_MAX_CACHED_SPACES_PER_DAO = 3
+        const val DEFAULT_MAX_IMAGE_MATRIX_BYTES = 96L * 1024L * 1024L
+        const val DEFAULT_MAX_VIDEO_MATRIX_BYTES = 64L * 1024L * 1024L
 
-        private val globalVersion = java.util.concurrent.atomic.AtomicLong(0L)
-        private val globalResetVersion = java.util.concurrent.atomic.AtomicLong(0L)
+        private val globalVersion = AtomicLong(0L)
+        private val globalResetVersion = AtomicLong(0L)
         private val spaceVersions = java.util.concurrent.ConcurrentHashMap<String, Long>()
         private val cacheByDao = java.util.Collections.synchronizedMap(
             java.util.WeakHashMap<EmbeddingDao, SpaceMatrixLruCache>(),
+        )
+        private val videoCacheByDao = java.util.Collections.synchronizedMap(
+            java.util.WeakHashMap<VideoSegmentEmbeddingDao, VideoMatrixLruCache>(),
         )
 
         private fun expectedVersionFor(spaceId: String): Long =
@@ -281,10 +292,14 @@ class CompactQuantizedVectorIndex(
                 synchronized(cacheByDao) {
                     cacheByDao.values.forEach { it.remove(spaceId) }
                 }
+                synchronized(videoCacheByDao) {
+                    videoCacheByDao.values.forEach { it.remove(spaceId) }
+                }
             } else {
                 globalResetVersion.set(next)
                 spaceVersions.clear()
                 synchronized(cacheByDao) { cacheByDao.clear() }
+                synchronized(videoCacheByDao) { videoCacheByDao.clear() }
             }
         }
     }
@@ -292,28 +307,68 @@ class CompactQuantizedVectorIndex(
     private class SpaceMatrixLruCache(
         private val maxSpaces: Int,
         private val maxTotalVectors: Int,
+        private val maxTotalBytes: Long,
     ) {
         private val entries = LinkedHashMap<String, CachedSpaceMatrix>(maxSpaces + 1, 0.75f, true)
         private var totalVectors = 0
+        private var totalBytes = 0L
 
         fun get(spaceId: String): CachedSpaceMatrix? = entries[spaceId]
 
         fun put(spaceId: String, matrix: CachedSpaceMatrix) {
             entries.remove(spaceId)?.let { old ->
                 totalVectors = (totalVectors - old.count).coerceAtLeast(0)
+                totalBytes = (totalBytes - old.matrix.size.toLong()).coerceAtLeast(0L)
             }
-            while (entries.size >= maxSpaces || (entries.isNotEmpty() && totalVectors + matrix.count > maxTotalVectors)) {
+            val incomingBytes = matrix.matrix.size.toLong()
+            while (
+                entries.size >= maxSpaces ||
+                (entries.isNotEmpty() && (totalVectors + matrix.count > maxTotalVectors || totalBytes + incomingBytes > maxTotalBytes))
+            ) {
                 val eldest = entries.entries.iterator().next()
                 totalVectors = (totalVectors - eldest.value.count).coerceAtLeast(0)
+                totalBytes = (totalBytes - eldest.value.matrix.size.toLong()).coerceAtLeast(0L)
                 entries.remove(eldest.key)
             }
             entries[spaceId] = matrix
             totalVectors += matrix.count
+            totalBytes += incomingBytes
         }
 
         fun remove(spaceId: String) {
             entries.remove(spaceId)?.let { old ->
                 totalVectors = (totalVectors - old.count).coerceAtLeast(0)
+                totalBytes = (totalBytes - old.matrix.size.toLong()).coerceAtLeast(0L)
+            }
+        }
+    }
+
+    private class VideoMatrixLruCache(
+        private val maxSpaces: Int,
+        private val maxTotalBytes: Long,
+    ) {
+        private val entries = LinkedHashMap<String, CachedVideoSegmentMatrix>(maxSpaces + 1, 0.75f, true)
+        private var totalBytes = 0L
+
+        fun get(spaceId: String): CachedVideoSegmentMatrix? = entries[spaceId]
+
+        fun put(spaceId: String, matrix: CachedVideoSegmentMatrix) {
+            entries.remove(spaceId)?.let { old ->
+                totalBytes = (totalBytes - old.matrix.size.toLong()).coerceAtLeast(0L)
+            }
+            val incomingBytes = matrix.matrix.size.toLong()
+            while (entries.size >= maxSpaces || (entries.isNotEmpty() && totalBytes + incomingBytes > maxTotalBytes)) {
+                val eldest = entries.entries.iterator().next()
+                totalBytes = (totalBytes - eldest.value.matrix.size.toLong()).coerceAtLeast(0L)
+                entries.remove(eldest.key)
+            }
+            entries[spaceId] = matrix
+            totalBytes += incomingBytes
+        }
+
+        fun remove(spaceId: String) {
+            entries.remove(spaceId)?.let { old ->
+                totalBytes = (totalBytes - old.matrix.size.toLong()).coerceAtLeast(0L)
             }
         }
     }
@@ -329,7 +384,31 @@ class CompactQuantizedVectorIndex(
         val matrix: ByteArray,
     )
 
+    private class CachedVideoSegmentMatrix(
+        val spaceId: String,
+        val dbRowCount: Int,
+        val version: Long,
+        val dimension: Int,
+        val segmentCount: Int,
+        val videoPaths: Array<String>,
+        val videoIndices: IntArray,
+        val startMs: LongArray,
+        val scales: FloatArray,
+        val matrix: ByteArray,
+    )
+
     private val loadMutex = kotlinx.coroutines.sync.Mutex()
+    private val videoLoadMutex = kotlinx.coroutines.sync.Mutex()
+
+    private fun effectiveImageBudgetBytes(): Long {
+        val heapCap = Runtime.getRuntime().maxMemory().coerceAtLeast(64L * 1024L * 1024L)
+        return minOf(maxImageMatrixBytes, heapCap / 4L).coerceAtLeast(0L)
+    }
+
+    private fun effectiveVideoBudgetBytes(): Long {
+        val heapCap = Runtime.getRuntime().maxMemory().coerceAtLeast(64L * 1024L * 1024L)
+        return minOf(maxVideoMatrixBytes, heapCap / 5L).coerceAtLeast(0L)
+    }
 
     override suspend fun search(
         spaceId: String,
@@ -341,45 +420,58 @@ class CompactQuantizedVectorIndex(
         require(spaceId.isNotBlank()) { "向量查询必须指定 spaceId" }
         var qNormSq = 0.0
         for (v in queryVector) qNormSq += (v * v).toDouble()
-        val qNorm = kotlin.math.sqrt(qNormSq)
-        if (!qNorm.isFinite() || qNorm <= 1e-12) {
+        val qNorm = sqrt(qNormSq)
+        if (!qNorm.isFinite() || qNorm <= 1e-12 || queryVector.isEmpty()) {
             return VectorIndex.SearchResult(emptyList(), 0, spaceId)
         }
         val safeTopK = topK.coerceAtLeast(1)
-        val dbCount = embeddingDao.getCountInSpace(spaceId)
-        if (dbCount <= 0) {
-            if (videoSegmentEmbeddingDao == null) {
-                return VectorIndex.SearchResult(emptyList(), 0, spaceId)
-            }
-            val (videoResults, videoScanned) = searchVideoSegmentMaxPooling(
-                videoSegmentEmbeddingDao = videoSegmentEmbeddingDao,
-                spaceId = spaceId,
-                queryVector = queryVector,
-                topK = safeTopK,
-                minSimilarity = minSimilarity,
-                excludedPath = excludedPath,
-                pageSize = pageSize,
-                cosineSimilarity = ::cosineSimilarityUnitSafe,
-                onInvalidEmbedding = onInvalidEmbedding,
-            )
-            return VectorIndex.SearchResult(videoResults, videoScanned, spaceId)
-        }
-        if (dbCount > maxCachedVectors) {
-            return fallback.search(spaceId, queryVector, topK, minSimilarity, excludedPath)
-        }
-
-        val expectedVersion = expectedVersionFor(spaceId)
-        val cached = getOrBuildMatrix(spaceId, dbCount, expectedVersion, queryVector.size)
-            ?: return fallback.search(spaceId, queryVector, topK, minSimilarity, excludedPath)
-
-        // 归一化查询向量，内层循环直接做 Float × Byte 点积（无额外分配，误差 < 0.002）
-        val dim = cached.dimension
-        if (dim != queryVector.size) {
-            return fallback.search(spaceId, queryVector, topK, minSimilarity, excludedPath)
-        }
+        val dim = queryVector.size
         val invQNorm = (1.0 / qNorm).toFloat()
         val qUnit = FloatArray(dim) { queryVector[it] * invQNorm }
+        val expectedVersion = expectedVersionFor(spaceId)
 
+        val dbCount = embeddingDao.getCountInSpace(spaceId)
+        val (imageResults, imageScanned) = if (dbCount <= 0) {
+            emptyList<VectorIndex.QueryResult>() to 0
+        } else {
+            val imgBudget = effectiveImageBudgetBytes()
+            val canCacheImages = dbCount <= maxCachedVectors && dbCount.toLong() * dim.toLong() <= imgBudget
+            val cached = if (canCacheImages) {
+                getOrBuildMatrix(spaceId, dbCount, expectedVersion, dim, imgBudget)
+            } else {
+                null
+            }
+            if (cached != null && cached.dimension == dim) {
+                searchCachedImageMatrix(cached, qUnit, safeTopK, minSimilarity, excludedPath) to cached.dbRowCount
+            } else {
+                searchImagesStreamingQuantized(spaceId, qUnit, safeTopK, minSimilarity, excludedPath)
+            }
+        }
+
+        val (videoResults, videoScanned) = searchVideoSegmentsQuantized(
+            spaceId = spaceId,
+            qUnit = qUnit,
+            expectedVersion = expectedVersion,
+            safeTopK = safeTopK,
+            minSimilarity = minSimilarity,
+            excludedPath = excludedPath,
+        )
+        val merged = mergeImageAndVideoResults(imageResults, videoResults, safeTopK)
+        return VectorIndex.SearchResult(
+            results = merged,
+            scannedCount = imageScanned + videoScanned,
+            spaceId = spaceId,
+        )
+    }
+
+    private fun searchCachedImageMatrix(
+        cached: CachedSpaceMatrix,
+        qUnit: FloatArray,
+        safeTopK: Int,
+        minSimilarity: Float,
+        excludedPath: String?,
+    ): List<VectorIndex.QueryResult> {
+        val dim = cached.dimension
         val heap = PriorityQueue<VectorIndex.QueryResult>(compareBy { it.similarity })
         val matrix = cached.matrix
         val scales = cached.scales
@@ -407,24 +499,232 @@ class CompactQuantizedVectorIndex(
                 }
             }
         }
+        return heap.toList()
+    }
 
-        val (videoResults, videoScanned) = searchVideoSegmentMaxPooling(
-            videoSegmentEmbeddingDao = videoSegmentEmbeddingDao,
+    private suspend fun searchImagesStreamingQuantized(
+        spaceId: String,
+        qUnit: FloatArray,
+        safeTopK: Int,
+        minSimilarity: Float,
+        excludedPath: String?,
+    ): Pair<List<VectorIndex.QueryResult>, Int> {
+        val heap = PriorityQueue<VectorIndex.QueryResult>(compareBy { it.similarity })
+        var afterPath: String? = null
+        var scannedCount = 0
+
+        while (true) {
+            val page = embeddingDao.getPagedAfterInSpace(spaceId, afterPath, pageSize)
+            if (page.isEmpty()) break
+            scannedCount += page.size
+            for (embedding in page) {
+                if (embedding.filePath == excludedPath) continue
+                val blob = embedding.embeddingBlob
+                if (blob == null) {
+                    onInvalidEmbedding(embedding.filePath, null)
+                    continue
+                }
+                val dim = EmbeddingCodec.dimensionOf(blob)
+                if (dim == null || dim != qUnit.size) {
+                    onInvalidEmbedding(embedding.filePath, null)
+                    continue
+                }
+                val similarity = try {
+                    EmbeddingCodec.cosineSimilarityWithUnitQuery(qUnit, blob)
+                } catch (error: Throwable) {
+                    onInvalidEmbedding(embedding.filePath, error)
+                    continue
+                }
+                if (!similarity.isFinite() || similarity < minSimilarity) continue
+                if (heap.size < safeTopK) {
+                    heap += VectorIndex.QueryResult(embedding.filePath, similarity)
+                } else {
+                    val lowest = heap.peek()
+                    if (lowest != null && similarity > lowest.similarity) {
+                        heap.poll()
+                        heap += VectorIndex.QueryResult(embedding.filePath, similarity)
+                    }
+                }
+            }
+            if (page.size < pageSize) break
+            afterPath = page.last().filePath
+        }
+        return heap.toList() to scannedCount
+    }
+
+    private suspend fun searchVideoSegmentsQuantized(
+        spaceId: String,
+        qUnit: FloatArray,
+        expectedVersion: Long,
+        safeTopK: Int,
+        minSimilarity: Float,
+        excludedPath: String?,
+    ): Pair<List<VectorIndex.QueryResult>, Int> {
+        val dao = videoSegmentEmbeddingDao ?: return emptyList<VectorIndex.QueryResult>() to 0
+        val videoDbCount = dao.getCountInSpace(spaceId)
+        if (videoDbCount <= 0) return emptyList<VectorIndex.QueryResult>() to 0
+
+        val vidBudget = effectiveVideoBudgetBytes()
+        val dim = qUnit.size
+        val canCacheVideos = videoDbCount <= maxCachedVideoSegments && videoDbCount.toLong() * dim.toLong() <= vidBudget
+        val cached = if (canCacheVideos) {
+            getOrBuildVideoMatrix(dao, spaceId, videoDbCount, expectedVersion, dim, vidBudget)
+        } else {
+            null
+        }
+        if (cached != null && cached.dimension == dim) {
+            val heap = PriorityQueue<VectorIndex.QueryResult>(compareBy { it.similarity })
+            val videoPaths = cached.videoPaths
+            val videoIndices = cached.videoIndices
+            val startMs = cached.startMs
+            val scales = cached.scales
+            val matrix = cached.matrix
+
+            var currentVidIdx = -1
+            var currentMaxSim = Float.NEGATIVE_INFINITY
+            var currentBestStartMs: Long? = null
+
+            fun flushCurrent() {
+                if (currentVidIdx < 0) return
+                val path = videoPaths[currentVidIdx]
+                if (path != excludedPath && currentMaxSim.isFinite() && currentMaxSim >= minSimilarity) {
+                    val cand = VectorIndex.QueryResult(
+                        filePath = path,
+                        similarity = currentMaxSim,
+                        bestSegmentStartMs = currentBestStartMs,
+                    )
+                    if (heap.size < safeTopK) {
+                        heap += cand
+                    } else {
+                        val lowest = heap.peek()
+                        if (lowest != null && cand.similarity > lowest.similarity) {
+                            heap.poll()
+                            heap += cand
+                        }
+                    }
+                }
+                currentVidIdx = -1
+                currentMaxSim = Float.NEGATIVE_INFINITY
+                currentBestStartMs = null
+            }
+
+            for (segIdx in 0 until cached.segmentCount) {
+                val vidIdx = videoIndices[segIdx]
+                if (vidIdx != currentVidIdx) {
+                    flushCurrent()
+                    currentVidIdx = vidIdx
+                }
+                if (videoPaths[vidIdx] == excludedPath) continue
+                val scale = scales[segIdx]
+                if (scale == 0f) continue
+                val base = segIdx * dim
+                var dot = 0f
+                for (d in 0 until dim) {
+                    dot += qUnit[d] * matrix[base + d].toInt()
+                }
+                val similarity = dot * scale
+                if (similarity.isFinite() && similarity > currentMaxSim) {
+                    currentMaxSim = similarity
+                    currentBestStartMs = startMs[segIdx]
+                }
+            }
+            flushCurrent()
+            return heap.toList().sortedByDescending { it.similarity } to cached.dbRowCount
+        }
+
+        return searchVideoSegmentMaxPoolingStreaming(
+            videoSegmentEmbeddingDao = dao,
             spaceId = spaceId,
-            queryVector = queryVector,
+            qUnit = qUnit,
             topK = safeTopK,
             minSimilarity = minSimilarity,
             excludedPath = excludedPath,
             pageSize = pageSize,
-            cosineSimilarity = ::cosineSimilarityUnitSafe,
             onInvalidEmbedding = onInvalidEmbedding,
         )
-        val merged = mergeImageAndVideoResults(heap.toList(), videoResults, safeTopK)
-        return VectorIndex.SearchResult(
-            results = merged,
-            scannedCount = cached.dbRowCount + videoScanned,
-            spaceId = spaceId,
-        )
+    }
+
+    private suspend fun searchVideoSegmentMaxPoolingStreaming(
+        videoSegmentEmbeddingDao: VideoSegmentEmbeddingDao,
+        spaceId: String,
+        qUnit: FloatArray,
+        topK: Int,
+        minSimilarity: Float,
+        excludedPath: String?,
+        pageSize: Int,
+        onInvalidEmbedding: (String, Throwable?) -> Unit,
+    ): Pair<List<VectorIndex.QueryResult>, Int> {
+        val safeTopK = topK.coerceAtLeast(1)
+        val heap = PriorityQueue<VectorIndex.QueryResult>(compareBy { it.similarity })
+        var afterPath: String? = null
+        var afterSegment = -1
+        var scannedSegments = 0
+
+        var currentPath: String? = null
+        var currentMaxSim = Float.NEGATIVE_INFINITY
+        var currentBestStartMs: Long? = null
+
+        fun flushCurrentVideo() {
+            val path = currentPath ?: return
+            if (path != excludedPath && currentMaxSim.isFinite() && currentMaxSim >= minSimilarity) {
+                val candidate = VectorIndex.QueryResult(
+                    filePath = path,
+                    similarity = currentMaxSim,
+                    bestSegmentStartMs = currentBestStartMs,
+                )
+                if (heap.size < safeTopK) {
+                    heap += candidate
+                } else {
+                    val lowest = heap.peek()
+                    if (lowest != null && candidate.similarity > lowest.similarity) {
+                        heap.poll()
+                        heap += candidate
+                    }
+                }
+            }
+            currentPath = null
+            currentMaxSim = Float.NEGATIVE_INFINITY
+            currentBestStartMs = null
+        }
+
+        while (true) {
+            val page = videoSegmentEmbeddingDao.getSearchRowsPagedAfterInSpace(
+                spaceId = spaceId,
+                afterPath = afterPath,
+                afterSegment = afterSegment,
+                limit = pageSize,
+            )
+            if (page.isEmpty()) break
+            scannedSegments += page.size
+            for (seg in page) {
+                if (seg.filePath != currentPath) {
+                    flushCurrentVideo()
+                    currentPath = seg.filePath
+                }
+                if (seg.filePath == excludedPath) continue
+                val dim = EmbeddingCodec.dimensionOf(seg.embeddingBlob)
+                if (dim == null || dim != qUnit.size) {
+                    onInvalidEmbedding(seg.filePath, null)
+                    continue
+                }
+                val sim = try {
+                    EmbeddingCodec.cosineSimilarityWithUnitQuery(qUnit, seg.embeddingBlob)
+                } catch (error: Throwable) {
+                    onInvalidEmbedding(seg.filePath, error)
+                    continue
+                }
+                if (sim.isFinite() && sim > currentMaxSim) {
+                    currentMaxSim = sim
+                    currentBestStartMs = seg.startMs
+                }
+            }
+            if (page.size < pageSize) break
+            val last = page.last()
+            afterPath = last.filePath
+            afterSegment = last.segmentIndex
+        }
+        flushCurrentVideo()
+        return heap.toList().sortedByDescending { it.similarity } to scannedSegments
     }
 
     private suspend fun getOrBuildMatrix(
@@ -432,6 +732,7 @@ class CompactQuantizedVectorIndex(
         dbRowCount: Int,
         expectedVersion: Long,
         expectedDim: Int,
+        budgetBytes: Long,
     ): CachedSpaceMatrix? {
         synchronized(cacheByDao) {
             val existing = cacheByDao[embeddingDao]?.get(spaceId)
@@ -519,6 +820,7 @@ class CompactQuantizedVectorIndex(
                         SpaceMatrixLruCache(
                             maxSpaces = DEFAULT_MAX_CACHED_SPACES_PER_DAO,
                             maxTotalVectors = maxCachedVectors * DEFAULT_MAX_CACHED_SPACES_PER_DAO,
+                            maxTotalBytes = budgetBytes * DEFAULT_MAX_CACHED_SPACES_PER_DAO,
                         )
                     }
                     lru.put(spaceId, built)
@@ -526,6 +828,124 @@ class CompactQuantizedVectorIndex(
                 built
             } catch (_: OutOfMemoryError) {
                 synchronized(cacheByDao) { cacheByDao.remove(embeddingDao) }
+                null
+            }
+        }
+    }
+
+    private suspend fun getOrBuildVideoMatrix(
+        dao: VideoSegmentEmbeddingDao,
+        spaceId: String,
+        dbRowCount: Int,
+        expectedVersion: Long,
+        expectedDim: Int,
+        budgetBytes: Long,
+    ): CachedVideoSegmentMatrix? {
+        synchronized(videoCacheByDao) {
+            val existing = videoCacheByDao[dao]?.get(spaceId)
+            if (existing != null &&
+                existing.spaceId == spaceId &&
+                existing.dbRowCount == dbRowCount &&
+                existing.version == expectedVersion &&
+                existing.dimension == expectedDim
+            ) {
+                return existing
+            }
+        }
+        return videoLoadMutex.withLock {
+            synchronized(videoCacheByDao) {
+                val existing = videoCacheByDao[dao]?.get(spaceId)
+                if (existing != null &&
+                    existing.spaceId == spaceId &&
+                    existing.dbRowCount == dbRowCount &&
+                    existing.version == expectedVersion &&
+                    existing.dimension == expectedDim
+                ) {
+                    return@withLock existing
+                }
+            }
+            try {
+                val videoPaths = ArrayList<String>()
+                var lastPath: String? = null
+                var lastVideoIdx = -1
+                val videoIndices = IntArray(dbRowCount)
+                val startMs = LongArray(dbRowCount)
+                val scales = FloatArray(dbRowCount)
+                val matrix = ByteArray(dbRowCount * expectedDim)
+                var validCount = 0
+                var truncated = false
+                var afterPath: String? = null
+                var afterSegment = -1
+
+                while (true) {
+                    val page = dao.getSearchRowsPagedAfterInSpace(
+                        spaceId = spaceId,
+                        afterPath = afterPath,
+                        afterSegment = afterSegment,
+                        limit = pageSize,
+                    )
+                    if (page.isEmpty()) break
+                    for (row in page) {
+                        val quantized = try {
+                            EmbeddingCodec.decodeUnitQuantized(row.embeddingBlob)
+                        } catch (error: Throwable) {
+                            onInvalidEmbedding(row.filePath, error)
+                            continue
+                        }
+                        if (quantized.data.size != expectedDim) {
+                            onInvalidEmbedding(row.filePath, null)
+                            continue
+                        }
+                        if (validCount >= dbRowCount) {
+                            truncated = true
+                            break
+                        }
+                        if (row.filePath != lastPath) {
+                            lastPath = row.filePath
+                            videoPaths.add(row.filePath)
+                            lastVideoIdx = videoPaths.size - 1
+                        }
+                        videoIndices[validCount] = lastVideoIdx
+                        startMs[validCount] = row.startMs
+                        scales[validCount] = quantized.scale
+                        System.arraycopy(quantized.data, 0, matrix, validCount * expectedDim, expectedDim)
+                        validCount++
+                    }
+                    if (truncated || page.size < pageSize) break
+                    val last = page.last()
+                    afterPath = last.filePath
+                    afterSegment = last.segmentIndex
+                }
+
+                val currentVersion = expectedVersionFor(spaceId)
+                if (truncated || currentVersion != expectedVersion) {
+                    return@withLock null
+                }
+
+                val built = CachedVideoSegmentMatrix(
+                    spaceId = spaceId,
+                    dbRowCount = dbRowCount,
+                    version = expectedVersion,
+                    dimension = expectedDim,
+                    segmentCount = validCount,
+                    videoPaths = videoPaths.toTypedArray(),
+                    videoIndices = if (validCount == videoIndices.size) videoIndices else videoIndices.copyOf(validCount),
+                    startMs = if (validCount == startMs.size) startMs else startMs.copyOf(validCount),
+                    scales = if (validCount == scales.size) scales else scales.copyOf(validCount),
+                    matrix = if (validCount * expectedDim == matrix.size) matrix else matrix.copyOf(validCount * expectedDim),
+                )
+                synchronized(videoCacheByDao) {
+                    val lru = videoCacheByDao.getOrPut(dao) {
+                        VideoMatrixLruCache(
+                            maxSpaces = DEFAULT_MAX_CACHED_SPACES_PER_DAO,
+                            maxTotalBytes = budgetBytes * DEFAULT_MAX_CACHED_SPACES_PER_DAO,
+                        )
+                    }
+                    lru.put(spaceId, built)
+                }
+                built
+            } catch (_: OutOfMemoryError) {
+                synchronized(videoCacheByDao) { videoCacheByDao.remove(dao) }
                 null
             }
         }

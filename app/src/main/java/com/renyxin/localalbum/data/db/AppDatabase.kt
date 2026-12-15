@@ -6,6 +6,9 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import com.renyxin.localalbum.data.db.dao.AlbumSnapshotDao
 import com.renyxin.localalbum.data.db.dao.AnalysisStateDao
 import com.renyxin.localalbum.data.db.dao.BackupStagingDao
@@ -1649,6 +1652,25 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private fun createNamedExecutor(prefix: String, threads: Int): ExecutorService {
+            val nextId = AtomicInteger(1)
+            return Executors.newFixedThreadPool(threads) { runnable ->
+                Thread(runnable, "$prefix-${nextId.getAndIncrement()}").apply {
+                    isDaemon = true
+                }
+            }
+        }
+
+        private fun applyConnectionPragmas(db: SupportSQLiteDatabase) {
+            listOf(
+                "PRAGMA cache_size = -16384",
+                "PRAGMA temp_store = MEMORY",
+                "PRAGMA busy_timeout = 5000",
+            ).forEach { pragma ->
+                runCatching { db.query(pragma).use { it.moveToFirst() } }
+            }
+        }
+
         /**
          * 数据库单例入口（double-checked locking，进程内唯一实例，库名 `local_album_db`）。
          *
@@ -1665,6 +1687,16 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "local_album_db"
                 )
+                    .setQueryExecutor(createNamedExecutor("room-query", threads = 8))
+                    .setTransactionExecutor(createNamedExecutor("room-tx", threads = 2))
+                    .addCallback(
+                        object : Callback() {
+                            override fun onOpen(db: SupportSQLiteDatabase) {
+                                super.onOpen(db)
+                                applyConnectionPragmas(db)
+                            }
+                        },
+                    )
                     .addMigrations(
                         MIGRATION_8_9,
                         MIGRATION_9_10,

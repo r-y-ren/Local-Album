@@ -16,6 +16,7 @@ import com.renyxin.localalbum.core.storage.MediaLocator
 import com.renyxin.localalbum.core.storage.StorageBackendRegistry
 import com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
 import com.renyxin.localalbum.data.db.AppDatabase
+import com.renyxin.localalbum.data.db.dao.PendingThumbnailPublish
 import com.renyxin.localalbum.data.db.dao.ThumbnailPublicationResult
 import com.renyxin.localalbum.data.db.dao.ThumbnailTaskDao
 import com.renyxin.localalbum.data.db.entity.ThumbnailCacheEntryEntity
@@ -121,37 +122,91 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
                         )
                     }
                     if (tasks.isEmpty()) false else {
+                        val readyToCleanupOnAbort = java.util.Collections.synchronizedList(ArrayList<PreparedOutcome.ReadyToPublish>())
+                        var publishedIndices: Set<Int> = emptySet()
                         try {
                             // 信号量并发池取代按并发数切波等齐：慢任务（如视频帧提取）
-                            // 不再拖住同批其他任务；coroutineScope 仍保证全部子协程
-                            // 结束后才返回，租约清理语义与波模型一致。
-                            val taskResults = mapWithConcurrency(tasks,thumbnailConcurrency) { task ->
+                            // 不再拖住同批其他任务；整波准备就绪后以单事务批量发布，消除逐张触发 Room 全表 Flow 失效。
+                            val prepared = mapWithConcurrency(tasks, thumbnailConcurrency) { task ->
                                 withContext(Dispatchers.IO) {
-                                    val failure = processTask(
+                                    prepareTask(
                                         task = task,
                                         laneId = laneId,
                                         leaseToken = leaseToken,
                                         database = database,
                                         mediaSource = mediaSource,
                                         storageBackendRegistry = container.storageBackendRegistry,
-                                    )
-                                    if (failure == null) {
-                                        TaskProcessingResult(processed=1,failed=0)
-                                    } else {
-                                        val completed = System.currentTimeMillis()
-                                        dao.markFailed(
-                                            task.taskId,
-                                            leaseToken,
-                                            failure.code.take(MAX_ERROR_LENGTH),
-                                            completed + retryDelayMs(task.attemptCount),
-                                            effectiveMaxAttempts(failure.isPermanent, failure.code),
-                                            completed,
-                                        )
-                                        TaskProcessingResult(processed=0,failed=1)
+                                    ).also { outcome ->
+                                        if (outcome is PreparedOutcome.ReadyToPublish && outcome.installedOwnedPath != null) {
+                                            readyToCleanupOnAbort.add(outcome)
+                                        }
                                     }
                                 }
                             }
-                            val summary = summarizeBatch(taskResults)
+                            val ready = prepared.filterIsInstance<PreparedOutcome.ReadyToPublish>()
+                            var batchPublishMs = 0L
+                            val pubResults = if (ready.isNotEmpty()) {
+                                val publishNow = System.currentTimeMillis()
+                                val publishStartedAt = SystemClock.elapsedRealtime()
+                                val pending = ready.map { item ->
+                                    PendingThumbnailPublish(
+                                        task = item.task,
+                                        leaseToken = leaseToken,
+                                        cacheEntry = item.cacheEntry,
+                                    )
+                                }
+                                dao.publishGeneratedThumbnailsBatch(pending, publishNow).also {
+                                    batchPublishMs = SystemClock.elapsedRealtime() - publishStartedAt
+                                }
+                            } else {
+                                emptyList()
+                            }
+                            val publishedSet = HashSet<Int>(ready.size)
+                            ready.forEachIndexed { idx, item ->
+                                val result = pubResults.getOrNull(idx)
+                                if (result != ThumbnailPublicationResult.PUBLISHED) {
+                                    item.installedOwnedPath?.let { path -> File(path).delete() }
+                                } else {
+                                    publishedSet.add(idx)
+                                }
+                                readyToCleanupOnAbort.remove(item)
+                                logTaskTiming(
+                                    laneId = laneId,
+                                    task = item.task,
+                                    startedAtMs = item.startedAtElapsedMs,
+                                    decodeMs = item.decodeMs,
+                                    encodeMs = item.encodeMs,
+                                    installMs = item.installMs,
+                                    publishMs = batchPublishMs,
+                                    outcome = item.outcomeTag,
+                                )
+                            }
+                            publishedIndices = publishedSet
+
+                            var batchProcessed = 0
+                            var batchFailed = 0
+                            prepared.forEach { outcome ->
+                                when (outcome) {
+                                    is PreparedOutcome.Superseded,
+                                    is PreparedOutcome.ReadyToPublish,
+                                    -> batchProcessed += 1
+                                    is PreparedOutcome.Failed -> {
+                                        val completed = System.currentTimeMillis()
+                                        dao.markFailed(
+                                            outcome.task.taskId,
+                                            leaseToken,
+                                            outcome.failure.code.take(MAX_ERROR_LENGTH),
+                                            completed + retryDelayMs(outcome.task.attemptCount),
+                                            effectiveMaxAttempts(outcome.failure.isPermanent, outcome.failure.code),
+                                            completed,
+                                        )
+                                        batchFailed += 1
+                                    }
+                                }
+                            }
+                            val summary = summarizeBatch(
+                                listOf(TaskProcessingResult(processed = batchProcessed, failed = batchFailed)),
+                            )
                             processed += summary.processed
                             failed += summary.failed
                             // Exact gate truth cannot count PENDING retry as completed. All claimed
@@ -161,11 +216,17 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
                                     .onThumbnailProgressChanged(admittedScanId)
                             }
                         } catch (cancelled: CancellationException) {
+                            readyToCleanupOnAbort.forEach { item ->
+                                item.installedOwnedPath?.let { path -> File(path).delete() }
+                            }
                             // coroutineScope does not return until every child has cancelled or
                             // completed, so no decoder can still publish after this lease release.
                             withContext(NonCancellable) { dao.releaseLease(leaseToken,System.currentTimeMillis()) }
                             throw cancelled
                         } catch (error: Throwable) {
+                            readyToCleanupOnAbort.forEach { item ->
+                                item.installedOwnedPath?.let { path -> File(path).delete() }
+                            }
                             // Infrastructure failures are not business retries. Once structured
                             // concurrency has settled every child, release unfinished claims now
                             // instead of waiting for the ten-minute task lease to expire.
@@ -234,43 +295,70 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
         return database.thumbnailTaskDao().finalizeRun(laneId,runToken,System.currentTimeMillis())
     }
 
-    /** null 成功；失败摘要不含隐私路径。 */
-    private suspend fun processTask(
+    private sealed interface PreparedOutcome {
+        data object Superseded : PreparedOutcome
+        data class Failed(
+            val task: ThumbnailTaskEntity,
+            val failure: TaskFailure,
+        ) : PreparedOutcome
+        data class ReadyToPublish(
+            val task: ThumbnailTaskEntity,
+            val cacheEntry: ThumbnailCacheEntryEntity,
+            val installedOwnedPath: String?,
+            val startedAtElapsedMs: Long,
+            val decodeMs: Long,
+            val encodeMs: Long,
+            val installMs: Long,
+            val outcomeTag: String,
+        ) : PreparedOutcome
+    }
+
+    private fun logTaskTiming(
+        laneId: String,
+        task: ThumbnailTaskEntity,
+        startedAtMs: Long,
+        decodeMs: Long,
+        encodeMs: Long,
+        installMs: Long,
+        publishMs: Long,
+        outcome: String,
+    ) {
+        Log.i(
+            TAG,
+            "task lane=$laneId type=${task.mediaType} size=${task.sizeClass} " +
+                "total=${SystemClock.elapsedRealtime() - startedAtMs}ms " +
+                "decode=${decodeMs}ms encode=${encodeMs}ms " +
+                "install=${installMs}ms publish=${publishMs}ms outcome=$outcome",
+        )
+    }
+
+    /** 并行阶段仅完成检索/解码/落盘，返回待发布结果由父协程单事务批量提交。 */
+    private suspend fun prepareTask(
         task: ThumbnailTaskEntity,
         laneId: String,
         leaseToken: String,
         database: AppDatabase,
         mediaSource: MediaSource,
         storageBackendRegistry: StorageBackendRegistry? = null,
-    ): TaskFailure? {
+    ): PreparedOutcome {
         val taskStartedAt = SystemClock.elapsedRealtime()
         var decodeMs = 0L
         var encodeMs = 0L
         var installMs = 0L
-        var publishMs = 0L
-        // 每张一行耗时分解，用于定位慢在解码、编码还是发布；不含隐私路径。
-        fun logTask(outcome: String) {
-            Log.i(
-                TAG,
-                "task lane=$laneId type=${task.mediaType} size=${task.sizeClass} " +
-                    "total=${SystemClock.elapsedRealtime() - taskStartedAt}ms " +
-                    "decode=${decodeMs}ms encode=${encodeMs}ms " +
-                    "install=${installMs}ms publish=${publishMs}ms outcome=$outcome",
-            )
-        }
+
         val identity = runCatching {
             ThumbnailIdentity(
                 task.filePath,task.mediaType,task.sourceVersion,task.sizeClass,task.formatVersion,
             )
         }.getOrElse {
-            logTask("invalid_identity")
-            return TaskFailure("invalid_identity", isPermanent = true)
+            logTaskTiming(laneId, task, taskStartedAt, decodeMs, encodeMs, installMs, 0L, "invalid_identity")
+            return PreparedOutcome.Failed(task, TaskFailure("invalid_identity", isPermanent = true))
         }
         val media = database.mediaDao().getByFilePathLight(task.filePath)
         if (media == null || media.isTrashed || !media.isOnline || media.mediaType.name != task.mediaType) {
             database.thumbnailTaskDao().supersedeClaimedTask(task.taskId,leaseToken)
-            logTask("superseded")
-            return null
+            logTaskTiming(laneId, task, taskStartedAt, decodeMs, encodeMs, installMs, 0L, "superseded")
+            return PreparedOutcome.Superseded
         }
         val cacheDao = database.thumbnailCacheDao()
         val existing = cacheDao.getReadyExact(
@@ -278,22 +366,25 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
             identity.sizeClass,identity.formatVersion,
         )
         if (existing != null && File(existing.path).isFile && File(existing.path).length() > 0L) {
-            val publishStartedAt = SystemClock.elapsedRealtime()
-            val publication = database.thumbnailTaskDao().publishGeneratedThumbnail(
-                task,leaseToken,existing.copy(lastAccessAt=System.currentTimeMillis()),System.currentTimeMillis(),
+            return PreparedOutcome.ReadyToPublish(
+                task = task,
+                cacheEntry = existing.copy(lastAccessAt = System.currentTimeMillis()),
+                installedOwnedPath = null,
+                startedAtElapsedMs = taskStartedAt,
+                decodeMs = 0L,
+                encodeMs = 0L,
+                installMs = 0L,
+                outcomeTag = "cache_hit",
             )
-            publishMs = SystemClock.elapsedRealtime() - publishStartedAt
-            logTask("cache_hit")
-            return if (publication == ThumbnailPublicationResult.LEASE_LOST) null else null
         }
         val publicationNonce = UUID.randomUUID().toString()
         var staged: String? = null
         var installed: String? = null
-        var generationResult = if (MediaLocator.isExternalPath(identity.canonicalPath)) {
+        val generationResult = if (MediaLocator.isExternalPath(identity.canonicalPath)) {
             val pair = storageBackendRegistry?.getForExternalPath(identity.canonicalPath)
             if (pair == null) {
-                logTask("external_backend_unavailable")
-                return TaskFailure("external_backend_unavailable", isPermanent = false)
+                logTaskTiming(laneId, task, taskStartedAt, decodeMs, encodeMs, installMs, 0L, "external_backend_unavailable")
+                return PreparedOutcome.Failed(task, TaskFailure("external_backend_unavailable", isPermanent = false))
             }
             mediaSource.generateExternalThumbnailResult(
                 backend = pair.first,
@@ -335,11 +426,11 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
         val generated = when (generationResult) {
             is MediaSource.ThumbnailGenerationResult.Success -> generationResult.thumbnail
             is MediaSource.ThumbnailGenerationResult.Failure -> {
-                logTask(generationResult.code)
-                return TaskFailure(generationResult.code, generationResult.isPermanent)
+                logTaskTiming(laneId, task, taskStartedAt, decodeMs, encodeMs, installMs, 0L, generationResult.code)
+                return PreparedOutcome.Failed(task, TaskFailure(generationResult.code, generationResult.isPermanent))
             }
         }
-        val failure = runCatching {
+        return try {
             decodeMs = generated.decodeMs
             encodeMs = generated.encodeMs
             staged = generated.stagedPath
@@ -350,23 +441,22 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
             installMs = SystemClock.elapsedRealtime() - installStartedAt
             val final = File(requireNotNull(installed))
             val timestamp = System.currentTimeMillis()
-            val publishStartedAt = SystemClock.elapsedRealtime()
-            val result = database.thumbnailTaskDao().publishGeneratedThumbnail(
-                task,leaseToken,
-                ThumbnailCacheEntryEntity(
+            PreparedOutcome.ReadyToPublish(
+                task = task,
+                cacheEntry = ThumbnailCacheEntryEntity(
                     filePath=identity.canonicalPath,mediaType=identity.mediaType,
                     sourceVersion=identity.sourceVersion,sizeClass=identity.sizeClass,
                     formatVersion=identity.formatVersion,path=final.absolutePath,
                     byteSize=final.length(),lastAccessAt=timestamp,createdAt=timestamp,
                 ),
-                timestamp,
+                installedOwnedPath = final.absolutePath,
+                startedAtElapsedMs = taskStartedAt,
+                decodeMs = decodeMs,
+                encodeMs = encodeMs,
+                installMs = installMs,
+                outcomeTag = "ok",
             )
-            publishMs = SystemClock.elapsedRealtime() - publishStartedAt
-            if (result != ThumbnailPublicationResult.PUBLISHED) {
-                // final 是本 lease/private nonce 唯一拥有；失败删除不会触碰任何其他发布者。
-                final.delete()
-            }
-        }.onFailure {
+        } catch (cancelled: CancellationException) {
             staged?.let { path -> File(path).delete() }
             installed?.let { path ->
                 val ready = cacheDao.getReadyExact(
@@ -375,15 +465,20 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
                 )
                 if (ready?.path != path) File(path).delete()
             }
-        }.exceptionOrNull()
-        if (failure is CancellationException) throw failure
-        if (failure != null) {
-            val code = failure.message ?: failure::class.simpleName ?: "publish_failed"
-            logTask(code)
-            return TaskFailure(code, isPermanent = false)
+            throw cancelled
+        } catch (error: Throwable) {
+            staged?.let { path -> File(path).delete() }
+            installed?.let { path ->
+                val ready = cacheDao.getReadyExact(
+                    identity.canonicalPath,identity.mediaType,identity.sourceVersion,
+                    identity.sizeClass,identity.formatVersion,
+                )
+                if (ready?.path != path) File(path).delete()
+            }
+            val code = error.message ?: error::class.simpleName ?: "publish_failed"
+            logTaskTiming(laneId, task, taskStartedAt, decodeMs, encodeMs, installMs, 0L, code)
+            PreparedOutcome.Failed(task, TaskFailure(code, isPermanent = false))
         }
-        logTask("ok")
-        return null
     }
 
     internal data class TaskFailure(val code: String, val isPermanent: Boolean)

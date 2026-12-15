@@ -465,6 +465,61 @@ class SeekableDataSourceAndShareCacheTest {
     }
 
     @Test
+    fun portableMediaCoilFetcher_cachesWebpThumbnailInDiskCacheAndAvoidsRepeatSmbAndDbLookups() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val backend = FakeSeekableBackend(libraryId = "coilcache1")
+        val mediaKey = "b2c3d4e5" + "0".repeat(56)
+        val thumbRel = MediaLocator.thumbRelPath(ThumbnailIdentity.SIZE_GRID, mediaKey)
+        val thumbBytes = "CACHED_WEBP_PAYLOAD".toByteArray()
+        backend.putFile(thumbRel, thumbBytes)
+        val registry = StorageBackendRegistry().apply { register(backend) }
+
+        val lookupCalls = AtomicInteger(0)
+        val factory = PortableMediaCoilFetcher.Factory(
+            context = context,
+            backendRegistry = registry,
+            enableDiskCache = true,
+            mediaKeyLookup = {
+                lookupCalls.incrementAndGet()
+                mediaKey
+            },
+        )
+        val diskCacheDir = tempFolder.newFolder("coil_disk_cache")
+        val imageLoader = ImageLoader.Builder(context)
+            .diskCache {
+                coil.disk.DiskCache.Builder()
+                    .directory(diskCacheDir)
+                    .maxSizeBytes(4L * 1024L * 1024L)
+                    .build()
+            }
+            .build()
+        try {
+            val req = PortableMediaRequest(
+                filePath = "ext://coilcache1/2026/cached.jpg",
+                sizeClass = ThumbnailIdentity.SIZE_GRID,
+            )
+            // First fetch reads from backend and populates Coil DiskCache
+            val fetcher1 = factory.create(req, Options(context), imageLoader)!!
+            val res1 = fetcher1.fetch() as SourceResult
+            assertEquals(coil.decode.DataSource.NETWORK, res1.dataSource)
+            assertEquals(1, backend.openedStreamPaths.size)
+            assertEquals(1, lookupCalls.get())
+            res1.source.close()
+
+            // Second fetch hits Coil DiskCache with ZERO additional SMB or DB lookups
+            val fetcher2 = factory.create(req, Options(context), imageLoader)!!
+            val res2 = fetcher2.fetch() as SourceResult
+            assertEquals(coil.decode.DataSource.DISK, res2.dataSource)
+            assertEquals("image/webp", res2.mimeType)
+            assertEquals(1, backend.openedStreamPaths.size)
+            assertEquals(1, lookupCalls.get())
+            res2.source.close()
+        } finally {
+            imageLoader.shutdown()
+        }
+    }
+
+    @Test
     fun portableSubSamplingImageSource_close_invokesOnCloseAtMostOnce() = runTest {
         val backend = FakeSeekableBackend(libraryId = "sub1")
         val pngBytes = ByteArrayOutputStream().use { baos ->

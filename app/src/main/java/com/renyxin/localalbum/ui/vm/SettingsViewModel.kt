@@ -32,6 +32,12 @@ class SettingsViewModel(
         false,
     )
 
+    val quickAccessOrder: StateFlow<List<String>> = repository.quickAccessOrder.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        com.renyxin.localalbum.data.prefs.SettingsStore.DEFAULT_QUICK_ACCESS_ORDER,
+    )
+
     val externalVolumePreferences: StateFlow<ExternalVolumePreferencesSnapshot> =
         (externalVolumePreferencesStore?.preferences ?: flowOf(ExternalVolumePreferencesSnapshot()))
             .stateIn(
@@ -71,6 +77,10 @@ class SettingsViewModel(
     }
     fun setGestureGuideShown(shown: Boolean) = viewModelScope.launch {
         repository.setGestureGuideShown(shown)
+    }
+
+    fun setQuickAccessOrder(order: List<String>) = viewModelScope.launch {
+        repository.setQuickAccessOrder(order)
     }
 
     fun setAutoMountSmbOnWifi(enabled: Boolean) = viewModelScope.launch {

@@ -1062,21 +1062,7 @@ class MediaSource(
         }
 
         return try {
-            val remoteStat = runCatching { backend.stat(relPath) }.getOrNull()
-            if (remoteStat == null) {
-                val exists = runCatching { backend.exists(relPath) }.getOrDefault(false)
-                if (!exists) return fail("source_missing", isPermanent = false)
-            }
-            val sig = PhysicalSourceSignature(
-                canonicalPath = identity.canonicalPath,
-                mediaType = type.name,
-                modifiedAtMs = (remoteStat?.modifiedAtMs ?: 0L).coerceAtLeast(0L),
-                fileSize = (remoteStat?.byteSize ?: 0L).coerceAtLeast(0L),
-                fileKey = null,
-                fingerprintHead = null,
-            )
-
-            // 1. Try pre-generated portable WebP thumbnail first
+            // 1. Try pre-generated portable WebP thumbnail first (skip expensive remote stat RPC)
             if (!mediaKey.isNullOrBlank()) {
                 val thumbRel = runCatching {
                     com.renyxin.localalbum.core.storage.MediaLocator.thumbRelPath(identity.sizeClass, mediaKey)
@@ -1090,15 +1076,36 @@ class MediaSource(
                     }.getOrDefault(false)
                     if (pulled) {
                         val elapsed = SystemClock.elapsedRealtime() - startedAt
+                        val fastSig = PhysicalSourceSignature(
+                            canonicalPath = identity.canonicalPath,
+                            mediaType = type.name,
+                            modifiedAtMs = 0L,
+                            fileSize = 0L,
+                            fileKey = null,
+                            fingerprintHead = null,
+                        )
                         return ThumbnailGenerationResult.Success(
-                            GeneratedThumbnail(staged.absolutePath, sig, sig, 0L, 0L, elapsed),
+                            GeneratedThumbnail(staged.absolutePath, fastSig, fastSig, 0L, 0L, elapsed),
                         )
                     }
                     staged.delete()
                 }
             }
 
-            // 2. Fallback: decode directly from StorageBackend stream / StorageMediaDataSource
+            // 2. Fallback: stat source and decode directly from StorageBackend stream / StorageMediaDataSource
+            val remoteStat = runCatching { backend.stat(relPath) }.getOrNull()
+            if (remoteStat == null) {
+                val exists = runCatching { backend.exists(relPath) }.getOrDefault(false)
+                if (!exists) return fail("source_missing", isPermanent = false)
+            }
+            val sig = PhysicalSourceSignature(
+                canonicalPath = identity.canonicalPath,
+                mediaType = type.name,
+                modifiedAtMs = (remoteStat?.modifiedAtMs ?: 0L).coerceAtLeast(0L),
+                fileSize = (remoteStat?.byteSize ?: 0L).coerceAtLeast(0L),
+                fileKey = null,
+                fingerprintHead = null,
+            )
             val decodeStartedAt = SystemClock.elapsedRealtime()
             val bitmap: Bitmap = when (type) {
                 MediaType.IMAGE -> {

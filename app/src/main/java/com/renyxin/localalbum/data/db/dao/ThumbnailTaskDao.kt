@@ -30,6 +30,12 @@ data class InteractiveThumbnailEnqueueResult(
     val requestedGeneration: Long = 0L,
 )
 
+data class PendingThumbnailPublish(
+    val task: ThumbnailTaskEntity,
+    val leaseToken: String,
+    val cacheEntry: ThumbnailCacheEntryEntity,
+)
+
 data class ThumbnailLaneLevel(
     val immediateCount: Int,
     val activeCount: Int,
@@ -893,6 +899,31 @@ abstract class ThumbnailTaskDao {
     /** Cache metadata, Grid pointer and exact DONE publish as one Room transaction. */
     @Transaction
     open suspend fun publishGeneratedThumbnail(
+        task: ThumbnailTaskEntity,
+        leaseToken: String,
+        cacheEntry: ThumbnailCacheEntryEntity,
+        now: Long,
+    ): ThumbnailPublicationResult =
+        publishGeneratedThumbnailInternal(task, leaseToken, cacheEntry, now)
+
+    /** 批量在单一事务内发布整波已完成缩略图，避免逐张触发全表 Room Flow 失效风暴。 */
+    @Transaction
+    open suspend fun publishGeneratedThumbnailsBatch(
+        items: List<PendingThumbnailPublish>,
+        now: Long,
+    ): List<ThumbnailPublicationResult> {
+        if (items.isEmpty()) return emptyList()
+        return items.map { item ->
+            publishGeneratedThumbnailInternal(
+                task = item.task,
+                leaseToken = item.leaseToken,
+                cacheEntry = item.cacheEntry,
+                now = now,
+            )
+        }
+    }
+
+    private suspend fun publishGeneratedThumbnailInternal(
         task: ThumbnailTaskEntity,
         leaseToken: String,
         cacheEntry: ThumbnailCacheEntryEntity,

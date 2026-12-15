@@ -49,7 +49,8 @@ class LocalAlbumApplication : Application(), ImageLoaderFactory {
                     com.renyxin.localalbum.core.storage.PortableMediaCoilFetcher.Factory(
                         context = this@LocalAlbumApplication,
                         backendRegistryProvider = { container.storageBackendRegistry },
-                        mediaKeyLookup = { path -> container.database.mediaDao().getByFilePathLight(path)?.mediaKey },
+                        mediaKeyLookup = { path -> container.database.mediaDao().getMediaKeyByFilePath(path) },
+                        enableDiskCache = true,
                     ),
                 )
                 add(VideoFrameDecoder.Factory())
@@ -152,7 +153,7 @@ class LocalAlbumApplication : Application(), ImageLoaderFactory {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ||
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
         ) {
             runCatching { coil.Coil.imageLoader(this).memoryCache?.clear() }

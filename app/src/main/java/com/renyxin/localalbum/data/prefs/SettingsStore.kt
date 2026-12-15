@@ -124,6 +124,13 @@ class SettingsStore internal constructor(
         prefs[KEY_GESTURE_GUIDE_SHOWN] ?: false
     }
 
+    /** 照片页顶部快捷入口顺序（始终包含全部规范 key）。 */
+    val quickAccessOrder: Flow<List<String>> = store.data.map { prefs ->
+        normalizeQuickAccessOrder(
+            prefs[KEY_QUICK_ACCESS_ORDER]?.split(",")?.map { it.trim() }.orEmpty(),
+        )
+    }
+
     /** 各能力槽位（semantic/scene/face/ocr）持久化的激活 Provider ID 映射。 */
     val activeProviderIds: Flow<Map<String, String>> = store.data.map { prefs ->
         buildMap {
@@ -258,6 +265,13 @@ class SettingsStore internal constructor(
         }
     }
 
+    suspend fun setQuickAccessOrder(order: List<String>) {
+        val normalized = normalizeQuickAccessOrder(order)
+        store.edit { prefs ->
+            prefs[KEY_QUICK_ACCESS_ORDER] = normalized.joinToString(",")
+        }
+    }
+
     suspend fun addScanRoot(path: String): Boolean {
         val normalized = path.trimEnd('/')
         var changed = false
@@ -322,30 +336,76 @@ class SettingsStore internal constructor(
         }
     }
 
-    private companion object {
-        val KEY_SCAN_ROOTS = stringSetPreferencesKey("scan_roots")
-        val KEY_IGNORE_DIRS = stringSetPreferencesKey("ignore_dirs")
-        val KEY_PENDING_SCAN_SCOPE_CHANGE = stringPreferencesKey("pending_scan_scope_change")
-        val KEY_THEME_MODE = intPreferencesKey("theme_mode")
-        val KEY_ANALYSIS_SCHEDULING_MODE = intPreferencesKey("analysis_scheduling_mode")
-        val KEY_FACE_GROUPING_STRICTNESS = intPreferencesKey("face_grouping_strictness")
-        val KEY_FACE_MINIMUM_GROUP_SIZE = intPreferencesKey("face_minimum_group_size")
-        val KEY_OCR_ANALYSIS_SCOPE = intPreferencesKey("ocr_analysis_scope")
-        val KEY_SKIP_NON_PHOTO_FACE_DETECTION = booleanPreferencesKey("skip_non_photo_face_detection")
-        val KEY_ANALYZE_ONLY_WHEN_CHARGING = booleanPreferencesKey("analyze_only_when_charging")
-        val KEY_SEMANTIC_SEARCH_STRICTNESS = intPreferencesKey("semantic_search_strictness")
-        val KEY_SEMANTIC_SEARCH_RESULT_COUNT = intPreferencesKey("semantic_search_result_count")
-        val KEY_RECOMMENDATION_PREFERENCE = intPreferencesKey("recommendation_preference")
-        val KEY_ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
-        val KEY_SHOW_NOMEDIA = booleanPreferencesKey("show_nomedia")
-        val KEY_SHOW_ANALYSIS_PROGRESS_UI = booleanPreferencesKey("show_analysis_progress_ui")
-        val KEY_ALBUM_SORT = intPreferencesKey("album_sort")
-        val KEY_GESTURE_GUIDE_SHOWN = booleanPreferencesKey("gesture_guide_shown")
-        val KEY_ACTIVE_PROVIDER_SEMANTIC = stringPreferencesKey("active_provider_semantic")
-        val KEY_ACTIVE_PROVIDER_SCENE = stringPreferencesKey("active_provider_scene")
-        val KEY_ACTIVE_PROVIDER_FACE = stringPreferencesKey("active_provider_face")
-        val KEY_ACTIVE_PROVIDER_OCR = stringPreferencesKey("active_provider_ocr")
-        val KEY_PENDING_REBUILD_STAGES = stringSetPreferencesKey("pending_rebuild_stages")
+    companion object {
+        const val QUICK_ACCESS_FAVORITES = "favorites"
+        const val QUICK_ACCESS_RECOMMENDATIONS = "recommendations"
+        const val QUICK_ACCESS_DUPLICATE = "duplicate"
+        const val QUICK_ACCESS_EDITION_PRIMARY = "edition-primary"
+        const val QUICK_ACCESS_SEARCH = "search"
+
+        val DEFAULT_QUICK_ACCESS_ORDER: List<String> = listOf(
+            QUICK_ACCESS_FAVORITES,
+            QUICK_ACCESS_RECOMMENDATIONS,
+            QUICK_ACCESS_DUPLICATE,
+            QUICK_ACCESS_EDITION_PRIMARY,
+            QUICK_ACCESS_SEARCH,
+        )
+
+        private val VALID_QUICK_ACCESS_KEYS = DEFAULT_QUICK_ACCESS_ORDER.toSet()
+
+        fun normalizeQuickAccessOrder(raw: List<String>): List<String> {
+            val result = ArrayList<String>(DEFAULT_QUICK_ACCESS_ORDER.size)
+            val seen = HashSet<String>(DEFAULT_QUICK_ACCESS_ORDER.size)
+            for (key in raw) {
+                if (key in VALID_QUICK_ACCESS_KEYS && seen.add(key)) {
+                    result.add(key)
+                }
+            }
+            for (fallback in DEFAULT_QUICK_ACCESS_ORDER) {
+                if (seen.add(fallback)) {
+                    result.add(fallback)
+                }
+            }
+            return result
+        }
+
+        fun reorderQuickAccessOrder(
+            current: List<String>,
+            fromIndex: Int,
+            toIndex: Int,
+        ): List<String> {
+            if (fromIndex !in current.indices || toIndex !in current.indices || fromIndex == toIndex) {
+                return current
+            }
+            return current.toMutableList().apply {
+                add(toIndex, removeAt(fromIndex))
+            }
+        }
+
+        private val KEY_SCAN_ROOTS = stringSetPreferencesKey("scan_roots")
+        private val KEY_IGNORE_DIRS = stringSetPreferencesKey("ignore_dirs")
+        private val KEY_PENDING_SCAN_SCOPE_CHANGE = stringPreferencesKey("pending_scan_scope_change")
+        private val KEY_THEME_MODE = intPreferencesKey("theme_mode")
+        private val KEY_ANALYSIS_SCHEDULING_MODE = intPreferencesKey("analysis_scheduling_mode")
+        private val KEY_FACE_GROUPING_STRICTNESS = intPreferencesKey("face_grouping_strictness")
+        private val KEY_FACE_MINIMUM_GROUP_SIZE = intPreferencesKey("face_minimum_group_size")
+        private val KEY_OCR_ANALYSIS_SCOPE = intPreferencesKey("ocr_analysis_scope")
+        private val KEY_SKIP_NON_PHOTO_FACE_DETECTION = booleanPreferencesKey("skip_non_photo_face_detection")
+        private val KEY_ANALYZE_ONLY_WHEN_CHARGING = booleanPreferencesKey("analyze_only_when_charging")
+        private val KEY_SEMANTIC_SEARCH_STRICTNESS = intPreferencesKey("semantic_search_strictness")
+        private val KEY_SEMANTIC_SEARCH_RESULT_COUNT = intPreferencesKey("semantic_search_result_count")
+        private val KEY_RECOMMENDATION_PREFERENCE = intPreferencesKey("recommendation_preference")
+        private val KEY_ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+        private val KEY_SHOW_NOMEDIA = booleanPreferencesKey("show_nomedia")
+        private val KEY_SHOW_ANALYSIS_PROGRESS_UI = booleanPreferencesKey("show_analysis_progress_ui")
+        private val KEY_ALBUM_SORT = intPreferencesKey("album_sort")
+        private val KEY_GESTURE_GUIDE_SHOWN = booleanPreferencesKey("gesture_guide_shown")
+        private val KEY_QUICK_ACCESS_ORDER = stringPreferencesKey("quick_access_order")
+        private val KEY_ACTIVE_PROVIDER_SEMANTIC = stringPreferencesKey("active_provider_semantic")
+        private val KEY_ACTIVE_PROVIDER_SCENE = stringPreferencesKey("active_provider_scene")
+        private val KEY_ACTIVE_PROVIDER_FACE = stringPreferencesKey("active_provider_face")
+        private val KEY_ACTIVE_PROVIDER_OCR = stringPreferencesKey("active_provider_ocr")
+        private val KEY_PENDING_REBUILD_STAGES = stringSetPreferencesKey("pending_rebuild_stages")
 
         fun activeProviderKey(slotId: String): Preferences.Key<String>? = when (slotId) {
             "semantic" -> KEY_ACTIVE_PROVIDER_SEMANTIC

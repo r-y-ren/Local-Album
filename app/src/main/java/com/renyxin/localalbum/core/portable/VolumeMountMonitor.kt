@@ -12,6 +12,7 @@ import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -143,6 +144,7 @@ class VolumeMountMonitor(
     private val debounceJobs = ConcurrentHashMap<Pair<String, StorageChannel?>, Job>()
     private val volumeMutexes = ConcurrentHashMap<String, Mutex>()
     private val lastProbeAtMs = ConcurrentHashMap<String, Long>()
+    private val lastTransportFailureProbeAtMs = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var fullSyncDelegate: VolumeSyncExecutor? = fullSyncDelegate
@@ -201,13 +203,13 @@ class VolumeMountMonitor(
             for (channel in channels) {
                 when (channel) {
                     StorageChannel.SMB -> {
-                        if (!wifiConnected) {
-                            if (volume.isOnline ||
-                                storageBackendRegistry.getBackend(volume.libraryId, StorageChannel.SMB) != null
-                            ) {
-                                submitSignal(MountSignal.Disconnect(volume.libraryId, StorageChannel.SMB))
-                            }
-                        } else if (prefs.autoMountSmbOnWifi || volume.isOnline) {
+                        val wasOnline = volume.isOnline ||
+                            storageBackendRegistry.getBackend(volume.libraryId, StorageChannel.SMB) != null
+                        if (wasOnline) {
+                            // Never blindly disconnect an already-online SMB volume when wifiConnected is false
+                            // (e.g. Tailscale VPN or ColorOS activeNetwork reporting); always TCP-probe first.
+                            submitSignal(MountSignal.ProbeAndMount(volume.libraryId, StorageChannel.SMB))
+                        } else if (wifiConnected && prefs.autoMountSmbOnWifi) {
                             submitSignal(MountSignal.ProbeAndMount(volume.libraryId, StorageChannel.SMB))
                         }
                     }
@@ -360,27 +362,11 @@ class VolumeMountMonitor(
     ) {
         val volume = database.libraryVolumeDao().getById(libraryId) ?: return
         val channel = channelHint ?: channelFromKind(volume.transportKind)
+        val wasOnline = volume.isOnline || storageBackendRegistry.getBackend(libraryId, channel) != null
 
-        val reachable = when (channel) {
-            StorageChannel.SMB -> {
-                val host = volume.smbHost?.trim().orEmpty()
-                val share = volume.smbShare?.trim().orEmpty()
-                if (host.isEmpty() || share.isEmpty()) {
-                    false
-                } else {
-                    val port = volume.smbPort.takeIf { it > 0 } ?: 445
-                    tcpProbe.isReachable(host, port, tcpProbeTimeoutMs)
-                }
-            }
-            StorageChannel.SAF -> runCatching { safAvailabilityChecker(volume) }.getOrDefault(false)
-            StorageChannel.LOCAL -> {
-                val root = volume.localRootPath?.trim().orEmpty()
-                root.isNotEmpty() && File(root).isDirectory
-            }
-        }
-
+        val reachable = isChannelReachable(volume, channel, retryOnceOnOnline = wasOnline)
         if (!reachable) {
-            if (volume.isOnline || storageBackendRegistry.getBackend(libraryId, channel) != null) {
+            if (wasOnline) {
                 handleDisconnect(libraryId, channel)
             }
             return
@@ -401,7 +387,52 @@ class VolumeMountMonitor(
         }
 
         if (outcome is VolumeSyncOutcome.Failed) {
+            if (wasOnline) {
+                if (channel == StorageChannel.SMB) {
+                    evictSmbShare(volume)
+                }
+                val stillReachable = probeChannelOnce(volume, channel)
+                if (stillReachable) {
+                    Log.w(TAG, "Mount sync failed transiently for $libraryId ($channel) while reachable; keeping online", outcome.error)
+                    return
+                }
+            }
             handleDisconnect(libraryId, channel)
+        }
+    }
+
+    private suspend fun isChannelReachable(
+        volume: LibraryVolumeEntity,
+        channel: StorageChannel,
+        retryOnceOnOnline: Boolean,
+    ): Boolean {
+        if (probeChannelOnce(volume, channel)) return true
+        if (!retryOnceOnOnline) return false
+        if (channel == StorageChannel.SMB) {
+            evictSmbShare(volume)
+        }
+        delay(RETRY_PROBE_DELAY_MS)
+        return probeChannelOnce(volume, channel)
+    }
+
+    private suspend fun probeChannelOnce(
+        volume: LibraryVolumeEntity,
+        channel: StorageChannel,
+    ): Boolean = when (channel) {
+        StorageChannel.SMB -> {
+            val host = volume.smbHost?.trim().orEmpty()
+            val share = volume.smbShare?.trim().orEmpty()
+            if (host.isEmpty() || share.isEmpty()) {
+                false
+            } else {
+                val port = volume.smbPort.takeIf { it > 0 } ?: 445
+                tcpProbe.isReachable(host, port, tcpProbeTimeoutMs)
+            }
+        }
+        StorageChannel.SAF -> runCatching { safAvailabilityChecker(volume) }.getOrDefault(false)
+        StorageChannel.LOCAL -> {
+            val root = volume.localRootPath?.trim().orEmpty()
+            root.isNotEmpty() && File(root).isDirectory
         }
     }
 
@@ -567,7 +598,13 @@ class VolumeMountMonitor(
                         persistReadOnlyFlag(volume.libraryId, StorageChannel.SMB, readOnly)
                     },
                     onTransportFailure = { failedLibId, _ ->
-                        submitSignal(MountSignal.Disconnect(failedLibId, StorageChannel.SMB))
+                        val now = clockMs()
+                        val prev = lastTransportFailureProbeAtMs[failedLibId]
+                        if (prev == null || (now - prev) >= TRANSPORT_FAILURE_THROTTLE_MS) {
+                            lastTransportFailureProbeAtMs[failedLibId] = now
+                            evictSmbShare(volume)
+                            submitSignal(MountSignal.ProbeAndMount(failedLibId, StorageChannel.SMB))
+                        }
                     },
                 )
             }
@@ -698,9 +735,12 @@ class VolumeMountMonitor(
     }
 
     companion object {
+        private const val TAG = "VolumeMountMonitor"
         const val DEFAULT_DEBOUNCE_MS = 500L
         const val DEFAULT_FOREGROUND_COOLDOWN_MS = 30_000L
-        const val DEFAULT_TCP_PROBE_TIMEOUT_MS = 1_500
+        const val DEFAULT_TCP_PROBE_TIMEOUT_MS = 3_000
+        private const val RETRY_PROBE_DELAY_MS = 300L
+        private const val TRANSPORT_FAILURE_THROTTLE_MS = 3_000L
 
         const val MANIFEST_CURRENT_JSON_REL = ".localalbum/snapshots/manifest.current.json"
         const val PATCHES_DIR_REL = ".localalbum/patches"
@@ -725,12 +765,24 @@ class VolumeMountMonitor(
                 else -> StorageChannel.SMB
             }
 
+        private fun isSmbCapableNetwork(caps: NetworkCapabilities?): Boolean {
+            if (caps == null) return false
+            return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+
         private fun defaultIsWifiConnected(context: Context): Boolean {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return false
-            val active = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(active) ?: return false
-            return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            val active = cm.activeNetwork
+            if (active != null && isSmbCapableNetwork(cm.getNetworkCapabilities(active))) {
+                return true
+            }
+            @Suppress("DEPRECATION")
+            return cm.allNetworks.any { net ->
+                isSmbCapableNetwork(cm.getNetworkCapabilities(net))
+            }
         }
 
         private fun defaultSafAvailable(context: Context, volume: LibraryVolumeEntity): Boolean {

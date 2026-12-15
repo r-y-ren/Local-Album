@@ -96,6 +96,10 @@ class StorageTransport(ABC):
     ) -> int:
         """Stream `rel_path` in bounded chunks directly to `dest_path`; return byte count."""
 
+    def resolve_local_read_path(self, rel_path: str) -> Path | None:
+        """Return a readable local Path for `rel_path` if locally accessible, else None."""
+        return None
+
     @abstractmethod
     def write_bytes_atomic(self, rel_path: str, data: bytes) -> None:
         """Write `data` to `rel_path` via sibling temp file + atomic replace."""
@@ -245,7 +249,11 @@ class LocalFsTransport(StorageTransport):
                 total += len(chunk)
         return total
 
-    def write_bytes_atomic(self, rel_path: str, data: bytes) -> None:
+    def resolve_local_read_path(self, rel_path: str) -> Path | None:
+        _, target, _ = self._resolve_confined(rel_path, allow_root=False)
+        return target if target.is_file() else None
+
+    def write_bytes_atomic(self, rel_path: str, data: bytes, *, fsync: bool = True) -> None:
         self._require_writable()
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError("data must be bytes-like")
@@ -255,8 +263,9 @@ class LocalFsTransport(StorageTransport):
         try:
             with open(tmp_path, "wb") as fh:
                 fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
+                if fsync:
+                    fh.flush()
+                    os.fsync(fh.fileno())
             os.replace(tmp_path, target)
             self._fsync_dir(target.parent)
         except BaseException:

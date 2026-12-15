@@ -473,11 +473,41 @@ code {
   background: var(--accent-soft);
   color: var(--accent-fg);
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background 120ms ease;
 }
 
 .btn-chip:hover {
   background: var(--accent-soft-hover);
+}
+
+.btn-shutdown {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--card);
+  color: var(--text-soft);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: var(--shadow-sm);
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.btn-shutdown:hover:not(:disabled) {
+  background: rgba(225, 29, 72, 0.10);
+  border-color: rgba(225, 29, 72, 0.45);
+  color: #e11d48;
+}
+
+.btn-shutdown:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .content {
@@ -1279,9 +1309,18 @@ input:focus, select:focus, textarea:focus {
   gap: 8px;
 }
 
+input[type="number"].num-input,
 .num-input {
-  width: 86px;
+  width: 108px;
+  min-width: 92px;
+  flex: 0 0 auto;
   text-align: center;
+}
+
+.setting-row .target-select {
+  width: auto;
+  min-width: 190px;
+  flex: 0 0 auto;
 }
 
 .toggle {
@@ -1793,4 +1832,102 @@ input:focus, select:focus, textarea:focus {
   .modal-body { grid-template-columns: 1fr; }
   .fs-roots { flex-direction: row; border-right: none; border-bottom: 1px solid var(--border); overflow-x: auto; }
   .fs-root-btn { width: auto; flex-shrink: 0; }
+}
+
+/* ---- Scan Presets, Stop Button & Failure Drawer ---- */
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--card-subtle);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+}
+
+.preset-card:hover {
+  border-color: var(--primary);
+}
+
+.preset-card.is-active {
+  border-color: var(--primary);
+  background: rgba(37, 99, 235, 0.08);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+}
+
+.preset-name {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.preset-desc {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.tuning-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.advanced-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.btn-danger {
+  background: #e11d48;
+  color: #fff;
+  border: 1px solid #be123c;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #be123c;
+}
+
+.failure-drawer summary {
+  color: var(--danger);
+}
+
+.modal-sheet.is-compact {
+  width: min(450px, 100%);
+  max-height: 90vh;
+}
+
+.modal-copy {
+  padding: 16px 20px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.modal-copy p {
+  margin: 0;
+}
+
+.modal-foot.is-end {
+  justify-content: flex-end;
+}
+
+@media (max-width: 900px) {
+  .preset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

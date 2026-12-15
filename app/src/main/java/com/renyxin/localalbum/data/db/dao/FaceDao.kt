@@ -66,6 +66,23 @@ interface FaceDao {
     """)
     suspend fun getClusteredAfter(afterId: Long, limit: Int): List<FaceEntity>
 
+    /** 按 faceId keyset 有界读取尚未分配聚类且所属媒体在线未回收的人脸（如 PC 伴侣导入的未聚类人脸）。 */
+    @Query("""
+        SELECT f.* FROM faces f
+        INNER JOIN media_items m ON m.filePath = f.filePath AND m.isTrashed = 0 AND m.isOnline = 1
+        WHERE f.faceId > :afterId AND (f.clusterId IS NULL OR f.clusterId LIKE 'pending:%')
+        ORDER BY f.faceId LIMIT :limit
+    """)
+    suspend fun getUnclusteredOnlineAfter(afterId: Long, limit: Int): List<FaceEntity>
+
+    /** 统计当前在线未回收且尚未分配稳定聚类的人脸数量。 */
+    @Query("""
+        SELECT COUNT(*) FROM faces f
+        INNER JOIN media_items m ON m.filePath = f.filePath AND m.isTrashed = 0 AND m.isOnline = 1
+        WHERE f.clusterId IS NULL OR f.clusterId LIKE 'pending:%'
+    """)
+    suspend fun countUnclusteredOnlineFaces(): Int
+
     /** 维护专用：pending 也按稳定 keyset 分批，供原型两阶段归并。 */
     @Query("SELECT * FROM faces WHERE faceId > :afterId ORDER BY faceId LIMIT :limit")
     suspend fun getMaintenanceBatchAfter(afterId: Long, limit: Int): List<FaceEntity>

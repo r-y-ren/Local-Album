@@ -60,6 +60,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -72,6 +73,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flowOf
@@ -319,6 +321,13 @@ class AlbumRepository(
 
         /** 失败任务页每条车道（分析/缩略图）的最大展示行数。 */
         private const val FAILURE_LIST_LIMIT = 200
+
+        /** 突发写入期间轻量/重型 Room Flow 自适应合并节流间隔与滑动突发窗口。 */
+        private const val ROOM_FAST_BURST_THROTTLE_MS = 400L
+        private const val ROOM_FAST_BURST_WINDOW_MS = 2_000L
+        private const val ROOM_FACE_CLUSTER_BURST_THROTTLE_MS = 3_000L
+        private const val ROOM_SMART_TAG_BURST_THROTTLE_MS = 5_000L
+        private const val ROOM_HEAVY_BURST_WINDOW_MS = 15_000L
 
         /** 按需单图 OCR 纵深防御：拒绝将旧版或第三方错误哨兵文本写入 ocrText/FTS。 */
         private val OCR_ERROR_SENTINEL_PREFIXES = listOf(
@@ -584,9 +593,11 @@ class AlbumRepository(
      * 大图库下完整实体 Flow 会在每一次索引写入时复制、映射并触发 Compose 重组。
      */
     val favoriteCount: StateFlow<Int> = mediaDao.getFavoriteCountFlow()
+        .coalesceRoomBursts(ROOM_FAST_BURST_THROTTLE_MS, ROOM_FAST_BURST_WINDOW_MS)
         .stateIn(scope, SharingStarted.Eagerly, 0)
 
     val totalCount: StateFlow<Int> = mediaDao.getTotalCountFlow()
+        .coalesceRoomBursts(ROOM_FAST_BURST_THROTTLE_MS, ROOM_FAST_BURST_WINDOW_MS)
         .stateIn(scope, SharingStarted.Eagerly, 0)
 
     // ---- Paging 3 分页数据流 ----
@@ -637,6 +648,7 @@ class AlbumRepository(
         thumbnailScheduler?.requestBatch(requests) ?: List(requests.size) { null }
 
     val trashedCount: StateFlow<Int> = mediaDao.getTrashedCountFlow()
+        .coalesceRoomBursts(ROOM_FAST_BURST_THROTTLE_MS, ROOM_FAST_BURST_WINDOW_MS)
         .stateIn(scope, SharingStarted.Eagerly, 0)
 
     /** P1-A：回收站页面独立分页。 */
@@ -2209,6 +2221,7 @@ class AlbumRepository(
      * Room 是人物页的权威来源；每个人脸阶段批次提交后自动发射，不依赖 UI 轮询。
      */
     val faceClusters: Flow<List<FaceCluster>> = faceDao?.getClusterSummariesFlow()
+        ?.coalesceRoomBursts(ROOM_FACE_CLUSTER_BURST_THROTTLE_MS, ROOM_HEAVY_BURST_WINDOW_MS)
         ?.combine(activeFaceClusterTagsByUuid) { summaries, tagsByUuid ->
             summaries.map { it.toFaceCluster(tagsByUuid) }
         }
@@ -2216,6 +2229,7 @@ class AlbumRepository(
 
     /** 已隐藏人物聚类列表（供用户在人物页恢复显示）。 */
     val hiddenFaceClusters: Flow<List<FaceCluster>> = faceDao?.getHiddenClusterSummariesFlow()
+        ?.coalesceRoomBursts(ROOM_FACE_CLUSTER_BURST_THROTTLE_MS, ROOM_HEAVY_BURST_WINDOW_MS)
         ?.combine(activeFaceClusterTagsByUuid) { summaries, tagsByUuid ->
             summaries.map { it.toFaceCluster(tagsByUuid) }
         }
@@ -2223,6 +2237,7 @@ class AlbumRepository(
 
     /** 人物统计与摘要观察同一张 faces 表，保证卡片和计数同步失效。 */
     val faceStats: Flow<FaceStats> = faceDao?.getStatsFlow()
+        ?.coalesceRoomBursts(ROOM_FAST_BURST_THROTTLE_MS, ROOM_FAST_BURST_WINDOW_MS)
         ?.map { stats ->
             FaceStats(
                 totalFaces = stats.totalFaces,
@@ -2688,12 +2703,36 @@ class AlbumRepository(
     private fun resolveSmbConnectionPool(): com.renyxin.localalbum.core.storage.SmbConnectionPool {
         smbConnectionPool?.let { return it }
         fallbackSmbConnectionPoolRef.get()?.let { return it }
-        val created = com.renyxin.localalbum.core.storage.SmbConnectionPool(credentialStore = smbCredentialStore)
+        val created = com.renyxin.localalbum.core.storage.SmbConnectionPool(
+            credentialStore = smbCredentialStore,
+            config = com.renyxin.localalbum.core.storage.SmbPoolConfig.forMobileRuntime(),
+        )
         return if (fallbackSmbConnectionPoolRef.compareAndSet(null, created)) {
             created
         } else {
             created.close()
             fallbackSmbConnectionPoolRef.get()!!
+        }
+    }
+
+    /**
+     * 自适应突发节流：首次发射与空闲态单次变更零延迟透传；仅当短时间内连续收到 Room 表失效
+     * （如缩略图Worker / 人脸维护后台任务批量写入）时，挂起收集器使 Room
+     * 的 CONFLATED 失效通道自动合并，避免对 5.5 万+ 媒体表重复执行全表扫描。
+     */
+    private fun <T> Flow<T>.coalesceRoomBursts(
+        minIntervalMs: Long,
+        burstWindowMs: Long = maxOf(minIntervalMs * 2L, minIntervalMs),
+    ): Flow<T> = flow {
+        var lastEmitCompletedMs = 0L
+        collect { value ->
+            val nowMs = System.nanoTime() / 1_000_000L
+            val sinceLast = if (lastEmitCompletedMs == 0L) Long.MAX_VALUE else (nowMs - lastEmitCompletedMs)
+            emit(value)
+            lastEmitCompletedMs = System.nanoTime() / 1_000_000L
+            if (sinceLast < burstWindowMs && minIntervalMs > 0L) {
+                delay(minIntervalMs)
+            }
         }
     }
 
@@ -2789,6 +2828,7 @@ class AlbumRepository(
         database?.libraryVolumeDao()?.observeAll() ?: flowOf(emptyList())
 
     val hasOnlineExternalMedia: Flow<Boolean> = mediaDao.hasOnlineExternalMediaFlow()
+        .coalesceRoomBursts(ROOM_FAST_BURST_THROTTLE_MS, ROOM_FAST_BURST_WINDOW_MS)
 
     private val _activePortableLeases =
         MutableStateFlow<Map<String, com.renyxin.localalbum.core.portable.PortableLeaseStatus>>(emptyMap())
@@ -3213,6 +3253,14 @@ class AlbumRepository(
         com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
         reloadAlbumTreeFromSnapshot()
         refreshStats()
+        resetRecommendationPoolForVolumeChange()
+        if (!isCoreScanActive() && mediaDao.getCount() > 0) {
+            scope.launch {
+                runCatching { refreshRecommendations() }
+                    .onFailure { Log.w(TAG, "外置卷挂载后刷新精选推荐失败: $libraryId", it) }
+            }
+        }
+        maybeScheduleUnclusteredFaceMaintenance()
     }
 
     suspend fun onExternalVolumeDisconnected(
@@ -3224,8 +3272,33 @@ class AlbumRepository(
         pruneSemanticSearchResultsForLibrary(libraryId)
         reloadAlbumTreeFromSnapshot()
         refreshStats()
+        invalidateRecommendations()
+        if (!isCoreScanActive() && mediaDao.getCount() > 0) {
+            scope.launch {
+                runCatching { refreshRecommendations() }
+                    .onFailure { Log.w(TAG, "外置卷断开后重建精选推荐失败: $libraryId", it) }
+            }
+        }
         if (clearExternalThumbs) {
             clearExternalThumbCache(libraryId)
+        }
+    }
+
+    private suspend fun resetRecommendationPoolForVolumeChange() {
+        recommendationMutex.withLock {
+            diversifiedRecommendationPool = emptyList()
+            recommendationCursor = 0
+            pendingRestoredCursor = null
+        }
+    }
+
+    private suspend fun maybeScheduleUnclusteredFaceMaintenance() {
+        if (!allowFaceClusterMaintenance) return
+        val unclusteredCount = runCatching {
+            database?.faceDao()?.countUnclusteredOnlineFaces() ?: 0
+        }.getOrDefault(0)
+        if (unclusteredCount > 0) {
+            startFaceClusterMaintenance()
         }
     }
 
@@ -3490,16 +3563,21 @@ class AlbumRepository(
      * 失效）时等目录树就绪且不在核心扫描期，自动建池一次。
      */
     private suspend fun restoreRecommendationSnapshot() {
-        val store = recommendationSnapshotStore ?: return
+        val store = recommendationSnapshotStore
+        if (store == null) {
+            maybeScheduleUnclusteredFaceMaintenance()
+            return
+        }
         val snapshot = store.load()
         if (snapshot == null || snapshot.entries.isEmpty()) {
-            if (snapshot == null && mediaDao.getCount() > 0) {
+            if (mediaDao.getCount() > 0) {
                 _leafAlbums.first { it.isNotEmpty() }
                 if (!isCoreScanActive()) {
                     runCatching { refreshRecommendations() }
                         .onFailure { Log.w(TAG, "启动自动建池失败", it) }
                 }
             }
+            maybeScheduleUnclusteredFaceMaintenance()
             return
         }
         val itemsByPath = lookupMediaByPaths(snapshot.entries.flatMap { it.paths }.distinct())
@@ -3521,7 +3599,14 @@ class AlbumRepository(
                 )
             }
         }
-        if (restored.isEmpty()) return
+        if (restored.isEmpty()) {
+            if (mediaDao.getCount() > 0 && !isCoreScanActive()) {
+                runCatching { refreshRecommendations() }
+                    .onFailure { Log.w(TAG, "快照失效后重建精选推荐失败", it) }
+            }
+            maybeScheduleUnclusteredFaceMaintenance()
+            return
+        }
         recommendationMutex.withLock {
             // 恢复期间若已有更新鲜的批次发布（如增量扫描触发的目录级刷新），不覆盖
             if (_recommendations.value.isEmpty()) {
@@ -3529,6 +3614,7 @@ class AlbumRepository(
                 _recommendations.value = restored
             }
         }
+        maybeScheduleUnclusteredFaceMaintenance()
     }
 
     /** 按路径批量回查媒体行；IN 查询按 SQLite 宿主变量上限分批。 */
@@ -3559,9 +3645,11 @@ class AlbumRepository(
 
     val smartTagAvailability: Flow<com.renyxin.localalbum.core.model.SmartTagAvailability> by lazy {
         @Suppress("USELESS_ELVIS")
-        val domainFlow = mediaDao.observeMediaDomainCounts() ?: flowOf(emptyList())
+        val domainFlow = (mediaDao.observeMediaDomainCounts() ?: flowOf(emptyList()))
+            .coalesceRoomBursts(ROOM_SMART_TAG_BURST_THROTTLE_MS, ROOM_HEAVY_BURST_WINDOW_MS)
         @Suppress("USELESS_ELVIS")
-        val aigcFlow = mediaDao.observeAigcCount() ?: flowOf(0)
+        val aigcFlow = (mediaDao.observeAigcCount() ?: flowOf(0))
+            .coalesceRoomBursts(ROOM_SMART_TAG_BURST_THROTTLE_MS, ROOM_HEAVY_BURST_WINDOW_MS)
         kotlinx.coroutines.flow.combine(domainFlow, aigcFlow) { domainCounts, aigcCount ->
             val map = linkedMapOf<com.renyxin.localalbum.core.model.SmartTagKey, Int>()
             domainCounts.forEach { row ->

@@ -1,6 +1,8 @@
 package com.renyxin.localalbum.core.analysis
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -320,5 +322,86 @@ class FaceClustererTest {
             threw = true
         }
         assertTrue("Expected serializeEmbedding(floatArrayOf()) to throw IllegalArgumentException", threw)
+    }
+
+    @Test
+    fun `512d parseEmbedding with whitespace and cosineDistance non-finite handling`() {
+        val vec = FloatArray(512) { idx -> ((idx % 17) - 8) * 0.05f }
+        val padded = "  " + clusterer.serializeEmbedding(vec).replace(",", ", ") + "  "
+        val parsed = clusterer.parseEmbedding(padded)
+        assertEquals(512, parsed.size)
+        for (i in vec.indices) {
+            assertEquals(vec[i], parsed[i], 1e-5f)
+        }
+
+        val withNaN = vec.copyOf().also { it[100] = Float.NaN }
+        val withInf = vec.copyOf().also { it[200] = Float.POSITIVE_INFINITY }
+        assertEquals(2f, clusterer.cosineDistance(vec, withNaN), 0f)
+        assertEquals(2f, clusterer.cosineDistance(vec, withInf), 0f)
+        assertEquals(2f, FacePrototypePolicy.cosineDistance(vec, withNaN), 0f)
+        assertEquals(2f, FacePrototypePolicy.cosineDistance(vec, withInf), 0f)
+    }
+
+    @Test
+    fun `zero-alloc parseEmbedding handles signs leading trailing dots scientific notation and rejects malformed tokens`() {
+        val validRaw = "0, -1, +42, .5, -0.5, 5., 1.25e-4, -3.5E+2, 0.1234567890123456789, -0.0, 0.000000"
+        val parsed = clusterer.parseEmbedding(validRaw)
+        val expected = floatArrayOf(
+            0f,
+            -1f,
+            42f,
+            0.5f,
+            -0.5f,
+            5f,
+            1.25e-4f,
+            -3.5e2f,
+            0.12345679f,
+            0f,
+            0f,
+        )
+        assertEquals(expected.size, parsed.size)
+        for (i in expected.indices) {
+            assertEquals("Mismatch at index $i", expected[i], parsed[i], 1e-6f)
+        }
+
+        val malformed = listOf(".", "-", "+", "1.2.3", "1e", "0.1,foo", "--1.0", "1..0")
+        for (raw in malformed) {
+            var threw = false
+            try {
+                clusterer.parseEmbedding(raw)
+            } catch (_: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue("Expected IllegalArgumentException for malformed input '$raw'", threw)
+        }
+    }
+
+    @Test
+    fun `normalizeIfValid and cosineDistanceNormalized match cosineDistance on normal small and huge vectors`() {
+        val pairs = listOf(
+            floatArrayOf(0.3f, -0.4f, 0.5f, 0.6f) to floatArrayOf(0.25f, -0.35f, 0.55f, 0.61f),
+            floatArrayOf(1e-4f, 0f, 0f, 0f) to floatArrayOf(1e-4f, 1e-4f, 0f, 0f),
+            floatArrayOf(1e20f, 0f, 0f, 0f) to floatArrayOf(1e20f, 1e20f, 0f, 0f),
+        )
+        for ((a, b) in pairs) {
+            val ua = FacePrototypePolicy.normalizeIfValid(a)
+            val ub = FacePrototypePolicy.normalizeIfValid(b)
+            assertNotNull(ua)
+            assertNotNull(ub)
+            val expected = FacePrototypePolicy.cosineDistance(a, b)
+            val actual = FacePrototypePolicy.cosineDistanceNormalized(ua!!, ub!!)
+            assertEquals(expected, actual, 1e-5f)
+        }
+
+        val invalidVectors = listOf(
+            floatArrayOf(),
+            floatArrayOf(0f, 0f, 0f),
+            floatArrayOf(1e-12f, 0f, 0f),
+            floatArrayOf(Float.NaN, 1f),
+            floatArrayOf(Float.POSITIVE_INFINITY, 0f),
+        )
+        for (vec in invalidVectors) {
+            assertNull(FacePrototypePolicy.normalizeIfValid(vec))
+        }
     }
 }

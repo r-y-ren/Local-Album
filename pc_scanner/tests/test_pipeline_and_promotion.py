@@ -276,6 +276,15 @@ def test_batch_config_for_device_exact_sizes_and_validation() -> None:
     mps = BatchConfig.for_device("mps")
     assert (mps.batch_size, mps.ocr_batch_size) == (16, 8)
 
+    tuned = BatchConfig.resolve("cuda", 48, 8)
+    assert (tuned.device, tuned.batch_size, tuned.ocr_batch_size) == ("cuda", 48, 8)
+    assert BatchConfig.resolve("cpu", None, None) == BatchConfig.for_device("cpu")
+    try:
+        BatchConfig.resolve("cuda", 65, 16)
+        raise AssertionError("image batch above 64 must be rejected")
+    except ValueError:
+        pass
+
     cpu = BatchConfig.for_device("cpu")
     assert (cpu.batch_size, cpu.ocr_batch_size) == (4, 4)
 
@@ -804,3 +813,146 @@ def test_runner_skips_corrupt_image_without_crashing_remaining_batch(
 
     # Zero SessionWorkspace residue
     assert list(scratch_base.glob(f"{LOCALALBUM_SESSION_PREFIX}*")) == []
+
+
+def test_scan_tuning_presets_sq8_export_and_runner_pause_streaming(tmp_path: Path) -> None:
+    import threading
+    from localalbum_scanner.pipeline import (
+        CODEC_FLOAT32_LE,
+        CODEC_SQ8_V1,
+        SCAN_PRESETS,
+        ScanTuningConfig,
+    )
+
+    assert set(SCAN_PRESETS.keys()) == {"fast", "balanced", "deep"}
+    fast_cfg = ScanTuningConfig.from_preset("fast")
+    assert fast_cfg.embedding_codec == CODEC_SQ8_V1
+    assert fast_cfg.video_frame_mode == "keyframes"
+    assert fast_cfg.video_ocr_mode == "off"
+
+    with pytest.raises(ValueError):
+        ScanTuningConfig.from_preset("unknown-preset")
+    with pytest.raises(ValueError):
+        ScanTuningConfig(decode_workers=99)
+
+    sem = SemanticResult(
+        vector=[0.2, 0.4, -0.6, 0.8],
+        space_id="sem:clip:v1",
+        codec_id=CODEC_FLOAT32_LE,
+        model_version=1,
+    )
+    sq8_dict = sem.to_dict(codec_id=CODEC_SQ8_V1, include_vector=False)
+    assert sq8_dict["spaceId"] == "sem:clip:v1"
+    assert sq8_dict["codecId"] == CODEC_SQ8_V1
+    assert "vector" not in sq8_dict
+
+    lib_dir = tmp_path / "lib"
+    transport = InMemoryFakeTransport(lib_dir)
+    items: list[MediaWorkItem] = []
+    for i in range(4):
+        rel = f"2026/P_{i}.png"
+        raw = _write_png(lib_dir / rel, (160, 120), (i * 50, 100, 120))
+        mk = compute_media_key("lib-1", rel, len(raw), compute_fingerprint_head(raw))
+        items.append(MediaWorkItem(media_key=mk, rel_path=rel))
+
+    cancel_ev = threading.Event()
+    seen_batches: list[int] = []
+
+    def on_summary(_b_idx: int, _total: int, batch_res: list[Any]) -> None:
+        seen_batches.append(len(batch_res))
+        cancel_ev.set()
+
+    runner = ImagePipelineRunner(
+        PipelineBackends(semantic=FakeSemanticBackend()),
+        batch_config=BatchConfig(device="cpu", batch_size=2, ocr_batch_size=2),
+        tuning=fast_cfg,
+    )
+    retained = runner.run_batches(
+        transport,
+        items,
+        base_tmp=tmp_path / "scratch",
+        retain_results=False,
+        cancel_event=cancel_ev,
+        on_batch_summary=on_summary,
+    )
+    assert retained == []
+    assert seen_batches == [2]
+
+
+def test_scan_tuning_config_custom_fields_and_bounds() -> None:
+    from localalbum_scanner.pipeline import ScanTuningConfig
+
+    fast = ScanTuningConfig.from_preset("fast")
+    deep = ScanTuningConfig.from_preset("deep")
+    assert fast.generate_thumbnails is True
+    assert fast.thumb_grid_quality == 76
+    assert fast.decode_max_dim == 2048
+    assert deep.video_interval_seconds == 1.5
+    assert deep.video_timeout_seconds == 240.0
+    assert deep.rgb_cache_max_mb == 1024
+    assert deep.decode_max_dim == 4096
+
+    custom = ScanTuningConfig.from_dict(
+        {
+            "preset": "custom",
+            "videoIntervalSeconds": 2.5,
+            "videoSceneThreshold": 0.25,
+            "videoTimeoutSeconds": 300,
+            "faceConfThreshold": 0.65,
+            "maxFacesPerImage": 8,
+            "faceDedupCosine": 0.72,
+            "tagGeneralThreshold": 0.45,
+            "tagCharacterThreshold": 0.90,
+            "maxTags": 40,
+            "includeRatingTags": True,
+            "ocrMinConfidence": 0.62,
+            "ocrMaxRegions": 64,
+            "vadThreshold": 0.60,
+            "vadMinSpeechMs": 400,
+            "generateThumbnails": False,
+            "thumbGridQuality": 75,
+            "thumbPreviewQuality": 92,
+            "thumbFaceQuality": 88,
+            "keepPreviousSnapshots": 4,
+            "maxShardMb": 128,
+            "rgbCacheMaxMb": 1024,
+            "decodeMaxDim": 4096,
+        }
+    )
+    d = custom.to_dict()
+    assert d["preset"] == "custom"
+    assert d["videoIntervalSeconds"] == 2.5
+    assert d["videoSceneThreshold"] == 0.25
+    assert d["videoTimeoutSeconds"] == 300
+    assert d["faceConfThreshold"] == 0.65
+    assert d["maxFacesPerImage"] == 8
+    assert d["faceDedupCosine"] == 0.72
+    assert d["tagGeneralThreshold"] == 0.45
+    assert d["tagCharacterThreshold"] == 0.90
+    assert d["maxTags"] == 40
+    assert d["includeRatingTags"] is True
+    assert d["ocrMinConfidence"] == 0.62
+    assert d["ocrMaxRegions"] == 64
+    assert d["vadThreshold"] == 0.60
+    assert d["vadMinSpeechMs"] == 400
+    assert d["generateThumbnails"] is False
+    assert d["thumbGridQuality"] == 75
+    assert d["thumbPreviewQuality"] == 92
+    assert d["thumbFaceQuality"] == 88
+    assert d["keepPreviousSnapshots"] == 4
+    assert d["maxShardMb"] == 128
+    assert d["rgbCacheMaxMb"] == 1024
+    assert d["decodeMaxDim"] == 4096
+
+    for bad_kwargs in (
+        {"face_conf_threshold": 1.5},
+        {"thumb_grid_quality": 10},
+        {"max_shard_mb": 2},
+        {"rgb_cache_max_mb": 16},
+        {"decode_max_dim": 512},
+        {"video_timeout_seconds": 5},
+    ):
+        with pytest.raises(ValueError):
+            ScanTuningConfig(**bad_kwargs)
+
+

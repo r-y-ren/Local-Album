@@ -675,6 +675,25 @@ def test_web_console_rejects_nested_library_root_and_has_no_gallery_browse_route
         assert "sk-secret-key" not in json.dumps(mod_get)
         assert client.put("/api/console/models", json={"device": "tpu"}).status_code == 400
 
+        scan_put = client.put(
+            "/api/console/scan-settings",
+            json={"imageBatchSize": 24, "ocrBatchSize": 6},
+        )
+        assert scan_put.status_code == 200
+        scan_body = scan_put.json()
+        assert scan_body["imageBatchSize"] == 24
+        assert scan_body["ocrBatchSize"] == 6
+        assert scan_body["deviceDefaults"]["imageBatchSize"] == 32
+        assert client.get("/api/console/models").json()["batchConfig"]["batch_size"] == 24
+        assert client.put(
+            "/api/console/scan-settings",
+            json={"imageBatchSize": 0},
+        ).status_code == 400
+        assert client.put(
+            "/api/console/scan-settings",
+            json={"useDeviceDefaults": True},
+        ).json()["imageBatchSize"] == 32
+
         # Watch toggle
         w_put = client.put(
             "/api/console/watch",
@@ -1140,6 +1159,111 @@ def test_web_app_js_listens_for_named_progress_sse_events() -> None:
     assert "onmessage" in app_js
 
 
+def test_web_console_shutdown_button_and_idle_endpoint() -> None:
+    stop_calls = 0
+    stop_ev = threading.Event()
+
+    def _on_shutdown() -> None:
+        nonlocal stop_calls
+        stop_calls += 1
+        stop_ev.set()
+
+    svc = WebConsoleService(on_shutdown_request=_on_shutdown)
+    with LocalTestClient(create_console_router(svc)) as client:
+        index_resp = client.get("/")
+        assert index_resp.status_code == 200
+        html = index_resp.text
+        assert 'id="shutdown-service-btn"' in html
+        assert 'id="shutdown-modal"' in html
+
+        r1 = client.post("/api/console/shutdown", json={"delaySeconds": 0.02})
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["ok"] is True
+        assert d1["shuttingDown"] is True
+        assert d1["alreadyRequested"] is False
+        assert d1["waitingForScanSave"] is False
+
+        assert client.get("/api/console/progress").json()["shuttingDown"] is True
+        assert stop_ev.wait(timeout=3.0)
+
+        # Idempotent on duplicate shutdown POST
+        r2 = client.post("/api/console/shutdown", json={"delaySeconds": 0.0})
+        assert r2.status_code == 200
+        assert r2.json()["alreadyRequested"] is True
+        assert stop_calls == 1
+
+
+def test_web_console_shutdown_waits_for_active_scan_save() -> None:
+    scan_started = threading.Event()
+    save_finished = threading.Event()
+    shutdown_called = threading.Event()
+    order: list[str] = []
+
+    def _slow_scan(job_req: dict[str, Any], update_cb: Any) -> dict[str, Any]:
+        cancel_ev = job_req["_cancelEvent"]
+        update_cb(0.3, 1, 10, "images", {})
+        scan_started.set()
+        cancel_ev.wait(timeout=5.0)
+        time.sleep(0.05)  # Simulate publishing partial snapshot
+        order.append("scan_saved")
+        save_finished.set()
+        return {"processedCount": 1, "totalCount": 10, "paused": True}
+
+    def _on_shutdown() -> None:
+        order.append("server_shutdown")
+        shutdown_called.set()
+
+    svc = WebConsoleService(
+        WebConsoleConfig(run_scans_inline=False),
+        scan_runner=_slow_scan,
+        on_shutdown_request=_on_shutdown,
+    )
+    with LocalTestClient(create_console_router(svc)) as client:
+        assert client.post("/api/console/scans", json={"mode": "incremental"}).status_code == 200
+        assert scan_started.wait(timeout=3.0)
+
+        resp = client.post("/api/console/shutdown", json={"delaySeconds": 0.01})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["waitingForScanSave"] is True
+        assert shutdown_called.wait(timeout=5.0)
+        assert save_finished.is_set()
+        assert order == ["scan_saved", "server_shutdown"]
+        assert client.get("/api/console/progress").json()["status"] == "paused"
+
+
+def test_build_serve_server_graceful_http_shutdown_no_deadlock(tmp_path: Path) -> None:
+    stop_event = threading.Event()
+    srv = build_serve_server(
+        host="127.0.0.1",
+        port=0,
+        config_path=tmp_path / "console.json",
+        base_tmp=tmp_path / "ws",
+        backends=_build_full_backends(),
+        on_shutdown_request=stop_event.set,
+    )
+    srv.start()
+    try:
+        req = urllib.request.Request(
+            f"{srv.base_url}/api/console/shutdown",
+            data=json.dumps({"delaySeconds": 0.05}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        assert resp.status == 200
+        assert payload["ok"] is True
+        assert payload["shuttingDown"] is True
+        assert stop_event.wait(timeout=3.0)
+    finally:
+        srv.stop()
+
+    with pytest.raises(urllib.error.URLError):
+        urllib.request.urlopen(f"{srv.base_url}/api/console/progress", timeout=1.0)
+
+
 def test_lan_concurrent_offset_chunk_writes_and_null_session_id_400(tmp_path: Path) -> None:
     ws_tmp = tmp_path / "ws_concurrent"
     ws_tmp.mkdir()
@@ -1373,4 +1497,404 @@ def test_logging_guard_redacts_ipv6_zone_ids_and_non_media_ipv6_uris() -> None:
 
     assert sanitize_text("aspect ratio 16/9 and 4/3") == "aspect ratio 16/9 and 4/3"
     assert sanitize_text("GET /api/console/scans 200 OK") == "GET /api/console/scans 200 OK"
+
+
+def test_console_scan_settings_presets_persistence_and_graceful_pause_resume(
+    tmp_path: Path,
+) -> None:
+    import time
+    import urllib.error
+    from urllib.request import Request as UrlReq, urlopen
+
+    from localalbum_scanner.cli import build_serve_server
+    from localalbum_scanner.web_app import WebConsoleConfig, WebConsoleService, create_console_http_server
+
+    cfg_path = tmp_path / "console_cfg.json"
+    svc = WebConsoleService(config=WebConsoleConfig(config_path=cfg_path))
+    server = create_console_http_server(svc, host="127.0.0.1", port=0)
+    server.start()
+    try:
+        base = server.base_url
+        with urlopen(f"{base}/api/console/scan-settings", timeout=5) as resp:
+            initial = json.loads(resp.read().decode("utf-8"))
+        assert initial["preset"] == "balanced"
+        assert initial["embeddingCodec"] == "sq8-v1"
+        assert {"fast", "balanced", "deep"} == set(initial["presets"].keys())
+
+        # Apply deep preset + custom override
+        put_req = UrlReq(
+            f"{base}/api/console/scan-settings",
+            data=json.dumps({"preset": "deep", "applyPreset": True, "decodeWorkers": 5}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PUT",
+        )
+        with urlopen(put_req, timeout=5) as resp:
+            updated = json.loads(resp.read().decode("utf-8"))
+        assert updated["preset"] == "deep"
+        assert updated["videoMaxFrames"] == 24
+        assert updated["decodeWorkers"] == 5
+
+        # Invalid value -> 400
+        bad_req = UrlReq(
+            f"{base}/api/console/scan-settings",
+            data=json.dumps({"decodeWorkers": 99}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PUT",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urlopen(bad_req, timeout=5)
+        assert exc_info.value.code == 400
+    finally:
+        server.stop()
+
+    # Reload from config.json and verify persistence
+    svc_reloaded = WebConsoleService(config=WebConsoleConfig(config_path=cfg_path))
+    reloaded = svc_reloaded.get_scan_settings()
+    assert reloaded["preset"] == "deep"
+    assert reloaded["videoMaxFrames"] == 24
+    assert reloaded["decodeWorkers"] == 5
+
+    # End-to-end graceful pause & incremental resume via build_serve_server
+    from typing import Sequence
+    from localalbum_scanner.transport import LocalFsTransport
+
+    lib_root = tmp_path / "lib"
+    (lib_root / "2026").mkdir(parents=True, exist_ok=True)
+    for i in range(4):
+        (lib_root / f"2026/IMG_{i:02d}.png").write_bytes(_make_png_bytes((96, 96)))
+
+    pause_gate = threading.Event()
+
+    class _SlowSemanticBackend:
+        provider_id = "local:clip"
+        model_id = "slow-clip"
+        model_version = 1
+        embedding_dim = 4
+
+        def embed_images(self, image_paths: Sequence[Path]) -> list[list[float]]:
+            pause_gate.set()
+            time.sleep(0.18)
+            return [[0.5, 0.5, 0.5, 0.5] for _ in image_paths]
+
+    srv2 = build_serve_server(
+        host="127.0.0.1",
+        port=0,
+        device="cpu",
+        config_path=tmp_path / "srv2_cfg.json",
+        backends=PipelineBackends(semantic=_SlowSemanticBackend()),
+        auto_load_models=False,
+    )
+    srv2.start()
+    try:
+        base2 = srv2.base_url
+        with urlopen(
+            UrlReq(
+                f"{base2}/api/console/libraries",
+                data=json.dumps({"path": str(lib_root), "alias": "PauseLib"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            ),
+            timeout=5,
+        ) as resp:
+            assert resp.status == 200
+
+        with urlopen(
+            UrlReq(
+                f"{base2}/api/console/scan-settings",
+                data=json.dumps({"imageBatchSize": 1}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="PUT",
+            ),
+            timeout=5,
+        ) as resp:
+            assert resp.status == 200
+
+        with urlopen(
+            UrlReq(
+                f"{base2}/api/console/scans",
+                data=json.dumps({"mode": "full"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            ),
+            timeout=5,
+        ) as resp:
+            assert resp.status == 200
+
+        assert pause_gate.wait(timeout=5.0)
+        with urlopen(
+            UrlReq(
+                f"{base2}/api/console/scans/stop",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            ),
+            timeout=5,
+        ) as resp:
+            stop_data = json.loads(resp.read().decode("utf-8"))
+        assert stop_data["pauseRequested"] is True or stop_data["status"] == "paused"
+
+        deadline = time.monotonic() + 10.0
+        final_prog: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            with urlopen(f"{base2}/api/console/progress", timeout=5) as resp:
+                final_prog = json.loads(resp.read().decode("utf-8"))
+            if not final_prog["running"]:
+                break
+            time.sleep(0.05)
+
+        assert final_prog["status"] == "paused"
+        payload_mid, manifest_mid = Compactor(LocalFsTransport(lib_root)).load_current_snapshot()
+        assert manifest_mid is not None
+        assert 1 <= len(payload_mid.embeddings) < 4
+
+        # Subsequent incremental scan finishes remaining items cleanly
+        with urlopen(
+            UrlReq(
+                f"{base2}/api/console/scans",
+                data=json.dumps({"mode": "incremental"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            ),
+            timeout=5,
+        ) as resp:
+            assert resp.status == 200
+
+        deadline2 = time.monotonic() + 10.0
+        while time.monotonic() < deadline2:
+            with urlopen(f"{base2}/api/console/progress", timeout=5) as resp:
+                done_prog = json.loads(resp.read().decode("utf-8"))
+            if not done_prog["running"]:
+                break
+            time.sleep(0.05)
+
+        assert done_prog["status"] == "completed"
+        assert done_prog["progress"] == 1.0
+        payload_end, _ = Compactor(LocalFsTransport(lib_root)).load_current_snapshot()
+        assert len(payload_end.embeddings) == 4
+    finally:
+        srv2.stop()
+
+
+def test_fast_preset_video_ocr_off_preserves_existing_video_ocr_text(tmp_path: Path) -> None:
+    from localalbum_scanner.cli import run_scan_command
+    from localalbum_scanner.pipeline import ScanTuningConfig
+    from localalbum_scanner.snapshot_writer import SnapshotPayload, SnapshotWriter
+    from localalbum_scanner.transport import LocalFsTransport
+    from localalbum_scanner.protocol import (
+        HEAD_FINGERPRINT_WINDOW_BYTES,
+        compute_fingerprint_head,
+        compute_media_key,
+        to_external_path,
+    )
+
+    lib_root = tmp_path / "lib_vid_ocr"
+    lib_root.mkdir()
+    vid_bytes = _make_synthetic_video_bytes(tmp_path)
+    vid_path = lib_root / "clip.mp4"
+    vid_path.write_bytes(vid_bytes)
+
+    transport = LocalFsTransport(lib_root)
+    from localalbum_scanner.cli import _ensure_library_metadata
+
+    meta = _ensure_library_metadata(transport, lib_root)
+    mk = compute_media_key(
+        meta.libraryId,
+        "clip.mp4",
+        len(vid_bytes),
+        compute_fingerprint_head(vid_bytes[:HEAD_FINGERPRINT_WINDOW_BYTES]),
+    )
+    ext_path = to_external_path(meta.libraryId, "clip.mp4")
+    SnapshotWriter(transport).publish_atomic(
+        SnapshotPayload(
+            library_id=meta.libraryId,
+            media=[
+                {
+                    "filePath": ext_path,
+                    "fileName": "clip.mp4",
+                    "mediaType": "VIDEO",
+                    "mediaKey": mk,
+                    "libraryId": meta.libraryId,
+                    "relativePath": "clip.mp4",
+                    "fileSize": len(vid_bytes),
+                    "fingerprintHead": compute_fingerprint_head(vid_bytes[:HEAD_FINGERPRINT_WINDOW_BYTES]),
+                    "modifiedAtMs": int(vid_path.stat().st_mtime * 1000),
+                    "syncTier": "PC_HIGH",
+                    "ocrText": "RESCUED_SUBTITLE",
+                }
+            ],
+        )
+    )
+
+    backends = _build_full_backends()
+    run_scan_command(
+        lib_root,
+        mode="incremental",
+        backends=backends,
+        tuning=ScanTuningConfig.from_preset("fast"),
+        base_tmp=tmp_path / "ws",
+    )
+    payload_after, _ = Compactor(transport).load_current_snapshot()
+    vid_row = next(r for r in payload_after.media if r["relativePath"] == "clip.mp4")
+    assert vid_row.get("ocrText") == "RESCUED_SUBTITLE"
+
+
+def test_incremental_skip_does_not_publish_checkpoints(tmp_path: Path) -> None:
+    from localalbum_scanner.cli import run_scan_command
+    from localalbum_scanner.pipeline import BatchConfig, ScanTuningConfig
+
+    lib_root = tmp_path / "lib_skip_chk"
+    (lib_root / "2026").mkdir(parents=True, exist_ok=True)
+    for i in range(4):
+        (lib_root / f"2026/IMG_{i:02d}.png").write_bytes(_make_png_bytes((64, 64)))
+
+    backends = _build_full_backends()
+    run_scan_command(
+        lib_root,
+        mode="full",
+        backends=backends,
+        tuning=ScanTuningConfig.from_preset("balanced"),
+        base_tmp=tmp_path / "ws1",
+    )
+
+    chk_tuning = ScanTuningConfig.from_dict({"preset": "balanced", "checkpointInterval": 1})
+    summary = run_scan_command(
+        lib_root,
+        mode="incremental",
+        backends=backends,
+        batch_config=BatchConfig(device="cpu", batch_size=2, ocr_batch_size=2),
+        tuning=chk_tuning,
+        base_tmp=tmp_path / "ws2",
+    )
+    assert summary["checkpointsPublished"] == 0
+
+
+def test_scan_settings_persists_all_custom_tuning_groups(tmp_path: Path) -> None:
+    from urllib.request import Request as UrlReq, urlopen
+    import urllib.error
+    from localalbum_scanner.web_app import WebConsoleConfig, WebConsoleService, create_console_http_server
+
+    cfg_path = tmp_path / "custom_tuning_cfg.json"
+    svc = WebConsoleService(config=WebConsoleConfig(config_path=cfg_path))
+    server = create_console_http_server(svc, host="127.0.0.1", port=0)
+    server.start()
+    custom_payload = {
+        "preset": "custom",
+        "videoIntervalSeconds": 6.5,
+        "videoSceneThreshold": 0.45,
+        "videoTimeoutSeconds": 240,
+        "faceConfThreshold": 0.62,
+        "maxFacesPerImage": 12,
+        "faceDedupCosine": 0.75,
+        "tagGeneralThreshold": 0.40,
+        "tagCharacterThreshold": 0.88,
+        "maxTags": 30,
+        "includeRatingTags": True,
+        "ocrMinConfidence": 0.55,
+        "ocrMaxRegions": 72,
+        "vadThreshold": 0.65,
+        "vadMinSpeechMs": 300,
+        "generateThumbnails": False,
+        "thumbGridQuality": 76,
+        "thumbPreviewQuality": 90,
+        "thumbFaceQuality": 91,
+        "keepPreviousSnapshots": 3,
+        "maxShardMb": 96,
+        "rgbCacheMaxMb": 768,
+        "decodeMaxDim": 2560,
+    }
+    try:
+        base = server.base_url
+        with urlopen(
+            UrlReq(
+                f"{base}/api/console/scan-settings",
+                data=json.dumps(custom_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="PUT",
+            ),
+            timeout=5,
+        ) as resp:
+            updated = json.loads(resp.read().decode("utf-8"))
+        for k, v in custom_payload.items():
+            assert updated[k] == v
+
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urlopen(
+                UrlReq(
+                    f"{base}/api/console/scan-settings",
+                    data=json.dumps({"thumbGridQuality": 15}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="PUT",
+                ),
+                timeout=5,
+            )
+        assert exc_info.value.code == 400
+    finally:
+        server.stop()
+
+    reloaded = WebConsoleService(config=WebConsoleConfig(config_path=cfg_path)).get_scan_settings()
+    for k, v in custom_payload.items():
+        assert reloaded[k] == v
+
+
+def test_run_scan_command_video_micro_batch_and_error_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from localalbum_scanner.cli import run_scan_command
+    from localalbum_scanner.compactor import Compactor
+    from localalbum_scanner.pipeline import BatchConfig, ScanTuningConfig
+    from localalbum_scanner.transport import LocalFsTransport
+    from localalbum_scanner.video_pipeline import ExtractedKeyframe, PreparedVideoInputs, VideoProbeInfo
+
+    lib_root = tmp_path / "lib_vid_batch"
+    (lib_root / "2026").mkdir(parents=True, exist_ok=True)
+    for idx in range(3):
+        (lib_root / f"2026/CLIP_{idx}.mp4").write_bytes(f"video_{idx}".encode("utf-8"))
+
+    def fake_prepare_video_inputs(video_path: Path | str, workspace: Path | str, **_kw: Any) -> PreparedVideoInputs:
+        src = Path(video_path)
+        if src.name == "CLIP_1.mp4":
+            raise RuntimeError("corrupt moov atom")
+        wd = Path(workspace) / f"fake_{src.stem}"
+        wd.mkdir(parents=True, exist_ok=True)
+        kfs: list[ExtractedKeyframe] = []
+        for i in range(2):
+            fp = wd / f"kf_{i}.jpg"
+            fp.write_bytes(_make_png_bytes((64, 64)))
+            kfs.append(ExtractedKeyframe(path=fp, timestamp_ms=i * 1000, frame_index=i))
+        return PreparedVideoInputs(
+            src_video=src,
+            work_dir=wd,
+            probe=VideoProbeInfo(duration_ms=2000, has_audio=False, width=64, height=64, fps=30.0),
+            keyframes=kfs,
+            sharpness_scores=[10.0, 12.0],
+        )
+
+    monkeypatch.setattr("localalbum_scanner.cli.prepare_video_inputs", fake_prepare_video_inputs)
+
+    backends = _build_full_backends()
+    summary = run_scan_command(
+        lib_root,
+        mode="full",
+        backends=backends,
+        batch_config=BatchConfig(device="cuda", batch_size=32, ocr_batch_size=16),
+        tuning=ScanTuningConfig.from_preset("balanced"),
+        base_tmp=tmp_path / "ws",
+    )
+    assert summary["processedCount"] == 2
+    assert summary["videoFailed"] == 1
+    assert any(
+        f.get("stage") == "video:prepare" and "corrupt moov atom" in str(f.get("error") or "")
+        for f in summary["recentFailures"]
+    )
+
+    payload, _ = Compactor(LocalFsTransport(lib_root)).load_current_snapshot()
+    by_rel = {r["relativePath"]: r for r in payload.media}
+    assert by_rel["2026/CLIP_0.mp4"].get("syncTier") == "PC_HIGH"
+    assert by_rel["2026/CLIP_2.mp4"].get("syncTier") == "PC_HIGH"
+
+
+
+
+
 

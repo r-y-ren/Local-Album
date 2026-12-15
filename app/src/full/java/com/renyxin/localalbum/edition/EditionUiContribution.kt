@@ -111,13 +111,20 @@ object EditionUiContribution {
         else -> false
     }
 
+    const val hasPrimaryQuickAccessEntry: Boolean = true
+
     @Composable
-    fun primaryQuickAccessEntry(onNavigate: (String) -> Unit) {
+    fun primaryQuickAccessEntry(
+        onNavigate: (String) -> Unit,
+        isDragging: Boolean = false,
+        onClickEnabled: Boolean = true,
+    ) {
         QuickAccessCard(
             icon = Icons.Filled.Face,
             title = "人物",
             subtitle = "按人脸分组",
-            onClick = { onNavigate(PEOPLE_DESTINATION) },
+            onClick = { if (onClickEnabled) onNavigate(PEOPLE_DESTINATION) },
+            isDragging = isDragging,
         )
     }
 

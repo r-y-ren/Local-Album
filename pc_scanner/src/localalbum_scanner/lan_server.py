@@ -37,6 +37,7 @@ from localalbum_scanner.pipeline import (
     get_semantic_space,
 )
 from localalbum_scanner.protocol import PROTOCOL_VERSION, _HEX_RE
+from localalbum_scanner.rate_tracker import SlidingRateTracker, format_rate_value
 from localalbum_scanner.video_pipeline import VideoAnalysisResult, process_video
 from localalbum_scanner.workspace import (
     DEFAULT_UPLOAD_SESSION_TTL_SECONDS,
@@ -771,6 +772,7 @@ class LanUpgradeService:
         return {
             "activeRequests": 0,
             "currentTaskType": None,
+            "lastTaskType": None,
             "currentStage": None,
             "jobStatus": "idle",
             "jobPhase": "",
@@ -793,12 +795,16 @@ class LanUpgradeService:
             "ocrExtracted": 0,
             "textCompanionDownloads": 0,
             "totalDurationMs": 0.0,
+            "imgDurationMs": 0.0,
+            "vidDurationMs": 0.0,
             "lastItemMs": 0.0,
             "sessionStartedAtMs": 0,
             "lastActivityAtMs": 0,
             "completedAtMs": 0,
             "stageTimings": {},
             "recentEvents": [],
+            "_imgRate": SlidingRateTracker(),
+            "_vidRate": SlidingRateTracker(),
         }
 
     def set_ignore_rules_hooks(
@@ -869,6 +875,7 @@ class LanUpgradeService:
                     # Reset per-job client counters cleanly while preserving server cumulative timings if mid-run
                     st["sessionStartedAtMs"] = now_ms
                     st["completedAtMs"] = 0
+                    st["lastTaskType"] = None
                     st["imagesCompleted"] = 0
                     st["imagesFailed"] = 0
                     st["videosCompleted"] = 0
@@ -876,14 +883,20 @@ class LanUpgradeService:
                     st["facesDetected"] = 0
                     st["ocrExtracted"] = 0
                     st["totalDurationMs"] = 0.0
+                    st["imgDurationMs"] = 0.0
+                    st["vidDurationMs"] = 0.0
                     st["stageTimings"] = {}
                     st["companionBytesRead"] = 0
                     st["companionBytesTotal"] = 0
+                    st["_imgRate"] = SlidingRateTracker()
+                    st["_vidRate"] = SlidingRateTracker()
                 st["jobStatus"] = "running"
                 st["jobPhase"] = "start"
                 st["phaseLabel"] = sanitize_text(str(payload.get("phaseLabel") or "正在准备手机远程 AI 升级…"))
                 self._append_activity_event_unlocked("sync", st["phaseLabel"])
 
+            prev_cli_img = int(st["clientImagesCompleted"])
+            prev_cli_vid = int(st["clientVideosCompleted"])
             for src_key, dst_key in (
                 ("clientTotal", "clientTotal"),
                 ("clientCompleted", "clientCompleted"),
@@ -903,6 +916,12 @@ class LanUpgradeService:
                 st["jobPhase"] = phase
                 if phase == "sync_companion":
                     st["currentStage"] = "companion"
+                elif phase == "image":
+                    st["lastTaskType"] = "image"
+                    st["_imgRate"].ensure_started(now_ms, 0)
+                elif phase == "video":
+                    st["lastTaskType"] = "video"
+                    st["_vidRate"].ensure_started(now_ms, 0)
                 if payload.get("phaseLabel"):
                     st["phaseLabel"] = sanitize_text(str(payload["phaseLabel"]))
             elif phase == "completed" or status_in == "completed":
@@ -921,6 +940,19 @@ class LanUpgradeService:
                 st["currentTaskType"] = None
                 st["phaseLabel"] = sanitize_text(str(payload.get("phaseLabel") or "手机远程 AI 升级已中断"))
                 self._append_activity_event_unlocked("error", st["phaseLabel"])
+
+            if int(st["clientImagesCompleted"]) > prev_cli_img:
+                st["_imgRate"].ensure_started(now_ms, 0)
+                st["_imgRate"].record(
+                    now_ms,
+                    max(int(st["imagesCompleted"]), int(st["clientImagesCompleted"])) + int(st["imagesFailed"]),
+                )
+            if int(st["clientVideosCompleted"]) > prev_cli_vid:
+                st["_vidRate"].ensure_started(now_ms, 0)
+                st["_vidRate"].record(
+                    now_ms,
+                    max(int(st["videosCompleted"]), int(st["clientVideosCompleted"])) + int(st["videosFailed"]),
+                )
 
             st["lastActivityAtMs"] = now_ms
         return self.get_activity_snapshot()
@@ -1053,12 +1085,80 @@ class LanUpgradeService:
             active_now = int(st["activeRequests"]) > 0 or st["jobStatus"] == "running"
             ref_ms = completed_at if (not active_now and completed_at > 0) else (now_ms if active_now else last_at)
             span_ms = max(0, ref_ms - started) if started > 0 else 0
-            rate = (done_items / (span_ms / 1000.0)) if (done_items > 0 and span_ms >= 200) else (
-                (1000.0 / avg_item_ms) if avg_item_ms > 0 else 0.0
+
+            img_done = max(int(st["imagesCompleted"]), int(st["clientImagesCompleted"]))
+            img_total = max(int(st["clientImagesTotal"]), img_done)
+            img_fail = int(st["imagesFailed"])
+            vid_done = max(int(st["videosCompleted"]), int(st["clientVideosCompleted"]))
+            vid_total = max(int(st["clientVideosTotal"]), vid_done)
+            vid_fail = int(st["videosFailed"])
+            total_fail = max(int(st["clientFailed"]), img_fail + vid_fail)
+
+            img_rem = max(0, int(st["clientImagesTotal"]) - img_done - img_fail) if int(st["clientImagesTotal"]) > 0 else 0
+            vid_rem = max(0, int(st["clientVideosTotal"]) - vid_done - vid_fail) if int(st["clientVideosTotal"]) > 0 else 0
+            has_split_totals = int(st["clientImagesTotal"]) > 0 or int(st["clientVideosTotal"]) > 0
+            generic_rem = (
+                max(0, int(st["clientTotal"]) - done_items - total_fail)
+                if (not has_split_totals and int(st["clientTotal"]) > 0)
+                else 0
             )
+
+            img_rate = st["_imgRate"].rate(ref_ms, running=active_now)
+            if img_rate <= 0.0 and int(st["imagesCompleted"]) > 0 and float(st["imgDurationMs"]) > 0.0:
+                img_rate = 1000.0 / (float(st["imgDurationMs"]) / float(int(st["imagesCompleted"])))
+
+            vid_rate = st["_vidRate"].rate(ref_ms, running=active_now)
+            if vid_rate <= 0.0 and int(st["videosCompleted"]) > 0 and float(st["vidDurationMs"]) > 0.0:
+                vid_rate = 1000.0 / (float(st["vidDurationMs"]) / float(int(st["videosCompleted"])))
+
+            rate = 0.0
             eta_seconds: float | None = None
-            if active_now and total_items > done_items and rate > 0:
-                eta_seconds = round((total_items - done_items) / rate, 1)
+            rate_unit = ""
+            eta_scope = ""
+
+            if st["jobPhase"] == "sync_companion" and done_items == 0:
+                rate = 0.0
+                eta_seconds = None
+            elif (
+                st["currentTaskType"] == "video"
+                or st["currentStage"] == "video"
+                or st["jobPhase"] == "video"
+                or (st.get("lastTaskType") == "video" and st["jobStatus"] == "running")
+            ):
+                rate_unit = "video"
+                rate = vid_rate if vid_done > 0 else 0.0
+                if active_now and rate > 0.0:
+                    rem = vid_rem if int(st["clientVideosTotal"]) > 0 else generic_rem
+                    if rem > 0:
+                        eta_seconds = round(rem / rate, 1)
+                        eta_scope = "scan"
+            elif img_done > 0:
+                rate_unit = "image"
+                rate = img_rate
+                if active_now and rate > 0.0:
+                    if int(st["clientImagesTotal"]) > 0:
+                        eta_img = (img_rem / rate) if img_rem > 0 else 0.0
+                        if vid_rem > 0 and vid_rate > 0.0:
+                            eta_seconds = round(eta_img + (vid_rem / vid_rate), 1)
+                            eta_scope = "scan"
+                        elif vid_rem > 0:
+                            if img_rem > 0:
+                                eta_seconds = round(eta_img, 1)
+                                eta_scope = "stage"
+                        elif img_rem > 0:
+                            eta_seconds = round(eta_img, 1)
+                            eta_scope = "scan"
+                    elif generic_rem > 0:
+                        eta_seconds = round(generic_rem / rate, 1)
+                        eta_scope = "scan"
+            elif vid_done > 0:
+                rate_unit = "video"
+                rate = vid_rate
+                if active_now and rate > 0.0:
+                    rem = vid_rem if int(st["clientVideosTotal"]) > 0 else generic_rem
+                    if rem > 0:
+                        eta_seconds = round(rem / rate, 1)
+                        eta_scope = "scan"
 
             if st["jobPhase"] == "sync_companion" and active_now and int(st["companionBytesTotal"]) > 0 and done_items == 0:
                 comp_frac = min(1.0, float(st["companionBytesRead"]) / float(st["companionBytesTotal"]))
@@ -1135,8 +1235,10 @@ class LanUpgradeService:
                 "elapsedMs": span_ms,
                 "avgItemMs": round(avg_item_ms, 1),
                 "lastItemMs": round(float(st["lastItemMs"]), 1),
-                "itemsPerSecond": round(rate, 2),
+                "itemsPerSecond": format_rate_value(rate),
                 "etaSeconds": eta_seconds,
+                "rateUnit": rate_unit,
+                "etaScope": eta_scope,
                 "sessionStartedAtMs": started,
                 "lastActivityAtMs": last_at,
                 "completedAtMs": completed_at,
@@ -1173,6 +1275,13 @@ class LanUpgradeService:
                     self.register_text_package(space_id, pkg)
             if device is not None:
                 self.batch_config = BatchConfig.for_device(device)
+
+    def set_batch_config(self, batch_config: BatchConfig) -> None:
+        """Apply a console-chosen batch size without reloading model sessions."""
+        if not isinstance(batch_config, BatchConfig):
+            raise TypeError("batch_config must be a BatchConfig")
+        with self._lock:
+            self.batch_config = batch_config
 
     def register_text_package(self, space_id: str, package: bytes | Path | str) -> None:
         if not isinstance(space_id, str) or not space_id.strip():
@@ -1307,10 +1416,12 @@ class LanUpgradeService:
             now_ms = int(self._now_ms_fn())
             if self._activity["sessionStartedAtMs"] == 0:
                 self._activity["sessionStartedAtMs"] = now_ms
+            self._activity["_imgRate"].ensure_started(now_ms, 0)
             self._activity["activeRequests"] += 1
             self._activity["jobStatus"] = "running"
             self._activity["jobPhase"] = "upgrading"
             self._activity["currentTaskType"] = "image"
+            self._activity["lastTaskType"] = "image"
             self._activity["currentStage"] = "prepare"
             self._activity["lastActivityAtMs"] = now_ms
 
@@ -1434,13 +1545,23 @@ class LanUpgradeService:
 
                 elapsed_ms = (time.perf_counter() - t_req_start) * 1000.0
                 with self._lock:
+                    done_ms = int(self._now_ms_fn())
                     self._activity["imagesCompleted"] += 1
                     self._activity["facesDetected"] += len(faces_out)
                     if ocr_text and ocr_text.strip():
                         self._activity["ocrExtracted"] += 1
                     self._activity["totalDurationMs"] += elapsed_ms
+                    self._activity["imgDurationMs"] += elapsed_ms
                     self._activity["lastItemMs"] = elapsed_ms
-                    self._activity["lastActivityAtMs"] = int(self._now_ms_fn())
+                    self._activity["lastActivityAtMs"] = done_ms
+                    self._activity["_imgRate"].record(
+                        done_ms,
+                        max(
+                            int(self._activity["imagesCompleted"]),
+                            int(self._activity["clientImagesCompleted"]),
+                        )
+                        + int(self._activity["imagesFailed"]),
+                    )
                     short_key = f"#{valid_mk[:8]}" if valid_mk else f"#{self._activity['imagesCompleted']}"
                     self._append_activity_event_unlocked(
                         "image",
@@ -1461,8 +1582,17 @@ class LanUpgradeService:
                 }
         except Exception:
             with self._lock:
+                fail_ms = int(self._now_ms_fn())
                 self._activity["imagesFailed"] += 1
-                self._activity["lastActivityAtMs"] = int(self._now_ms_fn())
+                self._activity["lastActivityAtMs"] = fail_ms
+                self._activity["_imgRate"].record(
+                    fail_ms,
+                    max(
+                        int(self._activity["imagesCompleted"]),
+                        int(self._activity["clientImagesCompleted"]),
+                    )
+                    + int(self._activity["imagesFailed"]),
+                )
                 self._append_activity_event_unlocked("error", "1 张手机图片识别失败（临时文件已清除）")
             raise
         finally:
@@ -1575,10 +1705,12 @@ class LanUpgradeService:
             now_ms = int(self._now_ms_fn())
             if self._activity["sessionStartedAtMs"] == 0:
                 self._activity["sessionStartedAtMs"] = now_ms
+            self._activity["_vidRate"].ensure_started(now_ms, 0)
             self._activity["activeRequests"] += 1
             self._activity["jobStatus"] = "running"
             self._activity["jobPhase"] = "upgrading"
             self._activity["currentTaskType"] = "video"
+            self._activity["lastTaskType"] = "video"
             self._activity["currentStage"] = "video"
             self._activity["lastActivityAtMs"] = now_ms
 
@@ -1612,13 +1744,23 @@ class LanUpgradeService:
             )
             elapsed_ms = (time.perf_counter() - t_vid_start) * 1000.0
             with self._lock:
+                done_ms = int(self._now_ms_fn())
                 self._activity["videosCompleted"] += 1
                 self._activity["facesDetected"] += len(result.faces)
                 if result.ocr_text and result.ocr_text.strip():
                     self._activity["ocrExtracted"] += 1
                 self._activity["totalDurationMs"] += elapsed_ms
+                self._activity["vidDurationMs"] += elapsed_ms
                 self._activity["lastItemMs"] = elapsed_ms
-                self._activity["lastActivityAtMs"] = int(self._now_ms_fn())
+                self._activity["lastActivityAtMs"] = done_ms
+                self._activity["_vidRate"].record(
+                    done_ms,
+                    max(
+                        int(self._activity["videosCompleted"]),
+                        int(self._activity["clientVideosCompleted"]),
+                    )
+                    + int(self._activity["videosFailed"]),
+                )
                 self._record_stage_timing_unlocked("video", elapsed_ms)
                 short_key = f"#{valid_mk[:8]}" if valid_mk else f"#{self._activity['videosCompleted']}"
                 self._append_activity_event_unlocked(
@@ -1631,8 +1773,17 @@ class LanUpgradeService:
             return payload
         except Exception:
             with self._lock:
+                fail_ms = int(self._now_ms_fn())
                 self._activity["videosFailed"] += 1
-                self._activity["lastActivityAtMs"] = int(self._now_ms_fn())
+                self._activity["lastActivityAtMs"] = fail_ms
+                self._activity["_vidRate"].record(
+                    fail_ms,
+                    max(
+                        int(self._activity["videosCompleted"]),
+                        int(self._activity["clientVideosCompleted"]),
+                    )
+                    + int(self._activity["videosFailed"]),
+                )
                 self._append_activity_event_unlocked("error", "1 个手机视频分析失败（临时会话已清除）")
             raise
         finally:

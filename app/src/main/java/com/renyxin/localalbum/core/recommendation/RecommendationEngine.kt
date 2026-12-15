@@ -147,6 +147,12 @@ class RecommendationEngine(
         val dayKeys = byDay.keys.sorted()
         if (dayKeys.isEmpty()) return emptyList()
 
+        val dayItemsList = dayKeys.map { byDay.getValue(it) }
+        val prefixCounts = IntArray(dayKeys.size + 1)
+        for (idx in dayKeys.indices) {
+            prefixCounts[idx + 1] = prefixCounts[idx] + dayItemsList[idx].size
+        }
+
         val span = spanDays(sorted).coerceAtLeast(1)
         val avgDensity = sorted.size.toDouble() / span
         val windows = mutableListOf<Recommendation>()
@@ -156,16 +162,16 @@ class RecommendationEngine(
             if (dayKeys.size < size) return@forEach
 
             for (i in 0..(dayKeys.size - size)) {
-                val startDay = dayKeys[i]
-                val endDay = dayKeys[i + size - 1]
-                val inWindow = sorted.filter {
-                    val day = LocalDate.ofInstant(it.capturedAt, ZoneOffset.UTC)
-                    !day.isBefore(startDay) && !day.isAfter(endDay)
-                }
-                if (inWindow.isEmpty()) continue
+                val windowCount = prefixCounts[i + size] - prefixCounts[i]
+                if (windowCount == 0) continue
 
-                val density = inWindow.size.toDouble() / size
+                val density = windowCount.toDouble() / size
                 if (density < avgDensity * 1.5) continue
+
+                val inWindow = ArrayList<MediaItem>(windowCount)
+                for (j in i until (i + size)) {
+                    inWindow += dayItemsList[j]
+                }
 
                 val start = inWindow.first().capturedAt
                 val end = inWindow.last().capturedAt

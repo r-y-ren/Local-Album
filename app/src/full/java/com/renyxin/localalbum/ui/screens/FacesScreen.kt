@@ -127,6 +127,17 @@ fun FacesScreen(
     var showHiddenDialog by remember { mutableStateOf(false) }
     var removeConfirmPair by remember { mutableStateOf<Pair<String, MediaItem>?>(null) }
     var mergeSuggestions by remember { mutableStateOf<List<FaceMergeSuggestion>>(emptyList()) }
+    var lastAutoClusterTotal by remember { mutableStateOf(0) }
+
+    LaunchedEffect(faceStats.totalFaces, faceStats.clusteredFaces) {
+        if (faceStats.totalFaces > 0 &&
+            faceStats.clusteredFaces < faceStats.totalFaces &&
+            lastAutoClusterTotal < faceStats.totalFaces
+        ) {
+            lastAutoClusterTotal = faceStats.totalFaces
+            onRefresh()
+        }
+    }
 
     LaunchedEffect(mergingSourceClusterId) {
         if (mergingSourceClusterId != null) {
@@ -236,7 +247,11 @@ fun FacesScreen(
                     modifier = Modifier.fillMaxSize(),
                 )
             } else if (faceClusters.isEmpty()) {
-                EmptyFacesState(modifier = Modifier.fillMaxSize())
+                EmptyFacesState(
+                    faceStats = faceStats,
+                    onTriggerClustering = onRefresh,
+                    modifier = Modifier.fillMaxSize(),
+                )
             } else {
                 FaceClusterGrid(
                     faceClusters = faceClusters,
@@ -934,13 +949,28 @@ private fun StatItem(
 }
 
 @Composable
-private fun EmptyFacesState(modifier: Modifier = Modifier) {
-    EmptyStateView(
-        icon = Icons.Default.Face,
-        title = "暂未检测到人脸",
-        description = "扫描完成后，系统会自动检测照片中的人脸并在此分组展示。",
-        modifier = modifier,
-    )
+private fun EmptyFacesState(
+    faceStats: FaceStats,
+    onTriggerClustering: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (faceStats.totalFaces > 0) {
+        EmptyStateView(
+            icon = Icons.Default.Face,
+            title = "正在整理人物聚类",
+            description = "已检测到 ${faceStats.totalFaces} 张人脸（含外置媒体），正在后台为您分组整理，稍候将自动显示。",
+            buttonText = "立即整理人物",
+            onButtonClick = onTriggerClustering,
+            modifier = modifier,
+        )
+    } else {
+        EmptyStateView(
+            icon = Icons.Default.Face,
+            title = "暂未检测到人脸",
+            description = "扫描完成后，系统会自动检测照片中的人脸并在此分组展示。",
+            modifier = modifier,
+        )
+    }
 }
 
 private fun resolveClusterFaceThumb(

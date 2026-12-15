@@ -150,6 +150,7 @@ class SettingsRepository(
     }
 
     val gestureGuideShown: Flow<Boolean> = store.gestureGuideShown
+    val quickAccessOrder: Flow<List<String>> = store.quickAccessOrder
     val activeProviderIds: Flow<Map<String, String>> = store.activeProviderIds
     fun activeProviderId(slotId: String): Flow<String?> = store.activeProviderId(slotId)
     val pendingRebuildStages: Flow<Set<String>> = store.pendingRebuildStages
@@ -235,6 +236,7 @@ class SettingsRepository(
     suspend fun setShowAnalysisProgressUi(show: Boolean) = store.setShowAnalysisProgressUi(show)
     suspend fun setAlbumSortMode(mode: Int) = store.setAlbumSortMode(mode)
     suspend fun setGestureGuideShown(shown: Boolean) = store.setGestureGuideShown(shown)
+    suspend fun setQuickAccessOrder(order: List<String>) = store.setQuickAccessOrder(order)
     suspend fun getActiveProviderIdsSnapshot(): Map<String, String> = store.getActiveProviderIdsSnapshot()
     suspend fun setActiveProviderId(slotId: String, providerId: String?) =
         store.setActiveProviderId(slotId, providerId)

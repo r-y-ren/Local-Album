@@ -432,8 +432,14 @@ class MediaLocatorAndStorageBackendTest {
             runBlocking { backend.deleteFile(".localalbum/library.json") }
         }
 
-        // Transport failures trigger onTransportFailure callback
+        // Stale idle session transport error is transparently retried on a fresh session without failing
         fakeSession.failNextReadWithIo = true
+        val retriedContent = backend.openInputStream(".localalbum/library.json").bufferedReader().use { it.readText() }
+        assertEquals("""{"libraryId":"lib-smb"}""", retriedContent)
+        assertTrue("Single stale idle failure should recover without signaling transport failure", failureCalls.isEmpty())
+
+        // Persistent/fresh transport failures trigger onTransportFailure callback
+        fakeSession.persistentReadFailure = true
         var ioCaught = false
         try {
             backend.openInputStream(".localalbum/library.json").close()
@@ -442,6 +448,74 @@ class MediaLocatorAndStorageBackendTest {
         }
         assertTrue(ioCaught)
         assertEquals(listOf("lib-smb"), failureCalls)
+        fakeSession.persistentReadFailure = false
+        pool.close()
+    }
+
+    @Test
+    fun smbStorageBackend_invalidatesSessionAfterMidStreamReadIoError() = runBlocking {
+        val closedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        var createdCount = 0
+        val pool = SmbConnectionPool(
+            config = SmbPoolConfig(retryBackoffMs = listOf(1L)),
+            sessionFactory = object : SmbSessionFactory {
+                override fun openSession(
+                    endpoint: SmbShareKey,
+                    password: CharArray?,
+                    config: SmbPoolConfig,
+                ): SmbShareSession {
+                    createdCount++
+                    return object : SmbShareSession {
+                        private var closedFlag = false
+                        override val isConnected: Boolean get() = !closedFlag
+                        override fun fileExists(shareRelPosix: String): Boolean = true
+                        override fun folderExists(shareRelPosix: String): Boolean = true
+                        override fun stat(shareRelPosix: String, reportedRelPath: String): StorageFileStat? = null
+                        override fun list(shareRelDirPosix: String, baseReportedDir: String): List<StorageEntry> = emptyList()
+                        override fun mkdirs(shareRelDirPosix: String) = Unit
+                        override fun openInputStream(shareRelPosix: String): InputStream = object : InputStream() {
+                            override fun read(): Int = throw IOException("Mid-stream socket reset")
+                        }
+                        override fun openRandomAccess(shareRelPosix: String): SeekableMediaReader {
+                            throw UnsupportedOperationException()
+                        }
+                        override fun writeFile(shareRelPosix: String, writer: (OutputStream) -> Unit) = Unit
+                        override fun renameReplacing(fromShareRelPosix: String, toShareRelPosix: String) = Unit
+                        override fun appendLine(shareRelPosix: String, line: String) = Unit
+                        override fun deleteFile(shareRelPosix: String): Boolean = false
+                        override fun probeWritable(probeShareRelPosix: String): Boolean = true
+                        override fun close() {
+                            if (!closedFlag) {
+                                closedFlag = true
+                                closedCount.incrementAndGet()
+                            }
+                        }
+                    }
+                }
+            },
+            sleeper = {},
+        )
+        val volume = LibraryVolumeEntity(
+            libraryId = "lib-midstream",
+            alias = "Midstream NAS",
+            transportKind = LibraryVolumeEntity.TRANSPORT_SMB,
+            smbHost = "192.168.1.51",
+            smbShare = "Media",
+        )
+        val backend = SmbStorageBackend(volume = volume, pool = pool)
+        val stream = backend.openInputStream("a.jpg")
+        var caught = false
+        try {
+            stream.read()
+        } catch (_: IOException) {
+            caught = true
+        } finally {
+            stream.close()
+        }
+        assertTrue(caught)
+        assertEquals(0, pool.idleSessionCount(backend.endpoint))
+        assertEquals(1, closedCount.get())
+        assertEquals(1, createdCount)
         pool.close()
     }
 
@@ -636,6 +710,7 @@ class MediaLocatorAndStorageBackendTest {
         val files = linkedMapOf<String, ByteArray>()
         var writable: Boolean = true
         var failNextReadWithIo: Boolean = false
+        var persistentReadFailure: Boolean = false
         var closed: Boolean = false
 
         override val isConnected: Boolean
@@ -677,6 +752,9 @@ class MediaLocatorAndStorageBackendTest {
         override fun mkdirs(shareRelDirPosix: String) = Unit
 
         override fun openInputStream(shareRelPosix: String): InputStream {
+            if (persistentReadFailure) {
+                throw IOException("Persistent SMB transport loss")
+            }
             if (failNextReadWithIo) {
                 failNextReadWithIo = false
                 throw IOException("Simulated SMB transport loss")

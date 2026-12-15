@@ -372,3 +372,31 @@ def test_atomic_snapshot_publish_survives_mid_staging_failure_without_touching_m
         corrupt_writer.publish_atomic(initial_payload, task_id="task-corrupt", prev_manifest=m1)
     assert not transport.exists(f"{SNAPSHOTS_DIR_REL}/v_1700000002000_0001")
     assert SnapshotManifest.from_json(transport.read_bytes(MANIFEST_CURRENT_JSON_REL).decode("utf-8")) == m1
+
+
+def test_local_fs_resolve_local_read_path_fast_write_and_streaming_progress(
+    tmp_path: Path,
+) -> None:
+    transport = LocalFsTransport(tmp_path)
+    assert transport.resolve_local_read_path("missing.jpg") is None
+    transport.write_bytes_atomic("DCIM/no_fsync.jpg", b"abc123", fsync=False)
+    resolved = transport.resolve_local_read_path("DCIM/no_fsync.jpg")
+    assert resolved is not None and resolved.read_bytes() == b"abc123"
+
+    media_rows = [
+        {"filePath": f"ext://lib-1/2026/img_{i:02d}.jpg", "mediaKey": f"{i:064x}", "syncTier": "PC_HIGH"}
+        for i in range(6)
+    ]
+    progress_events: list[tuple[str, int, int]] = []
+    writer = SnapshotWriter(transport, max_shard_bytes=130, now_ms_fn=lambda: 1_700_000_010_000)
+    manifest = writer.publish_atomic(
+        SnapshotPayload(library_id="lib-1", media=media_rows, spaces=["sem:test"]),
+        task_id="task-stream",
+        on_progress=lambda stage, cur, tot: progress_events.append((stage, cur, tot)),
+    )
+    media_shards = [s for s in manifest.shards if s.name == "media"]
+    assert len(media_shards) >= 2
+    assert sum(s.recordCount for s in media_shards) == 6
+    assert any(st == "writing_shards" for st, _, _ in progress_events)
+    assert any(st == "verifying_shards" for st, _, _ in progress_events)
+

@@ -1411,40 +1411,45 @@ private fun currentTabContent(
 ) {
     when (currentTab) {
         // Tab 0: 照片 — 时间线 + 顶部快捷入口卡片 + 统一标签筛选与快滚多选
-        MainTabIndex.PHOTOS -> PhotosTab(
-            viewModel = albumViewModel,
-            onMediaClick = { item, queryContext ->
-                // 传递时间线（或当前标签筛选）查询上下文，让查看器在同一过滤集内左右滑动；
-                // initialPath 用于在分页窗口加载后精确定位用户点击的媒体。
-                navigateTo(
-                    Screen.MediaViewer(
-                        initialPath = item.filePath,
-                        queryContext = queryContext,
-                        returnTo = Screen.Timeline,
+        MainTabIndex.PHOTOS -> {
+            val quickAccessOrder by settingsViewModel.quickAccessOrder.collectAsStateWithLifecycle()
+            PhotosTab(
+                viewModel = albumViewModel,
+                onMediaClick = { item, queryContext ->
+                    // 传递时间线（或当前标签筛选）查询上下文，让查看器在同一过滤集内左右滑动；
+                    // initialPath 用于在分页窗口加载后精确定位用户点击的媒体。
+                    navigateTo(
+                        Screen.MediaViewer(
+                            initialPath = item.filePath,
+                            queryContext = queryContext,
+                            returnTo = Screen.Timeline,
+                        )
                     )
-                )
-            },
-            onNavigateToSearch = { onSwitchTab(MainTabIndex.SEARCH) },
-            onNavigateToSettings = { onSwitchTab(MainTabIndex.SETTINGS) },
-            onNavigateToFavorites = {
-                navigateTo(Screen.Favorites)
-            },
-            onNavigateToDuplicate = {
-                albumViewModel.loadDuplicateGroups()
-                navigateTo(Screen.DuplicatePhotos)
-            },
-            onNavigateToEditionDestination = { destinationId ->
-                navigateTo(Screen.Edition(destinationId))
-            },
-            onNavigateToRecommendations = {
-                navigateTo(Screen.Recommendations)
-            },
-            onOpenTagsHub = onOpenTagsHub,
-            onOpenTagDetail = { tagId, name ->
-                navigateTo(Screen.TagDetail(tagId = tagId, fallbackName = name))
-            },
-            onSelectionModeChanged = onSelectionModeChanged,
-        )
+                },
+                onNavigateToSearch = { onSwitchTab(MainTabIndex.SEARCH) },
+                onNavigateToSettings = { onSwitchTab(MainTabIndex.SETTINGS) },
+                onNavigateToFavorites = {
+                    navigateTo(Screen.Favorites)
+                },
+                onNavigateToDuplicate = {
+                    albumViewModel.loadDuplicateGroups()
+                    navigateTo(Screen.DuplicatePhotos)
+                },
+                onNavigateToEditionDestination = { destinationId ->
+                    navigateTo(Screen.Edition(destinationId))
+                },
+                onNavigateToRecommendations = {
+                    navigateTo(Screen.Recommendations)
+                },
+                onOpenTagsHub = onOpenTagsHub,
+                onOpenTagDetail = { tagId, name ->
+                    navigateTo(Screen.TagDetail(tagId = tagId, fallbackName = name))
+                },
+                onSelectionModeChanged = onSelectionModeChanged,
+                quickAccessOrder = quickAccessOrder,
+                onQuickAccessOrderChange = settingsViewModel::setQuickAccessOrder,
+            )
+        }
 
         // Tab 1: 搜索
         MainTabIndex.SEARCH -> {

@@ -1,6 +1,7 @@
 package com.renyxin.localalbum.core.storage
 
 import com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -78,49 +79,71 @@ class SmbStorageBackend(
     override suspend fun openInputStream(relPath: String): InputStream {
         val norm = MediaLocator.normalizeRelativePath(relPath)
         val shareRel = toShareRelPosix(norm)
-        val lease = try {
-            withContext(Dispatchers.IO) {
-                pool.acquireLease(endpoint, transientSecret)
+        for (allowIdleReuse in booleanArrayOf(true, false)) {
+            val lease = try {
+                withContext(Dispatchers.IO) {
+                    pool.acquireLease(endpoint, transientSecret, allowIdleReuse = allowIdleReuse)
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                notifyFailureIfTransport(t)
+                throw t
             }
-        } catch (t: Throwable) {
-            notifyFailureIfTransport(t)
-            throw t
-        }
-        return try {
-            val delegate = withContext(Dispatchers.IO) {
-                lease.session.openInputStream(shareRel)
+            try {
+                val delegate = withContext(Dispatchers.IO) {
+                    lease.session.openInputStream(shareRel)
+                }
+                return LeaseBoundInputStream(delegate, lease)
+            } catch (t: Throwable) {
+                if (t is CancellationException) {
+                    lease.release(invalidate = false)
+                    throw t
+                }
+                val broken = SmbConnectionPool.isTransportOrSessionError(t)
+                lease.release(invalidate = broken)
+                if (allowIdleReuse && lease.reusedFromIdle && broken) {
+                    continue
+                }
+                if (broken) notifyFailureIfTransport(t)
+                throw t
             }
-            LeaseBoundInputStream(delegate, lease)
-        } catch (t: Throwable) {
-            val broken = SmbConnectionPool.isTransportOrSessionError(t)
-            lease.release(invalidate = broken)
-            if (broken) notifyFailureIfTransport(t)
-            throw t
         }
+        error("Unreachable")
     }
 
     override suspend fun openRandomAccess(relPath: String): SeekableMediaReader {
         val norm = MediaLocator.normalizeRelativePath(relPath)
         val shareRel = toShareRelPosix(norm)
-        val lease = try {
-            withContext(Dispatchers.IO) {
-                pool.acquireLease(endpoint, transientSecret)
+        for (allowIdleReuse in booleanArrayOf(true, false)) {
+            val lease = try {
+                withContext(Dispatchers.IO) {
+                    pool.acquireLease(endpoint, transientSecret, allowIdleReuse = allowIdleReuse)
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                notifyFailureIfTransport(t)
+                throw t
             }
-        } catch (t: Throwable) {
-            notifyFailureIfTransport(t)
-            throw t
-        }
-        return try {
-            val delegate = withContext(Dispatchers.IO) {
-                lease.session.openRandomAccess(shareRel)
+            try {
+                val delegate = withContext(Dispatchers.IO) {
+                    lease.session.openRandomAccess(shareRel)
+                }
+                return LeaseBoundSeekableReader(delegate, lease)
+            } catch (t: Throwable) {
+                if (t is CancellationException) {
+                    lease.release(invalidate = false)
+                    throw t
+                }
+                val broken = SmbConnectionPool.isTransportOrSessionError(t)
+                lease.release(invalidate = broken)
+                if (allowIdleReuse && lease.reusedFromIdle && broken) {
+                    continue
+                }
+                if (broken) notifyFailureIfTransport(t)
+                throw t
             }
-            LeaseBoundSeekableReader(delegate, lease)
-        } catch (t: Throwable) {
-            val broken = SmbConnectionPool.isTransportOrSessionError(t)
-            lease.release(invalidate = broken)
-            if (broken) notifyFailureIfTransport(t)
-            throw t
         }
+        error("Unreachable")
     }
 
     override suspend fun writeAtomic(relPath: String, writer: suspend (OutputStream) -> Unit) {
@@ -294,11 +317,25 @@ class SmbStorageBackend(
         @Volatile
         private var closed = false
 
-        override fun read(): Int = delegate.read()
+        @Volatile
+        private var sawTransportError = false
 
-        override fun read(b: ByteArray, off: Int, len: Int): Int = delegate.read(b, off, len)
+        private inline fun <T> guardedIo(block: () -> T): T {
+            return try {
+                block()
+            } catch (t: Throwable) {
+                if (SmbConnectionPool.isTransportOrSessionError(t)) {
+                    sawTransportError = true
+                }
+                throw t
+            }
+        }
 
-        override fun skip(n: Long): Long = delegate.skip(n)
+        override fun read(): Int = guardedIo { delegate.read() }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int = guardedIo { delegate.read(b, off, len) }
+
+        override fun skip(n: Long): Long = guardedIo { delegate.skip(n) }
 
         override fun available(): Int = delegate.available()
 
@@ -308,7 +345,7 @@ class SmbStorageBackend(
             try {
                 delegate.close()
             } finally {
-                lease.release(invalidate = !lease.session.isConnected)
+                lease.release(invalidate = sawTransportError || !lease.session.isConnected)
             }
         }
     }
@@ -320,12 +357,22 @@ class SmbStorageBackend(
         @Volatile
         private var closed = false
 
+        @Volatile
+        private var sawTransportError = false
+
         override val length: Long
             get() = delegate.length
 
         override fun readAt(offset: Long, buffer: ByteArray, destOffset: Int, length: Int): Int {
             check(!closed) { "SeekableMediaReader is closed" }
-            return delegate.readAt(offset, buffer, destOffset, length)
+            return try {
+                delegate.readAt(offset, buffer, destOffset, length)
+            } catch (t: Throwable) {
+                if (SmbConnectionPool.isTransportOrSessionError(t)) {
+                    sawTransportError = true
+                }
+                throw t
+            }
         }
 
         override fun close() {
@@ -334,7 +381,7 @@ class SmbStorageBackend(
             try {
                 delegate.close()
             } finally {
-                lease.release(invalidate = !lease.session.isConnected)
+                lease.release(invalidate = sawTransportError || !lease.session.isConnected)
             }
         }
     }

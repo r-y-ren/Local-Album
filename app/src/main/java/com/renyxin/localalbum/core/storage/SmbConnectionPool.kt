@@ -69,6 +69,13 @@ data class SmbPoolConfig(
         const val DEFAULT_CONNECT_TIMEOUT_MS = 2_000L
         const val DEFAULT_READ_TIMEOUT_MS = 5_000L
         val DEFAULT_RETRY_BACKOFF_MS = listOf(200L, 500L, 1500L)
+
+        fun forMobileRuntime(): SmbPoolConfig = SmbPoolConfig(
+            maxSessionsPerShare = 6,
+            idleTtlMs = 45_000L,
+            connectTimeoutMs = 4_000L,
+            readTimeoutMs = 12_000L,
+        )
     }
 }
 
@@ -134,6 +141,7 @@ class SmbConnectionPool(
         private val sharePool: SharePool,
         private val acquiredEpoch: Long,
         val session: SmbShareSession,
+        val reusedFromIdle: Boolean = false,
     ) : Closeable {
         @Volatile
         private var released = false
@@ -167,23 +175,32 @@ class SmbConnectionPool(
         transientPassword: CharArray? = null,
         block: suspend (SmbShareSession) -> T,
     ): T {
-        val lease = acquireLease(endpoint, transientPassword)
-        var broken = false
-        return try {
-            block(lease.session)
-        } catch (t: Throwable) {
-            if (isTransportOrSessionError(t)) {
-                broken = true
+        val retrySchedule = booleanArrayOf(true, false)
+        for (allowIdleReuse in retrySchedule) {
+            val lease = acquireLease(endpoint, transientPassword, allowIdleReuse = allowIdleReuse)
+            var broken = false
+            try {
+                return block(lease.session)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                if (isTransportOrSessionError(t)) {
+                    broken = true
+                    if (allowIdleReuse && lease.reusedFromIdle) {
+                        continue
+                    }
+                }
+                throw t
+            } finally {
+                lease.release(invalidate = broken)
             }
-            throw t
-        } finally {
-            lease.release(invalidate = broken)
         }
+        error("Unreachable")
     }
 
     suspend fun acquireLease(
         endpoint: SmbShareKey,
         transientPassword: CharArray? = null,
+        allowIdleReuse: Boolean = true,
     ): LeasedSession {
         check(!closed) { "SmbConnectionPool is closed" }
         val normKey = endpoint.normalized()
@@ -198,17 +215,20 @@ class SmbConnectionPool(
             var epochAtAcquire: Long
             synchronized(sharePool.lock) {
                 epochAtAcquire = sharePool.epoch
-                while (sharePool.idle.isNotEmpty()) {
-                    val entry = sharePool.idle.removeLast()
-                    val expired = (now - entry.lastUsedAtMs) >= config.idleTtlMs
-                    if (expired || !entry.session.isConnected) {
-                        runCatching { entry.session.close() }
-                    } else {
-                        candidate = entry.session
-                        break
+                if (allowIdleReuse) {
+                    while (sharePool.idle.isNotEmpty()) {
+                        val entry = sharePool.idle.removeLast()
+                        val expired = (now - entry.lastUsedAtMs) >= config.idleTtlMs
+                        if (expired || !entry.session.isConnected) {
+                            runCatching { entry.session.close() }
+                        } else {
+                            candidate = entry.session
+                            break
+                        }
                     }
                 }
             }
+            val reusedFromIdle = candidate != null
             val session = candidate ?: openSessionWithRetry(normKey, transientPassword)
             LeasedSession(
                 pool = this,
@@ -216,6 +236,7 @@ class SmbConnectionPool(
                 sharePool = sharePool,
                 acquiredEpoch = epochAtAcquire,
                 session = session,
+                reusedFromIdle = reusedFromIdle,
             )
         } catch (t: Throwable) {
             sharePool.semaphore.release()
@@ -421,6 +442,10 @@ class SmbjSessionFactory : SmbSessionFactory, Closeable {
     ): SmbShareSession {
         val client = clientsByConfig.computeIfAbsent(config.connectTimeoutMs to config.readTimeoutMs) {
             val smbConfig = SmbConfig.builder()
+                .withMultiProtocolNegotiate(true)
+                .withReadBufferSize(128 * 1024)
+                .withWriteBufferSize(128 * 1024)
+                .withDfsEnabled(false)
                 .withTimeout(config.readTimeoutMs, TimeUnit.MILLISECONDS)
                 .withSoTimeout(config.readTimeoutMs, TimeUnit.MILLISECONDS)
                 .withSocketFactory(ConnectTimeoutSocketFactory(config.connectTimeoutMs.toInt()))
@@ -481,19 +506,26 @@ class SmbjSessionFactory : SmbSessionFactory, Closeable {
     private class ConnectTimeoutSocketFactory(
         private val connectTimeoutMs: Int,
     ) : SocketFactory() {
-        override fun createSocket(): Socket = Socket()
+        override fun createSocket(): Socket = Socket().apply { tcpNoDelay = true }
 
         override fun createSocket(host: String, port: Int): Socket =
-            Socket().apply { connect(InetSocketAddress(host, port), connectTimeoutMs) }
+            Socket().apply {
+                tcpNoDelay = true
+                connect(InetSocketAddress(host, port), connectTimeoutMs)
+            }
 
         override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
             Socket().apply {
+                tcpNoDelay = true
                 bind(InetSocketAddress(localHost, localPort))
                 connect(InetSocketAddress(host, port), connectTimeoutMs)
             }
 
         override fun createSocket(host: InetAddress, port: Int): Socket =
-            Socket().apply { connect(InetSocketAddress(host, port), connectTimeoutMs) }
+            Socket().apply {
+                tcpNoDelay = true
+                connect(InetSocketAddress(host, port), connectTimeoutMs)
+            }
 
         override fun createSocket(
             address: InetAddress,
@@ -501,6 +533,7 @@ class SmbjSessionFactory : SmbSessionFactory, Closeable {
             localAddress: InetAddress,
             localPort: Int,
         ): Socket = Socket().apply {
+            tcpNoDelay = true
             bind(InetSocketAddress(localAddress, localPort))
             connect(InetSocketAddress(address, port), connectTimeoutMs)
         }

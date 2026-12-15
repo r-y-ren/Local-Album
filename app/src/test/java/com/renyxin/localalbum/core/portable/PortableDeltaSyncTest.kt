@@ -1748,6 +1748,188 @@ class PortableDeltaSyncTest {
         assertEquals("tag-2" to true, runSnapshotOrder(tag1First = false))
     }
 
+    @Test
+    fun `streaming multi-shard snapshot compacts float32 to sq8 preserves multi-batch faces and applies tombstones listed last`() = runBlocking {
+        val libId = "lib-stream-sq8"
+        val backend = InMemoryStorageBackend(libId, writableState = false)
+        db.libraryVolumeDao().upsert(
+            LibraryVolumeEntity(libraryId = libId, alias = "BigDisk", transportKind = LibraryVolumeEntity.TRANSPORT_SMB),
+        )
+        val snapshotDir = ".localalbum/snapshots/v_700_0001"
+        val spaceId = "sem:stream_space_fp32"
+        val photo1 = MediaLocator.toExternalPath(libId, "DCIM/p1.jpg")
+        val photoTombstoned = MediaLocator.toExternalPath(libId, "DCIM/deleted.jpg")
+        val vid1 = MediaLocator.toExternalPath(libId, "DCIM/v1.mp4")
+
+        val mediaShard1 = JSONObject().apply {
+            put("filePath", photo1); put("fileName", "p1.jpg"); put("relativePath", "DCIM/p1.jpg")
+            put("mediaType", "IMAGE"); put("mediaKey", "mk-p1"); put("syncTier", "PC_HIGH")
+        }.toString() + "\n"
+        val mediaShard2 = listOf(
+            JSONObject().apply {
+                put("filePath", photoTombstoned); put("fileName", "deleted.jpg"); put("relativePath", "DCIM/deleted.jpg")
+                put("mediaType", "IMAGE"); put("mediaKey", "mk-del"); put("syncTier", "PC_HIGH")
+            },
+            JSONObject().apply {
+                put("filePath", vid1); put("fileName", "v1.mp4"); put("relativePath", "DCIM/v1.mp4")
+                put("mediaType", "VIDEO"); put("mediaKey", "mk-v1"); put("syncTier", "PC_HIGH")
+            },
+        ).joinToString("") { it.toString() + "\n" }
+
+        val facesShard1 = JSONObject().apply {
+            put("filePath", photo1); put("mediaKey", "mk-p1"); put("faceKey", "fk-1")
+            put("clusterUuid", "clu-a"); put("personName", "Alice"); put("boxLeft", 0.1); put("boxTop", 0.1)
+            put("boxRight", 0.3); put("boxBottom", 0.3); put("embedding", "0.1,0.2"); put("syncTier", "PC_HIGH")
+        }.toString() + "\n"
+        val facesShard2 = JSONObject().apply {
+            put("filePath", photo1); put("mediaKey", "mk-p1"); put("faceKey", "fk-2")
+            put("clusterUuid", "clu-b"); put("personName", "Bob"); put("boxLeft", 0.5); put("boxTop", 0.1)
+            put("boxRight", 0.7); put("boxBottom", 0.3); put("embedding", "0.3,0.4"); put("syncTier", "PC_HIGH")
+        }.toString() + "\n"
+
+        // Raw float32-le embeddingB64 with NO redundant vector array
+        val photoFp32B64 = Base64.getEncoder().encodeToString(EmbeddingCodec.encode(floatArrayOf(0.95f, 0.312f, 0f, 0f)))
+        val embShard1 = JSONObject().apply {
+            put("filePath", photo1); put("mediaKey", "mk-p1"); put("spaceId", spaceId)
+            put("providerId", "pc"); put("modelId", "xlmr"); put("modelVersion", 1); put("dimension", 4)
+            put("codecId", EmbeddingCodec.CODEC_ID); put("embeddingB64", photoFp32B64); put("syncTier", "PC_HIGH")
+        }.toString() + "\n"
+
+        val seg0B64 = Base64.getEncoder().encodeToString(EmbeddingCodec.encode(floatArrayOf(0.1f, 0.995f, 0f, 0f)))
+        val seg1B64 = Base64.getEncoder().encodeToString(EmbeddingCodec.encode(floatArrayOf(0.99f, 0.141f, 0f, 0f)))
+        val segShard1 = JSONObject().apply {
+            put("filePath", vid1); put("mediaKey", "mk-v1"); put("spaceId", spaceId)
+            put("segmentIndex", 0); put("startMs", 0L); put("endMs", 4_000L)
+            put("dimension", 4); put("codecId", EmbeddingCodec.CODEC_ID); put("embeddingB64", seg0B64); put("syncTier", "PC_HIGH")
+        }.toString() + "\n"
+        val segShard2 = JSONObject().apply {
+            put("filePath", vid1); put("mediaKey", "mk-v1"); put("spaceId", spaceId)
+            put("segmentIndex", 1); put("startMs", 14_000L); put("endMs", 19_000L)
+            put("dimension", 4); put("codecId", EmbeddingCodec.CODEC_ID); put("embeddingB64", seg1B64); put("syncTier", "PC_HIGH")
+        }.toString() + "\n"
+
+        val tombstoneShard = JSONObject().apply { put("filePath", photoTombstoned) }.toString() + "\n"
+        val ftsShard = JSONObject().apply { put("filePath", photo1); put("ftsText", "alice bob") }.toString() + "\n"
+
+        // Note deletion_tombstones is placed LAST in manifest.shards (mirroring snapshot_writer.py)
+        val shardSpecs = listOf(
+            Triple("media", "$snapshotDir/media_001.ndjson", mediaShard1.toByteArray(StandardCharsets.UTF_8)) to 1,
+            Triple("media", "$snapshotDir/media_002.ndjson", mediaShard2.toByteArray(StandardCharsets.UTF_8)) to 2,
+            Triple("faces", "$snapshotDir/faces_001.ndjson", facesShard1.toByteArray(StandardCharsets.UTF_8)) to 1,
+            Triple("faces", "$snapshotDir/faces_002.ndjson", facesShard2.toByteArray(StandardCharsets.UTF_8)) to 1,
+            Triple("embeddings", "$snapshotDir/embeddings_001.ndjson", embShard1.toByteArray(StandardCharsets.UTF_8)) to 1,
+            Triple("video_segment_embeddings", "$snapshotDir/video_segment_embeddings_001.ndjson", segShard1.toByteArray(StandardCharsets.UTF_8)) to 1,
+            Triple("video_segment_embeddings", "$snapshotDir/video_segment_embeddings_002.ndjson", segShard2.toByteArray(StandardCharsets.UTF_8)) to 1,
+            Triple("fts", "$snapshotDir/fts.ndjson", ftsShard.toByteArray(StandardCharsets.UTF_8)) to 1,
+            Triple("deletion_tombstones", "$snapshotDir/deletion_tombstones.ndjson", tombstoneShard.toByteArray(StandardCharsets.UTF_8)) to 1,
+        )
+        val shardsArr = JSONArray()
+        for ((spec, count) in shardSpecs) {
+            val (name, rel, bytes) = spec
+            backend.putBytes(rel, bytes)
+            shardsArr.put(
+                JSONObject().apply {
+                    put("name", name); put("relPath", rel)
+                    put("sha256", sha256Hex(bytes)); put("byteSize", bytes.size.toLong()); put("recordCount", count)
+                },
+            )
+        }
+        backend.putText(
+            VolumeMountMonitor.MANIFEST_CURRENT_JSON_REL,
+            JSONObject().apply {
+                put("libraryId", libId)
+                put("snapshotVersion", "v_700_0001")
+                put("snapshotDir", snapshotDir)
+                put("createdAtMs", 700L)
+                put("shards", shardsArr)
+            }.toString(),
+        )
+
+        val engine = PortableSnapshotSyncEngine(db, registry, coordinator, prefsStore, isLite = false)
+        assertEquals(VolumeSyncOutcome.Synced, engine.mountAndSync(db.libraryVolumeDao().getById(libId)!!, backend))
+
+        assertNotNull(db.mediaDao().getByFilePathLight(photo1))
+        assertNotNull(db.mediaDao().getByFilePathLight(vid1))
+        assertNull("Tombstone listed last must suppress tombstoned media shard row", db.mediaDao().getByFilePathLight(photoTombstoned))
+
+        val savedFaces = db.faceDao().getByFilePath(photo1)
+        assertEquals(setOf("fk-1", "fk-2"), savedFaces.mapNotNull { it.faceKey }.toSet())
+
+        val savedEmb = db.embeddingDao().getByFilePathInSpace(photo1, spaceId)!!
+        assertEquals(EmbeddingCodec.CODEC_ID_SQ8, savedEmb.codecId)
+        assertTrue(EmbeddingCodec.isQuantized(requireNotNull(savedEmb.embeddingBlob)))
+
+        val savedSegs = db.videoSegmentEmbeddingDao().getByFilePathInSpace(vid1, spaceId)
+        assertEquals(2, savedSegs.size)
+        assertTrue(savedSegs.all { it.codecId == EmbeddingCodec.CODEC_ID_SQ8 && EmbeddingCodec.isQuantized(it.embeddingBlob) })
+
+        val index = CompactQuantizedVectorIndex(
+            embeddingDao = db.embeddingDao(),
+            fallback = ExactPagedVectorIndex(
+                db.embeddingDao(),
+                decode = { EmbeddingCodec.decode(requireNotNull(it.embeddingBlob)) },
+                cosineSimilarity = { a, b -> a.zip(b).sumOf { (x, y) -> (x * y).toDouble() }.toFloat() },
+                videoSegmentEmbeddingDao = db.videoSegmentEmbeddingDao(),
+            ),
+            videoSegmentEmbeddingDao = db.videoSegmentEmbeddingDao(),
+        )
+        val searchRes = index.search(spaceId, floatArrayOf(1f, 0f, 0f, 0f), topK = 5, minSimilarity = 0.2f)
+        assertEquals(listOf(vid1, photo1), searchRes.results.map { it.filePath })
+        assertEquals(14_000L, searchRes.results.first().bestSegmentStartMs)
+    }
+
+    @Test
+    fun `streaming snapshot rolls back transaction cleanly when trailing shard sha256 fails`() = runBlocking {
+        val libId = "lib-stream-rollback"
+        val backend = InMemoryStorageBackend(libId, writableState = false)
+        db.libraryVolumeDao().upsert(
+            LibraryVolumeEntity(libraryId = libId, alias = "CorruptDisk", transportKind = LibraryVolumeEntity.TRANSPORT_SMB),
+        )
+        val snapshotDir = ".localalbum/snapshots/v_701_0001"
+        val photoPath = MediaLocator.toExternalPath(libId, "DCIM/should_rollback.jpg")
+        val mediaBytes = JSONObject().apply {
+            put("filePath", photoPath); put("fileName", "should_rollback.jpg")
+            put("relativePath", "DCIM/should_rollback.jpg"); put("mediaType", "IMAGE")
+        }.toString().plus("\n").toByteArray(StandardCharsets.UTF_8)
+        val ftsBytes = JSONObject().apply {
+            put("filePath", photoPath); put("ftsText", "hello")
+        }.toString().plus("\n").toByteArray(StandardCharsets.UTF_8)
+
+        backend.putBytes("$snapshotDir/media.ndjson", mediaBytes)
+        backend.putBytes("$snapshotDir/fts.ndjson", ftsBytes)
+        backend.putText(
+            VolumeMountMonitor.MANIFEST_CURRENT_JSON_REL,
+            JSONObject().apply {
+                put("libraryId", libId)
+                put("snapshotVersion", "v_701_0001")
+                put("snapshotDir", snapshotDir)
+                put("createdAtMs", 701L)
+                put(
+                    "shards",
+                    JSONArray()
+                        .put(
+                            JSONObject().apply {
+                                put("name", "media"); put("relPath", "$snapshotDir/media.ndjson")
+                                put("sha256", sha256Hex(mediaBytes)); put("byteSize", mediaBytes.size.toLong()); put("recordCount", 1)
+                            },
+                        )
+                        .put(
+                            JSONObject().apply {
+                                put("name", "fts"); put("relPath", "$snapshotDir/fts.ndjson")
+                                put("sha256", "0".repeat(64)); put("byteSize", ftsBytes.size.toLong()); put("recordCount", 1)
+                            },
+                        ),
+                )
+            }.toString(),
+        )
+
+        val engine = PortableSnapshotSyncEngine(db, registry, coordinator, prefsStore, isLite = false)
+        val outcome = engine.mountAndSync(db.libraryVolumeDao().getById(libId)!!, backend)
+        assertTrue("Tampered trailing shard must fail closed, got=$outcome", outcome is VolumeSyncOutcome.Failed)
+        assertNull("Transaction rollback must leave zero committed media rows", db.mediaDao().getByFilePathLight(photoPath))
+        assertNull(db.libraryVolumeDao().getById(libId)?.lastSnapshotVersion)
+    }
+
     private fun buildZipBytes(entries: Map<String, ByteArray>): ByteArray {
         val baos = ByteArrayOutputStream()
         ZipOutputStream(baos).use { zos ->

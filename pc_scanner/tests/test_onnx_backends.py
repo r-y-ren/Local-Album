@@ -822,4 +822,378 @@ def test_clip_backend_builds_cached_text_companion_preferring_companion_text_mod
         assert zf.read("tokenizer.json") == tok_bytes
 
 
+def test_cuda_session_options_shared_rgb_cache_and_batched_face_ocr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from localalbum_scanner.onnx_backends import (
+        PpOcrDbCtcOnnxBackend,
+        ScrfdArcFaceOnnxBackend,
+        _make_ort_session,
+        _open_rgb_image,
+        shared_batch_rgb_cache,
+    )
+
+    recorded_providers: list[Any] = []
+
+    class _DummyOpts:
+        graph_optimization_level = None
+
+    class _DummyOrt:
+        class GraphOptimizationLevel:
+            ORT_ENABLE_ALL = 99
+
+        SessionOptions = _DummyOpts
+
+        @staticmethod
+        def InferenceSession(_bytes: bytes, sess_options: Any = None, providers: Any = None) -> str:
+            recorded_providers.append(providers)
+            if isinstance(providers, list) and providers and isinstance(providers[0], tuple):
+                raise TypeError("string only mock")
+            return "ok"
+
+    _make_ort_session(_DummyOrt(), b"model", ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    assert recorded_providers[0][0][0] == "CUDAExecutionProvider"
+    assert recorded_providers[0][0][1]["cudnn_conv_algo_search"] == "HEURISTIC"
+    assert recorded_providers[0][0][1]["arena_extend_strategy"] == "kSameAsRequested"
+    assert recorded_providers[1] == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+    img_p = tmp_path / "cached.png"
+    Image.new("RGB", (64, 48), (12, 34, 56)).save(img_p)
+    cached_img = Image.new("RGB", (64, 48), (99, 88, 77))
+    with shared_batch_rgb_cache({img_p: cached_img}):
+        def _fail_open(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("Image.open should not run on cache hit")
+
+        monkeypatch.setattr(Image, "open", _fail_open)
+        out_img = _open_rgb_image(img_p, max_dim=32)
+        assert max(out_img.size) == 32
+        assert cached_img.size == (64, 48)
+    monkeypatch.undo()
+
+    # Batched ArcFace rec session across 2 images
+    class _FakeNode:
+        def __init__(self, name: str, shape: list[Any]) -> None:
+            self.name = name
+            self.shape = shape
+
+    rec_batch_shapes: list[tuple[int, ...]] = []
+
+    class _FakeRecSession:
+        def get_inputs(self) -> list[_FakeNode]:
+            return [_FakeNode("input", ["N", 3, 112, 112])]
+
+        def run(self, _outs: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            arr = feed["input"]
+            rec_batch_shapes.append(tuple(arr.shape))
+            out = np.ones((arr.shape[0], 4), dtype=np.float32)
+            return [out]
+
+    class _FakeDetSession:
+        def run(self, _outs: Any, _feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            return []
+
+    face_backend = ScrfdArcFaceOnnxBackend.__new__(ScrfdArcFaceOnnxBackend)
+    face_backend.det_size = 640
+    face_backend.rec_size = 112
+    face_backend.strides = (8, 16, 32)
+    face_backend.num_anchors = 2
+    face_backend._det_session = _FakeDetSession()
+    face_backend._rec_session = _FakeRecSession()
+    face_backend._det_input_name = "in"
+    face_backend._det_output_names = ["out"]
+    face_backend._rec_input_name = "input"
+    face_backend._rec_output_name = "emb"
+    face_backend._rec_fixed_batch_one = False
+    import threading
+    face_backend._lock = threading.Lock()
+    monkeypatch.setattr(
+        "localalbum_scanner.onnx_backends.decode_scrfd_outputs",
+        lambda *a, **kw: [(np.array([5.0, 5.0, 40.0, 40.0], dtype=np.float32), 0.95, np.array([[10, 10], [20, 10], [15, 15], [10, 25], [20, 25]], dtype=np.float32))],
+    )
+    dets = face_backend.detect_faces([img_p, img_p])
+    assert len(dets) == 2 and len(dets[0]) == 1 and len(dets[1]) == 1
+    assert rec_batch_shapes == [(2, 3, 112, 112)]
+
+    # Width-bucketed PpOcrDbCtcOnnxBackend + set_det_limit_side
+    ocr_rec_shapes: list[tuple[int, ...]] = []
+
+    class _FakeOcrRec:
+        def run(self, _outs: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            arr = feed["x"]
+            ocr_rec_shapes.append(tuple(arr.shape))
+            logits = np.zeros((arr.shape[0], 4, 3), dtype=np.float32)
+            logits[:, :, 1] = 5.0
+            return [logits]
+
+    ocr = PpOcrDbCtcOnnxBackend.__new__(PpOcrDbCtcOnnxBackend)
+    ocr.rec_height = 48
+    ocr.rec_max_width = 1280
+    ocr.blank_index = 0
+    ocr.char_dict = ["", "A", "B"]
+    ocr.det_max_side = 960
+    ocr.set_det_limit_side(640)
+    assert ocr.det_max_side == 640
+    ocr._rec_session = _FakeOcrRec()
+    ocr._rec_input_name = "x"
+    ocr._rec_output_name = "y"
+    ocr._rec_fixed_batch_one = False
+    ocr._lock = threading.Lock()
+    crops = [
+        (0, np.zeros((3, 48, 40), dtype=np.float32), 64),
+        (1, np.zeros((3, 48, 52), dtype=np.float32), 64),
+    ]
+    decoded = ocr._run_rec_bucketed(crops)
+    assert len(decoded) == 2
+    assert ocr_rec_shapes == [(2, 3, 48, 64)]
+
+
+def test_apply_tuning_to_backends_updates_thresholds() -> None:
+    import pytest
+    from localalbum_scanner.onnx_backends import (
+        PpOcrDbCtcOnnxBackend,
+        ScrfdArcFaceOnnxBackend,
+        SenseVoiceVadOnnxAsrBackend,
+        WdTaggerOnnxSceneBackend,
+        apply_tuning_to_backends,
+    )
+    from localalbum_scanner.pipeline import PipelineBackends, ScanTuningConfig
+
+    scene = WdTaggerOnnxSceneBackend.__new__(WdTaggerOnnxSceneBackend)
+    scene.general_threshold = 0.35
+    scene.character_threshold = 0.85
+    scene.max_tags = 24
+    scene.include_rating = False
+
+    face = ScrfdArcFaceOnnxBackend.__new__(ScrfdArcFaceOnnxBackend)
+    face.conf_threshold = 0.5
+    face.max_faces = 16
+
+    ocr = PpOcrDbCtcOnnxBackend.__new__(PpOcrDbCtcOnnxBackend)
+    ocr.det_max_side = 960
+    ocr.min_confidence = 0.5
+    ocr.max_regions = 48
+
+    asr = SenseVoiceVadOnnxAsrBackend.__new__(SenseVoiceVadOnnxAsrBackend)
+    asr.vad_threshold = 0.5
+    asr.min_speech_ms = 250
+
+    tuning = ScanTuningConfig.from_dict(
+        {
+            "preset": "custom",
+            "tagGeneralThreshold": 0.42,
+            "tagCharacterThreshold": 0.91,
+            "maxTags": 36,
+            "includeRatingTags": True,
+            "faceConfThreshold": 0.68,
+            "maxFacesPerImage": 10,
+            "ocrDetLimitSide": 1280,
+            "ocrMinConfidence": 0.61,
+            "ocrMaxRegions": 80,
+            "vadThreshold": 0.58,
+            "vadMinSpeechMs": 350,
+        }
+    )
+
+    apply_tuning_to_backends(
+        PipelineBackends(scene=scene, face=face, ocr=ocr, asr=asr),
+        tuning,
+    )
+
+    assert scene.general_threshold == pytest.approx(0.42)
+    assert scene.character_threshold == pytest.approx(0.91)
+    assert scene.max_tags == 36
+    assert scene.include_rating is True
+    assert face.conf_threshold == pytest.approx(0.68)
+    assert face.max_faces == 10
+    assert ocr.det_max_side == 1280
+    assert ocr.min_confidence == pytest.approx(0.61)
+    assert ocr.max_regions == 80
+    assert asr.vad_threshold == pytest.approx(0.58)
+    assert asr.min_speech_ms == 350
+
+
+def test_sensevoice_int8_auto_offloads_to_cpu_with_separate_locks(tmp_path: Path) -> None:
+    import types
+    from localalbum_scanner.onnx_backends import DiscoveredModelPackage, SenseVoiceVadOnnxAsrBackend
+
+    pkg_dir = tmp_path / "sensevoice_pkg"
+    pkg_dir.mkdir()
+    (pkg_dir / "asr-int8.onnx").write_bytes(b"asr")
+    (pkg_dir / "silero_vad.onnx").write_bytes(b"vad")
+    (pkg_dir / "tokens.txt").write_text("<blk> 0\nhello 1\n", encoding="utf-8")
+    (pkg_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "slotId": "video:asr",
+                "architectureFamily": "sensevoice_vad_onnx",
+                "providerId": "local:asr",
+                "modelId": "sensevoice-small",
+                "modelVersion": 1,
+                "files": {
+                    "asrModel": "asr-int8.onnx",
+                    "vadModel": "silero_vad.onnx",
+                    "tokens": "tokens.txt",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    pkg = DiscoveredModelPackage(
+        path=pkg_dir,
+        is_zip=False,
+        slot_id="video:asr",
+        architecture_family="sensevoice_vad_onnx",
+        runtime="onnx",
+        provider_id="local:asr",
+        model_id="sensevoice-small",
+        display_name="SenseVoice",
+        model_version=1,
+        size_bytes=100,
+        manifest=json.loads((pkg_dir / "manifest.json").read_text(encoding="utf-8")),
+    )
+
+    session_calls: list[tuple[bytes, list[str], int | None, int | None]] = []
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.graph_optimization_level = None
+            self.intra_op_num_threads: int | None = None
+            self.inter_op_num_threads: int | None = None
+
+    class _FakeInput:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.type = "tensor(float)"
+
+    class _FakeOut:
+        name = "logits"
+
+    class _FakeSession:
+        def __init__(self, model_bytes: bytes, sess_options: Any = None, providers: Any = None) -> None:
+            self._model_bytes = model_bytes
+            session_calls.append(
+                (
+                    model_bytes,
+                    list(providers or []),
+                    getattr(sess_options, "intra_op_num_threads", None),
+                    getattr(sess_options, "inter_op_num_threads", None),
+                )
+            )
+
+        def get_inputs(self) -> list[_FakeInput]:
+            return [_FakeInput("input"), _FakeInput("state")] if self._model_bytes == b"vad" else [_FakeInput("x")]
+
+        def get_outputs(self) -> list[_FakeOut]:
+            return [_FakeOut()]
+
+    fake_ort = types.SimpleNamespace(
+        SessionOptions=_FakeSessionOptions,
+        GraphOptimizationLevel=types.SimpleNamespace(ORT_ENABLE_ALL=99),
+        InferenceSession=_FakeSession,
+    )
+
+    backend = SenseVoiceVadOnnxAsrBackend(
+        pkg,
+        fake_ort,
+        ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+    assert backend.active_providers == ["CPUExecutionProvider"]
+    assert backend._vad_lock is not backend._asr_lock
+    # Session 0: ASR INT8 forced onto CPUExecutionProvider with bounded intra threads; Session 1: VAD on CPU with 1 thread
+    assert session_calls[0][0] == b"asr"
+    assert session_calls[0][1] == ["CPUExecutionProvider"]
+    assert session_calls[0][2] is not None and 2 <= session_calls[0][2] <= 4
+    assert session_calls[1][0] == b"vad"
+    assert session_calls[1][1] == ["CPUExecutionProvider"]
+    assert session_calls[1][2] == 1
+
+
+def test_vision_backends_chunk_subbatches_for_vram_safety(tmp_path: Path) -> None:
+    import threading
+    from PIL import Image
+    from localalbum_scanner.onnx_backends import (
+        ClipOnnxSemanticBackend,
+        WdTaggerOnnxSceneBackend,
+    )
+
+    img_p = tmp_path / "frame.jpg"
+    Image.new("RGB", (64, 64), (100, 120, 140)).save(img_p, format="JPEG")
+
+    sem_batch_sizes: list[int] = []
+
+    class _FakeClipSess:
+        def run(self, _outs: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            arr = feed["img"]
+            sem_batch_sizes.append(int(arr.shape[0]))
+            return [np.ones((arr.shape[0], 1024), dtype=np.float32)]
+
+    sem = ClipOnnxSemanticBackend.__new__(ClipOnnxSemanticBackend)
+    sem.provider_id = "local:sem"
+    sem.model_id = "xlmr-vith14"
+    sem.model_version = 1
+    sem.embedding_dim = 1024
+    sem.codec_id = "float32-le"
+    sem.format_version = 1
+    sem.image_size = 224
+    sem.mean = np.array([0.5, 0.5, 0.5], dtype=np.float32).reshape(3, 1, 1)
+    sem.std = np.array([0.25, 0.25, 0.25], dtype=np.float32).reshape(3, 1, 1)
+    sem.l2_normalize = True
+    sem.resize_mode = "center_crop"
+    sem._session = _FakeClipSess()
+    sem._input_name = "img"
+    sem._fixed_batch_one = False
+    sem._output_name = "vec"
+    sem._lock = threading.Lock()
+    sem._space_id = "sem:test:v1"
+
+    sem_res = sem.embed_images([img_p] * 10)
+    assert len(sem_res) == 10
+    assert sem_batch_sizes == [8, 2]
+
+    scene_batch_sizes: list[int] = []
+
+    class _FakeSceneSess:
+        def run(self, _outs: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            arr = feed["in"]
+            scene_batch_sizes.append(int(arr.shape[0]))
+            logits = np.zeros((arr.shape[0], 3), dtype=np.float32)
+            logits[:, 1] = 3.0
+            return [logits]
+
+    scene = WdTaggerOnnxSceneBackend.__new__(WdTaggerOnnxSceneBackend)
+    scene.provider_id = "local:scene"
+    scene.model_id = "wd-eva02"
+    scene.model_version = 3
+    scene.image_size = 448
+    scene.color_order = "bgr"
+    scene.scale = 1.0
+    scene._is_nhwc = False
+    scene.mean = None
+    scene.std = None
+    scene.general_threshold = 0.35
+    scene.character_threshold = 0.85
+    scene.max_tags = 24
+    scene.include_rating = True
+    scene.apply_sigmoid = True
+    scene.tags = [("rating:general", 9), ("outdoor", 0), ("sky", 0)]
+    scene.translations = {}
+    scene._session = _FakeSceneSess()
+    scene._input_name = "in"
+    scene._fixed_batch_one = False
+    scene._output_name = "out"
+    scene._lock = threading.Lock()
+
+    scene_res = scene.classify_scenes([img_p] * 5)
+    assert len(scene_res) == 5
+    assert scene_batch_sizes == [2, 2, 1]
+
+
+
+
+
+
 

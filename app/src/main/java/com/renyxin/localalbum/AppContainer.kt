@@ -145,6 +145,7 @@ class AppContainer(context: Context) {
     val smbCredentialStore = com.renyxin.localalbum.core.storage.SmbCredentialStore(appContext)
     val smbConnectionPool = com.renyxin.localalbum.core.storage.SmbConnectionPool(
         credentialStore = smbCredentialStore,
+        config = com.renyxin.localalbum.core.storage.SmbPoolConfig.forMobileRuntime(),
     )
     val storageBackendRegistry = com.renyxin.localalbum.core.storage.StorageBackendRegistry()
     val externalShareCache = com.renyxin.localalbum.core.storage.ExternalShareCache(

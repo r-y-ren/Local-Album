@@ -7,9 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
+### Added
+
+- **Reorderable Quick Access Cards (Full & Lite)**: Long-press and drag any top shortcut card on the Photos tab (**收藏 / 精选 / 重复照片 / 人物 / 搜索**) to customize their order with haptic feedback, edge auto-scrolling, and DataStore persistence (`SettingsStore.quickAccessOrder`, `QuickAccessRow`).
+- **Web Console Graceful Shutdown & Sliding-Window ETA**: Added the **关闭服务** button (`POST /api/console/shutdown`) on the Web Console and `SlidingRateTracker` (`rate_tracker.py`) for stable items/s throughput and ETA reporting.
+- **Native One-Click Companion Startup Scripts**: Added `scripts/start_companion.bat`, `scripts/start_companion.ps1`, and `scripts/start_companion.sh` that activate `.venv`, configure CUDA / `ffmpeg` / `nvidia/*/lib` paths, and enable UTF-8 output automatically.
+- **Cross-Platform `sq8-v1` Scalar Quantization**: Added 8-bit scalar quantization across the PC companion (`pipeline.py`, `video_pipeline.py`) and Android portable snapshot sync/search (`EmbeddingCodec.kt`, `VectorIndex.kt`, `PortableSnapshotSyncEngine.kt`), cutting vector shard size and RAM usage by ~75%.
+- **Expanded PC Companion Recognition Settings & Pause/Resume**: Expanded `ScanTuningConfig` (36 fields) with 4 presets (`fast`, `balanced`, `deep`, `custom`), 4 collapsible parameter groups, periodic checkpoint snapshot publishing (`checkpointInterval`), and graceful **Pause & save progress** (`POST /api/console/scans/stop`).
+- **Bilingual Documentation**: Added Chinese [`docs/MODEL_PACKAGE_SPEC.zh.md`](docs/MODEL_PACKAGE_SPEC.zh.md), PC companion extensions (§7) in `MODEL_PACKAGE_SPEC.md`, Android/model import guides ([`docs/ANDROID_GUIDE.md`](docs/ANDROID_GUIDE.md) / [`docs/ANDROID_GUIDE.en.md`](docs/ANDROID_GUIDE.en.md)), [`pc_scanner/README.md`](pc_scanner/README.md), and updated console settings screenshot (`Renderings/Web Console Settings.jpg`).
+
 ### Changed
 
-- Document the minimum phone client for the PC companion: Full `0.4.0-rc.1` (versionCode 8). README no longer says this pre-release is unpublished.
+- **Promoted `v0.4.0` (`versionCode = 9`) to Latest Stable Release**: Ships signed `fullRelease` APK, `liteRelease` APK, and `LocalAlbum-companion-v0.4.0.zip` together (compatible with Full `0.4.0-rc.1`+ clients, recommended Full `0.4.0`).
+- **Android 55k+ Large External Library & SMB Performance Overhaul**:
+  - Added dedicated Room executors (`8`-thread `room-query-*` pool + `2`-thread `room-tx-*` pool) and SQLite `onOpen` performance PRAGMAs (`cache_size = -16384`, `temp_store = MEMORY`, `busy_timeout = 5000`), isolating UI/Coil lookups from background maintenance workers.
+  - Added single-column `MediaDao.getMediaKeyByFilePath()`, opt-in Coil `DiskCache` + `8192`-entry `mediaKeyCache`, eager small-thumbnail stream lease release, and skipped redundant SMB `stat()` calls when pre-generated portable WebP thumbnails exist; added single-transaction `ThumbnailTaskDao.publishGeneratedThumbnailsBatch()`.
+  - Introduced `SmbPoolConfig.forMobileRuntime()` (`6` sessions/share, `128 KiB` `smbj` read/write stream buffers, `4s` connect / `12s` read timeout).
+  - Rebuilt face clustering hot paths with zero-allocation ASCII `FaceClusterer.parseFloatSlice()`, pre-normalized `Float` prototype matching, symmetric upper-triangle DBSCAN, and wall-clock-budgeted `FaceClusterMaintenanceWorker` (`MAX_BATCHES_PER_WORK = 4`, `UNCLUSTERED_PAGES_PER_SCAN = 1`, 3 s work budget).
+  - Optimized `RecommendationEngine.windowRecommendations` to $O(D+N)$ prefix sums, fixed `AlbumRepository.coalesceRoomBursts()` sliding burst windows for heavy aggregate flows, and restricted full Coil memory-cache eviction to `TRIM_MEMORY_RUNNING_CRITICAL` / `TRIM_MEMORY_UI_HIDDEN`.
+- **Video AI Pipeline Throughput & 8 GB VRAM Optimization**: Offloaded quantized INT8 speech models (`SenseVoice-Small` `model.int8.onnx`) to background CPU prefetch threads overlapped with `ffmpeg`, added cross-video GPU micro-batching (up to 4 videos / 16 frames), shared RGB frame caching, async WebP thumbnail writes, and bounded CUDA sub-batches (`ViT-H/14 <= 8`, `WD-EVA02-Large <= 2`, `PP-OCR Det <= 4`, `ArcFace Rec <= 16`).
+
+### Fixed
+
+- **External SMB Mount Stability & Top Tab Features**: Added stale-idle session retry and mid-stream transport failure invalidation in `SmbConnectionPool`/`SmbStorageBackend`; updated `VolumeMountMonitor` to recognize `TRANSPORT_WIFI`/`TRANSPORT_ETHERNET`/`TRANSPORT_VPN`, probe TCP with retry-once before disconnecting on transient errors, and refresh online state without false drops; added Phase 1 online unclustered face clustering (`portable:face` / `dim:$dim`) and cold-start/mount-change Featured Recommendation pool rebuilds.
+- **CursorWindow OOM Elimination**: Bounded prototype keyset paging to `PROTOTYPE_PAGE_SIZE = 128` (~627 KB/page < 2 MB Android CursorWindow limit) and moved read-only prototype scanning & DBSCAN outside database transactions in `IncrementalFaceClusterAssigner`.
+- **FFmpeg 9.1 Compatibility & Console Polish**: Added `setparams=colorspace=bt709` fallback for non-standard `ycgco`/`log316` color tags, `-max_error_rate 1.0`, valid-frame retention on damaged AAC tracks, and web console UI alignment/header copy-chip fixes.
 
 ## [0.4.0-rc.1] - 2026-12-11
 

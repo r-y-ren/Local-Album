@@ -7,11 +7,14 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.renyxin.localalbum.LocalAlbumApplication
 import com.renyxin.localalbum.core.analysis.FaceClusterer
 import com.renyxin.localalbum.core.analysis.FacePrototypePolicy
+import com.renyxin.localalbum.core.analysis.IncrementalFaceClusterAssigner
 import com.renyxin.localalbum.core.concurrent.EnhancementResourceGate
 import com.renyxin.localalbum.core.plugin.capability.FaceProvider
+import com.renyxin.localalbum.core.storage.MediaLocator
 import com.renyxin.localalbum.data.db.AppDatabase
 import com.renyxin.localalbum.data.db.entity.FaceClusterMetaEntity
 import com.renyxin.localalbum.data.db.entity.FaceClusterPrototypeEntity
@@ -32,33 +35,113 @@ class FaceClusterMaintenanceWorker(context: Context, params: WorkerParameters) :
         val app = applicationContext as? LocalAlbumApplication ?: return Result.failure()
         if (!EditionConfiguration.features.allowFaceClusterMaintenance) return Result.success()
         val db = app.container.database
+        val workStartedAtNs = System.nanoTime()
         var batches = 0
+        var unclusteredCursor = inputData.getLong(KEY_UNCLUSTERED_CURSOR, 0L)
+        var unclusteredDone = false
 
-        while (batches < MAX_BATCHES_PER_WORK && !isStopped) {
+        while (batches < MAX_BATCHES_PER_WORK &&
+            !isStopped &&
+            (batches == 0 || (System.nanoTime() - workStartedAtNs) < MAX_WORK_WALL_NS)
+        ) {
             if (
                 app.container.albumRepository.isCoreScanActive() ||
                 EnhancementResourceGate.isAutomaticWorkBlocked
             ) {
-                scheduleDeferred(applicationContext, PREEMPTION_DEFER_SECONDS)
+                scheduleDeferred(applicationContext, PREEMPTION_DEFER_SECONDS, unclusteredCursor)
                 return Result.success()
+            }
+            if (!unclusteredDone) {
+                val assignOutcome = EnhancementResourceGate.tryWithAutomaticEnhancement {
+                    assignUnclusteredBatch(app, db, unclusteredCursor)
+                }
+                if (assignOutcome == null) {
+                    scheduleDeferred(applicationContext, PREEMPTION_DEFER_SECONDS, unclusteredCursor)
+                    return Result.success()
+                }
+                if (assignOutcome.hasMore) {
+                    unclusteredCursor = assignOutcome.nextCursor
+                    batches++
+                    kotlinx.coroutines.delay(BATCH_YIELD_MS)
+                    continue
+                }
+                unclusteredDone = true
             }
             val outcome = EnhancementResourceGate.tryWithAutomaticEnhancement {
                 runBatch(app, db)
             }
             if (outcome == null) {
-                scheduleDeferred(applicationContext, PREEMPTION_DEFER_SECONDS)
+                scheduleDeferred(applicationContext, PREEMPTION_DEFER_SECONDS, unclusteredCursor)
                 return Result.success()
             }
             when (outcome) {
                 BatchResult.DONE -> return Result.success()
-                BatchResult.CONTINUE -> batches++
+                BatchResult.CONTINUE -> {
+                    batches++
+                    kotlinx.coroutines.delay(BATCH_YIELD_MS)
+                }
                 BatchResult.RETRY -> return Result.retry()
             }
         }
         if (!isStopped) {
-            appendSuccessor(applicationContext)
+            appendSuccessor(applicationContext, unclusteredCursor)
         }
         return Result.success()
+    }
+
+    private data class UnclusteredBatchOutcome(
+        val nextCursor: Long,
+        val hasMore: Boolean,
+    )
+
+    private suspend fun assignUnclusteredBatch(
+        app: LocalAlbumApplication,
+        db: AppDatabase,
+        afterFaceId: Long,
+    ): UnclusteredBatchOutcome {
+        val faceDao = db.faceDao()
+        var cursor = afterFaceId
+        var hasMore = false
+        val collected = ArrayList<com.renyxin.localalbum.data.db.entity.FaceEntity>(BATCH_SIZE * UNCLUSTERED_PAGES_PER_SCAN)
+        for (pageIdx in 0 until UNCLUSTERED_PAGES_PER_SCAN) {
+            val page = faceDao.getUnclusteredOnlineAfter(cursor, BATCH_SIZE)
+            if (page.isEmpty()) {
+                hasMore = false
+                break
+            }
+            collected.addAll(page)
+            cursor = page.last().faceId
+            if (page.size < BATCH_SIZE) {
+                hasMore = false
+                break
+            }
+            hasMore = true
+        }
+        if (collected.isEmpty()) {
+            return UnclusteredBatchOutcome(nextCursor = afterFaceId, hasMore = false)
+        }
+        val groupedByScope = LinkedHashMap<Pair<String, String>, MutableList<com.renyxin.localalbum.data.db.entity.FaceEntity>>()
+        for (face in collected) {
+            val vector = runCatching { codec.parseEmbedding(face.embedding) }.getOrNull()
+            if (vector == null || !FacePrototypePolicy.isValidEmbedding(vector)) continue
+            val scope = resolveScopeForFace(app, face.filePath, vector.size)
+            groupedByScope.getOrPut(scope) { mutableListOf() }.add(face)
+        }
+        groupedByScope.forEach { (scope, scopedFaces) ->
+            IncrementalFaceClusterAssigner(
+                mediaDao = db.mediaDao(),
+                faceDao = faceDao,
+                faceClusterDao = db.faceClusterDao(),
+                providerScope = scope.first,
+                modelScope = scope.second,
+                faceClusterer = codec,
+                database = db,
+            ).assignFaces(scopedFaces)
+        }
+        return UnclusteredBatchOutcome(
+            nextCursor = cursor,
+            hasMore = hasMore,
+        )
     }
 
     private suspend fun runBatch(
@@ -80,17 +163,17 @@ class FaceClusterMaintenanceWorker(context: Context, params: WorkerParameters) :
                 dao.markFinalizing(generation, System.currentTimeMillis())
                 return if (dao.publish(generation)) BatchResult.DONE else BatchResult.RETRY
             }
-            val scope = resolveScope(app)
             var eligible = 0
             var failed = 0
             db.withTransaction {
                 faces.forEach { face ->
                     val clusterId = face.clusterId
                     val sample = runCatching { codec.parseEmbedding(face.embedding) }.getOrNull()
-                    if (clusterId == null || sample == null) {
+                    if (clusterId == null || sample == null || !FacePrototypePolicy.isValidEmbedding(sample)) {
                         failed++
                         return@forEach
                     }
+                    val scope = resolveScopeForFace(app, face.filePath, sample.size)
                     val entities = dao.prototypesForCluster(
                         generation,
                         clusterId,
@@ -176,12 +259,19 @@ class FaceClusterMaintenanceWorker(context: Context, params: WorkerParameters) :
         ).also { dao.insertRun(it) }
     }
 
-    private fun resolveScope(app: LocalAlbumApplication): Pair<String, String> {
+    private fun resolveScopeForFace(
+        app: LocalAlbumApplication,
+        filePath: String,
+        embeddingDim: Int,
+    ): Pair<String, String> {
+        if (MediaLocator.isExternalPath(filePath)) {
+            return PORTABLE_PROVIDER_SCOPE to "dim:$embeddingDim"
+        }
         val provider = app.container.capabilityRegistry.getActiveProvider<FaceProvider>("face")
         return if (provider == null) {
             BUILTIN_PROVIDER_SCOPE to BUILTIN_MODEL_SCOPE
         } else {
-            provider.providerId to "dim:${provider.embeddingDim}"
+            provider.providerId to "dim:$embeddingDim"
         }
     }
 
@@ -192,10 +282,18 @@ class FaceClusterMaintenanceWorker(context: Context, params: WorkerParameters) :
         /** 无插件 Provider 生效时，内置人脸嵌入模型使用的 modelScope 标识。 */
         internal const val BUILTIN_MODEL_SCOPE = "builtin:face-embedding-v1"
 
+        /** 外置便携卷 / PC 伴侣导入的人脸向量所使用的独立作用域前缀，按嵌入维度隔离，避免与本机模型混用。 */
+        internal const val PORTABLE_PROVIDER_SCOPE = "portable:face"
+
         internal const val BATCH_SIZE = 128
-        internal const val MAX_BATCHES_PER_WORK = 8
+        internal const val UNCLUSTERED_PAGES_PER_SCAN = 1
+        internal const val MAX_BATCHES_PER_WORK = 4
+        private const val MAX_WORK_WALL_NS = 3_000_000_000L
+        private const val BATCH_YIELD_MS = 150L
+        private const val SUCCESSOR_DELAY_SECONDS = 5L
         private const val PREEMPTION_DEFER_SECONDS = 30L
         private const val WORK_NAME = "face_cluster_prototype_maintenance"
+        private const val KEY_UNCLUSTERED_CURSOR = "unclustered_cursor"
         private val codec = FaceClusterer()
 
         fun enqueue(context: Context) {
@@ -206,20 +304,28 @@ class FaceClusterMaintenanceWorker(context: Context, params: WorkerParameters) :
             )
         }
 
-        internal fun appendSuccessor(context: Context) {
+        internal fun appendSuccessor(context: Context, unclusteredCursor: Long = 0L) {
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 WORK_NAME,
                 ExistingWorkPolicy.APPEND_OR_REPLACE,
-                OneTimeWorkRequestBuilder<FaceClusterMaintenanceWorker>().build(),
+                OneTimeWorkRequestBuilder<FaceClusterMaintenanceWorker>()
+                    .setInitialDelay(SUCCESSOR_DELAY_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
+                    .setInputData(workDataOf(KEY_UNCLUSTERED_CURSOR to unclusteredCursor))
+                    .build(),
             )
         }
 
-        internal fun scheduleDeferred(context: Context, delaySeconds: Long) {
+        internal fun scheduleDeferred(
+            context: Context,
+            delaySeconds: Long,
+            unclusteredCursor: Long = 0L,
+        ) {
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 WORK_NAME,
                 ExistingWorkPolicy.APPEND_OR_REPLACE,
                 OneTimeWorkRequestBuilder<FaceClusterMaintenanceWorker>()
                     .setInitialDelay(delaySeconds, java.util.concurrent.TimeUnit.SECONDS)
+                    .setInputData(workDataOf(KEY_UNCLUSTERED_CURSOR to unclusteredCursor))
                     .build(),
             )
         }

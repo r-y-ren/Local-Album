@@ -79,7 +79,6 @@ app/src/full/assets/models/PP-OCRv6_small_det_infer/*.onnx
 .zcode/
 app/src/main/assets/models/eva02_clip/eva02_text_int8.onnx
 app/src/main/assets/models/eva02_clip/eva02_visual_336_int8.onnx
-.gitignore
 app/src/main/assets/models/PP-OCRv5_mobile_rec_infer/inference.onnx
 app/src/main/assets/models/PP-OCRv6_small_det_infer/inference.onnx
 .v2c/
@@ -91,3 +90,5 @@ dist/
 __pycache__/
 *.pyc
 .pytest_cache/
+.superpowers/
+companion*.log

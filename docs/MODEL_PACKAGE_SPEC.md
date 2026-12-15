@@ -1,5 +1,7 @@
 # LocalAlbum Standardized AI Model Package Specification (`manifest.json` v1 & v2)
 
+[中文](MODEL_PACKAGE_SPEC.zh.md)
+
 **Status:** Canonical v1 & v2 Specification (Milestone M1)  
 **Scope:** LocalAlbum (`full` edition) offline/local `.zip` model import across all 4 capability slots (`semantic`, `scene`, `face`, `ocr`), plus v2 `text_only_companion` semantic search spaces (`.localalbum/models/<spaceId>/text_package.zip` and LAN companion packages).  
 **Runtimes Targeted:** ONNX Runtime (`1.19.2` on Android) and TensorFlow Lite (`2.17.0` on Android).
@@ -409,3 +411,46 @@ python scripts/export_eva02_b16_onnx.py \
   --input-bindings '{"input_ids":"input_ids","attention_mask":"attention_mask","token_type_ids":null,"dtype":"int64"}' \
   --output dist/model_packages/siglip2-base-text-companion.zip
 ```
+
+---
+
+## 7. PC Companion Extensions (`pc_scanner`)
+
+When running the offline PC companion (`LocalAlbum.py` / `pc_scanner`), the scanner natively supports Android `.zip` model packages (Sections 1–6) and adds the following PC-capable extensions:
+
+### 7.1 Unpacked Directory Packages (`> 2 GiB`)
+Android's ZIP importer caps uncompressed archive payloads at `2 GiB`, whereas desktop vision backbones (such as FP16/FP32 `xlm-roberta-large-vit-h-14`) can exceed `2 GiB`. `pc_scanner` accepts an unpacked folder containing `manifest.json` at its root (`<model_dir>/<package_name>/manifest.json`) alongside relative model assets using the exact same `files` and `contract` schema.
+
+### 7.2 `companionTextModel` (`clip_dual_encoder_onnx`)
+A desktop `clip_dual_encoder_onnx` (`mode = "full_dual_encoder"`) package may declare an optional `"companionTextModel"` entry inside `manifest.files`:
+
+```json
+"files": {
+  "visualModel": "visual_fp16.onnx",
+  "textModel": "text_fp32.onnx",
+  "tokenizerJson": "tokenizer.json",
+  "companionTextModel": "companion_text_int8.onnx"
+}
+```
+
+When present, `pc_scanner` automatically extracts `companionTextModel`, the tokenizer assets, and `contract` fields into a standalone **`schemaVersion: 2`**, **`mode: "text_only_companion"`** `text_package.zip` (IR `<= 10`, compatible with Android ORT `1.19.2`), serves it once to the phone during LAN/USB upgrades (`skipEnglishTranslation` honored), and writes a cached copy under `.localalbum/models/<spaceId>/text_package.zip` for portable volumes.
+
+### 7.3 `multilabel_tagger_onnx` (`slotId = "scene"`, `runtime = "onnx"`, PC-only)
+Used for Danbooru-style multi-label scene/content taggers such as `wd-eva02-large-tagger-v3`.
+
+- **`files`**:
+  - `model` *(required)*: ONNX classifier (`NCHW` or `NHWC`, rank 4 float input; rank 2 `[B, numTags]` logits or probabilities output).
+  - `tags` or `labels` *(required)*: SmilingWolf `selected_tags.csv` (`tag_id,name,category,count` — category `0` = general, `4` = character, `9` = rating) or plain newline-separated `labels.txt`.
+  - `tagTranslations` *(optional)*: static CSV mapping English tag names to localized (e.g. Chinese) keywords for FTS enrichment.
+- **`contract`**: `imageSize` (e.g. `448`), `colorOrder` (`"bgr"` or `"rgb"`), `scale` (`1.0` for `[0..255]` raw floats), optional `mean`/`std`/`layout`/`applySigmoid`, `generalThreshold` (`0.35`), `characterThreshold` (`0.85`), `maxTags` (`32`), `includeRating` (`true`).
+
+### 7.4 `sensevoice_vad_onnx` (`slotId = "asr"`, `runtime = "onnx"`, PC-only)
+Offline pure-ONNX video speech recognition pairing Silero VAD segmentation with multilingual `SenseVoice-Small` CTC decoding (`zh/en/ja/ko/yue`).
+
+- **`files`**:
+  - `asrModel` *(required)*: SenseVoice ONNX CTC encoder (16 kHz 80-bin Kaldi FBANK + LFR `7/6` inputs).
+  - `tokens` *(required)*: vocabulary file (`tokens.txt`) mapping token strings to IDs.
+  - `cmvn` *(optional)*: Kaldi `am.mvn` cepstral mean/variance normalization table.
+  - `vadModel` *(optional)*: Silero VAD v4 or v5 `.onnx` (falls back to RMS energy segmentation when omitted).
+- **`contract`**: `numMels` (`80`), `lfrM` (`7`), `lfrN` (`6`), `blankIndex` (`0`), `languageId` (`0` auto), `textNormId` (`14` ITN), `vadThreshold` (`0.5`), `minSpeechMs` (`250`), `minSilenceMs` (`350`), `maxSegmentMs` (`28000`), optional `preferCpu` (`bool`).
+- **Automatic CPU offload:** When `asrModel` filenames include `int8` or `quant` (or `contract.preferCpu = true`) on a CUDA host, `pc_scanner` automatically binds `asrModel` to `CPUExecutionProvider` (bounded intra-op threads) and runs Silero VAD single-threaded on CPU inside background video prefetch workers, freeing GPU VRAM and overlapping audio transcription with GPU vision stages.

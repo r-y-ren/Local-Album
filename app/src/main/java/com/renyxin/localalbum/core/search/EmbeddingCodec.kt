@@ -64,14 +64,31 @@ object EmbeddingCodec {
         return buf.array()
     }
 
+    private fun readIntLE(bytes: ByteArray, offset: Int): Int =
+        (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+
     /** 结构化判定是否为自描述 SQ8 量化向量。 */
     fun isQuantized(bytes: ByteArray): Boolean {
         if (bytes.size <= SQ8_HEADER_BYTES) return false
-        val buf = ByteBuffer.wrap(bytes, 0, SQ8_HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
-        val magic = buf.int
+        val magic = readIntLE(bytes, 0)
         if (magic != SQ8_MAGIC) return false
-        val dim = buf.int
+        val dim = readIntLE(bytes, 4)
         return dim > 0 && bytes.size == SQ8_HEADER_BYTES + dim
+    }
+
+    /** 读取自描述 SQ8 或 Float32 二进制载荷的向量维度；无效长度返回 null。 */
+    fun dimensionOf(bytes: ByteArray): Int? {
+        if (isQuantized(bytes)) {
+            return readIntLE(bytes, 4)
+        }
+        return if (bytes.isNotEmpty() && bytes.size % Float.SIZE_BYTES == 0) {
+            bytes.size / Float.SIZE_BYTES
+        } else {
+            null
+        }
     }
 
     fun decode(bytes: ByteArray): FloatArray {
@@ -136,5 +153,37 @@ object EmbeddingCodec {
             ((vector[i] * invNorm) * invScale).roundToInt().coerceIn(-127, 127).toByte()
         }
         return QuantizedVector(out, scale)
+    }
+
+    /**
+     * 使用已 L2 归一化的查询向量直接与二进制向量载荷计算余弦相似度（SQ8 路径零堆分配）。
+     */
+    fun cosineSimilarityWithUnitQuery(unitQuery: FloatArray, bytes: ByteArray): Float {
+        if (isQuantized(bytes)) {
+            val dim = readIntLE(bytes, 4)
+            require(dim == unitQuery.size) { "向量维度不匹配: expected=${unitQuery.size}, actual=$dim" }
+            val scale = java.lang.Float.intBitsToFloat(readIntLE(bytes, 8))
+            require(scale.isFinite() && scale >= 0f) { "SQ8 缩放因子无效: $scale" }
+            if (scale <= 1e-12f) return 0f
+            var dot = 0.0
+            var normSq = 0L
+            for (i in 0 until dim) {
+                val q = bytes[SQ8_HEADER_BYTES + i].toInt()
+                dot += unitQuery[i].toDouble() * q
+                normSq += (q * q).toLong()
+            }
+            if (normSq <= 0L) return 0f
+            return (dot / sqrt(normSq.toDouble())).toFloat()
+        }
+        val vec = decode(bytes)
+        require(vec.size == unitQuery.size) { "向量维度不匹配: expected=${unitQuery.size}, actual=${vec.size}" }
+        var dot = 0.0
+        var normSq = 0.0
+        for (i in vec.indices) {
+            val v = vec[i].toDouble()
+            dot += unitQuery[i].toDouble() * v
+            normSq += v * v
+        }
+        return if (normSq > 1e-24) (dot / sqrt(normSq)).toFloat() else 0f
     }
 }

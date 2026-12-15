@@ -903,6 +903,159 @@ class VolumeMountMonitorTest {
     }
 
     @Test
+    fun foregroundStart_onlineSmbWithVpnOrNoWifiFlag_tcpProbesInsteadOfBlindDisconnect() = runTest {
+        val libId = "lib-online-vpn"
+        db.libraryVolumeDao().upsert(
+            LibraryVolumeEntity(
+                libraryId = libId,
+                alias = "VPN SMB",
+                transportKind = LibraryVolumeEntity.TRANSPORT_SMB,
+                smbHost = "100.100.0.6",
+                smbShare = "media",
+                isOnline = true,
+            ),
+        )
+        val probeCalls = AtomicInteger(0)
+        val fakeBackend = FakePortableBackend(libId, StorageChannel.SMB)
+        val monitor = VolumeMountMonitor(
+            context = context,
+            database = db,
+            prefsStore = prefsStore,
+            storageBackendRegistry = registry,
+            monitorScope = this,
+            tcpProbe = TcpProbe { _, _, _ ->
+                probeCalls.incrementAndGet()
+                true
+            },
+            wifiConnectedChecker = { false },
+            backendFactory = StorageBackendFactory { _, _ -> fakeBackend },
+        )
+
+        monitor.onForegroundStart().join()
+        advanceTimeBy(500L)
+        advanceUntilIdle()
+
+        assertEquals(1, probeCalls.get())
+        assertTrue("Online SMB reachable via VPN must stay online even if wifiConnectedChecker is false", db.libraryVolumeDao().getById(libId)!!.isOnline)
+        monitor.close()
+    }
+
+    @Test
+    fun transientSingleTcpProbeOrSyncFailure_keepsOnlineVolumeMounted() = runTest {
+        val libId = "lib-transient"
+        val extPath = "ext://$libId/Trip/p1.jpg"
+        db.libraryVolumeDao().upsert(
+            LibraryVolumeEntity(
+                libraryId = libId,
+                alias = "Hiccup SMB",
+                transportKind = LibraryVolumeEntity.TRANSPORT_SMB,
+                smbHost = "192.168.1.40",
+                smbShare = "photos",
+                isOnline = true,
+            ),
+        )
+        insertExternalMedia(libId, extPath, isOnline = true)
+
+        val fakeBackend = FakePortableBackend(libId, StorageChannel.SMB)
+        registry.register(fakeBackend)
+
+        val probeAttempt = AtomicInteger(0)
+        var failSyncOnce = true
+        val monitor = VolumeMountMonitor(
+            context = context,
+            database = db,
+            prefsStore = prefsStore,
+            storageBackendRegistry = registry,
+            monitorScope = this,
+            tcpProbe = TcpProbe { _, _, _ ->
+                // 1st probe fails (waking HDD), 2nd retry succeeds; 3rd probe (after transient sync fail) succeeds
+                probeAttempt.incrementAndGet() != 1
+            },
+            backendFactory = StorageBackendFactory { _, _ -> fakeBackend },
+            syncExecutor = VolumeSyncExecutor { _, _ ->
+                if (failSyncOnce) {
+                    failSyncOnce = false
+                    VolumeSyncOutcome.Failed(java.io.IOException("Transient read hiccup"))
+                } else {
+                    VolumeSyncOutcome.Synced
+                }
+            },
+        )
+
+        monitor.triggerProbeNow(libId, StorageChannel.SMB)
+        advanceUntilIdle()
+
+        assertTrue("Retry probe + transient sync failure while reachable must keep volume online", db.libraryVolumeDao().getById(libId)!!.isOnline)
+        assertTrue(db.mediaDao().getByFilePathLight(extPath)!!.isOnline)
+        assertTrue("Expected at least 3 TCP probes (initial fail, retry ok, post-sync check ok)", probeAttempt.get() >= 3)
+        monitor.close()
+    }
+
+    @Test
+    fun externalVolumeMountAndDisconnect_refreshAndClearRecommendations() = runBlocking {
+        val libId = "lib-rec"
+        val repo = AlbumRepository(
+            settingsRepository = settingsRepo,
+            mediaDao = db.mediaDao(),
+            database = db,
+            mediaDeletionCoordinator = MediaDeletionCoordinator(db, "full"),
+        )
+        db.libraryVolumeDao().upsert(
+            LibraryVolumeEntity(
+                libraryId = libId,
+                alias = "PC Gallery",
+                transportKind = LibraryVolumeEntity.TRANSPORT_SMB,
+                smbHost = "192.168.1.50",
+                smbShare = "gallery",
+                isOnline = true,
+            ),
+        )
+        val dir = "ext://$libId/Vacation"
+        val items = (1..5).map { idx ->
+            val fp = "$dir/img_$idx.jpg"
+            MediaEntity(
+                filePath = fp,
+                fileName = "img_$idx.jpg",
+                mediaType = MediaType.IMAGE,
+                capturedAtMs = 1_700_000_000_000L + idx * 60_000L,
+                modifiedAtMs = 1_700_000_000_000L + idx * 60_000L,
+                parentPath = dir,
+                fileSize = 1024L,
+                libraryId = libId,
+                relativePath = "Vacation/img_$idx.jpg",
+                isOnline = true,
+            )
+        }
+        db.mediaDao().insertAll(items)
+        db.homeMediaSnapshotDao().replaceFromCanonical(1L)
+        db.albumSnapshotDao().replaceSnapshot(
+            entries = listOf(
+                AlbumSnapshotDirectoryEntity(
+                    directoryPath = dir,
+                    mediaCount = items.size,
+                    latestCapturedAtMs = items.last().capturedAtMs,
+                    coverThumbnailPath = null,
+                    coverFilePath = items.last().filePath,
+                    snapshotVersion = 1L,
+                ),
+            ),
+            version = 1L,
+            updatedAtMs = 1_000L,
+        )
+
+        repo.onExternalVolumeMounted(libId)
+        val populated = kotlinx.coroutines.withTimeout(5_000L) {
+            repo.recommendations.first { it.isNotEmpty() }
+        }
+        assertTrue("Recommendations should include mounted external media", populated.isNotEmpty())
+        assertTrue(populated.flatMap { it.mediaItems }.any { it.filePath.startsWith("ext://$libId/") })
+
+        repo.disconnectVolume(libId, clearExternalThumbs = false)
+        assertTrue("Disconnecting external volume must clear offline external recommendations", repo.recommendations.value.isEmpty())
+        repo.dispose()
+    }
+
+    @Test
     fun externalVolumePreferencesStore_persistsMountTogglesAndClearThumbsDefault() = runBlocking {
         assertEquals("local_album_external_volumes", ExternalVolumePreferencesStore.DATASTORE_NAME)
         val storeFile = File(tempFolder.newFolder("ds_ext_vol"), "local_album_external_volumes.preferences_pb")

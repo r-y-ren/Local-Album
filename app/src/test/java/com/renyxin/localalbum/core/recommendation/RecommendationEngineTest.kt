@@ -358,9 +358,60 @@ class RecommendationEngineTest {
             ),
         )
         val album = Album(id = "mixed", name = "Mixed", directoryPath = "/dcim", mediaItems = mixed)
-        val output = RecommendationEngine(clock = fixedClock).generateAll(listOf(album))
+        val output = RecommendationEngine(
+            clock = fixedClock,
+            largeAlbumThreshold = 50,
+            largeAlbumSpanDays = 30,
+        ).generateAll(listOf(album))
         val events = output.filter { it.category == RecommendationCategory.EVENT }
         // Alternating photo/screenshot breaks contiguous domain runs so neither reaches 3 items
         assertTrue("Incompatible domains must not merge into a single event", events.isEmpty())
+    }
+
+    @Test
+    fun `external library windowRecommendations matches dense burst across days`() = runBlocking {
+        // 40 sparse days (1/day) + 7 dense days (10/day) in external volume
+        val items = mutableListOf<MediaItem>()
+        for (d in 0 until 40) {
+            val t = fixedNow.minus((d + 20).toLong(), ChronoUnit.DAYS)
+            items += MediaItem(
+                id = "sparse-$d",
+                filePath = "ext://nas-1/sparse/$d.jpg",
+                fileName = "$d.jpg",
+                type = MediaType.IMAGE,
+                capturedAt = t,
+                modifiedAt = t,
+                qualityScore = 0.5f,
+            )
+        }
+        for (d in 0 until 7) {
+            for (k in 0 until 10) {
+                val t = fixedNow.minus(d.toLong(), ChronoUnit.DAYS).plus((k + 60).toLong(), ChronoUnit.SECONDS)
+                items += MediaItem(
+                    id = "dense-$d-$k",
+                    filePath = "ext://nas-1/trip/img_${d}_$k.jpg",
+                    fileName = "img_${d}_$k.jpg",
+                    type = MediaType.IMAGE,
+                    capturedAt = t,
+                    modifiedAt = t,
+                    qualityScore = 0.8f,
+                )
+            }
+        }
+        val album = Album(
+            id = "ext-nas-1",
+            name = "Trip",
+            directoryPath = "ext://nas-1/trip",
+            mediaItems = items,
+        )
+        val output = RecommendationEngine(
+            clock = fixedClock,
+            largeAlbumThreshold = 50,
+            largeAlbumSpanDays = 30,
+        ).generateAll(listOf(album))
+        assertTrue(
+            "External album dense burst should produce TIME_WINDOW recommendations",
+            output.any { it.category == RecommendationCategory.TIME_WINDOW && it.mediaItems.size == 70 },
+        )
     }
 }

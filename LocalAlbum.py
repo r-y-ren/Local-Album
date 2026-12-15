@@ -14,13 +14,107 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import signal
+import site
 import socket
 import sys
 import threading
 import webbrowser
 from pathlib import Path
 from typing import Any, Sequence
+
+_DLL_DIR_HANDLES: list[Any] = []
+
+
+def _configure_windows_console_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _register_cuda_dll_directories() -> list[str]:
+    """Register CUDA / cuDNN / cuBLAS DLL directories on Windows before importing ORT."""
+    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return []
+    candidates: list[Path] = []
+    for env_key, env_val in os.environ.items():
+        if env_key == "CUDA_PATH" or env_key.startswith("CUDA_PATH_"):
+            candidates.append(Path(env_val) / "bin")
+    cuda_root = Path("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA")
+    if cuda_root.is_dir():
+        for ver_dir in sorted(cuda_root.iterdir(), reverse=True):
+            candidates.append(ver_dir / "bin")
+
+    sp_roots: list[Path] = []
+    try:
+        sp_roots.extend(Path(p) for p in site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_sp = site.getusersitepackages()
+        if user_sp:
+            sp_roots.append(Path(user_sp))
+    except Exception:
+        pass
+    sp_roots.append(Path(sys.prefix) / "Lib" / "site-packages")
+    for sp in sp_roots:
+        nvidia_dir = sp / "nvidia"
+        if nvidia_dir.is_dir():
+            for pkg in nvidia_dir.iterdir():
+                candidates.append(pkg / "bin")
+                candidates.append(pkg / "lib")
+
+    added: list[str] = []
+    seen: set[str] = set()
+    cur_path = os.environ.get("PATH", "")
+    for cand in candidates:
+        if not cand.is_dir():
+            continue
+        resolved = str(cand.resolve(strict=False))
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            _DLL_DIR_HANDLES.append(os.add_dll_directory(resolved))
+            if resolved not in cur_path:
+                cur_path = resolved + os.pathsep + cur_path
+            added.append(resolved)
+        except OSError:
+            pass
+    if added:
+        os.environ["PATH"] = cur_path
+    return added
+
+
+def _ensure_ffmpeg_on_path() -> bool:
+    """Locate ffmpeg/ffprobe in common install directories if not already on PATH."""
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        return True
+    extra_dirs: list[Path] = []
+    if os.name == "nt":
+        extra_dirs.extend(
+            [
+                Path("C:/ffmpeg/bin"),
+                Path("C:/Program Files/ffmpeg/bin"),
+                Path.home() / "scoop" / "shims",
+            ]
+        )
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            extra_dirs.append(Path(local_app) / "Microsoft" / "WinGet" / "Links")
+    else:
+        extra_dirs.extend([Path("/usr/local/bin"), Path.home() / ".local" / "bin"])
+
+    cur_path = os.environ.get("PATH", "")
+    for d in extra_dirs:
+        if d.is_dir() and str(d) not in cur_path:
+            cur_path = str(d) + os.pathsep + cur_path
+    os.environ["PATH"] = cur_path
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 
 REPO_ROOT = Path(__file__).resolve().parent
 PC_SCANNER_SRC = REPO_ROOT / "pc_scanner" / "src"
@@ -235,6 +329,10 @@ def _print_banner(opts: dict[str, Any], lan_urls: list[str], actual_port: int) -
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_windows_console_utf8()
+    _register_cuda_dll_directories()
+    has_ffmpeg = _ensure_ffmpeg_on_path()
+
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -242,6 +340,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         level=getattr(logging, args.log_level),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    if not has_ffmpeg:
+        logging.getLogger("localalbum").warning(
+            "未检测到 ffmpeg/ffprobe，图片扫描可正常进行，视频深度分析将跳过。"
+        )
 
     from localalbum_scanner.cli import build_serve_server
     from localalbum_scanner.logging_guard import install_privacy_log_filter
@@ -255,6 +357,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     model_dir: Path = opts["model_dir"]
     auto_load = model_dir.is_dir() and opts["ort_installed"]
 
+    stop_once = threading.Event()
+
+    def _handle_web_shutdown() -> None:
+        if stop_once.is_set():
+            return
+        print("\n  收到网页端关闭服务请求，正在安全停止 LocalAlbum 电脑伴侣并清理临时工作区…", flush=True)
+        stop_once.set()
+
     server = build_serve_server(
         host=opts["host"],
         port=opts["port"],
@@ -264,6 +374,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model_dir=model_dir if model_dir.is_dir() else None,
         tag_translations_csv=opts["tag_csv"],
         auto_load_models=auto_load,
+        on_shutdown_request=_handle_web_shutdown,
     )
 
     server.start()
@@ -286,15 +397,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         timer.daemon = True
         timer.start()
 
-    stop_once = threading.Event()
-
     def _handle_signal(_signum: int, _frame: Any) -> None:
         if stop_once.is_set():
             return
         print("\n  正在安全停止 LocalAlbum 电脑伴侣并清理临时工作区…", flush=True)
         stop_once.set()
 
-    for sig_name in ("SIGINT", "SIGTERM"):
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
         sig = getattr(signal, sig_name, None)
         if sig is not None:
             try:

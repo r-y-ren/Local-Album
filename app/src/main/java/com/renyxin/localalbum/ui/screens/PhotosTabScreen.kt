@@ -8,10 +8,13 @@ package com.renyxin.localalbum.ui.screens
  * 与冷启动恢复副作用（[RememberRestoreEffect]）。
  */
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -58,18 +61,28 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,6 +97,7 @@ import com.renyxin.localalbum.core.model.SmartTagKey
 import com.renyxin.localalbum.data.db.dao.MediaDao
 import com.renyxin.localalbum.data.db.dao.UserTagDao
 import com.renyxin.localalbum.data.db.entity.LibraryPipelineState
+import com.renyxin.localalbum.data.prefs.SettingsStore
 import com.renyxin.localalbum.data.repo.MediaSearchQuery
 import com.renyxin.localalbum.data.repo.ScanState
 import com.renyxin.localalbum.edition.EditionSearchContribution
@@ -117,6 +131,8 @@ internal fun PhotosTab(
     onOpenTagsHub: () -> Unit = {},
     onOpenTagDetail: (Long, String) -> Unit = { _, _ -> },
     onSelectionModeChanged: (Boolean) -> Unit = {},
+    quickAccessOrder: List<String> = SettingsStore.DEFAULT_QUICK_ACCESS_ORDER,
+    onQuickAccessOrderChange: (List<String>) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -332,6 +348,8 @@ internal fun PhotosTab(
         Column(modifier = Modifier.fillMaxWidth()) {
             QuickAccessRow(
                 favoritesCount = favoriteCount,
+                order = quickAccessOrder,
+                onOrderChange = onQuickAccessOrderChange,
                 onNavigateToSearch = onNavigateToSearch,
                 onNavigateToFavorites = onNavigateToFavorites,
                 onNavigateToDuplicate = onNavigateToDuplicate,
@@ -786,62 +804,251 @@ private fun HomeBuildingState(
 }
 
 /**
- * 顶部快捷入口横向卡片行，对齐谷歌相册的"回忆/收藏/实用工具"入口区。
+ * 顶部快捷入口横向卡片行，支持长按卡片后左右拖动调整显示顺序。
  */
 @Composable
-private fun QuickAccessRow(
+internal fun QuickAccessRow(
     favoritesCount: Int,
+    order: List<String> = SettingsStore.DEFAULT_QUICK_ACCESS_ORDER,
+    onOrderChange: (List<String>) -> Unit = {},
     onNavigateToSearch: () -> Unit,
     onNavigateToFavorites: () -> Unit,
     onNavigateToDuplicate: () -> Unit,
     onNavigateToEditionDestination: (String) -> Unit,
     onNavigateToRecommendations: () -> Unit,
 ) {
+    val visibleSyncedOrder = remember(order) {
+        SettingsStore.normalizeQuickAccessOrder(order).filter { key ->
+            key != SettingsStore.QUICK_ACCESS_EDITION_PRIMARY ||
+                EditionUiContribution.hasPrimaryQuickAccessEntry
+        }
+    }
+    var lastSyncedOrder by remember { mutableStateOf(visibleSyncedOrder) }
+    var localOrder by remember { mutableStateOf(visibleSyncedOrder) }
+    var draggingKey by remember { mutableStateOf<String?>(null) }
+    var draggedDistancePx by remember { mutableFloatStateOf(0f) }
+    var orderAtDragStart by remember { mutableStateOf<List<String>?>(null) }
+
+    LaunchedEffect(visibleSyncedOrder, draggingKey) {
+        if (draggingKey == null && visibleSyncedOrder != lastSyncedOrder) {
+            localOrder = visibleSyncedOrder
+            lastSyncedOrder = visibleSyncedOrder
+        }
+    }
+
     val scrollState = androidx.compose.foundation.lazy.rememberLazyListState()
-    androidx.compose.foundation.lazy.LazyRow(
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val latestOnOrderChange by rememberUpdatedState(onOrderChange)
+
+    fun trySwapDraggedItem() {
+        val key = draggingKey ?: return
+        val layoutInfo = scrollState.layoutInfo
+        val currentItem = layoutInfo.visibleItemsInfo.firstOrNull { it.key == key } ?: return
+        val fromIdx = localOrder.indexOf(key)
+        if (fromIdx !in localOrder.indices || fromIdx != currentItem.index) return
+        val draggedCenter = currentItem.offset + draggedDistancePx + currentItem.size / 2f
+        val target = when {
+            draggedDistancePx > 0f -> {
+                layoutInfo.visibleItemsInfo
+                    .filter { it.index > currentItem.index && draggedCenter > it.offset + it.size * 0.5f }
+                    .maxByOrNull { it.index }
+            }
+            draggedDistancePx < 0f -> {
+                layoutInfo.visibleItemsInfo
+                    .filter { it.index < currentItem.index && draggedCenter < it.offset + it.size * 0.5f }
+                    .minByOrNull { it.index }
+            }
+            else -> null
+        } ?: return
+
+        val targetKey = target.key as? String ?: return
+        val toIdx = localOrder.indexOf(targetKey)
+        if (toIdx !in localOrder.indices || fromIdx == toIdx) return
+
+        val savedFirstIndex = scrollState.firstVisibleItemIndex
+        val savedFirstOffset = scrollState.firstVisibleItemScrollOffset
+        val shouldKeepAnchor = fromIdx == savedFirstIndex || toIdx == savedFirstIndex
+        val slotDeltaPx = (target.offset - currentItem.offset).toFloat()
+
+        localOrder = SettingsStore.reorderQuickAccessOrder(localOrder, fromIdx, toIdx)
+        draggedDistancePx -= slotDeltaPx
+        if (shouldKeepAnchor) {
+            scrollState.requestScrollToItem(savedFirstIndex, savedFirstOffset)
+        }
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    }
+
+    val edgeZonePx = with(density) { 48.dp.toPx() }
+    val maxStepPx = with(density) { 10.dp.toPx() }
+    val isEdgeScrolling by remember(edgeZonePx) {
+        derivedStateOf {
+            val activeKey = draggingKey ?: return@derivedStateOf false
+            val layoutInfo = scrollState.layoutInfo
+            val currentItem = layoutInfo.visibleItemsInfo.firstOrNull { it.key == activeKey }
+                ?: return@derivedStateOf false
+            val itemLeft = currentItem.offset - layoutInfo.viewportStartOffset + draggedDistancePx
+            val itemRight = itemLeft + currentItem.size
+            val viewportWidth = layoutInfo.viewportSize.width.toFloat()
+            (itemRight > viewportWidth - edgeZonePx && scrollState.canScrollForward) ||
+                (itemLeft < edgeZonePx && scrollState.canScrollBackward)
+        }
+    }
+
+    LaunchedEffect(draggingKey, isEdgeScrolling) {
+        val activeKey = draggingKey ?: return@LaunchedEffect
+        if (!isEdgeScrolling) return@LaunchedEffect
+        while (draggingKey == activeKey && isEdgeScrolling) {
+            withFrameNanos { }
+            val layoutInfo = scrollState.layoutInfo
+            val currentItem = layoutInfo.visibleItemsInfo.firstOrNull { it.key == activeKey }
+                ?: continue
+            val itemLeft = currentItem.offset - layoutInfo.viewportStartOffset + draggedDistancePx
+            val itemRight = itemLeft + currentItem.size
+            val viewportWidth = layoutInfo.viewportSize.width.toFloat()
+            val delta = when {
+                itemRight > viewportWidth - edgeZonePx && scrollState.canScrollForward -> {
+                    val ratio = ((itemRight - (viewportWidth - edgeZonePx)) / edgeZonePx).coerceIn(0.2f, 1f)
+                    maxStepPx * ratio
+                }
+                itemLeft < edgeZonePx && scrollState.canScrollBackward -> {
+                    val ratio = ((edgeZonePx - itemLeft) / edgeZonePx).coerceIn(0.2f, 1f)
+                    -maxStepPx * ratio
+                }
+                else -> 0f
+            }
+            if (delta != 0f) {
+                val consumed = scrollState.scrollBy(delta)
+                if (consumed != 0f) {
+                    draggedDistancePx += consumed
+                    trySwapDraggedItem()
+                }
+            }
+        }
+    }
+
+    LazyRow(
         state = scrollState,
+        userScrollEnabled = draggingKey == null,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = LocalAlbumSpacing.Small),
-        contentPadding = PaddingValues(horizontal = LocalAlbumSpacing.Medium),
+            .testTag("quick_access_row")
+            .pointerInput(scrollState) {
+                detectDragGesturesAfterLongPress(
+                    onDragStart = { downOffset ->
+                        val layoutInfo = scrollState.layoutInfo
+                        val pointerContentX = downOffset.x + layoutInfo.viewportStartOffset
+                        val hit = layoutInfo.visibleItemsInfo.firstOrNull { info ->
+                            pointerContentX >= info.offset && pointerContentX <= (info.offset + info.size)
+                        }
+                        val hitKey = hit?.key as? String
+                        if (hitKey != null && hitKey in localOrder) {
+                            draggingKey = hitKey
+                            draggedDistancePx = 0f
+                            orderAtDragStart = localOrder
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        }
+                    },
+                    onDrag = { change, dragAmount ->
+                        if (draggingKey != null) {
+                            change.consume()
+                            draggedDistancePx += dragAmount.x
+                            trySwapDraggedItem()
+                        }
+                    },
+                    onDragEnd = {
+                        if (draggingKey != null) {
+                            val finalOrder = localOrder
+                            val startOrder = orderAtDragStart
+                            draggingKey = null
+                            draggedDistancePx = 0f
+                            orderAtDragStart = null
+                            if (startOrder != null && finalOrder != startOrder) {
+                                latestOnOrderChange(finalOrder)
+                            }
+                        }
+                    },
+                    onDragCancel = {
+                        if (draggingKey != null) {
+                            val finalOrder = localOrder
+                            val startOrder = orderAtDragStart
+                            draggingKey = null
+                            draggedDistancePx = 0f
+                            orderAtDragStart = null
+                            if (startOrder != null && finalOrder != startOrder) {
+                                latestOnOrderChange(finalOrder)
+                            }
+                        }
+                    },
+                )
+            },
+        contentPadding = PaddingValues(
+            horizontal = LocalAlbumSpacing.Medium,
+            vertical = LocalAlbumSpacing.Small,
+        ),
         horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
     ) {
-        item(key = "favorites") {
-            QuickAccessCard(
-                icon = Icons.Filled.Favorite,
-                title = "收藏",
-                subtitle = if (favoritesCount > 0) "$favoritesCount 张" else "查看收藏",
-                onClick = onNavigateToFavorites,
+        items(
+            items = localOrder,
+            key = { it },
+        ) { key ->
+            val isDragging = key == draggingKey
+            val scale by animateFloatAsState(
+                targetValue = if (isDragging) 1.06f else 1f,
+                label = "quick_access_drag_scale",
             )
-        }
-        item(key = "recommendations") {
-            QuickAccessCard(
-                icon = Icons.Filled.AutoAwesome,
-                title = "精选",
-                subtitle = "智能推荐",
-                onClick = onNavigateToRecommendations,
-            )
-        }
-        item(key = "duplicate") {
-            QuickAccessCard(
-                icon = Icons.Filled.CleaningServices,
-                title = "重复照片",
-                subtitle = "清理重复",
-                onClick = onNavigateToDuplicate,
-            )
-        }
-        item(key = "edition-primary") {
-            EditionUiContribution.primaryQuickAccessEntry(
-                onNavigate = onNavigateToEditionDestination,
-            )
-        }
-        item(key = "search") {
-            QuickAccessCard(
-                icon = Icons.Filled.Search,
-                title = "搜索",
-                subtitle = EditionSearchContribution.quickAccessSubtitle,
-                onClick = onNavigateToSearch,
-            )
+            val clickEnabled = draggingKey == null
+            Box(
+                modifier = Modifier
+                    .testTag("quick_access_card_$key")
+                    .zIndex(if (isDragging) 1f else 0f)
+                    .then(if (isDragging) Modifier else Modifier.animateItem())
+                    .graphicsLayer {
+                        translationX = if (isDragging) draggedDistancePx else 0f
+                        scaleX = scale
+                        scaleY = scale
+                    },
+            ) {
+                when (key) {
+                    SettingsStore.QUICK_ACCESS_FAVORITES -> QuickAccessCard(
+                        icon = Icons.Filled.Favorite,
+                        title = "收藏",
+                        subtitle = if (favoritesCount > 0) "$favoritesCount 张" else "查看收藏",
+                        onClick = { if (clickEnabled) onNavigateToFavorites() },
+                        isDragging = isDragging,
+                        enabled = clickEnabled,
+                    )
+                    SettingsStore.QUICK_ACCESS_RECOMMENDATIONS -> QuickAccessCard(
+                        icon = Icons.Filled.AutoAwesome,
+                        title = "精选",
+                        subtitle = "智能推荐",
+                        onClick = { if (clickEnabled) onNavigateToRecommendations() },
+                        isDragging = isDragging,
+                        enabled = clickEnabled,
+                    )
+                    SettingsStore.QUICK_ACCESS_DUPLICATE -> QuickAccessCard(
+                        icon = Icons.Filled.CleaningServices,
+                        title = "重复照片",
+                        subtitle = "清理重复",
+                        onClick = { if (clickEnabled) onNavigateToDuplicate() },
+                        isDragging = isDragging,
+                        enabled = clickEnabled,
+                    )
+                    SettingsStore.QUICK_ACCESS_EDITION_PRIMARY -> EditionUiContribution.primaryQuickAccessEntry(
+                        onNavigate = onNavigateToEditionDestination,
+                        isDragging = isDragging,
+                        onClickEnabled = clickEnabled,
+                    )
+                    SettingsStore.QUICK_ACCESS_SEARCH -> QuickAccessCard(
+                        icon = Icons.Filled.Search,
+                        title = "搜索",
+                        subtitle = EditionSearchContribution.quickAccessSubtitle,
+                        onClick = { if (clickEnabled) onNavigateToSearch() },
+                        isDragging = isDragging,
+                        enabled = clickEnabled,
+                    )
+                }
+            }
         }
     }
 }
@@ -855,13 +1062,22 @@ internal fun QuickAccessCard(
     title: String,
     subtitle: String,
     onClick: () -> Unit,
+    isDragging: Boolean = false,
+    enabled: Boolean = true,
 ) {
     Surface(
         onClick = onClick,
+        enabled = enabled,
         modifier = Modifier.size(width = 108.dp, height = 108.dp),
         shape = RoundedCornerShape(LocalAlbumRadius.Card),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        tonalElevation = 1.dp,
+        color = if (isDragging) {
+            MaterialTheme.colorScheme.surfaceContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        tonalElevation = if (isDragging) 4.dp else 1.dp,
+        shadowElevation = if (isDragging) 10.dp else 0.dp,
+        border = if (isDragging) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
     ) {
         Column(
             modifier = Modifier

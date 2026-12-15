@@ -34,6 +34,8 @@ import com.renyxin.localalbum.data.db.entity.SemanticClusterMetaEntity
 import com.renyxin.localalbum.data.db.entity.SemanticIndexMetaEntity
 import com.renyxin.localalbum.data.db.entity.ThumbnailCacheEntryEntity
 import com.renyxin.localalbum.data.db.entity.ThumbnailTaskEntity
+import com.renyxin.localalbum.data.db.dao.PendingThumbnailPublish
+import com.renyxin.localalbum.data.db.dao.ThumbnailPublicationResult
 import com.renyxin.localalbum.data.db.entity.UserTagEntity
 import com.renyxin.localalbum.data.db.entity.VideoSegmentEmbeddingEntity
 import kotlinx.coroutines.flow.first
@@ -864,6 +866,86 @@ class OnlineVisibilityAndTrashExclusionDaoTest {
         val recs = recommender.generate()
         assertEquals(1, recs.size)
         assertEquals(listOf(localItem.filePath), recs.single().mediaItems.map { it.filePath })
+    }
+
+    @Test
+    fun `publishGeneratedThumbnailsBatch commits valid items and handles lease loss and superseded`() = runTest {
+        val m1 = makeMedia("ext://nas-batch/p1.jpg", capturedAtMs = 1_000L, libraryId = "nas-batch", relativePath = "p1.jpg")
+        val m2 = makeMedia("ext://nas-batch/p2.jpg", capturedAtMs = 2_000L, libraryId = "nas-batch", relativePath = "p2.jpg")
+        val m3 = makeMedia("ext://nas-batch/p3.jpg", capturedAtMs = 3_000L, libraryId = "nas-batch", relativePath = "p3.jpg")
+        db.mediaDao().insertAll(listOf(m1, m2, m3))
+
+        val now = 10_000L
+        fun taskFor(media: MediaEntity): ThumbnailTaskEntity {
+            val id = ThumbnailIdentity.create(
+                path = media.filePath,
+                mediaType = media.mediaType.name,
+                modifiedAtMs = media.modifiedAtMs,
+                fileSize = media.fileSize,
+                fingerprintHead = media.fingerprintHead,
+                sizeClass = ThumbnailIdentity.SIZE_GRID,
+            )
+            return ThumbnailTaskEntity(
+                filePath = id.canonicalPath,
+                mediaType = id.mediaType,
+                sourceVersion = id.sourceVersion,
+                sizeClass = id.sizeClass,
+                formatVersion = id.formatVersion,
+                priority = 100,
+                createdAt = now,
+                updatedAt = now,
+            )
+        }
+
+        val dao = db.thumbnailTaskDao()
+        dao.enqueueInteractive(listOf(taskFor(m1), taskFor(m2), taskFor(m3)))
+        val leaseToken = "process:test|lease-1"
+        val claimed = dao.claimInteractiveBatch(now = now, limit = 10, leaseToken = leaseToken, leaseDurationMs = 60_000L)
+        assertEquals(3, claimed.size)
+
+        // Mutate m3 modifiedAtMs so its sourceVersion is stale/superseded
+        db.mediaDao().insertAll(listOf(m3.copy(modifiedAtMs = 99_999L)))
+
+        val byPath = claimed.associateBy { it.filePath }
+        val t1 = byPath.getValue(m1.filePath)
+        val t2 = byPath.getValue(m2.filePath)
+        val t3 = byPath.getValue(m3.filePath)
+        val pubTime = 12_000L
+
+        fun entryFor(task: ThumbnailTaskEntity, path: String) = ThumbnailCacheEntryEntity(
+            filePath = task.filePath,
+            mediaType = task.mediaType,
+            sourceVersion = task.sourceVersion,
+            sizeClass = task.sizeClass,
+            formatVersion = task.formatVersion,
+            path = path,
+            byteSize = 512L,
+            lastAccessAt = pubTime,
+            createdAt = pubTime,
+        )
+
+        val results = dao.publishGeneratedThumbnailsBatch(
+            items = listOf(
+                PendingThumbnailPublish(t1, leaseToken, entryFor(t1, "/cache/t1.webp")),
+                PendingThumbnailPublish(t2, "wrong-lease", entryFor(t2, "/cache/t2.webp")),
+                PendingThumbnailPublish(t3, leaseToken, entryFor(t3, "/cache/t3.webp")),
+            ),
+            now = pubTime,
+        )
+
+        assertEquals(
+            listOf(
+                ThumbnailPublicationResult.PUBLISHED,
+                ThumbnailPublicationResult.LEASE_LOST,
+                ThumbnailPublicationResult.SUPERSEDED,
+            ),
+            results,
+        )
+        assertEquals("/cache/t1.webp", db.mediaDao().getByFilePathLight(m1.filePath)?.thumbnailPath)
+        assertNull(db.mediaDao().getByFilePathLight(m2.filePath)?.thumbnailPath)
+        assertEquals(ThumbnailTaskEntity.STATUS_DONE, dao.getById(t1.taskId)?.status)
+        assertEquals(ThumbnailTaskEntity.STATUS_RUNNING, dao.getById(t2.taskId)?.status)
+        assertEquals(ThumbnailTaskEntity.STATUS_SUPERSEDED, dao.getById(t3.taskId)?.status)
     }
 
     private fun makeMedia(

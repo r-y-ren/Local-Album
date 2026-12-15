@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from localalbum_scanner.protocol import (
     MANIFEST_CURRENT_JSON_REL,
@@ -208,6 +208,97 @@ class SnapshotWriter:
             except Exception:
                 pass
 
+    def _write_table_shards_streaming(
+        self,
+        table_name: str,
+        rows: Iterable[dict[str, Any]],
+        *,
+        staging_dir_rel: str,
+        final_dir_rel: str,
+    ) -> list[SnapshotShard]:
+        """Write NDJSON shards incrementally so peak RAM stays <= one shard (~64 MiB)."""
+        written: list[SnapshotShard] = []
+        buf: list[bytes] = []
+        buf_size = 0
+        buf_count = 0
+        shard_idx = 0
+
+        def _flush(filename: str, data_bytes: bytes, record_count: int) -> None:
+            staged_rel = f"{staging_dir_rel}/{filename}"
+            final_rel = f"{final_dir_rel}/{filename}"
+            self._transport.write_bytes_atomic(staged_rel, data_bytes)
+            digest = hashlib.sha256(data_bytes).hexdigest()
+            written.append(
+                SnapshotShard(
+                    name=table_name,
+                    relPath=final_rel,
+                    sha256=digest,
+                    byteSize=len(data_bytes),
+                    recordCount=record_count,
+                )
+            )
+
+        for row in rows:
+            line = _encode_ndjson_line(row)
+            if buf and (buf_size + len(line) > self._max_shard_bytes):
+                shard_idx += 1
+                data_bytes = b"".join(buf)
+                buf.clear()
+                _flush(f"{table_name}_{shard_idx:03d}.ndjson", data_bytes, buf_count)
+                buf = [line]
+                buf_size = len(line)
+                buf_count = 1
+            else:
+                buf.append(line)
+                buf_size += len(line)
+                buf_count += 1
+
+        if shard_idx == 0:
+            data_bytes = b"".join(buf) if buf else b""
+            _flush(f"{table_name}.ndjson", data_bytes, buf_count)
+        else:
+            shard_idx += 1
+            data_bytes = b"".join(buf)
+            buf.clear()
+            _flush(f"{table_name}_{shard_idx:03d}.ndjson", data_bytes, buf_count)
+
+        return written
+
+    def _verify_shard_checksum(self, shard: SnapshotShard) -> None:
+        """Verify shard byte size and SHA-256 via streaming read when local and non-overridden."""
+        from localalbum_scanner.transport import LocalFsTransport
+
+        local_path = (
+            self._transport.resolve_local_read_path(shard.relPath)
+            if type(self._transport).read_bytes is LocalFsTransport.read_bytes
+            else None
+        )
+        if local_path is not None:
+            hasher = hashlib.sha256()
+            total_size = 0
+            with open(local_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(1_048_576)
+                    if not chunk:
+                        break
+                    total_size += len(chunk)
+                    hasher.update(chunk)
+            if total_size != shard.byteSize:
+                raise TransportError(
+                    f"Shard size mismatch for {shard.relPath}: expected {shard.byteSize}, got {total_size}"
+                )
+            if hasher.hexdigest() != shard.sha256:
+                raise TransportError(f"Shard SHA-256 mismatch for {shard.relPath}")
+            return
+
+        actual_bytes = self._transport.read_bytes(shard.relPath)
+        if len(actual_bytes) != shard.byteSize:
+            raise TransportError(
+                f"Shard size mismatch for {shard.relPath}: expected {shard.byteSize}, got {len(actual_bytes)}"
+            )
+        if hashlib.sha256(actual_bytes).hexdigest() != shard.sha256:
+            raise TransportError(f"Shard SHA-256 mismatch for {shard.relPath}")
+
     def publish_atomic(
         self,
         payload: SnapshotPayload,
@@ -216,6 +307,7 @@ class SnapshotWriter:
         thumbs: Mapping[str, bytes] | None = None,
         text_packages: Mapping[str, bytes] | None = None,
         prev_manifest: SnapshotManifest | None = None,
+        on_progress: Callable[[str, int, int], None] | None = None,
     ) -> SnapshotManifest:
         tid = uuid.uuid4().hex if task_id is None else task_id
         if not isinstance(tid, str) or not _TASK_ID_RE.fullmatch(tid):
@@ -250,38 +342,29 @@ class SnapshotWriter:
             self._transport.makedirs(staging_dir_rel)
 
             shards: list[SnapshotShard] = []
-            for table_name in SNAPSHOT_TABLE_NAMES:
+            total_tables = len(SNAPSHOT_TABLE_NAMES)
+            for table_idx, table_name in enumerate(SNAPSHOT_TABLE_NAMES, start=1):
+                if on_progress is not None:
+                    on_progress("writing_shards", table_idx, total_tables)
                 rows = payload.table_rows(table_name)
-                for filename, data, record_count in self._serialize_table_shards(table_name, rows):
-                    staged_rel = f"{staging_dir_rel}/{filename}"
-                    final_rel = f"{final_dir_rel}/{filename}"
-                    self._transport.write_bytes_atomic(staged_rel, data)
-                    digest = hashlib.sha256(data).hexdigest()
-                    shards.append(
-                        SnapshotShard(
-                            name=table_name,
-                            relPath=final_rel,
-                            sha256=digest,
-                            byteSize=len(data),
-                            recordCount=record_count,
-                        )
+                shards.extend(
+                    self._write_table_shards_streaming(
+                        table_name,
+                        rows,
+                        staging_dir_rel=staging_dir_rel,
+                        final_dir_rel=final_dir_rel,
                     )
+                )
 
             self._transport.rename_atomic(staging_dir_rel, final_dir_rel)
             moved_to_final = True
 
             # Fail-closed verification on disk before swapping manifest.current.json
-            for shard in shards:
-                actual_bytes = self._transport.read_bytes(shard.relPath)
-                if len(actual_bytes) != shard.byteSize:
-                    raise TransportError(
-                        f"Shard size mismatch for {shard.relPath}: expected {shard.byteSize}, got {len(actual_bytes)}"
-                    )
-                actual_sha = hashlib.sha256(actual_bytes).hexdigest()
-                if actual_sha != shard.sha256:
-                    raise TransportError(
-                        f"Shard SHA-256 mismatch for {shard.relPath}"
-                    )
+            total_shards = len(shards)
+            for shard_idx, shard in enumerate(shards, start=1):
+                if on_progress is not None:
+                    on_progress("verifying_shards", shard_idx, total_shards)
+                self._verify_shard_checksum(shard)
 
             manifest = SnapshotManifest(
                 libraryId=payload.library_id,

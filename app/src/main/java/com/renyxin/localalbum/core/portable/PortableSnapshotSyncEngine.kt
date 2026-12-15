@@ -232,13 +232,9 @@ class PortableSnapshotSyncEngine(
             return VolumeSyncOutcome.FastReconnected
         }
 
-        // 3. Load and verify snapshot baseline if snapshotVersion changed
+        // 3. Snapshot baseline changed flag (streamed shard-by-shard inside the transaction below)
         val snapshotChanged = manifest != null && volume.lastSnapshotVersion != manifest.snapshotVersion
-        val snapshotTables: Map<String, List<JSONObject>>? = if (snapshotChanged) {
-            loadVerifiedSnapshotTables(manifest!!, backend)
-        } else {
-            null
-        }
+        val hadPriorSnapshot = !volume.lastSnapshotVersion.isNullOrBlank()
 
         // 4. Load uncompacted patches/*.zip
         val prevAppliedPatches = if (snapshotChanged) {
@@ -364,12 +360,13 @@ class PortableSnapshotSyncEngine(
                 seedLwwClock(lwwClocks, "tag:$uuid:isDeleted", tag.updatedAtMs)
             }
 
-            // 6a. Apply snapshot baseline
-            if (snapshotTables != null) {
-                val snapshotMediaPaths = applyTableSet(
+            // 6a. Apply snapshot baseline incrementally per verified shard (no whole-snapshot RAM buffering)
+            if (snapshotChanged) {
+                val snapshotMediaPaths = applyVerifiedSnapshotStreaming(
+                    manifest = manifest!!,
+                    backend = backend,
                     libraryId = libraryId,
-                    tables = snapshotTables,
-                    isPatch = false,
+                    hadPriorSnapshot = hadPriorSnapshot,
                     now = now,
                     lwwClocks = lwwClocks,
                     pathByMediaKey = pathByMediaKey,
@@ -750,65 +747,69 @@ class PortableSnapshotSyncEngine(
         )
     }
 
-    private suspend fun loadVerifiedSnapshotTables(
-        manifest: SnapshotManifestInfo,
+    private suspend fun streamVerifiedShardBatches(
+        shard: SnapshotShardSpec,
         backend: StorageBackend,
-    ): Map<String, List<JSONObject>> {
-        val tables = LinkedHashMap<String, MutableList<JSONObject>>()
-        for (shard in manifest.shards) {
-            if (isLite && shard.name in AI_ONLY_TABLES) {
-                continue
-            }
-            val digest = MessageDigest.getInstance("SHA-256")
-            var actualBytes = 0L
-            val lines = ArrayList<JSONObject>()
-            backend.openInputStream(shard.relPath).use { rawStream ->
-                val dis = DigestInputStream(BufferedInputStream(rawStream), digest)
-                actualBytes = parseNdjsonStreamAndCountBytes(dis, lines)
-            }
-            if (actualBytes != shard.byteSize) {
-                throw IOException("Snapshot shard byteSize mismatch for ${shard.relPath}: expected=${shard.byteSize}, actual=$actualBytes")
-            }
-            val actualSha = digest.digest().toHexLower()
-            if (actualSha != shard.sha256) {
-                throw IOException("Snapshot shard sha256 mismatch for ${shard.relPath}: expected=${shard.sha256}, actual=$actualSha")
-            }
-            tables.getOrPut(shard.name) { mutableListOf() }.addAll(lines)
-        }
-        return tables
-    }
-
-    private fun parseNdjsonStreamAndCountBytes(
-        input: java.io.InputStream,
-        out: MutableList<JSONObject>,
-    ): Long {
-        var totalBytes = 0L
-        val buffer = ByteArray(16 * 1024)
-        val lineBuf = ByteArrayOutputStream(512)
-        while (true) {
-            val read = input.read(buffer)
-            if (read <= 0) break
-            totalBytes += read.toLong()
-            for (i in 0 until read) {
-                val b = buffer[i]
-                if (b == '\n'.code.toByte()) {
-                    val line = lineBuf.toByteArray().toString(StandardCharsets.UTF_8).trim()
-                    lineBuf.reset()
-                    if (line.isNotEmpty()) {
-                        out += JSONObject(line)
+        batchSize: Int = STREAM_ROW_BATCH_SIZE,
+        parseJson: Boolean = true,
+        onBatch: suspend (List<JSONObject>) -> Unit,
+    ) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var actualBytes = 0L
+        val buffer = ByteArray(STREAM_IO_BUFFER_BYTES)
+        val lineBuf = if (parseJson) ByteArrayOutputStream(512) else null
+        val batch = if (parseJson) ArrayList<JSONObject>(batchSize) else null
+        backend.openInputStream(shard.relPath).use { rawStream ->
+            val dis = DigestInputStream(BufferedInputStream(rawStream, STREAM_IO_BUFFER_BYTES), digest)
+            while (true) {
+                val read = dis.read(buffer)
+                if (read <= 0) break
+                actualBytes += read.toLong()
+                if (parseJson && lineBuf != null && batch != null) {
+                    var lineStart = 0
+                    for (i in 0 until read) {
+                        if (buffer[i] == '\n'.code.toByte()) {
+                            if (i > lineStart) {
+                                lineBuf.write(buffer, lineStart, i - lineStart)
+                            }
+                            val line = lineBuf.toByteArray().toString(StandardCharsets.UTF_8).trim()
+                            lineBuf.reset()
+                            if (line.isNotEmpty()) {
+                                batch += JSONObject(line)
+                                if (batch.size >= batchSize) {
+                                    onBatch(batch)
+                                    batch.clear()
+                                }
+                            }
+                            lineStart = i + 1
+                        }
                     }
-                } else {
-                    lineBuf.write(b.toInt())
+                    if (lineStart < read) {
+                        lineBuf.write(buffer, lineStart, read - lineStart)
+                    }
                 }
             }
         }
-        if (lineBuf.size() > 0) {
-            val line = lineBuf.toByteArray().toString(StandardCharsets.UTF_8).trim()
-            if (line.isNotEmpty()) {
-                out += JSONObject(line)
+        if (parseJson && lineBuf != null && batch != null) {
+            if (lineBuf.size() > 0) {
+                val line = lineBuf.toByteArray().toString(StandardCharsets.UTF_8).trim()
+                lineBuf.reset()
+                if (line.isNotEmpty()) {
+                    batch += JSONObject(line)
+                }
+            }
+            if (batch.isNotEmpty()) {
+                onBatch(batch)
+                batch.clear()
             }
         }
-        return totalBytes
+        if (actualBytes != shard.byteSize) {
+            throw IOException("Snapshot shard byteSize mismatch for ${shard.relPath}: expected=${shard.byteSize}, actual=$actualBytes")
+        }
+        val actualSha = digest.digest().toHexLower()
+        if (actualSha != shard.sha256) {
+            throw IOException("Snapshot shard sha256 mismatch for ${shard.relPath}: expected=${shard.sha256}, actual=$actualSha")
+        }
     }
 
     private suspend fun loadUncompactedPatches(
@@ -915,6 +916,206 @@ class PortableSnapshotSyncEngine(
         return loaded.sortedWith(compareBy<PatchArchiveData>({ it.createdAtMs }, { it.filename }))
     }
 
+    private suspend fun applyVerifiedSnapshotStreaming(
+        manifest: SnapshotManifestInfo,
+        backend: StorageBackend,
+        libraryId: String,
+        hadPriorSnapshot: Boolean,
+        now: Long,
+        lwwClocks: MutableMap<String, Pair<Long, String>>,
+        pathByMediaKey: MutableMap<String, String>,
+        tombstones: MutableSet<String>,
+        albumsByUuid: MutableMap<String, AlbumState>,
+        albumUuidById: MutableMap<Long, String>,
+        tagsByUuid: MutableMap<String, TagState>,
+        tagsByNorm: MutableMap<String, TagState>,
+        tagUuidById: MutableMap<Long, String>,
+        tagUuidAliasForRefs: MutableMap<String, String>,
+        pathsToPurge: MutableSet<String>,
+        touchedPaths: MutableSet<String>,
+        syncedOnlinePaths: MutableSet<String>,
+    ): Set<String> {
+        val seenMediaPaths = LinkedHashSet<String>()
+        val shardsByTable = LinkedHashMap<String, MutableList<SnapshotShardSpec>>()
+        for (shard in manifest.shards) {
+            shardsByTable.getOrPut(shard.name) { mutableListOf() }.add(shard)
+        }
+
+        val incomingAlbumIdToUuid = HashMap<Long, String>()
+        val incomingTagIdToUuid = HashMap<Long, String>()
+        val supersededTagUuids = HashMap<String, Long>()
+        val deletedFacePaths = HashSet<String>()
+        val clearedVideoSpaceKeys = HashSet<Pair<String, String>>()
+
+        for (tableName in CANONICAL_STREAM_TABLE_ORDER) {
+            val tableShards = shardsByTable[tableName].orEmpty()
+            if (tableShards.isEmpty()) continue
+            if (isLite && tableName in AI_ONLY_TABLES) {
+                continue
+            }
+            when (tableName) {
+                "custom_albums" -> {
+                    val albumRows = ArrayList<JSONObject>()
+                    for (shard in tableShards) {
+                        streamVerifiedShardBatches(shard, backend, parseJson = true) { batch ->
+                            albumRows.addAll(batch)
+                        }
+                    }
+                    if (albumRows.isNotEmpty()) {
+                        applyCustomAlbumsTable(
+                            albumRows = albumRows,
+                            isPatch = false,
+                            now = now,
+                            lwwClocks = lwwClocks,
+                            albumsByUuid = albumsByUuid,
+                            albumUuidById = albumUuidById,
+                            incomingAlbumIdToUuid = incomingAlbumIdToUuid,
+                        )
+                    }
+                }
+
+                "user_tags" -> {
+                    val tagRows = ArrayList<JSONObject>()
+                    for (shard in tableShards) {
+                        streamVerifiedShardBatches(shard, backend, parseJson = true) { batch ->
+                            tagRows.addAll(batch)
+                        }
+                    }
+                    if (tagRows.isNotEmpty()) {
+                        applyUserTagsTable(
+                            tagRows = tagRows,
+                            isPatch = false,
+                            now = now,
+                            lwwClocks = lwwClocks,
+                            tagsByUuid = tagsByUuid,
+                            tagsByNorm = tagsByNorm,
+                            tagUuidById = tagUuidById,
+                            tagUuidAliasForRefs = tagUuidAliasForRefs,
+                            touchedPaths = touchedPaths,
+                            incomingTagIdToUuid = incomingTagIdToUuid,
+                            supersededTagUuids = supersededTagUuids,
+                        )
+                    }
+                }
+
+                "fts" -> {
+                    // Verify sha256 + byteSize without JSON allocations; FTS is rebuilt from media_items at Step 6e.
+                    for (shard in tableShards) {
+                        streamVerifiedShardBatches(shard, backend, parseJson = false) {}
+                    }
+                }
+
+                else -> {
+                    for (shard in tableShards) {
+                        streamVerifiedShardBatches(shard, backend, parseJson = true) { batch ->
+                            when (tableName) {
+                                "deletion_tombstones" -> applyDeletionTombstonesBatch(
+                                    rows = batch,
+                                    libraryId = libraryId,
+                                    pathByMediaKey = pathByMediaKey,
+                                    tombstones = tombstones,
+                                    pathsToPurge = pathsToPurge,
+                                )
+
+                                "media" -> applyMediaBatch(
+                                    mediaRows = batch,
+                                    libraryId = libraryId,
+                                    isPatch = false,
+                                    now = now,
+                                    pathByMediaKey = pathByMediaKey,
+                                    tombstones = tombstones,
+                                    seenMediaPaths = seenMediaPaths,
+                                    syncedOnlinePaths = syncedOnlinePaths,
+                                    touchedPaths = touchedPaths,
+                                )
+
+                                "custom_album_media" -> applyCustomAlbumMediaBatch(
+                                    albumMediaRows = batch,
+                                    libraryId = libraryId,
+                                    now = now,
+                                    pathByMediaKey = pathByMediaKey,
+                                    tombstones = tombstones,
+                                    albumsByUuid = albumsByUuid,
+                                    incomingAlbumIdToUuid = incomingAlbumIdToUuid,
+                                )
+
+                                "media_tag_refs" -> applyMediaTagRefsBatch(
+                                    tagRefRows = batch,
+                                    libraryId = libraryId,
+                                    now = now,
+                                    pathByMediaKey = pathByMediaKey,
+                                    tombstones = tombstones,
+                                    tagsByUuid = tagsByUuid,
+                                    tagUuidAliasForRefs = tagUuidAliasForRefs,
+                                    incomingTagIdToUuid = incomingTagIdToUuid,
+                                    touchedPaths = touchedPaths,
+                                )
+
+                                "face_cluster_meta" -> applyFaceClusterMetaBatch(batch, now)
+                                "face_cluster_prototypes" -> applyFaceClusterPrototypesBatch(batch, now)
+                                "face_cluster_tags" -> applyFaceClusterTagsBatch(batch, now)
+                                "faces" -> applyFacesBatch(
+                                    faceRows = batch,
+                                    libraryId = libraryId,
+                                    isPatch = false,
+                                    now = now,
+                                    pathByMediaKey = pathByMediaKey,
+                                    tombstones = tombstones,
+                                    touchedPaths = touchedPaths,
+                                    deletedFacePaths = deletedFacePaths,
+                                )
+
+                                "embeddings" -> applyEmbeddingsBatch(
+                                    embeddingRows = batch,
+                                    libraryId = libraryId,
+                                    isPatch = false,
+                                    now = now,
+                                    pathByMediaKey = pathByMediaKey,
+                                    tombstones = tombstones,
+                                )
+
+                                "video_segment_embeddings" -> applyVideoSegmentEmbeddingsBatch(
+                                    segRows = batch,
+                                    libraryId = libraryId,
+                                    isPatch = false,
+                                    hadPriorSnapshot = hadPriorSnapshot,
+                                    pathByMediaKey = pathByMediaKey,
+                                    tombstones = tombstones,
+                                    clearedVideoSpaceKeys = clearedVideoSpaceKeys,
+                                )
+
+                                "analysis_state" -> applyAnalysisStateBatch(
+                                    stateRows = batch,
+                                    libraryId = libraryId,
+                                    now = now,
+                                    pathByMediaKey = pathByMediaKey,
+                                    tombstones = tombstones,
+                                )
+
+                                "feature_store" -> applyFeatureStoreBatch(
+                                    featureRows = batch,
+                                    libraryId = libraryId,
+                                    now = now,
+                                    pathByMediaKey = pathByMediaKey,
+                                    tombstones = tombstones,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify any trailing unknown shards declared in manifest so tampering still fails closed.
+        for (shard in manifest.shards) {
+            if (shard.name in CANONICAL_STREAM_TABLE_ORDER) continue
+            if (isLite && shard.name in AI_ONLY_TABLES) continue
+            streamVerifiedShardBatches(shard, backend, parseJson = false) {}
+        }
+
+        return seenMediaPaths
+    }
+
     private suspend fun applyTableSet(
         libraryId: String,
         tables: Map<String, List<JSONObject>>,
@@ -936,235 +1137,57 @@ class PortableSnapshotSyncEngine(
         val seenMediaPaths = LinkedHashSet<String>()
 
         // 0. deletion_tombstones first
-        for (row in tables["deletion_tombstones"].orEmpty()) {
-            val fp = resolveFilePath(row, libraryId, pathByMediaKey)
-            if (!fp.isNullOrBlank()) {
-                tombstones += fp
-                pathsToPurge += fp
-            }
-        }
+        applyDeletionTombstonesBatch(
+            rows = tables["deletion_tombstones"].orEmpty(),
+            libraryId = libraryId,
+            pathByMediaKey = pathByMediaKey,
+            tombstones = tombstones,
+            pathsToPurge = pathsToPurge,
+        )
 
         // 1. media
         val mediaRows = tables["media"].orEmpty()
         if (mediaRows.isNotEmpty()) {
-            val candidatePaths = mediaRows.mapNotNull { resolveFilePath(it, libraryId, pathByMediaKey) }
-            val existingMedia = if (candidatePaths.isEmpty()) {
-                emptyMap()
-            } else {
-                candidatePaths.chunked(SQL_CHUNK).flatMap { chunk ->
-                    database.mediaDao().getByFilePathsLight(chunk)
-                }.associateBy { it.filePath }
-            }
-
-            val toUpsert = ArrayList<MediaEntity>(mediaRows.size)
-            for (row in mediaRows) {
-                val relPath = row.optNullableString("relativePath")
-                    ?: MediaLocator.parseExternalPath(row.optString("filePath", ""))?.relativePath
-                val extPath = when {
-                    !relPath.isNullOrBlank() -> MediaLocator.toExternalPath(libraryId, relPath)
-                    else -> row.optNullableString("filePath")
-                } ?: continue
-                if (extPath in tombstones) continue
-
-                seenMediaPaths += extPath
-                syncedOnlinePaths += extPath
-                touchedPaths += extPath
-
-                val mk = row.optNullableString("mediaKey")
-                if (!mk.isNullOrBlank()) {
-                    pathByMediaKey[mk] = extPath
-                }
-
-                val existing = existingMedia[extPath]
-                val incomingTier = normalizeSyncTier(row.optNullableString("syncTier"))
-                val existingRank = tierRank(existing?.syncTier)
-                val incomingRank = tierRank(incomingTier)
-
-                val entity = if (isPatch && existing != null && existingRank > incomingRank) {
-                    // Never downgrade PC_HIGH metadata/AI fields to MOBILE_FALLBACK
-                    existing.copy(
-                        mediaKey = existing.mediaKey?.takeIf { it.isNotBlank() } ?: mk,
-                        isOnline = true,
-                        syncTier = existing.syncTier,
-                    )
-                } else {
-                    buildMediaEntity(
-                        row = row,
-                        extPath = extPath,
-                        libraryId = libraryId,
-                        relPath = relPath,
-                        existing = existing,
-                        now = now,
-                    )
-                }
-                toUpsert += entity
-            }
-            if (toUpsert.isNotEmpty()) {
-                toUpsert.chunked(SQL_CHUNK).forEach { chunk ->
-                    database.mediaDao().insertAll(chunk)
-                }
-            }
+            applyMediaBatch(
+                mediaRows = mediaRows,
+                libraryId = libraryId,
+                isPatch = isPatch,
+                now = now,
+                pathByMediaKey = pathByMediaKey,
+                tombstones = tombstones,
+                seenMediaPaths = seenMediaPaths,
+                syncedOnlinePaths = syncedOnlinePaths,
+                touchedPaths = touchedPaths,
+            )
         }
 
         // 2. custom_albums (two-pass so child before parent resolves parentId cleanly)
         val albumRows = tables["custom_albums"].orEmpty()
         val incomingAlbumIdToUuid = HashMap<Long, String>()
         if (albumRows.isNotEmpty()) {
-            val pendingParents = ArrayList<Triple<String, String?, Long?>>()
-            for (row in albumRows) {
-                val incomingAlbumId = row.optLong("albumId", -1L).takeIf { it > 0L }
-                val au = row.optNullableString("albumUuid")
-                    ?: incomingAlbumId?.let { "alb-$it" }
-                    ?: continue
-                if (incomingAlbumId != null) {
-                    incomingAlbumIdToUuid[incomingAlbumId] = au
-                }
-                val explicitParentUuid = row.optNullableString("parentUuid")
-                val rawParentId = row.optLong("parentId", -1L).takeIf { it > 0L }
-                val isDeleted = row.optBoolean("isDeleted", false)
-                val name = row.optString("name", "")
-                val coverPath = row.optNullableString("coverPath")
-                val sortOrder = row.optInt("sortOrder", 0)
-                val createdAtMs = row.optLong("createdAtMs", now)
-                val updatedAtMs = row.optLong("updatedAtMs", now)
-
-                val existing = albumsByUuid[au] ?: database.customAlbumDao().getAlbumByUuid(au)?.let { alb ->
-                    AlbumState(
-                        albumId = alb.albumId,
-                        albumUuid = au,
-                        parentId = alb.parentId,
-                        parentUuid = alb.parentId?.let { albumUuidById[it] },
-                        name = alb.name,
-                        coverPath = alb.coverPath,
-                        sortOrder = alb.sortOrder,
-                        createdAtMs = alb.createdAtMs,
-                        updatedAtMs = alb.updatedAtMs,
-                        isDeleted = alb.isDeleted,
-                    )
-                }
-                if (existing != null) {
-                    if (!isPatch || updatedAtMs >= existing.updatedAtMs) {
-                        val updatedEntity = CustomAlbumEntity(
-                            albumId = existing.albumId,
-                            parentId = existing.parentId,
-                            name = name.ifBlank { existing.name },
-                            coverPath = coverPath ?: existing.coverPath,
-                            sortOrder = sortOrder,
-                            createdAtMs = existing.createdAtMs,
-                            updatedAtMs = updatedAtMs,
-                            albumUuid = au,
-                            isDeleted = isDeleted,
-                        )
-                        database.customAlbumDao().upsertAlbum(updatedEntity)
-                        existing.name = updatedEntity.name
-                        existing.coverPath = updatedEntity.coverPath
-                        existing.sortOrder = sortOrder
-                        existing.updatedAtMs = updatedAtMs
-                        existing.isDeleted = isDeleted
-                        albumsByUuid[au] = existing
-                        albumUuidById[existing.albumId] = au
-                        seedLwwClock(lwwClocks, "album:$au:upsert", updatedAtMs)
-                        seedLwwClock(lwwClocks, "album:$au:isDeleted", updatedAtMs)
-                        seedLwwClock(lwwClocks, "album:$au:parentUuid", updatedAtMs)
-                        if (isDeleted) {
-                            pendingParents += Triple(au, null, null)
-                        } else {
-                            pendingParents += Triple(au, explicitParentUuid, rawParentId)
-                        }
-                    }
-                } else {
-                    val insertedId = database.customAlbumDao().insertAlbum(
-                        CustomAlbumEntity(
-                            parentId = null,
-                            name = name,
-                            coverPath = coverPath,
-                            sortOrder = sortOrder,
-                            createdAtMs = createdAtMs,
-                            updatedAtMs = updatedAtMs,
-                            albumUuid = au,
-                            isDeleted = isDeleted,
-                        ),
-                    )
-                    val state = AlbumState(
-                        albumId = insertedId,
-                        albumUuid = au,
-                        parentId = null,
-                        parentUuid = null,
-                        name = name,
-                        coverPath = coverPath,
-                        sortOrder = sortOrder,
-                        createdAtMs = createdAtMs,
-                        updatedAtMs = updatedAtMs,
-                        isDeleted = isDeleted,
-                    )
-                    albumsByUuid[au] = state
-                    albumUuidById[insertedId] = au
-                    seedLwwClock(lwwClocks, "album:$au:upsert", updatedAtMs)
-                    seedLwwClock(lwwClocks, "album:$au:isDeleted", updatedAtMs)
-                    seedLwwClock(lwwClocks, "album:$au:parentUuid", updatedAtMs)
-                    if (isDeleted) {
-                        pendingParents += Triple(au, null, null)
-                    } else {
-                        pendingParents += Triple(au, explicitParentUuid, rawParentId)
-                    }
-                }
-            }
-            val desiredParentUuid = HashMap<String, String?>(albumsByUuid.size)
-            albumsByUuid.forEach { (k, st) ->
-                desiredParentUuid[k] = if (st.isDeleted) null else st.parentUuid
-            }
-            val resolvedPending = ArrayList<Pair<String, String?>>(pendingParents.size)
-            for ((au, explicitParentUuid, rawParentId) in pendingParents) {
-                val state = albumsByUuid[au] ?: continue
-                val pUuid = if (state.isDeleted) {
-                    null
-                } else {
-                    val rawResolved = explicitParentUuid ?: rawParentId?.let { incomingAlbumIdToUuid[it] ?: "alb-$it" }
-                    rawResolved?.takeIf { candidate -> albumsByUuid[candidate]?.isDeleted == false }
-                }
-                desiredParentUuid[au] = pUuid
-                resolvedPending += au to pUuid
-            }
-            for ((au, pUuid) in resolvedPending) {
-                val state = albumsByUuid[au] ?: continue
-                val resolvedParentId = if (pUuid != null && !wouldCreateAlbumCycle(au, pUuid, albumsByUuid, desiredParentUuid)) {
-                    albumsByUuid[pUuid]?.takeIf { !it.isDeleted }?.albumId
-                } else {
-                    null
-                }
-                val resolvedParentUuid = resolvedParentId?.let { albumUuidById[it] }
-                desiredParentUuid[au] = resolvedParentUuid
-                if (state.parentId != resolvedParentId) {
-                    database.customAlbumDao().updateParent(state.albumId, resolvedParentId, state.updatedAtMs)
-                    state.parentId = resolvedParentId
-                    state.parentUuid = resolvedParentUuid
-                }
-            }
+            applyCustomAlbumsTable(
+                albumRows = albumRows,
+                isPatch = isPatch,
+                now = now,
+                lwwClocks = lwwClocks,
+                albumsByUuid = albumsByUuid,
+                albumUuidById = albumUuidById,
+                incomingAlbumIdToUuid = incomingAlbumIdToUuid,
+            )
         }
 
         // 3. custom_album_media
         val albumMediaRows = tables["custom_album_media"].orEmpty()
         if (albumMediaRows.isNotEmpty()) {
-            val members = ArrayList<CustomAlbumMediaEntity>(albumMediaRows.size)
-            for (row in albumMediaRows) {
-                val au = row.optNullableString("albumUuid")
-                    ?: row.optLong("albumId", -1L).takeIf { it > 0L }?.let { incomingAlbumIdToUuid[it] ?: "alb-$it" }
-                    ?: continue
-                val albumState = albumsByUuid[au] ?: continue
-                if (albumState.isDeleted) continue
-                val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
-                if (fp in tombstones) continue
-                members += CustomAlbumMediaEntity(
-                    albumId = albumState.albumId,
-                    filePath = fp,
-                    addedAtMs = row.optLong("addedAtMs", now),
-                )
-            }
-            if (members.isNotEmpty()) {
-                members.chunked(SQL_CHUNK).forEach { chunk ->
-                    database.customAlbumDao().insertMembers(chunk)
-                }
-            }
+            applyCustomAlbumMediaBatch(
+                albumMediaRows = albumMediaRows,
+                libraryId = libraryId,
+                now = now,
+                pathByMediaKey = pathByMediaKey,
+                tombstones = tombstones,
+                albumsByUuid = albumsByUuid,
+                incomingAlbumIdToUuid = incomingAlbumIdToUuid,
+            )
         }
 
         // 4. user_tags
@@ -1172,324 +1195,35 @@ class PortableSnapshotSyncEngine(
         val incomingTagIdToUuid = HashMap<Long, String>()
         val supersededTagUuids = HashMap<String, Long>()
         if (tagRows.isNotEmpty()) {
-            for (row in tagRows) {
-                val incomingTagId = row.optLong("tagId", -1L).takeIf { it > 0L }
-                val tu = row.optNullableString("tagUuid")
-                    ?: incomingTagId?.let { "tag-$it" }
-                    ?: continue
-                if (incomingTagId != null) {
-                    incomingTagIdToUuid[incomingTagId] = tu
-                }
-                val rawName = row.optString("name", "")
-                val display = UserTagEntity.displayName(rawName).ifBlank { rawName }
-                val norm = UserTagEntity.normalizeName(row.optNullableString("normalizedName") ?: display)
-                    .ifBlank { row.optString("normalizedName", "") }
-                if (norm.isBlank()) continue
-                val colorHex = row.optNullableString("colorHex")
-                val pinned = row.optBoolean("pinned", false)
-                val isDeleted = row.optBoolean("isDeleted", false)
-                val createdAtMs = row.optLong("createdAtMs", now)
-                val updatedAtMs = row.optLong("updatedAtMs", now)
-
-                val supersededAt = supersededTagUuids[tu]
-                if (supersededAt != null && updatedAtMs <= supersededAt) continue
-
-                val existingByUuid = tagsByUuid[tu]
-                    ?: database.userTagDao().getByUuid(tu)?.let { tag ->
-                        TagState(tag.tagId, tu, tag.name, tag.normalizedName, tag.colorHex, tag.pinned, tag.createdAtMs, tag.updatedAtMs, tag.isDeleted)
-                    }
-                val existingByNorm = tagsByNorm[norm]
-                    ?: database.userTagDao().getByNormalizedNameAnyState(norm)?.let { tag ->
-                        val resolvedUuid = tag.tagUuid.ifBlank { tagUuidById[tag.tagId] ?: "" }
-                        TagState(tag.tagId, resolvedUuid, tag.name, tag.normalizedName, tag.colorHex, tag.pinned, tag.createdAtMs, tag.updatedAtMs, tag.isDeleted)
-                    }
-
-                if (existingByUuid != null) {
-                    val existing = existingByUuid
-                    if (!isPatch || updatedAtMs >= existing.updatedAtMs) {
-                        val conflict = tagsByNorm[norm]
-                            ?: database.userTagDao().getByNormalizedNameAnyState(norm)?.let { tag ->
-                                val cUuid = tag.tagUuid.ifBlank { tagUuidById[tag.tagId] ?: "tag-${tag.tagId}" }
-                                TagState(tag.tagId, cUuid, tag.name, tag.normalizedName, tag.colorHex, tag.pinned, tag.createdAtMs, tag.updatedAtMs, tag.isDeleted)
-                            }
-                        if (conflict != null && conflict.tagId != existing.tagId) {
-                            val conflictUuid = conflict.tagUuid.ifBlank { tagUuidById[conflict.tagId] ?: "tag-${conflict.tagId}" }
-                            if (conflict.isDeleted) {
-                                val retired = nextRetiredNormalizedName(conflict.tagId, norm, tagsByNorm)
-                                database.userTagDao().retireTombstonedNormalizedName(conflict.tagId, retired, conflict.updatedAtMs)
-                                if (tagsByNorm[norm]?.tagId == conflict.tagId) {
-                                    tagsByNorm.remove(norm)
-                                }
-                                conflict.normalizedName = retired
-                                tagsByNorm[retired] = conflict
-                            } else if (isDeleted) {
-                                // Incoming tombstone must not clobber active conflicting tag
-                                val retiredExistingNorm = nextRetiredNormalizedName(existing.tagId, existing.normalizedName, tagsByNorm)
-                                database.userTagDao().retireTag(existing.tagId, retiredExistingNorm, updatedAtMs)
-                                if (tagsByNorm[existing.normalizedName]?.tagId == existing.tagId) {
-                                    tagsByNorm.remove(existing.normalizedName)
-                                }
-                                existing.tagUuid = tu
-                                existing.normalizedName = retiredExistingNorm
-                                existing.updatedAtMs = updatedAtMs
-                                existing.isDeleted = true
-                                tagsByUuid[tu] = existing
-                                tagsByNorm[retiredExistingNorm] = existing
-                                tagsByNorm[norm] = conflict
-                                tagUuidById[existing.tagId] = tu
-                                seedLwwClock(lwwClocks, "tag:$tu:upsert", updatedAtMs)
-                                seedLwwClock(lwwClocks, "tag:$tu:isDeleted", updatedAtMs)
-                                continue
-                            } else {
-                                val incomingWins = incomingTagWinsActiveCollision(
-                                    incomingUpdatedAt = updatedAtMs,
-                                    incomingUuid = tu,
-                                    conflictUpdatedAt = conflict.updatedAtMs,
-                                    conflictUuid = conflictUuid,
-                                )
-                                if (!incomingWins) {
-                                    // Preserve newer/winning active conflict and keep existing at its safe normalizedName
-                                    tagsByNorm[norm] = conflict
-                                    tagsByUuid[conflictUuid] = conflict
-                                    tagsByNorm[existing.normalizedName] = existing
-                                    continue
-                                }
-                                // Incoming wins active collision: migrate refs from conflict -> existing, then retire conflict
-                                val migratedPaths = collectTagFilePaths(conflict.tagId)
-                                if (migratedPaths.isNotEmpty()) {
-                                    database.userTagDao().copyRefsToTag(conflict.tagId, existing.tagId)
-                                    database.userTagDao().deleteRefsByTagId(conflict.tagId)
-                                    touchedPaths += migratedPaths
-                                }
-                                val retired = nextRetiredNormalizedName(conflict.tagId, norm, tagsByNorm)
-                                val prevConflictUpdatedAt = conflict.updatedAtMs
-                                database.userTagDao().retireTag(conflict.tagId, retired, prevConflictUpdatedAt)
-                                if (tagsByNorm[norm]?.tagId == conflict.tagId) {
-                                    tagsByNorm.remove(norm)
-                                }
-                                conflict.normalizedName = retired
-                                conflict.isDeleted = true
-                                tagsByNorm[retired] = conflict
-                                tagsByUuid[conflictUuid] = conflict
-                                tagUuidAliasForRefs[conflictUuid] = tu
-                                supersededTagUuids[conflictUuid] = prevConflictUpdatedAt
-                                seedLwwClock(lwwClocks, "tag:$conflictUuid:isDeleted", updatedAtMs)
-                                seedLwwClock(lwwClocks, "tag:$conflictUuid:upsert", updatedAtMs)
-                            }
-                        }
-                        val updatedEntity = UserTagEntity(
-                            tagId = existing.tagId,
-                            name = display.ifBlank { existing.name },
-                            normalizedName = norm,
-                            colorHex = colorHex ?: existing.colorHex,
-                            pinned = pinned,
-                            createdAtMs = existing.createdAtMs,
-                            updatedAtMs = updatedAtMs,
-                            tagUuid = tu,
-                            isDeleted = isDeleted,
-                        )
-                        database.userTagDao().upsertTag(updatedEntity)
-                        if (!isDeleted) {
-                            tagUuidAliasForRefs.remove(tu)
-                            supersededTagUuids.remove(tu)
-                        }
-                        if (tagsByNorm[existing.normalizedName]?.tagId == existing.tagId) {
-                            tagsByNorm.remove(existing.normalizedName)
-                        }
-                        existing.tagUuid = tu
-                        existing.name = updatedEntity.name
-                        existing.normalizedName = norm
-                        existing.colorHex = updatedEntity.colorHex
-                        existing.pinned = pinned
-                        existing.updatedAtMs = updatedAtMs
-                        existing.isDeleted = isDeleted
-                        tagsByUuid[tu] = existing
-                        tagsByNorm[norm] = existing
-                        tagUuidById[existing.tagId] = tu
-                        touchedPaths += collectTagFilePaths(existing.tagId)
-                        seedLwwClock(lwwClocks, "tag:$tu:upsert", updatedAtMs)
-                        seedLwwClock(lwwClocks, "tag:$tu:isDeleted", updatedAtMs)
-                    }
-                } else if (existingByNorm != null) {
-                    val prevUuid = existingByNorm.tagUuid
-                    if (prevUuid.isBlank()) {
-                        // Legacy un-UUID'd row: safe to claim in place with tu
-                        if (!isPatch || updatedAtMs >= existingByNorm.updatedAtMs) {
-                            val updatedEntity = UserTagEntity(
-                                tagId = existingByNorm.tagId,
-                                name = display.ifBlank { existingByNorm.name },
-                                normalizedName = norm,
-                                colorHex = colorHex ?: existingByNorm.colorHex,
-                                pinned = pinned,
-                                createdAtMs = existingByNorm.createdAtMs,
-                                updatedAtMs = updatedAtMs,
-                                tagUuid = tu,
-                                isDeleted = isDeleted,
-                            )
-                            database.userTagDao().upsertTag(updatedEntity)
-                            if (!isDeleted) {
-                                tagUuidAliasForRefs.remove(tu)
-                                supersededTagUuids.remove(tu)
-                            }
-                            existingByNorm.tagUuid = tu
-                            existingByNorm.name = updatedEntity.name
-                            existingByNorm.normalizedName = norm
-                            existingByNorm.colorHex = updatedEntity.colorHex
-                            existingByNorm.pinned = pinned
-                            existingByNorm.updatedAtMs = updatedAtMs
-                            existingByNorm.isDeleted = isDeleted
-                            tagsByUuid[tu] = existingByNorm
-                            tagsByNorm[norm] = existingByNorm
-                            tagUuidById[existingByNorm.tagId] = tu
-                            touchedPaths += collectTagFilePaths(existingByNorm.tagId)
-                            seedLwwClock(lwwClocks, "tag:$tu:upsert", updatedAtMs)
-                            seedLwwClock(lwwClocks, "tag:$tu:isDeleted", updatedAtMs)
-                        }
-                    } else if (existingByNorm.isDeleted) {
-                        // Case A: tombstoned row with different prevUuid — never hijack its tagId
-                        if (!isDeleted) {
-                            val retired = nextRetiredNormalizedName(existingByNorm.tagId, norm, tagsByNorm)
-                            database.userTagDao().retireTombstonedNormalizedName(existingByNorm.tagId, retired, existingByNorm.updatedAtMs)
-                            if (tagsByNorm[norm]?.tagId == existingByNorm.tagId) {
-                                tagsByNorm.remove(norm)
-                            }
-                            existingByNorm.normalizedName = retired
-                            tagsByNorm[retired] = existingByNorm
-                            tagsByUuid[prevUuid] = existingByNorm
-                            tagUuidById[existingByNorm.tagId] = prevUuid
-
-                            val insertedId = database.userTagDao().insertTag(
-                                UserTagEntity(
-                                    name = display,
-                                    normalizedName = norm,
-                                    colorHex = colorHex,
-                                    pinned = pinned,
-                                    createdAtMs = createdAtMs,
-                                    updatedAtMs = updatedAtMs,
-                                    tagUuid = tu,
-                                    isDeleted = false,
-                                ),
-                            )
-                            val resolvedId = if (insertedId > 0L) insertedId else database.userTagDao().getByNormalizedNameAnyState(norm)?.tagId ?: continue
-                            val state = TagState(resolvedId, tu, display, norm, colorHex, pinned, createdAtMs, updatedAtMs, false)
-                            tagUuidAliasForRefs.remove(tu)
-                            supersededTagUuids.remove(tu)
-                            tagsByUuid[tu] = state
-                            tagsByNorm[norm] = state
-                            tagUuidById[resolvedId] = tu
-                            seedLwwClock(lwwClocks, "tag:$tu:upsert", updatedAtMs)
-                            seedLwwClock(lwwClocks, "tag:$tu:isDeleted", updatedAtMs)
-                        }
-                    } else if (!isDeleted) {
-                        // Case B: active row with different prevUuid — LWW + UUID tie-break without hijacking prevUuid's tagId
-                        val incomingWins = incomingTagWinsActiveCollision(
-                            incomingUpdatedAt = updatedAtMs,
-                            incomingUuid = tu,
-                            conflictUpdatedAt = existingByNorm.updatedAtMs,
-                            conflictUuid = prevUuid,
-                        )
-                        if (!incomingWins) {
-                            tagUuidAliasForRefs[tu] = prevUuid
-                            continue
-                        }
-                        val migratedPaths = collectTagFilePaths(existingByNorm.tagId)
-                        val retired = nextRetiredNormalizedName(existingByNorm.tagId, norm, tagsByNorm)
-                        val prevUpdatedAtMs = existingByNorm.updatedAtMs
-                        database.userTagDao().retireTag(existingByNorm.tagId, retired, prevUpdatedAtMs)
-                        if (tagsByNorm[norm]?.tagId == existingByNorm.tagId) {
-                            tagsByNorm.remove(norm)
-                        }
-                        existingByNorm.normalizedName = retired
-                        existingByNorm.isDeleted = true
-                        tagsByNorm[retired] = existingByNorm
-                        tagsByUuid[prevUuid] = existingByNorm
-                        tagUuidById[existingByNorm.tagId] = prevUuid
-                        supersededTagUuids[prevUuid] = prevUpdatedAtMs
-                        seedLwwClock(lwwClocks, "tag:$prevUuid:isDeleted", updatedAtMs)
-                        seedLwwClock(lwwClocks, "tag:$prevUuid:upsert", updatedAtMs)
-
-                        val insertedId = database.userTagDao().insertTag(
-                            UserTagEntity(
-                                name = display,
-                                normalizedName = norm,
-                                colorHex = colorHex,
-                                pinned = pinned,
-                                createdAtMs = createdAtMs,
-                                updatedAtMs = updatedAtMs,
-                                tagUuid = tu,
-                                isDeleted = false,
-                            ),
-                        )
-                        val resolvedId = if (insertedId > 0L) insertedId else database.userTagDao().getByNormalizedNameAnyState(norm)?.tagId ?: continue
-                        if (migratedPaths.isNotEmpty()) {
-                            database.userTagDao().copyRefsToTag(existingByNorm.tagId, resolvedId)
-                            database.userTagDao().deleteRefsByTagId(existingByNorm.tagId)
-                            touchedPaths += migratedPaths
-                        }
-                        val state = TagState(resolvedId, tu, display, norm, colorHex, pinned, createdAtMs, updatedAtMs, false)
-                        tagUuidAliasForRefs[prevUuid] = tu
-                        tagUuidAliasForRefs.remove(tu)
-                        supersededTagUuids.remove(tu)
-                        tagsByUuid[tu] = state
-                        tagsByNorm[norm] = state
-                        tagUuidById[resolvedId] = tu
-                        touchedPaths += collectTagFilePaths(resolvedId)
-                        seedLwwClock(lwwClocks, "tag:$tu:upsert", updatedAtMs)
-                        seedLwwClock(lwwClocks, "tag:$tu:isDeleted", updatedAtMs)
-                    }
-                } else {
-                    val insertedId = database.userTagDao().insertTag(
-                        UserTagEntity(
-                            name = display,
-                            normalizedName = norm,
-                            colorHex = colorHex,
-                            pinned = pinned,
-                            createdAtMs = createdAtMs,
-                            updatedAtMs = updatedAtMs,
-                            tagUuid = tu,
-                            isDeleted = isDeleted,
-                        ),
-                    )
-                    val resolvedId = if (insertedId > 0L) insertedId else database.userTagDao().getByNormalizedNameAnyState(norm)?.tagId ?: continue
-                    val state = TagState(resolvedId, tu, display, norm, colorHex, pinned, createdAtMs, updatedAtMs, isDeleted)
-                    if (!isDeleted) {
-                        tagUuidAliasForRefs.remove(tu)
-                        supersededTagUuids.remove(tu)
-                    }
-                    tagsByUuid[tu] = state
-                    tagsByNorm[norm] = state
-                    tagUuidById[resolvedId] = tu
-                    seedLwwClock(lwwClocks, "tag:$tu:upsert", updatedAtMs)
-                    seedLwwClock(lwwClocks, "tag:$tu:isDeleted", updatedAtMs)
-                }
-            }
+            applyUserTagsTable(
+                tagRows = tagRows,
+                isPatch = isPatch,
+                now = now,
+                lwwClocks = lwwClocks,
+                tagsByUuid = tagsByUuid,
+                tagsByNorm = tagsByNorm,
+                tagUuidById = tagUuidById,
+                tagUuidAliasForRefs = tagUuidAliasForRefs,
+                touchedPaths = touchedPaths,
+                incomingTagIdToUuid = incomingTagIdToUuid,
+                supersededTagUuids = supersededTagUuids,
+            )
         }
 
         // 5. media_tag_refs
         val tagRefRows = tables["media_tag_refs"].orEmpty()
         if (tagRefRows.isNotEmpty()) {
-            val refs = ArrayList<MediaTagRefEntity>(tagRefRows.size)
-            for (row in tagRefRows) {
-                val rawTu = row.optNullableString("tagUuid")
-                    ?: row.optLong("tagId", -1L).takeIf { it > 0L }?.let { incomingTagIdToUuid[it] ?: "tag-$it" }
-                    ?: continue
-                val tu = resolveTagUuidAlias(rawTu, tagUuidAliasForRefs)
-                val tagState = tagsByUuid[tu] ?: continue
-                if (tagState.isDeleted) continue
-                val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
-                if (fp in tombstones) continue
-                refs += MediaTagRefEntity(
-                    filePath = fp,
-                    tagId = tagState.tagId,
-                    createdAtMs = row.optLong("createdAtMs", now),
-                )
-                touchedPaths += fp
-            }
-            if (refs.isNotEmpty()) {
-                refs.chunked(SQL_CHUNK).forEach { chunk ->
-                    database.userTagDao().insertRefs(chunk)
-                }
-            }
+            applyMediaTagRefsBatch(
+                tagRefRows = tagRefRows,
+                libraryId = libraryId,
+                now = now,
+                pathByMediaKey = pathByMediaKey,
+                tombstones = tombstones,
+                tagsByUuid = tagsByUuid,
+                tagUuidAliasForRefs = tagUuidAliasForRefs,
+                incomingTagIdToUuid = incomingTagIdToUuid,
+                touchedPaths = touchedPaths,
+            )
         }
 
         // 6. AI tables — strictly skipped in lite edition
@@ -1508,6 +1242,602 @@ class PortableSnapshotSyncEngine(
         return seenMediaPaths
     }
 
+    private fun applyDeletionTombstonesBatch(
+        rows: List<JSONObject>,
+        libraryId: String,
+        pathByMediaKey: Map<String, String>,
+        tombstones: MutableSet<String>,
+        pathsToPurge: MutableSet<String>,
+    ) {
+        for (row in rows) {
+            val fp = resolveFilePath(row, libraryId, pathByMediaKey)
+            if (!fp.isNullOrBlank()) {
+                tombstones += fp
+                pathsToPurge += fp
+            }
+        }
+    }
+
+    private suspend fun applyMediaBatch(
+        mediaRows: List<JSONObject>,
+        libraryId: String,
+        isPatch: Boolean,
+        now: Long,
+        pathByMediaKey: MutableMap<String, String>,
+        tombstones: Set<String>,
+        seenMediaPaths: MutableSet<String>,
+        syncedOnlinePaths: MutableSet<String>,
+        touchedPaths: MutableSet<String>,
+    ) {
+        if (mediaRows.isEmpty()) return
+        val candidatePaths = mediaRows.mapNotNull { resolveFilePath(it, libraryId, pathByMediaKey) }
+        val existingMedia = if (candidatePaths.isEmpty()) {
+            emptyMap()
+        } else {
+            candidatePaths.chunked(SQL_CHUNK).flatMap { chunk ->
+                database.mediaDao().getByFilePathsLight(chunk)
+            }.associateBy { it.filePath }
+        }
+
+        val toUpsert = ArrayList<MediaEntity>(mediaRows.size)
+        for (row in mediaRows) {
+            val relPath = row.optNullableString("relativePath")
+                ?: MediaLocator.parseExternalPath(row.optString("filePath", ""))?.relativePath
+            val extPath = when {
+                !relPath.isNullOrBlank() -> MediaLocator.toExternalPath(libraryId, relPath)
+                else -> row.optNullableString("filePath")
+            } ?: continue
+            if (extPath in tombstones) continue
+
+            seenMediaPaths += extPath
+            syncedOnlinePaths += extPath
+            touchedPaths += extPath
+
+            val mk = row.optNullableString("mediaKey")
+            if (!mk.isNullOrBlank()) {
+                pathByMediaKey[mk] = extPath
+            }
+
+            val existing = existingMedia[extPath]
+            val incomingTier = normalizeSyncTier(row.optNullableString("syncTier"))
+            val existingRank = tierRank(existing?.syncTier)
+            val incomingRank = tierRank(incomingTier)
+
+            val entity = if (isPatch && existing != null && existingRank > incomingRank) {
+                // Never downgrade PC_HIGH metadata/AI fields to MOBILE_FALLBACK
+                existing.copy(
+                    mediaKey = existing.mediaKey?.takeIf { it.isNotBlank() } ?: mk,
+                    isOnline = true,
+                    syncTier = existing.syncTier,
+                )
+            } else {
+                buildMediaEntity(
+                    row = row,
+                    extPath = extPath,
+                    libraryId = libraryId,
+                    relPath = relPath,
+                    existing = existing,
+                    now = now,
+                )
+            }
+            toUpsert += entity
+        }
+        if (toUpsert.isNotEmpty()) {
+            toUpsert.chunked(SQL_CHUNK).forEach { chunk ->
+                database.mediaDao().insertAll(chunk)
+            }
+        }
+    }
+
+    private suspend fun applyCustomAlbumsTable(
+        albumRows: List<JSONObject>,
+        isPatch: Boolean,
+        now: Long,
+        lwwClocks: MutableMap<String, Pair<Long, String>>,
+        albumsByUuid: MutableMap<String, AlbumState>,
+        albumUuidById: MutableMap<Long, String>,
+        incomingAlbumIdToUuid: MutableMap<Long, String>,
+    ) {
+        val pendingParents = ArrayList<Triple<String, String?, Long?>>()
+        for (row in albumRows) {
+            val incomingAlbumId = row.optLong("albumId", -1L).takeIf { it > 0L }
+            val au = row.optNullableString("albumUuid")
+                ?: incomingAlbumId?.let { "alb-$it" }
+                ?: continue
+            if (incomingAlbumId != null) {
+                incomingAlbumIdToUuid[incomingAlbumId] = au
+            }
+            val explicitParentUuid = row.optNullableString("parentUuid")
+            val rawParentId = row.optLong("parentId", -1L).takeIf { it > 0L }
+            val isDeleted = row.optBoolean("isDeleted", false)
+            val name = row.optString("name", "")
+            val coverPath = row.optNullableString("coverPath")
+            val sortOrder = row.optInt("sortOrder", 0)
+            val createdAtMs = row.optLong("createdAtMs", now)
+            val updatedAtMs = row.optLong("updatedAtMs", now)
+
+            val existing = albumsByUuid[au] ?: database.customAlbumDao().getAlbumByUuid(au)?.let { alb ->
+                AlbumState(
+                    albumId = alb.albumId,
+                    albumUuid = au,
+                    parentId = alb.parentId,
+                    parentUuid = alb.parentId?.let { albumUuidById[it] },
+                    name = alb.name,
+                    coverPath = alb.coverPath,
+                    sortOrder = alb.sortOrder,
+                    createdAtMs = alb.createdAtMs,
+                    updatedAtMs = alb.updatedAtMs,
+                    isDeleted = alb.isDeleted,
+                )
+            }
+            if (existing != null) {
+                if (!isPatch || updatedAtMs >= existing.updatedAtMs) {
+                    val updatedEntity = CustomAlbumEntity(
+                        albumId = existing.albumId,
+                        parentId = existing.parentId,
+                        name = name.ifBlank { existing.name },
+                        coverPath = coverPath ?: existing.coverPath,
+                        sortOrder = sortOrder,
+                        createdAtMs = existing.createdAtMs,
+                        updatedAtMs = updatedAtMs,
+                        albumUuid = au,
+                        isDeleted = isDeleted,
+                    )
+                    database.customAlbumDao().upsertAlbum(updatedEntity)
+                    existing.name = updatedEntity.name
+                    existing.coverPath = updatedEntity.coverPath
+                    existing.sortOrder = sortOrder
+                    existing.updatedAtMs = updatedAtMs
+                    existing.isDeleted = isDeleted
+                    albumsByUuid[au] = existing
+                    albumUuidById[existing.albumId] = au
+                    seedLwwClock(lwwClocks, "album:$au:upsert", updatedAtMs)
+                    seedLwwClock(lwwClocks, "album:$au:isDeleted", updatedAtMs)
+                    seedLwwClock(lwwClocks, "album:$au:parentUuid", updatedAtMs)
+                    if (isDeleted) {
+                        pendingParents += Triple(au, null, null)
+                    } else {
+                        pendingParents += Triple(au, explicitParentUuid, rawParentId)
+                    }
+                }
+            } else {
+                val insertedId = database.customAlbumDao().insertAlbum(
+                    CustomAlbumEntity(
+                        parentId = null,
+                        name = name,
+                        coverPath = coverPath,
+                        sortOrder = sortOrder,
+                        createdAtMs = createdAtMs,
+                        updatedAtMs = updatedAtMs,
+                        albumUuid = au,
+                        isDeleted = isDeleted,
+                    ),
+                )
+                val state = AlbumState(
+                    albumId = insertedId,
+                    albumUuid = au,
+                    parentId = null,
+                    parentUuid = null,
+                    name = name,
+                    coverPath = coverPath,
+                    sortOrder = sortOrder,
+                    createdAtMs = createdAtMs,
+                    updatedAtMs = updatedAtMs,
+                    isDeleted = isDeleted,
+                )
+                albumsByUuid[au] = state
+                albumUuidById[insertedId] = au
+                seedLwwClock(lwwClocks, "album:$au:upsert", updatedAtMs)
+                seedLwwClock(lwwClocks, "album:$au:isDeleted", updatedAtMs)
+                seedLwwClock(lwwClocks, "album:$au:parentUuid", updatedAtMs)
+                if (isDeleted) {
+                    pendingParents += Triple(au, null, null)
+                } else {
+                    pendingParents += Triple(au, explicitParentUuid, rawParentId)
+                }
+            }
+        }
+        val desiredParentUuid = HashMap<String, String?>(albumsByUuid.size)
+        albumsByUuid.forEach { (k, st) ->
+            desiredParentUuid[k] = if (st.isDeleted) null else st.parentUuid
+        }
+        val resolvedPending = ArrayList<Pair<String, String?>>(pendingParents.size)
+        for ((au, explicitParentUuid, rawParentId) in pendingParents) {
+            val state = albumsByUuid[au] ?: continue
+            val pUuid = if (state.isDeleted) {
+                null
+            } else {
+                val rawResolved = explicitParentUuid ?: rawParentId?.let { incomingAlbumIdToUuid[it] ?: "alb-$it" }
+                rawResolved?.takeIf { candidate -> albumsByUuid[candidate]?.isDeleted == false }
+            }
+            desiredParentUuid[au] = pUuid
+            resolvedPending += au to pUuid
+        }
+        for ((au, pUuid) in resolvedPending) {
+            val state = albumsByUuid[au] ?: continue
+            val resolvedParentId = if (pUuid != null && !wouldCreateAlbumCycle(au, pUuid, albumsByUuid, desiredParentUuid)) {
+                albumsByUuid[pUuid]?.takeIf { !it.isDeleted }?.albumId
+            } else {
+                null
+            }
+            val resolvedParentUuid = resolvedParentId?.let { albumUuidById[it] }
+            desiredParentUuid[au] = resolvedParentUuid
+            if (state.parentId != resolvedParentId) {
+                database.customAlbumDao().updateParent(state.albumId, resolvedParentId, state.updatedAtMs)
+                state.parentId = resolvedParentId
+                state.parentUuid = resolvedParentUuid
+            }
+        }
+    }
+
+    private suspend fun applyCustomAlbumMediaBatch(
+        albumMediaRows: List<JSONObject>,
+        libraryId: String,
+        now: Long,
+        pathByMediaKey: Map<String, String>,
+        tombstones: Set<String>,
+        albumsByUuid: Map<String, AlbumState>,
+        incomingAlbumIdToUuid: Map<Long, String>,
+    ) {
+        if (albumMediaRows.isEmpty()) return
+        val members = ArrayList<CustomAlbumMediaEntity>(albumMediaRows.size)
+        for (row in albumMediaRows) {
+            val au = row.optNullableString("albumUuid")
+                ?: row.optLong("albumId", -1L).takeIf { it > 0L }?.let { incomingAlbumIdToUuid[it] ?: "alb-$it" }
+                ?: continue
+            val albumState = albumsByUuid[au] ?: continue
+            if (albumState.isDeleted) continue
+            val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
+            if (fp in tombstones) continue
+            members += CustomAlbumMediaEntity(
+                albumId = albumState.albumId,
+                filePath = fp,
+                addedAtMs = row.optLong("addedAtMs", now),
+            )
+        }
+        if (members.isNotEmpty()) {
+            members.chunked(SQL_CHUNK).forEach { chunk ->
+                database.customAlbumDao().insertMembers(chunk)
+            }
+        }
+    }
+
+    private suspend fun applyUserTagsTable(
+        tagRows: List<JSONObject>,
+        isPatch: Boolean,
+        now: Long,
+        lwwClocks: MutableMap<String, Pair<Long, String>>,
+        tagsByUuid: MutableMap<String, TagState>,
+        tagsByNorm: MutableMap<String, TagState>,
+        tagUuidById: MutableMap<Long, String>,
+        tagUuidAliasForRefs: MutableMap<String, String>,
+        touchedPaths: MutableSet<String>,
+        incomingTagIdToUuid: MutableMap<Long, String>,
+        supersededTagUuids: MutableMap<String, Long>,
+    ) {
+        for (row in tagRows) {
+            val incomingTagId = row.optLong("tagId", -1L).takeIf { it > 0L }
+            val tu = row.optNullableString("tagUuid")
+                ?: incomingTagId?.let { "tag-$it" }
+                ?: continue
+            if (incomingTagId != null) {
+                incomingTagIdToUuid[incomingTagId] = tu
+            }
+            val rawName = row.optString("name", "")
+            val display = UserTagEntity.displayName(rawName).ifBlank { rawName }
+            val norm = UserTagEntity.normalizeName(row.optNullableString("normalizedName") ?: display)
+                .ifBlank { row.optString("normalizedName", "") }
+            if (norm.isBlank()) continue
+            val colorHex = row.optNullableString("colorHex")
+            val pinned = row.optBoolean("pinned", false)
+            val isDeleted = row.optBoolean("isDeleted", false)
+            val createdAtMs = row.optLong("createdAtMs", now)
+            val updatedAtMs = row.optLong("updatedAtMs", now)
+
+            val supersededAt = supersededTagUuids[tu]
+            if (supersededAt != null && updatedAtMs <= supersededAt) continue
+
+            val existingByUuid = tagsByUuid[tu]
+                ?: database.userTagDao().getByUuid(tu)?.let { tag ->
+                    TagState(tag.tagId, tu, tag.name, tag.normalizedName, tag.colorHex, tag.pinned, tag.createdAtMs, tag.updatedAtMs, tag.isDeleted)
+                }
+            val existingByNorm = tagsByNorm[norm]
+                ?: database.userTagDao().getByNormalizedNameAnyState(norm)?.let { tag ->
+                    val resolvedUuid = tag.tagUuid.ifBlank { tagUuidById[tag.tagId] ?: "" }
+                    TagState(tag.tagId, resolvedUuid, tag.name, tag.normalizedName, tag.colorHex, tag.pinned, tag.createdAtMs, tag.updatedAtMs, tag.isDeleted)
+                }
+
+            if (existingByUuid != null) {
+                val existing = existingByUuid
+                if (!isPatch || updatedAtMs >= existing.updatedAtMs) {
+                    val conflict = tagsByNorm[norm]
+                        ?: database.userTagDao().getByNormalizedNameAnyState(norm)?.let { tag ->
+                            val cUuid = tag.tagUuid.ifBlank { tagUuidById[tag.tagId] ?: "tag-${tag.tagId}" }
+                            TagState(tag.tagId, cUuid, tag.name, tag.normalizedName, tag.colorHex, tag.pinned, tag.createdAtMs, tag.updatedAtMs, tag.isDeleted)
+                        }
+                    if (conflict != null && conflict.tagId != existing.tagId) {
+                        val conflictUuid = conflict.tagUuid.ifBlank { tagUuidById[conflict.tagId] ?: "tag-${conflict.tagId}" }
+                        if (conflict.isDeleted) {
+                            val retired = nextRetiredNormalizedName(conflict.tagId, norm, tagsByNorm)
+                            database.userTagDao().retireTombstonedNormalizedName(conflict.tagId, retired, conflict.updatedAtMs)
+                            if (tagsByNorm[norm]?.tagId == conflict.tagId) {
+                                tagsByNorm.remove(norm)
+                            }
+                            conflict.normalizedName = retired
+                            tagsByNorm[retired] = conflict
+                        } else if (isDeleted) {
+                            val retiredExistingNorm = nextRetiredNormalizedName(existing.tagId, existing.normalizedName, tagsByNorm)
+                            database.userTagDao().retireTag(existing.tagId, retiredExistingNorm, updatedAtMs)
+                            if (tagsByNorm[existing.normalizedName]?.tagId == existing.tagId) {
+                                tagsByNorm.remove(existing.normalizedName)
+                            }
+                            existing.tagUuid = tu
+                            existing.normalizedName = retiredExistingNorm
+                            existing.updatedAtMs = updatedAtMs
+                            existing.isDeleted = true
+                            tagsByUuid[tu] = existing
+                            tagsByNorm[retiredExistingNorm] = existing
+                            tagsByNorm[norm] = conflict
+                            tagUuidById[existing.tagId] = tu
+                            seedLwwClock(lwwClocks, "tag:$tu:upsert", updatedAtMs)
+                            seedLwwClock(lwwClocks, "tag:$tu:isDeleted", updatedAtMs)
+                            continue
+                        } else {
+                            val incomingWins = incomingTagWinsActiveCollision(
+                                incomingUpdatedAt = updatedAtMs,
+                                incomingUuid = tu,
+                                conflictUpdatedAt = conflict.updatedAtMs,
+                                conflictUuid = conflictUuid,
+                            )
+                            if (!incomingWins) {
+                                tagsByNorm[norm] = conflict
+                                tagsByUuid[conflictUuid] = conflict
+                                tagsByNorm[existing.normalizedName] = existing
+                                continue
+                            }
+                            val migratedPaths = collectTagFilePaths(conflict.tagId)
+                            if (migratedPaths.isNotEmpty()) {
+                                database.userTagDao().copyRefsToTag(conflict.tagId, existing.tagId)
+                                database.userTagDao().deleteRefsByTagId(conflict.tagId)
+                                touchedPaths += migratedPaths
+                            }
+                            val retired = nextRetiredNormalizedName(conflict.tagId, norm, tagsByNorm)
+                            val prevConflictUpdatedAt = conflict.updatedAtMs
+                            database.userTagDao().retireTag(conflict.tagId, retired, prevConflictUpdatedAt)
+                            if (tagsByNorm[norm]?.tagId == conflict.tagId) {
+                                tagsByNorm.remove(norm)
+                            }
+                            conflict.normalizedName = retired
+                            conflict.isDeleted = true
+                            tagsByNorm[retired] = conflict
+                            tagsByUuid[conflictUuid] = conflict
+                            tagUuidAliasForRefs[conflictUuid] = tu
+                            supersededTagUuids[conflictUuid] = prevConflictUpdatedAt
+                            seedLwwClock(lwwClocks, "tag:$conflictUuid:isDeleted", updatedAtMs)
+                            seedLwwClock(lwwClocks, "tag:$conflictUuid:upsert", updatedAtMs)
+                        }
+                    }
+                    val updatedEntity = UserTagEntity(
+                        tagId = existing.tagId,
+                        name = display.ifBlank { existing.name },
+                        normalizedName = norm,
+                        colorHex = colorHex ?: existing.colorHex,
+                        pinned = pinned,
+                        createdAtMs = existing.createdAtMs,
+                        updatedAtMs = updatedAtMs,
+                        tagUuid = tu,
+                        isDeleted = isDeleted,
+                    )
+                    database.userTagDao().upsertTag(updatedEntity)
+                    if (!isDeleted) {
+                        tagUuidAliasForRefs.remove(tu)
+                        supersededTagUuids.remove(tu)
+                    }
+                    if (tagsByNorm[existing.normalizedName]?.tagId == existing.tagId) {
+                        tagsByNorm.remove(existing.normalizedName)
+                    }
+                    existing.tagUuid = tu
+                    existing.name = updatedEntity.name
+                    existing.normalizedName = norm
+                    existing.colorHex = updatedEntity.colorHex
+                    existing.pinned = pinned
+                    existing.updatedAtMs = updatedAtMs
+                    existing.isDeleted = isDeleted
+                    tagsByUuid[tu] = existing
+                    tagsByNorm[norm] = existing
+                    tagUuidById[existing.tagId] = tu
+                    touchedPaths += collectTagFilePaths(existing.tagId)
+                    seedLwwClock(lwwClocks, "tag:$tu:upsert", updatedAtMs)
+                    seedLwwClock(lwwClocks, "tag:$tu:isDeleted", updatedAtMs)
+                }
+            } else if (existingByNorm != null) {
+                val prevUuid = existingByNorm.tagUuid
+                if (prevUuid.isBlank()) {
+                    if (!isPatch || updatedAtMs >= existingByNorm.updatedAtMs) {
+                        val updatedEntity = UserTagEntity(
+                            tagId = existingByNorm.tagId,
+                            name = display.ifBlank { existingByNorm.name },
+                            normalizedName = norm,
+                            colorHex = colorHex ?: existingByNorm.colorHex,
+                            pinned = pinned,
+                            createdAtMs = existingByNorm.createdAtMs,
+                            updatedAtMs = updatedAtMs,
+                            tagUuid = tu,
+                            isDeleted = isDeleted,
+                        )
+                        database.userTagDao().upsertTag(updatedEntity)
+                        if (!isDeleted) {
+                            tagUuidAliasForRefs.remove(tu)
+                            supersededTagUuids.remove(tu)
+                        }
+                        existingByNorm.tagUuid = tu
+                        existingByNorm.name = updatedEntity.name
+                        existingByNorm.normalizedName = norm
+                        existingByNorm.colorHex = updatedEntity.colorHex
+                        existingByNorm.pinned = pinned
+                        existingByNorm.updatedAtMs = updatedAtMs
+                        existingByNorm.isDeleted = isDeleted
+                        tagsByUuid[tu] = existingByNorm
+                        tagsByNorm[norm] = existingByNorm
+                        tagUuidById[existingByNorm.tagId] = tu
+                        touchedPaths += collectTagFilePaths(existingByNorm.tagId)
+                        seedLwwClock(lwwClocks, "tag:$tu:upsert", updatedAtMs)
+                        seedLwwClock(lwwClocks, "tag:$tu:isDeleted", updatedAtMs)
+                    }
+                } else if (existingByNorm.isDeleted) {
+                    if (!isDeleted) {
+                        val retired = nextRetiredNormalizedName(existingByNorm.tagId, norm, tagsByNorm)
+                        database.userTagDao().retireTombstonedNormalizedName(existingByNorm.tagId, retired, existingByNorm.updatedAtMs)
+                        if (tagsByNorm[norm]?.tagId == existingByNorm.tagId) {
+                            tagsByNorm.remove(norm)
+                        }
+                        existingByNorm.normalizedName = retired
+                        tagsByNorm[retired] = existingByNorm
+                        tagsByUuid[prevUuid] = existingByNorm
+                        tagUuidById[existingByNorm.tagId] = prevUuid
+
+                        val insertedId = database.userTagDao().insertTag(
+                            UserTagEntity(
+                                name = display,
+                                normalizedName = norm,
+                                colorHex = colorHex,
+                                pinned = pinned,
+                                createdAtMs = createdAtMs,
+                                updatedAtMs = updatedAtMs,
+                                tagUuid = tu,
+                                isDeleted = false,
+                            ),
+                        )
+                        val resolvedId = if (insertedId > 0L) insertedId else database.userTagDao().getByNormalizedNameAnyState(norm)?.tagId ?: continue
+                        val state = TagState(resolvedId, tu, display, norm, colorHex, pinned, createdAtMs, updatedAtMs, false)
+                        tagUuidAliasForRefs.remove(tu)
+                        supersededTagUuids.remove(tu)
+                        tagsByUuid[tu] = state
+                        tagsByNorm[norm] = state
+                        tagUuidById[resolvedId] = tu
+                        seedLwwClock(lwwClocks, "tag:$tu:upsert", updatedAtMs)
+                        seedLwwClock(lwwClocks, "tag:$tu:isDeleted", updatedAtMs)
+                    }
+                } else if (!isDeleted) {
+                    val incomingWins = incomingTagWinsActiveCollision(
+                        incomingUpdatedAt = updatedAtMs,
+                        incomingUuid = tu,
+                        conflictUpdatedAt = existingByNorm.updatedAtMs,
+                        conflictUuid = prevUuid,
+                    )
+                    if (!incomingWins) {
+                        tagUuidAliasForRefs[tu] = prevUuid
+                        continue
+                    }
+                    val migratedPaths = collectTagFilePaths(existingByNorm.tagId)
+                    val retired = nextRetiredNormalizedName(existingByNorm.tagId, norm, tagsByNorm)
+                    val prevUpdatedAtMs = existingByNorm.updatedAtMs
+                    database.userTagDao().retireTag(existingByNorm.tagId, retired, prevUpdatedAtMs)
+                    if (tagsByNorm[norm]?.tagId == existingByNorm.tagId) {
+                        tagsByNorm.remove(norm)
+                    }
+                    existingByNorm.normalizedName = retired
+                    existingByNorm.isDeleted = true
+                    tagsByNorm[retired] = existingByNorm
+                    tagsByUuid[prevUuid] = existingByNorm
+                    tagUuidById[existingByNorm.tagId] = prevUuid
+                    supersededTagUuids[prevUuid] = prevUpdatedAtMs
+                    seedLwwClock(lwwClocks, "tag:$prevUuid:isDeleted", updatedAtMs)
+                    seedLwwClock(lwwClocks, "tag:$prevUuid:upsert", updatedAtMs)
+
+                    val insertedId = database.userTagDao().insertTag(
+                        UserTagEntity(
+                            name = display,
+                            normalizedName = norm,
+                            colorHex = colorHex,
+                            pinned = pinned,
+                            createdAtMs = createdAtMs,
+                            updatedAtMs = updatedAtMs,
+                            tagUuid = tu,
+                            isDeleted = false,
+                        ),
+                    )
+                    val resolvedId = if (insertedId > 0L) insertedId else database.userTagDao().getByNormalizedNameAnyState(norm)?.tagId ?: continue
+                    if (migratedPaths.isNotEmpty()) {
+                        database.userTagDao().copyRefsToTag(existingByNorm.tagId, resolvedId)
+                        database.userTagDao().deleteRefsByTagId(existingByNorm.tagId)
+                        touchedPaths += migratedPaths
+                    }
+                    val state = TagState(resolvedId, tu, display, norm, colorHex, pinned, createdAtMs, updatedAtMs, false)
+                    tagUuidAliasForRefs[prevUuid] = tu
+                    tagUuidAliasForRefs.remove(tu)
+                    supersededTagUuids.remove(tu)
+                    tagsByUuid[tu] = state
+                    tagsByNorm[norm] = state
+                    tagUuidById[resolvedId] = tu
+                    touchedPaths += collectTagFilePaths(resolvedId)
+                    seedLwwClock(lwwClocks, "tag:$tu:upsert", updatedAtMs)
+                    seedLwwClock(lwwClocks, "tag:$tu:isDeleted", updatedAtMs)
+                }
+            } else {
+                val insertedId = database.userTagDao().insertTag(
+                    UserTagEntity(
+                        name = display,
+                        normalizedName = norm,
+                        colorHex = colorHex,
+                        pinned = pinned,
+                        createdAtMs = createdAtMs,
+                        updatedAtMs = updatedAtMs,
+                        tagUuid = tu,
+                        isDeleted = isDeleted,
+                    ),
+                )
+                val resolvedId = if (insertedId > 0L) insertedId else database.userTagDao().getByNormalizedNameAnyState(norm)?.tagId ?: continue
+                val state = TagState(resolvedId, tu, display, norm, colorHex, pinned, createdAtMs, updatedAtMs, isDeleted)
+                if (!isDeleted) {
+                    tagUuidAliasForRefs.remove(tu)
+                    supersededTagUuids.remove(tu)
+                }
+                tagsByUuid[tu] = state
+                tagsByNorm[norm] = state
+                tagUuidById[resolvedId] = tu
+                seedLwwClock(lwwClocks, "tag:$tu:upsert", updatedAtMs)
+                seedLwwClock(lwwClocks, "tag:$tu:isDeleted", updatedAtMs)
+            }
+        }
+    }
+
+    private suspend fun applyMediaTagRefsBatch(
+        tagRefRows: List<JSONObject>,
+        libraryId: String,
+        now: Long,
+        pathByMediaKey: Map<String, String>,
+        tombstones: Set<String>,
+        tagsByUuid: Map<String, TagState>,
+        tagUuidAliasForRefs: Map<String, String>,
+        incomingTagIdToUuid: Map<Long, String>,
+        touchedPaths: MutableSet<String>,
+    ) {
+        if (tagRefRows.isEmpty()) return
+        val refs = ArrayList<MediaTagRefEntity>(tagRefRows.size)
+        for (row in tagRefRows) {
+            val rawTu = row.optNullableString("tagUuid")
+                ?: row.optLong("tagId", -1L).takeIf { it > 0L }?.let { incomingTagIdToUuid[it] ?: "tag-$it" }
+                ?: continue
+            val tu = resolveTagUuidAlias(rawTu, tagUuidAliasForRefs)
+            val tagState = tagsByUuid[tu] ?: continue
+            if (tagState.isDeleted) continue
+            val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
+            if (fp in tombstones) continue
+            refs += MediaTagRefEntity(
+                filePath = fp,
+                tagId = tagState.tagId,
+                createdAtMs = row.optLong("createdAtMs", now),
+            )
+            touchedPaths += fp
+        }
+        if (refs.isNotEmpty()) {
+            refs.chunked(SQL_CHUNK).forEach { chunk ->
+                database.userTagDao().insertRefs(chunk)
+            }
+        }
+    }
+
     private suspend fun applyAiTables(
         libraryId: String,
         tables: Map<String, List<JSONObject>>,
@@ -1517,283 +1847,455 @@ class PortableSnapshotSyncEngine(
         tombstones: Set<String>,
         touchedPaths: MutableSet<String>,
     ) {
-        // face_cluster_meta
-        val metaRows = tables["face_cluster_meta"].orEmpty()
-        if (metaRows.isNotEmpty()) {
-            val activeGen = database.faceClusterDao().ensureActiveGeneration(now)
-            for (row in metaRows) {
-                val cu = row.optNullableString("clusterUuid")
-                    ?: row.optNullableString("clusterId")?.let { "clu-$it" }
-                    ?: continue
-                val cid = row.optNullableString("clusterId") ?: cu
-                val gen = row.optLong("generation", activeGen).let { if (it <= 0L) activeGen else it }
-                database.faceClusterDao().upsertMetaWithClusterUuid(
-                    FaceClusterMetaEntity(
-                        generation = gen,
-                        clusterId = cid,
-                        personName = row.optNullableString("personName"),
-                        status = row.optString("status", FaceClusterMetaEntity.STATUS_ACTIVE)
-                            .ifBlank { FaceClusterMetaEntity.STATUS_ACTIVE },
-                        providerScope = row.optString("providerScope", "portable").ifBlank { "portable" },
-                        modelScope = row.optString("modelScope", "portable").ifBlank { "portable" },
-                        createdAt = row.optLong("createdAt", now),
-                        updatedAt = row.optLong("updatedAt", now),
-                        clusterUuid = cu,
-                    ),
-                )
-            }
+        tables["face_cluster_meta"]?.takeIf { it.isNotEmpty() }?.let {
+            applyFaceClusterMetaBatch(it, now)
         }
+        tables["face_cluster_prototypes"]?.takeIf { it.isNotEmpty() }?.let {
+            applyFaceClusterPrototypesBatch(it, now)
+        }
+        tables["face_cluster_tags"]?.takeIf { it.isNotEmpty() }?.let {
+            applyFaceClusterTagsBatch(it, now)
+        }
+        tables["faces"]?.takeIf { it.isNotEmpty() }?.let {
+            applyFacesBatch(
+                faceRows = it,
+                libraryId = libraryId,
+                isPatch = isPatch,
+                now = now,
+                pathByMediaKey = pathByMediaKey,
+                tombstones = tombstones,
+                touchedPaths = touchedPaths,
+                deletedFacePaths = HashSet(),
+            )
+        }
+        tables["embeddings"]?.takeIf { it.isNotEmpty() }?.let {
+            applyEmbeddingsBatch(
+                embeddingRows = it,
+                libraryId = libraryId,
+                isPatch = isPatch,
+                now = now,
+                pathByMediaKey = pathByMediaKey,
+                tombstones = tombstones,
+            )
+        }
+        tables["video_segment_embeddings"]?.takeIf { it.isNotEmpty() }?.let {
+            applyVideoSegmentEmbeddingsBatch(
+                segRows = it,
+                libraryId = libraryId,
+                isPatch = isPatch,
+                hadPriorSnapshot = true,
+                pathByMediaKey = pathByMediaKey,
+                tombstones = tombstones,
+                clearedVideoSpaceKeys = HashSet(),
+            )
+        }
+        tables["analysis_state"]?.takeIf { it.isNotEmpty() }?.let {
+            applyAnalysisStateBatch(
+                stateRows = it,
+                libraryId = libraryId,
+                now = now,
+                pathByMediaKey = pathByMediaKey,
+                tombstones = tombstones,
+            )
+        }
+        tables["feature_store"]?.takeIf { it.isNotEmpty() }?.let {
+            applyFeatureStoreBatch(
+                featureRows = it,
+                libraryId = libraryId,
+                now = now,
+                pathByMediaKey = pathByMediaKey,
+                tombstones = tombstones,
+            )
+        }
+    }
 
-        // face_cluster_prototypes
-        val protoRows = tables["face_cluster_prototypes"].orEmpty()
-        if (protoRows.isNotEmpty()) {
-            val activeGen = database.faceClusterDao().ensureActiveGeneration(now)
-            val protos = ArrayList<FaceClusterPrototypeEntity>(protoRows.size)
-            for (row in protoRows) {
-                val cid = row.optNullableString("clusterId") ?: continue
-                val pidx = row.optInt("prototypeIndex", -1)
-                if (pidx < 0) continue
-                val emb = parseCsvOrArrayString(row.opt("embedding"))
-                val gen = row.optLong("generation", activeGen).let { if (it <= 0L) activeGen else it }
-                protos += FaceClusterPrototypeEntity(
+    private suspend fun applyFaceClusterMetaBatch(
+        metaRows: List<JSONObject>,
+        now: Long,
+    ) {
+        if (metaRows.isEmpty()) return
+        val activeGen = database.faceClusterDao().ensureActiveGeneration(now)
+        for (row in metaRows) {
+            val cu = row.optNullableString("clusterUuid")
+                ?: row.optNullableString("clusterId")?.let { "clu-$it" }
+                ?: continue
+            val cid = row.optNullableString("clusterId") ?: cu
+            val gen = row.optLong("generation", activeGen).let { if (it <= 0L) activeGen else it }
+            database.faceClusterDao().upsertMetaWithClusterUuid(
+                FaceClusterMetaEntity(
                     generation = gen,
                     clusterId = cid,
-                    prototypeIndex = pidx,
-                    embedding = emb,
-                    sampleCount = row.optLong("sampleCount", 1L),
+                    personName = row.optNullableString("personName"),
+                    status = row.optString("status", FaceClusterMetaEntity.STATUS_ACTIVE)
+                        .ifBlank { FaceClusterMetaEntity.STATUS_ACTIVE },
                     providerScope = row.optString("providerScope", "portable").ifBlank { "portable" },
                     modelScope = row.optString("modelScope", "portable").ifBlank { "portable" },
+                    createdAt = row.optLong("createdAt", now),
                     updatedAt = row.optLong("updatedAt", now),
-                )
-            }
-            if (protos.isNotEmpty()) {
-                protos.chunked(SQL_CHUNK).forEach { chunk ->
-                    database.faceClusterDao().upsertPrototypes(chunk)
-                }
-            }
-        }
-
-        // face_cluster_tags
-        val clusterTagRows = tables["face_cluster_tags"].orEmpty()
-        if (clusterTagRows.isNotEmpty()) {
-            val tags = ArrayList<FaceClusterTagEntity>(clusterTagRows.size)
-            for (row in clusterTagRows) {
-                val cu = row.optNullableString("clusterUuid") ?: continue
-                val rawTag = row.optNullableString("tagName") ?: row.optNullableString("normalizedTag") ?: continue
-                val normTag = UserTagEntity.normalizeName(row.optNullableString("normalizedTag") ?: rawTag)
-                val dispTag = UserTagEntity.displayName(rawTag).ifBlank { normTag }
-                if (normTag.isBlank()) continue
-                tags += FaceClusterTagEntity(
                     clusterUuid = cu,
-                    normalizedTag = normTag,
-                    tagName = dispTag,
-                    createdAtMs = row.optLong("createdAtMs", now),
-                    updatedAtMs = row.optLong("updatedAtMs", now),
-                    isDeleted = row.optBoolean("isDeleted", false),
-                )
-            }
-            if (tags.isNotEmpty()) {
-                database.faceClusterTagDao().upsertAll(tags)
+                ),
+            )
+        }
+    }
+
+    private suspend fun applyFaceClusterPrototypesBatch(
+        protoRows: List<JSONObject>,
+        now: Long,
+    ) {
+        if (protoRows.isEmpty()) return
+        val activeGen = database.faceClusterDao().ensureActiveGeneration(now)
+        val protos = ArrayList<FaceClusterPrototypeEntity>(protoRows.size)
+        for (row in protoRows) {
+            val cid = row.optNullableString("clusterId") ?: continue
+            val pidx = row.optInt("prototypeIndex", -1)
+            if (pidx < 0) continue
+            val emb = parseCsvOrArrayString(row.opt("embedding"))
+            val gen = row.optLong("generation", activeGen).let { if (it <= 0L) activeGen else it }
+            protos += FaceClusterPrototypeEntity(
+                generation = gen,
+                clusterId = cid,
+                prototypeIndex = pidx,
+                embedding = emb,
+                sampleCount = row.optLong("sampleCount", 1L),
+                providerScope = row.optString("providerScope", "portable").ifBlank { "portable" },
+                modelScope = row.optString("modelScope", "portable").ifBlank { "portable" },
+                updatedAt = row.optLong("updatedAt", now),
+            )
+        }
+        if (protos.isNotEmpty()) {
+            protos.chunked(SQL_CHUNK).forEach { chunk ->
+                database.faceClusterDao().upsertPrototypes(chunk)
             }
         }
+    }
 
-        // faces (preserve canonical faceKey verbatim without Float re-quantization)
-        val faceRows = tables["faces"].orEmpty()
-        if (faceRows.isNotEmpty()) {
-            val groupedByPath = LinkedHashMap<String, MutableList<JSONObject>>()
-            for (row in faceRows) {
-                val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
-                if (fp in tombstones) continue
-                groupedByPath.getOrPut(fp) { mutableListOf() }.add(row)
+    private suspend fun applyFaceClusterTagsBatch(
+        clusterTagRows: List<JSONObject>,
+        now: Long,
+    ) {
+        if (clusterTagRows.isEmpty()) return
+        val tags = ArrayList<FaceClusterTagEntity>(clusterTagRows.size)
+        for (row in clusterTagRows) {
+            val cu = row.optNullableString("clusterUuid") ?: continue
+            val rawTag = row.optNullableString("tagName") ?: row.optNullableString("normalizedTag") ?: continue
+            val normTag = UserTagEntity.normalizeName(row.optNullableString("normalizedTag") ?: rawTag)
+            val dispTag = UserTagEntity.displayName(rawTag).ifBlank { normTag }
+            if (normTag.isBlank()) continue
+            tags += FaceClusterTagEntity(
+                clusterUuid = cu,
+                normalizedTag = normTag,
+                tagName = dispTag,
+                createdAtMs = row.optLong("createdAtMs", now),
+                updatedAtMs = row.optLong("updatedAtMs", now),
+                isDeleted = row.optBoolean("isDeleted", false),
+            )
+        }
+        if (tags.isNotEmpty()) {
+            tags.chunked(SQL_CHUNK).forEach { chunk ->
+                database.faceClusterTagDao().upsertAll(chunk)
             }
-            val affectedPaths = groupedByPath.keys.toList()
-            val mediaByPath = affectedPaths.chunked(SQL_CHUNK).flatMap { chunk ->
+        }
+    }
+
+    private suspend fun applyFacesBatch(
+        faceRows: List<JSONObject>,
+        libraryId: String,
+        isPatch: Boolean,
+        now: Long,
+        pathByMediaKey: Map<String, String>,
+        tombstones: Set<String>,
+        touchedPaths: MutableSet<String>,
+        deletedFacePaths: MutableSet<String>,
+    ) {
+        if (faceRows.isEmpty()) return
+        val groupedByPath = LinkedHashMap<String, MutableList<JSONObject>>()
+        for (row in faceRows) {
+            val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
+            if (fp in tombstones) continue
+            groupedByPath.getOrPut(fp) { mutableListOf() }.add(row)
+        }
+        if (groupedByPath.isEmpty()) return
+
+        val mediaByPath = if (isPatch) {
+            groupedByPath.keys.toList().chunked(SQL_CHUNK).flatMap { chunk ->
                 database.mediaDao().getByFilePathsLight(chunk)
             }.associateBy { it.filePath }
+        } else {
+            emptyMap()
+        }
 
-            val pathsToReplace = ArrayList<String>()
-            val facesToInsert = ArrayList<FaceEntity>()
-            for ((fp, rows) in groupedByPath) {
+        val pathsToDeleteOnce = ArrayList<String>()
+        val facesToInsert = ArrayList<FaceEntity>()
+        for ((fp, rows) in groupedByPath) {
+            if (isPatch) {
                 val existingMediaTier = tierRank(mediaByPath[fp]?.syncTier)
                 val maxIncomingTier = rows.maxOf { tierRank(it.optNullableString("syncTier")) }
-                if (isPatch && existingMediaTier > maxIncomingTier) {
+                if (existingMediaTier > maxIncomingTier) {
                     continue
                 }
-                pathsToReplace += fp
-                for (row in rows) {
-                    val verbatimFaceKey = row.optNullableString("faceKey")
-                    val clusterUuid = row.optNullableString("clusterUuid")
-                    val clusterId = row.optNullableString("clusterId") ?: clusterUuid
-                    val personName = row.optNullableString("personName")
-                    val embeddingCsv = parseCsvOrArrayString(row.opt("embedding"))
-                    facesToInsert += FaceEntity(
-                        filePath = fp,
-                        clusterId = clusterId,
-                        personName = personName,
-                        embedding = embeddingCsv,
-                        boxLeft = row.optDouble("boxLeft", 0.0).toFloat(),
-                        boxTop = row.optDouble("boxTop", 0.0).toFloat(),
-                        boxRight = row.optDouble("boxRight", 0.0).toFloat(),
-                        boxBottom = row.optDouble("boxBottom", 0.0).toFloat(),
-                        thumbnailPath = row.optNullableString("thumbnailPath"),
-                        detectedAtMs = row.optLong("detectedAtMs", now),
-                        faceKey = verbatimFaceKey,
-                        clusterUuid = clusterUuid,
-                    )
-                }
-                touchedPaths += fp
             }
-            if (pathsToReplace.isNotEmpty()) {
-                pathsToReplace.chunked(SQL_CHUNK).forEach { chunk ->
-                    database.faceDao().deleteByFilePaths(chunk)
-                }
+            if (deletedFacePaths.add(fp)) {
+                pathsToDeleteOnce += fp
             }
-            if (facesToInsert.isNotEmpty()) {
-                facesToInsert.chunked(SQL_CHUNK).forEach { chunk ->
-                    database.faceDao().insertFaces(chunk)
+            for (row in rows) {
+                val verbatimFaceKey = row.optNullableString("faceKey")
+                val clusterUuid = row.optNullableString("clusterUuid")
+                val clusterId = row.optNullableString("clusterId") ?: clusterUuid
+                val personName = row.optNullableString("personName")
+                val embeddingCsv = parseCsvOrArrayString(row.opt("embedding"))
+                facesToInsert += FaceEntity(
+                    filePath = fp,
+                    clusterId = clusterId,
+                    personName = personName,
+                    embedding = embeddingCsv,
+                    boxLeft = row.optDouble("boxLeft", 0.0).toFloat(),
+                    boxTop = row.optDouble("boxTop", 0.0).toFloat(),
+                    boxRight = row.optDouble("boxRight", 0.0).toFloat(),
+                    boxBottom = row.optDouble("boxBottom", 0.0).toFloat(),
+                    thumbnailPath = row.optNullableString("thumbnailPath"),
+                    detectedAtMs = row.optLong("detectedAtMs", now),
+                    faceKey = verbatimFaceKey,
+                    clusterUuid = clusterUuid,
+                )
+            }
+            touchedPaths += fp
+        }
+        if (pathsToDeleteOnce.isNotEmpty()) {
+            pathsToDeleteOnce.chunked(SQL_CHUNK).forEach { chunk ->
+                database.faceDao().deleteByFilePaths(chunk)
+            }
+        }
+        if (facesToInsert.isNotEmpty()) {
+            facesToInsert.chunked(SQL_CHUNK).forEach { chunk ->
+                database.faceDao().insertFaces(chunk)
+            }
+        }
+    }
+
+    private suspend fun applyEmbeddingsBatch(
+        embeddingRows: List<JSONObject>,
+        libraryId: String,
+        isPatch: Boolean,
+        now: Long,
+        pathByMediaKey: Map<String, String>,
+        tombstones: Set<String>,
+    ) {
+        if (embeddingRows.isEmpty()) return
+        data class ParsedEmbRow(
+            val fp: String,
+            val spaceId: String,
+            val incomingTier: String,
+            val row: JSONObject,
+        )
+        val parsed = ArrayList<ParsedEmbRow>(embeddingRows.size)
+        val pathsBySpace = LinkedHashMap<String, LinkedHashSet<String>>()
+        for (row in embeddingRows) {
+            val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
+            if (fp in tombstones) continue
+            val spaceId = row.optString("spaceId", "").trim()
+            if (spaceId.isEmpty()) continue
+            val incomingTier = normalizeSyncTier(row.optNullableString("syncTier"))
+            parsed += ParsedEmbRow(fp = fp, spaceId = spaceId, incomingTier = incomingTier, row = row)
+            if (isPatch) {
+                pathsBySpace.getOrPut(spaceId) { LinkedHashSet() }.add(fp)
+            }
+        }
+        if (parsed.isEmpty()) return
+
+        val existingByKey = HashMap<Pair<String, String>, MediaEmbedding>()
+        if (isPatch) {
+            for ((spaceId, fpSet) in pathsBySpace) {
+                fpSet.toList().chunked(SQL_CHUNK).forEach { chunk ->
+                    for (existing in database.embeddingDao().getByFilePathsInSpace(chunk, spaceId)) {
+                        existingByKey[existing.filePath to spaceId] = existing
+                    }
                 }
             }
         }
 
-        // embeddings
-        val embeddingRows = tables["embeddings"].orEmpty()
-        if (embeddingRows.isNotEmpty()) {
-            val toInsert = ArrayList<MediaEmbedding>(embeddingRows.size)
-            for (row in embeddingRows) {
-                val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
-                if (fp in tombstones) continue
-                val spaceId = row.optString("spaceId", "").trim()
-                if (spaceId.isEmpty()) continue
-                val incomingTier = normalizeSyncTier(row.optNullableString("syncTier"))
-                val existing = database.embeddingDao().getByFilePathInSpace(fp, spaceId)
-                if (isPatch && existing != null && tierRank(existing.syncTier) > tierRank(incomingTier)) {
+        val toInsert = ArrayList<MediaEmbedding>(parsed.size)
+        for (item in parsed) {
+            if (isPatch) {
+                val existing = existingByKey[item.fp to item.spaceId]
+                if (existing != null && tierRank(existing.syncTier) > tierRank(item.incomingTier)) {
                     continue
                 }
-                val blob = decodeEmbeddingBlob(row)
-                val csv = row.optNullableString("embedding") ?: ""
-                if (blob == null && csv.isEmpty()) continue
-                val modelVersion = row.optInt("modelVersion", 1).coerceAtLeast(1)
-                val providerId = row.optNullableString("providerId") ?: "pc_scanner"
-                val modelId = row.optNullableString("modelId") ?: spaceId
-                val dimension = row.optInt("dimension", 0).let { dim ->
-                    if (dim > 0) dim else blob?.let { inferDimFromBlob(it) } ?: 0
-                }
-                val codecId = row.optString("codecId", EmbeddingCodec.CODEC_ID)
-                    .ifBlank { EmbeddingCodec.CODEC_ID }
-                toInsert += MediaEmbedding(
-                    filePath = fp,
-                    embedding = csv,
-                    modelVersion = modelVersion,
-                    generatedAtMs = row.optLong("generatedAtMs", now),
-                    source = row.optString("source", "portable").ifBlank { "portable" },
-                    embeddingBlob = blob,
-                    providerId = providerId,
-                    modelId = modelId,
-                    dimension = dimension,
-                    spaceId = spaceId,
-                    generation = row.optLong("generation", 0L),
-                    codecId = codecId,
-                    formatVersion = row.optInt("formatVersion", EmbeddingCodec.FORMAT_VERSION),
-                    mediaKey = row.optNullableString("mediaKey"),
-                    syncTier = incomingTier,
-                )
             }
-            if (toInsert.isNotEmpty()) {
-                toInsert.chunked(SQL_CHUNK).forEach { chunk ->
-                    database.embeddingDao().insertEmbeddings(chunk)
+            val row = item.row
+            val declaredCodecId = row.optString("codecId", EmbeddingCodec.CODEC_ID)
+                .ifBlank { EmbeddingCodec.CODEC_ID }
+            val compacted = decodeCompactEmbeddingBlob(row, declaredCodecId)
+            val blob = compacted?.first
+            val effectiveCodecId = compacted?.second ?: declaredCodecId
+            val csv = row.optNullableString("embedding") ?: ""
+            if (blob == null && csv.isEmpty()) continue
+            val modelVersion = row.optInt("modelVersion", 1).coerceAtLeast(1)
+            val providerId = row.optNullableString("providerId") ?: "pc_scanner"
+            val modelId = row.optNullableString("modelId") ?: item.spaceId
+            val dimension = row.optInt("dimension", 0).let { dim ->
+                if (dim > 0) dim else blob?.let { inferDimFromBlob(it) } ?: 0
+            }
+            toInsert += MediaEmbedding(
+                filePath = item.fp,
+                embedding = csv,
+                modelVersion = modelVersion,
+                generatedAtMs = row.optLong("generatedAtMs", now),
+                source = row.optString("source", "portable").ifBlank { "portable" },
+                embeddingBlob = blob,
+                providerId = providerId,
+                modelId = modelId,
+                dimension = dimension,
+                spaceId = item.spaceId,
+                generation = row.optLong("generation", 0L),
+                codecId = effectiveCodecId,
+                formatVersion = row.optInt("formatVersion", EmbeddingCodec.FORMAT_VERSION),
+                mediaKey = row.optNullableString("mediaKey"),
+                syncTier = item.incomingTier,
+            )
+        }
+        if (toInsert.isNotEmpty()) {
+            toInsert.chunked(SQL_CHUNK).forEach { chunk ->
+                database.embeddingDao().insertEmbeddings(chunk)
+            }
+        }
+    }
+
+    private suspend fun applyVideoSegmentEmbeddingsBatch(
+        segRows: List<JSONObject>,
+        libraryId: String,
+        isPatch: Boolean,
+        hadPriorSnapshot: Boolean,
+        pathByMediaKey: Map<String, String>,
+        tombstones: Set<String>,
+        clearedVideoSpaceKeys: MutableSet<Pair<String, String>>,
+    ) {
+        if (segRows.isEmpty()) return
+        val grouped = LinkedHashMap<Pair<String, String>, MutableList<VideoSegmentEmbeddingEntity>>()
+        val pathsBySpace = LinkedHashMap<String, LinkedHashSet<String>>()
+        for (row in segRows) {
+            val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
+            if (fp in tombstones) continue
+            val spaceId = row.optString("spaceId", "").trim()
+            if (spaceId.isEmpty() || !row.has("segmentIndex")) continue
+            val declaredCodecId = row.optString("codecId", EmbeddingCodec.CODEC_ID_SQ8)
+                .ifBlank { EmbeddingCodec.CODEC_ID_SQ8 }
+            val (blob, effectiveCodecId) = decodeCompactEmbeddingBlob(row, declaredCodecId) ?: continue
+            val segIndex = row.getInt("segmentIndex")
+            val incomingTier = normalizeSyncTier(row.optNullableString("syncTier"))
+            val entity = VideoSegmentEmbeddingEntity(
+                filePath = fp,
+                spaceId = spaceId,
+                segmentIndex = segIndex,
+                startMs = row.optLong("startMs", 0L),
+                endMs = row.optLong("endMs", 0L),
+                embeddingBlob = blob,
+                dimension = row.optInt("dimension", inferDimFromBlob(blob)),
+                codecId = effectiveCodecId,
+                formatVersion = row.optInt("formatVersion", EmbeddingCodec.FORMAT_VERSION),
+                modelVersion = row.optInt("modelVersion", 1).coerceAtLeast(1),
+                syncTier = incomingTier,
+            )
+            grouped.getOrPut(fp to spaceId) { mutableListOf() }.add(entity)
+            if (isPatch) {
+                pathsBySpace.getOrPut(spaceId) { LinkedHashSet() }.add(fp)
+            }
+        }
+        if (grouped.isEmpty()) return
+
+        val existingMaxTierByKey = HashMap<Pair<String, String>, Int>()
+        if (isPatch) {
+            for ((spaceId, fpSet) in pathsBySpace) {
+                fpSet.toList().chunked(SQL_CHUNK).forEach { chunk ->
+                    for (tierRow in database.videoSegmentEmbeddingDao().getSyncTiersByFilePathsInSpace(chunk, spaceId)) {
+                        val key = tierRow.filePath to spaceId
+                        val rank = tierRank(tierRow.syncTier)
+                        val prev = existingMaxTierByKey[key]
+                        if (prev == null || rank > prev) {
+                            existingMaxTierByKey[key] = rank
+                        }
+                    }
                 }
             }
         }
 
-        // video_segment_embeddings
-        val segRows = tables["video_segment_embeddings"].orEmpty()
-        if (segRows.isNotEmpty()) {
-            val grouped = LinkedHashMap<Pair<String, String>, MutableList<VideoSegmentEmbeddingEntity>>()
-            for (row in segRows) {
-                val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
-                if (fp in tombstones) continue
-                val spaceId = row.optString("spaceId", "").trim()
-                if (spaceId.isEmpty() || !row.has("segmentIndex")) continue
-                val blob = decodeEmbeddingBlob(row) ?: continue
-                val segIndex = row.getInt("segmentIndex")
-                val incomingTier = normalizeSyncTier(row.optNullableString("syncTier"))
-                val entity = VideoSegmentEmbeddingEntity(
-                    filePath = fp,
-                    spaceId = spaceId,
-                    segmentIndex = segIndex,
-                    startMs = row.optLong("startMs", 0L),
-                    endMs = row.optLong("endMs", 0L),
-                    embeddingBlob = blob,
-                    dimension = row.optInt("dimension", inferDimFromBlob(blob)),
-                    codecId = row.optString("codecId", EmbeddingCodec.CODEC_ID_SQ8)
-                        .ifBlank { EmbeddingCodec.CODEC_ID_SQ8 },
-                    formatVersion = row.optInt("formatVersion", EmbeddingCodec.FORMAT_VERSION),
-                    modelVersion = row.optInt("modelVersion", 1).coerceAtLeast(1),
-                    syncTier = incomingTier,
-                )
-                grouped.getOrPut(fp to spaceId) { mutableListOf() }.add(entity)
-            }
-            for ((key, segs) in grouped) {
-                val (fp, spaceId) = key
-                val existingMaxTier = database.videoSegmentEmbeddingDao()
-                    .getByFilePathInSpace(fp, spaceId)
-                    .maxOfOrNull { tierRank(it.syncTier) } ?: -1
+        val toInsert = ArrayList<VideoSegmentEmbeddingEntity>()
+        for ((key, segs) in grouped) {
+            val (fp, spaceId) = key
+            if (isPatch) {
+                val existingMaxTier = existingMaxTierByKey[key] ?: -1
                 val incomingMaxTier = segs.maxOf { tierRank(it.syncTier) }
-                if (isPatch && existingMaxTier > incomingMaxTier) continue
-                database.videoSegmentEmbeddingDao().insertAll(segs)
+                if (existingMaxTier > incomingMaxTier) continue
+            } else if (hadPriorSnapshot && clearedVideoSpaceKeys.add(key)) {
+                database.videoSegmentEmbeddingDao().deleteByFilePathInSpace(fp, spaceId)
+            }
+            toInsert.addAll(segs)
+        }
+        if (toInsert.isNotEmpty()) {
+            toInsert.chunked(SQL_CHUNK).forEach { chunk ->
+                database.videoSegmentEmbeddingDao().insertAll(chunk)
             }
         }
+    }
 
-        // analysis_state
-        val stateRows = tables["analysis_state"].orEmpty()
-        if (stateRows.isNotEmpty()) {
-            val states = ArrayList<AnalysisStateEntity>(stateRows.size)
-            for (row in stateRows) {
-                val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
-                if (fp in tombstones) continue
-                val stageId = row.optNullableString("stageId") ?: continue
-                val status = row.optString("status", AnalysisStateEntity.STATUS_DONE)
-                    .ifBlank { AnalysisStateEntity.STATUS_DONE }
-                states += AnalysisStateEntity(
-                    filePath = fp,
-                    stageId = stageId,
-                    status = status,
-                    modelVersion = row.optInt("modelVersion", 1).coerceAtLeast(1),
-                    updatedAtMs = row.optLong("updatedAtMs", row.optLong("analyzedAtMs", now)),
-                )
-            }
-            if (states.isNotEmpty()) {
-                states.chunked(SQL_CHUNK).forEach { chunk ->
-                    database.analysisStateDao().upsertAll(chunk)
-                }
+    private suspend fun applyAnalysisStateBatch(
+        stateRows: List<JSONObject>,
+        libraryId: String,
+        now: Long,
+        pathByMediaKey: Map<String, String>,
+        tombstones: Set<String>,
+    ) {
+        if (stateRows.isEmpty()) return
+        val states = ArrayList<AnalysisStateEntity>(stateRows.size)
+        for (row in stateRows) {
+            val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
+            if (fp in tombstones) continue
+            val stageId = row.optNullableString("stageId") ?: continue
+            val status = row.optString("status", AnalysisStateEntity.STATUS_DONE)
+                .ifBlank { AnalysisStateEntity.STATUS_DONE }
+            states += AnalysisStateEntity(
+                filePath = fp,
+                stageId = stageId,
+                status = status,
+                modelVersion = row.optInt("modelVersion", 1).coerceAtLeast(1),
+                updatedAtMs = row.optLong("updatedAtMs", row.optLong("analyzedAtMs", now)),
+            )
+        }
+        if (states.isNotEmpty()) {
+            states.chunked(SQL_CHUNK).forEach { chunk ->
+                database.analysisStateDao().upsertAll(chunk)
             }
         }
+    }
 
-        // feature_store
-        val featureRows = tables["feature_store"].orEmpty()
-        if (featureRows.isNotEmpty()) {
-            val features = ArrayList<FeatureStoreEntity>(featureRows.size)
-            for (row in featureRows) {
-                val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
-                if (fp in tombstones) continue
-                val pluginId = row.optNullableString("pluginId") ?: continue
-                val featureType = row.optString("featureType", "generic").ifBlank { "generic" }
-                val dataJson = row.optString("dataJson", "{}")
-                val schemaJson = row.optString("schemaJson", "{}")
-                features += FeatureStoreEntity(
-                    filePath = fp,
-                    pluginId = pluginId,
-                    featureType = featureType,
-                    dataJson = dataJson,
-                    schemaJson = schemaJson,
-                    modelVersion = row.optInt("modelVersion", 1).coerceAtLeast(1),
-                    generatedAtMs = row.optLong("generatedAtMs", now),
-                )
-            }
-            if (features.isNotEmpty()) {
-                features.chunked(SQL_CHUNK).forEach { chunk ->
-                    database.featureStoreDao().insertAll(chunk)
-                }
+    private suspend fun applyFeatureStoreBatch(
+        featureRows: List<JSONObject>,
+        libraryId: String,
+        now: Long,
+        pathByMediaKey: Map<String, String>,
+        tombstones: Set<String>,
+    ) {
+        if (featureRows.isEmpty()) return
+        val features = ArrayList<FeatureStoreEntity>(featureRows.size)
+        for (row in featureRows) {
+            val fp = resolveFilePath(row, libraryId, pathByMediaKey) ?: continue
+            if (fp in tombstones) continue
+            val pluginId = row.optNullableString("pluginId") ?: continue
+            val featureType = row.optString("featureType", "generic").ifBlank { "generic" }
+            val dataJson = row.optString("dataJson", "{}")
+            val schemaJson = row.optString("schemaJson", "{}")
+            features += FeatureStoreEntity(
+                filePath = fp,
+                pluginId = pluginId,
+                featureType = featureType,
+                dataJson = dataJson,
+                schemaJson = schemaJson,
+                modelVersion = row.optInt("modelVersion", 1).coerceAtLeast(1),
+                generatedAtMs = row.optLong("generatedAtMs", now),
+            )
+        }
+        if (features.isNotEmpty()) {
+            features.chunked(SQL_CHUNK).forEach { chunk ->
+                database.featureStoreDao().insertAll(chunk)
             }
         }
     }
@@ -2809,15 +3311,35 @@ class PortableSnapshotSyncEngine(
         return monotonicClock.updateAndGet { prev -> maxOf(now, prev + 1L) }
     }
 
-    private fun decodeEmbeddingBlob(row: JSONObject): ByteArray? {
+    private fun decodeCompactEmbeddingBlob(
+        row: JSONObject,
+        declaredCodecId: String,
+    ): Pair<ByteArray, String>? {
         val b64 = row.optNullableString("embeddingB64")
         if (!b64.isNullOrBlank()) {
-            return Base64.getDecoder().decode(b64)
+            val raw = Base64.getDecoder().decode(b64)
+            if (raw.isEmpty()) return null
+            if (EmbeddingCodec.isQuantized(raw)) {
+                return raw to EmbeddingCodec.CODEC_ID_SQ8
+            }
+            val compacted = runCatching {
+                val floats = EmbeddingCodec.decode(raw)
+                if (floats.isNotEmpty()) EmbeddingCodec.encodeQuantized(floats) else null
+            }.getOrNull()
+            if (compacted != null) {
+                return compacted to EmbeddingCodec.CODEC_ID_SQ8
+            }
+            return raw to declaredCodecId
         }
         val vec = row.optJSONArray("vector")
         if (vec != null && vec.length() > 0) {
             val floats = FloatArray(vec.length()) { i -> vec.getDouble(i).toFloat() }
-            return EmbeddingCodec.encode(floats)
+            val compacted = runCatching { EmbeddingCodec.encodeQuantized(floats) }.getOrNull()
+            return if (compacted != null) {
+                compacted to EmbeddingCodec.CODEC_ID_SQ8
+            } else {
+                EmbeddingCodec.encode(floats) to declaredCodecId
+            }
         }
         return null
     }
@@ -3145,7 +3667,26 @@ class PortableSnapshotSyncEngine(
 
     companion object {
         private const val SQL_CHUNK = 400
+        private const val STREAM_ROW_BATCH_SIZE = 400
+        private const val STREAM_IO_BUFFER_BYTES = 64 * 1024
         private const val PENDING_FLUSH_BATCH = 500
+        private val CANONICAL_STREAM_TABLE_ORDER = listOf(
+            "deletion_tombstones",
+            "media",
+            "custom_albums",
+            "custom_album_media",
+            "user_tags",
+            "media_tag_refs",
+            "face_cluster_meta",
+            "face_cluster_prototypes",
+            "face_cluster_tags",
+            "faces",
+            "embeddings",
+            "video_segment_embeddings",
+            "analysis_state",
+            "feature_store",
+            "fts",
+        )
         private const val MAX_PATCH_ENTRIES = 512
         private const val MAX_PATCH_ENTRY_BYTES = 128L * 1024L * 1024L
         private const val MAX_PATCH_MANIFEST_BYTES = 4L * 1024L * 1024L

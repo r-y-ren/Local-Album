@@ -44,7 +44,11 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,6 +83,19 @@ internal fun RecommendationTab(
 ) {
     val recommendations by viewModel.recommendations.collectAsStateWithLifecycle()
     val scanState by viewModel.scanState.collectAsStateWithLifecycle()
+    val stats by viewModel.stats.collectAsStateWithLifecycle()
+    var autoRefreshedOnce by remember { mutableStateOf(false) }
+
+    LaunchedEffect(recommendations.isEmpty(), stats.totalCount, scanState) {
+        if (recommendations.isEmpty() &&
+            stats.totalCount > 0 &&
+            scanState !is ScanState.Scanning &&
+            !autoRefreshedOnce
+        ) {
+            autoRefreshedOnce = true
+            viewModel.refreshRecommendations()
+        }
+    }
 
     // 推荐列表由 ViewModel/Repository 持有。返回详情页再回来时只恢复原有批次，
     // 不把进入页面当成一次用户主动刷新。
@@ -112,15 +129,26 @@ internal fun RecommendationTab(
         }
 
         if (recommendations.isEmpty()) {
-            EmptyStateView(
-                icon = Icons.Outlined.AutoAwesome,
-                title = "暂无推荐精选",
-                description = if (scanState is ScanState.Idle) "尚未进行全量媒体扫描，请先在设置中添加扫描根目录。"
-                else "当前选定的扫描目录下暂未匹配到符合推荐条件的相册。",
-                buttonText = "前往添加扫描目录",
-                onButtonClick = onNavigateToSettings,
-                modifier = Modifier.padding(padding),
-            )
+            if (stats.totalCount > 0) {
+                EmptyStateView(
+                    icon = Icons.Outlined.AutoAwesome,
+                    title = "暂无精选推荐",
+                    description = "已索引 ${stats.totalCount} 项媒体，可点击下方按钮立即生成精选推荐。",
+                    buttonText = "立即生成推荐",
+                    onButtonClick = { viewModel.refreshRecommendations() },
+                    modifier = Modifier.padding(padding),
+                )
+            } else {
+                EmptyStateView(
+                    icon = Icons.Outlined.AutoAwesome,
+                    title = "暂无推荐精选",
+                    description = if (scanState is ScanState.Idle) "尚未进行全量媒体扫描，请先在设置中添加扫描根目录。"
+                    else "当前选定的扫描目录下暂未匹配到符合推荐条件的相册。",
+                    buttonText = "前往添加扫描目录",
+                    onButtonClick = onNavigateToSettings,
+                    modifier = Modifier.padding(padding),
+                )
+            }
             return@Scaffold
         }
 

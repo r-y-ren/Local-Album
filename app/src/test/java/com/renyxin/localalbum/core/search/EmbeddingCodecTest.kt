@@ -105,6 +105,55 @@ class EmbeddingCodecTest {
         assertEquals("/b/beach.jpg", afterDelete.results.first().filePath)
     }
 
+    @Test
+    fun `dimensionOf and cosineSimilarityWithUnitQuery handle sq8 and float32 payloads accurately`() {
+        val dim = 64
+        val a = FloatArray(dim) { i -> kotlin.math.cos(i * 0.17).toFloat() }
+        val b = FloatArray(dim) { i -> kotlin.math.sin(i * 0.23).toFloat() }
+        val bNorm = sqrt(b.sumOf { (it * it).toDouble() }).toFloat()
+        val bUnit = FloatArray(dim) { b[it] / bNorm }
+
+        val sq8 = EmbeddingCodec.encodeQuantized(a)
+        val fp32 = EmbeddingCodec.encode(a)
+        assertEquals(dim, EmbeddingCodec.dimensionOf(sq8))
+        assertEquals(dim, EmbeddingCodec.dimensionOf(fp32))
+        assertEquals(null, EmbeddingCodec.dimensionOf(byteArrayOf(1, 2, 3)))
+
+        var dot = 0.0
+        var normA = 0.0
+        var normB = 0.0
+        for (i in 0 until dim) {
+            dot += (a[i] * bUnit[i]).toDouble()
+            normA += (a[i] * a[i]).toDouble()
+            normB += (bUnit[i] * bUnit[i]).toDouble()
+        }
+        val expectedCos = (dot / (sqrt(normA) * sqrt(normB))).toFloat()
+
+        val sq8Cos = EmbeddingCodec.cosineSimilarityWithUnitQuery(bUnit, sq8)
+        val fp32Cos = EmbeddingCodec.cosineSimilarityWithUnitQuery(bUnit, fp32)
+        assertTrue("SQ8 直算余弦应贴近理论值: exp=$expectedCos got=$sq8Cos", abs(expectedCos - sq8Cos) < 0.005f)
+        assertTrue("Float32 直算余弦应精确匹配: exp=$expectedCos got=$fp32Cos", abs(expectedCos - fp32Cos) < 1e-4f)
+
+        val zeroSq8 = EmbeddingCodec.encodeQuantized(FloatArray(dim))
+        assertEquals(0f, EmbeddingCodec.cosineSimilarityWithUnitQuery(bUnit, zeroSq8), 1e-6f)
+
+        var threwMismatch = false
+        try {
+            EmbeddingCodec.cosineSimilarityWithUnitQuery(FloatArray(dim + 1), sq8)
+        } catch (_: IllegalArgumentException) {
+            threwMismatch = true
+        }
+        assertTrue(threwMismatch)
+
+        var threwCorrupt = false
+        try {
+            EmbeddingCodec.cosineSimilarityWithUnitQuery(bUnit, byteArrayOf(1, 2, 3))
+        } catch (_: IllegalArgumentException) {
+            threwCorrupt = true
+        }
+        assertTrue(threwCorrupt)
+    }
+
     private class InMemorySpaceDao(
         private val map: MutableMap<String, MediaEmbedding>,
     ) : EmbeddingDao {

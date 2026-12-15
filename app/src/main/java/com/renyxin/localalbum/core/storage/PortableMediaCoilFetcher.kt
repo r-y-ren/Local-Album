@@ -1,9 +1,11 @@
 package com.renyxin.localalbum.core.storage
 
 import android.content.Context
+import android.util.LruCache
 import coil.ImageLoader
 import coil.decode.DataSource
 import coil.decode.ImageSource
+import coil.disk.DiskCache
 import coil.fetch.FetchResult
 import coil.fetch.Fetcher
 import coil.fetch.MediaDataSourceFetcher
@@ -67,11 +69,14 @@ class PortableMediaKeyer : Keyer<PortableMediaRequest> {
  * 3. Falls back to the original stream on [StorageBackend] — videos stream keyframes via
  *    [StorageMediaDataSource] + [MediaDataSourceFetcher.MediaSourceMetadata] without full download.
  */
+@OptIn(coil.annotation.ExperimentalCoilApi::class)
 class PortableMediaCoilFetcher(
     private val context: Context,
     private val data: PortableMediaRequest,
     private val backendRegistryProvider: () -> StorageBackendRegistry,
     private val mediaKeyLookup: suspend (String) -> String?,
+    private val options: Options? = null,
+    private val diskCacheProvider: () -> DiskCache? = { null },
 ) : Fetcher {
 
     override suspend fun fetch(): FetchResult? {
@@ -79,11 +84,40 @@ class PortableMediaCoilFetcher(
         val backend = backendRegistryProvider().getBackend(parts.libraryId)
             ?: throw IOException("External volume '${parts.libraryId}' is offline")
 
+        val isDirectMetaPath = parts.relativePath.startsWith(".localalbum/")
+        val isThumbnailTier = isDirectMetaPath ||
+            data.sizeClass == ThumbnailIdentity.SIZE_GRID ||
+            data.sizeClass == ThumbnailIdentity.SIZE_PREVIEW ||
+            data.sizeClass == MediaCoilModel.SIZE_FACES
+        val diskKey =
+            "portable_thumb:${data.sizeClass}:${data.faceKey.orEmpty()}:${data.mediaKey.orEmpty()}:${data.filePath}"
+
+        if (isThumbnailTier && options?.diskCachePolicy?.readEnabled != false) {
+            val diskCache = diskCacheProvider()
+            val snapshot = diskCache?.let { runCatching { it.openSnapshot(diskKey) }.getOrNull() }
+            if (snapshot != null) {
+                val mime = if (isDirectMetaPath) guessMimeType(parts.relativePath) else "image/webp"
+                return SourceResult(
+                    source = ImageSource(
+                        file = snapshot.data,
+                        fileSystem = diskCache.fileSystem,
+                        diskCacheKey = diskKey,
+                        closeable = snapshot,
+                    ),
+                    mimeType = mime,
+                    dataSource = DataSource.DISK,
+                )
+            }
+        }
+
         // 1. Direct `.localalbum/...` path (e.g., face avatar webp)
-        if (parts.relativePath.startsWith(".localalbum/")) {
-            val stream = backend.openInputStream(parts.relativePath)
+        if (isDirectMetaPath) {
+            val bytes = backend.openInputStream(parts.relativePath).use { it.readBytes() }
+            if (bytes.isNotEmpty()) {
+                return cacheAndWrapSmallBytes(bytes, guessMimeType(parts.relativePath), diskKey)
+            }
             return SourceResult(
-                source = ImageSource(stream.source().buffer(), context),
+                source = ImageSource(Buffer(), context),
                 mimeType = guessMimeType(parts.relativePath),
                 dataSource = DataSource.NETWORK,
             )
@@ -94,13 +128,11 @@ class PortableMediaCoilFetcher(
         if (data.sizeClass == MediaCoilModel.SIZE_FACES && !faceKey.isNullOrBlank()) {
             val faceThumbRel = runCatching { MediaLocator.thumbRelPath("faces", faceKey) }.getOrNull()
             if (faceThumbRel != null) {
-                val stream = runCatching { backend.openInputStream(faceThumbRel) }.getOrNull()
-                if (stream != null) {
-                    return SourceResult(
-                        source = ImageSource(stream.source().buffer(), context),
-                        mimeType = "image/webp",
-                        dataSource = DataSource.NETWORK,
-                    )
+                val bytes = runCatching {
+                    backend.openInputStream(faceThumbRel).use { it.readBytes() }
+                }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    return cacheAndWrapSmallBytes(bytes, "image/webp", diskKey)
                 }
             }
         }
@@ -119,13 +151,11 @@ class PortableMediaCoilFetcher(
                 }
                 val thumbRel = runCatching { MediaLocator.thumbRelPath(thumbKind, resolvedKey) }.getOrNull()
                 if (thumbRel != null) {
-                    val stream = runCatching { backend.openInputStream(thumbRel) }.getOrNull()
-                    if (stream != null) {
-                        return SourceResult(
-                            source = ImageSource(stream.source().buffer(), context),
-                            mimeType = "image/webp",
-                            dataSource = DataSource.NETWORK,
-                        )
+                    val bytes = runCatching {
+                        backend.openInputStream(thumbRel).use { it.readBytes() }
+                    }.getOrNull()
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        return cacheAndWrapSmallBytes(bytes, "image/webp", diskKey)
                     }
                 }
             }
@@ -155,6 +185,44 @@ class PortableMediaCoilFetcher(
         )
     }
 
+    private fun cacheAndWrapSmallBytes(
+        bytes: ByteArray,
+        mimeType: String,
+        diskKey: String,
+    ): SourceResult {
+        if (options?.diskCachePolicy?.writeEnabled != false) {
+            val diskCache = diskCacheProvider()
+            val editor = diskCache?.let { runCatching { it.openEditor(diskKey) }.getOrNull() }
+            if (editor != null) {
+                try {
+                    diskCache.fileSystem.write(editor.data) {
+                        write(bytes)
+                    }
+                    val snapshot = editor.commitAndOpenSnapshot()
+                    if (snapshot != null) {
+                        return SourceResult(
+                            source = ImageSource(
+                                file = snapshot.data,
+                                fileSystem = diskCache.fileSystem,
+                                diskCacheKey = diskKey,
+                                closeable = snapshot,
+                            ),
+                            mimeType = mimeType,
+                            dataSource = DataSource.NETWORK,
+                        )
+                    }
+                } catch (_: Throwable) {
+                    runCatching { editor.abort() }
+                }
+            }
+        }
+        return SourceResult(
+            source = ImageSource(Buffer().write(bytes), context),
+            mimeType = mimeType,
+            dataSource = DataSource.NETWORK,
+        )
+    }
+
     private fun guessMimeType(path: String): String {
         val ext = path.substringAfterLast('/', "").substringAfterLast('.', "").lowercase(Locale.ROOT)
         return when (ext) {
@@ -180,17 +248,47 @@ class PortableMediaCoilFetcher(
         else -> "video/*"
     }
 
-    class Factory(
+    class Factory private constructor(
         private val context: Context,
         private val backendRegistryProvider: () -> StorageBackendRegistry,
-        private val mediaKeyLookup: suspend (String) -> String? = { null },
+        private val enableDiskCache: Boolean,
+        private val mediaKeyLookup: suspend (String) -> String?,
     ) : Fetcher.Factory<PortableMediaRequest> {
+
+        private val mediaKeyCache = LruCache<String, String>(8192)
+
+        private val cachedMediaKeyLookup: suspend (String) -> String? = { path ->
+            mediaKeyCache.get(path) ?: mediaKeyLookup(path)?.takeIf { it.isNotBlank() }?.also { resolved ->
+                mediaKeyCache.put(path, resolved)
+            }
+        }
+
+        constructor(
+            context: Context,
+            backendRegistryProvider: () -> StorageBackendRegistry,
+            mediaKeyLookup: suspend (String) -> String? = { null },
+        ) : this(context, backendRegistryProvider, enableDiskCache = false, mediaKeyLookup = mediaKeyLookup)
 
         constructor(
             context: Context,
             backendRegistry: StorageBackendRegistry,
             mediaKeyLookup: suspend (String) -> String? = { null },
-        ) : this(context, { backendRegistry }, mediaKeyLookup)
+        ) : this(context, { backendRegistry }, enableDiskCache = false, mediaKeyLookup = mediaKeyLookup)
+
+        constructor(
+            context: Context,
+            backendRegistryProvider: () -> StorageBackendRegistry,
+            enableDiskCache: Boolean,
+            mediaKeyLookup: suspend (String) -> String? = { null },
+            @Suppress("UNUSED_PARAMETER") dummy: Unit = Unit,
+        ) : this(context, backendRegistryProvider, enableDiskCache = enableDiskCache, mediaKeyLookup = mediaKeyLookup)
+
+        constructor(
+            context: Context,
+            backendRegistry: StorageBackendRegistry,
+            enableDiskCache: Boolean,
+            mediaKeyLookup: suspend (String) -> String? = { null },
+        ) : this(context, { backendRegistry }, enableDiskCache = enableDiskCache, mediaKeyLookup = mediaKeyLookup)
 
         override fun create(
             data: PortableMediaRequest,
@@ -202,7 +300,9 @@ class PortableMediaCoilFetcher(
                 context = context,
                 data = data,
                 backendRegistryProvider = backendRegistryProvider,
-                mediaKeyLookup = mediaKeyLookup,
+                mediaKeyLookup = cachedMediaKeyLookup,
+                options = options,
+                diskCacheProvider = { if (enableDiskCache) imageLoader.diskCache else null },
             )
         }
     }

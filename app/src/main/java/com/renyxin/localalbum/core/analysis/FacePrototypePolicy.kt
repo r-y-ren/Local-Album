@@ -37,6 +37,41 @@ object FacePrototypePolicy {
         return normSq.isFinite() && sqrt(normSq) > 1e-6
     }
 
+    /**
+     * 一次扫描校验并返回 L2 单位向量；空向量、含非有限值或接近零模时返回 null。
+     */
+    fun normalizeIfValid(embedding: FloatArray): FloatArray? {
+        if (embedding.isEmpty()) return null
+        var normSq = 0.0
+        for (value in embedding) {
+            if (!value.isFinite()) return null
+            val d = value.toDouble()
+            normSq += d * d
+        }
+        val norm = sqrt(normSq)
+        if (!norm.isFinite() || norm <= 1e-6) return null
+        val result = FloatArray(embedding.size)
+        for (i in embedding.indices) {
+            val v = (embedding[i].toDouble() / norm).toFloat()
+            if (!v.isFinite()) return null
+            result[i] = v
+        }
+        return result
+    }
+
+    /**
+     * 对已通过 [normalizeIfValid] 归一化的单位向量计算余弦距离 = 1 - dot(a, b)。
+     */
+    fun cosineDistanceNormalized(a: FloatArray, b: FloatArray): Float {
+        if (a.isEmpty() || a.size != b.size) return 2f
+        var dot = 0f
+        for (i in a.indices) {
+            dot += a[i] * b[i]
+        }
+        if (!dot.isFinite()) return 2f
+        return (1f - dot).coerceIn(0f, 2f)
+    }
+
     fun nearest(sample: FloatArray, prototypes: List<Prototype>): Pair<Prototype, Float>? {
         if (!isValidEmbedding(sample)) return null
         return prototypes.asSequence()
@@ -79,14 +114,13 @@ object FacePrototypePolicy {
         for (i in a.indices) {
             val ai = a[i].toDouble()
             val bi = b[i].toDouble()
-            if (!ai.isFinite() || !bi.isFinite()) return 2f
             dot += ai * bi
             aa += ai * ai
             bb += bi * bi
         }
         val lenA = sqrt(aa)
         val lenB = sqrt(bb)
-        if (!lenA.isFinite() || !lenB.isFinite() || lenA <= 1e-6 || lenB <= 1e-6) return 2f
+        if (!dot.isFinite() || !lenA.isFinite() || !lenB.isFinite() || lenA <= 1e-6 || lenB <= 1e-6) return 2f
         val denom = lenA * lenB
         if (!denom.isFinite() || denom <= 0.0) return 2f
         val cosine = (dot / denom).toFloat()

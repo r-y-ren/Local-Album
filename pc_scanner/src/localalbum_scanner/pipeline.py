@@ -13,17 +13,20 @@ import re
 import shutil
 import struct
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    ClassVar,
     Iterable,
     Literal,
     Mapping,
@@ -111,6 +114,9 @@ class StorageTransportLike(Protocol):
 class BatchConfig:
     """Device-tuned bounded inference batch sizes."""
 
+    IMAGE_BATCH_MAX: ClassVar[int] = 64
+    OCR_BATCH_MAX: ClassVar[int] = 32
+
     device: Literal["cuda", "directml", "mps", "cpu"]
     batch_size: int
     ocr_batch_size: int
@@ -118,6 +124,26 @@ class BatchConfig:
     def __post_init__(self) -> None:
         if self.batch_size <= 0 or self.ocr_batch_size <= 0:
             raise ValueError("batch_size and ocr_batch_size must be positive")
+        if self.batch_size > self.IMAGE_BATCH_MAX or self.ocr_batch_size > self.OCR_BATCH_MAX:
+            raise ValueError(
+                f"batch_size must be 1..{self.IMAGE_BATCH_MAX} and "
+                f"ocr_batch_size must be 1..{self.OCR_BATCH_MAX}"
+            )
+
+    @classmethod
+    def resolve(
+        cls,
+        device: str,
+        image_batch_size: int | None = None,
+        ocr_batch_size: int | None = None,
+    ) -> BatchConfig:
+        """Use the device default unless the console saved an explicit override."""
+        base = cls.for_device(device)
+        if isinstance(image_batch_size, bool) or isinstance(ocr_batch_size, bool):
+            raise ValueError("batch sizes must be integers")
+        image = base.batch_size if image_batch_size is None else int(image_batch_size)
+        ocr = base.ocr_batch_size if ocr_batch_size is None else int(ocr_batch_size)
+        return cls(device=base.device, batch_size=image, ocr_batch_size=ocr)
 
     @classmethod
     def for_device(cls, device: str) -> BatchConfig:
@@ -135,6 +161,543 @@ class BatchConfig:
         raise ValueError(
             f"Unsupported device {device!r}; expected one of 'cuda', 'directml', 'mps', 'cpu'"
         )
+
+
+_SCAN_COMMON_DEFAULTS: dict[str, Any] = {
+    "embedding_codec": CODEC_SQ8_V1,
+    "image_batch_size": None,
+    "ocr_batch_size": None,
+    "decode_workers": 4,
+    "thumb_workers": 4,
+    "video_prefetch_workers": 2,
+    "video_max_frames": 12,
+    "video_frame_mode": "adaptive",
+    "video_ocr_mode": "sampled",
+    "video_hwaccel": "auto",
+    "checkpoint_interval": 500,
+    "thumbnail_fsync": False,
+    "ocr_det_limit_side": 960,
+    # Recognition precision & thresholds
+    "face_conf_threshold": 0.5,
+    "max_faces_per_image": 8,
+    "face_dedup_cosine": 0.65,
+    "tag_general_threshold": 0.35,
+    "tag_character_threshold": 0.85,
+    "max_tags": 32,
+    "include_rating_tags": True,
+    "ocr_min_confidence": 0.35,
+    "ocr_max_regions": 64,
+    "vad_threshold": 0.5,
+    "vad_min_speech_ms": 250,
+    # Video sampling & timeout
+    "video_interval_seconds": 2.0,
+    "video_scene_threshold": 0.35,
+    "video_timeout_seconds": 120.0,
+    # Thumbnails & snapshot storage
+    "generate_thumbnails": True,
+    "thumb_grid_quality": 82,
+    "thumb_preview_quality": 85,
+    "thumb_face_quality": 82,
+    "keep_previous_snapshots": 2,
+    "max_shard_mb": 64,
+    # Memory & decode cache limits
+    "rgb_cache_max_mb": 512,
+    "decode_max_dim": 3072,
+}
+
+SCAN_PRESETS: dict[str, dict[str, Any]] = {
+    "fast": {
+        **_SCAN_COMMON_DEFAULTS,
+        "preset": "fast",
+        "decode_workers": 6,
+        "thumb_workers": 6,
+        "video_prefetch_workers": 3,
+        "video_max_frames": 8,
+        "video_frame_mode": "keyframes",
+        "video_ocr_mode": "off",
+        "checkpoint_interval": 1000,
+        "ocr_det_limit_side": 640,
+        "thumb_grid_quality": 76,
+        "thumb_preview_quality": 80,
+        "thumb_face_quality": 76,
+        "keep_previous_snapshots": 1,
+        "decode_max_dim": 2048,
+    },
+    "balanced": {
+        **_SCAN_COMMON_DEFAULTS,
+        "preset": "balanced",
+    },
+    "deep": {
+        **_SCAN_COMMON_DEFAULTS,
+        "preset": "deep",
+        "video_max_frames": 24,
+        "video_frame_mode": "interval",
+        "video_ocr_mode": "all",
+        "checkpoint_interval": 250,
+        "ocr_det_limit_side": 1280,
+        "video_interval_seconds": 1.5,
+        "video_timeout_seconds": 240.0,
+        "thumb_grid_quality": 85,
+        "thumb_preview_quality": 90,
+        "thumb_face_quality": 85,
+        "rgb_cache_max_mb": 1024,
+        "decode_max_dim": 4096,
+    },
+}
+
+
+def _opt_bounded_int(
+    raw: Any,
+    *,
+    name: str,
+    low: int,
+    high: int,
+    default: int,
+) -> int:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} must be an integer")
+    val = int(raw)
+    if val < low or val > high:
+        raise ValueError(f"{name} must be in {low}..{high}, got {val}")
+    return val
+
+
+def _opt_bounded_float(
+    raw: Any,
+    *,
+    name: str,
+    low: float,
+    high: float,
+    default: float,
+) -> float:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} must be a number")
+    val = float(raw)
+    if not math.isfinite(val) or val < low or val > high:
+        raise ValueError(f"{name} must be in {low}..{high}, got {val}")
+    return val
+
+
+@dataclass(frozen=True)
+class ScanTuningConfig:
+    """User-selectable throughput/quality presets and pipeline tuning options."""
+
+    preset: Literal["fast", "balanced", "deep", "custom"] = "balanced"
+    embedding_codec: Literal["sq8-v1", "float32-le"] = CODEC_SQ8_V1
+    image_batch_size: int | None = None
+    ocr_batch_size: int | None = None
+    decode_workers: int = 4
+    thumb_workers: int = 4
+    video_prefetch_workers: int = 2
+    video_max_frames: int = 12
+    video_frame_mode: Literal["adaptive", "keyframes", "interval"] = "adaptive"
+    video_ocr_mode: Literal["off", "sampled", "all"] = "sampled"
+    video_hwaccel: Literal["auto", "cuda", "none"] = "auto"
+    checkpoint_interval: int = 500
+    thumbnail_fsync: bool = False
+    ocr_det_limit_side: int = 960
+    # Recognition precision & thresholds
+    face_conf_threshold: float = 0.5
+    max_faces_per_image: int = 8
+    face_dedup_cosine: float = 0.65
+    tag_general_threshold: float = 0.35
+    tag_character_threshold: float = 0.85
+    max_tags: int = 32
+    include_rating_tags: bool = True
+    ocr_min_confidence: float = 0.35
+    ocr_max_regions: int = 64
+    vad_threshold: float = 0.5
+    vad_min_speech_ms: int = 250
+    # Video sampling & timeout
+    video_interval_seconds: float = 2.0
+    video_scene_threshold: float = 0.35
+    video_timeout_seconds: float = 120.0
+    # Thumbnails & snapshot storage
+    generate_thumbnails: bool = True
+    thumb_grid_quality: int = 82
+    thumb_preview_quality: int = 85
+    thumb_face_quality: int = 82
+    keep_previous_snapshots: int = 2
+    max_shard_mb: int = 64
+    # Memory & decode cache limits
+    rgb_cache_max_mb: int = 512
+    decode_max_dim: int = 3072
+
+    def __post_init__(self) -> None:
+        if self.preset not in ("fast", "balanced", "deep", "custom"):
+            raise ValueError(f"Unsupported preset {self.preset!r}")
+        if self.embedding_codec not in (CODEC_SQ8_V1, CODEC_FLOAT32_LE):
+            raise ValueError(f"Unsupported embedding_codec {self.embedding_codec!r}")
+        if self.image_batch_size is not None and not (1 <= self.image_batch_size <= BatchConfig.IMAGE_BATCH_MAX):
+            raise ValueError(f"image_batch_size must be 1..{BatchConfig.IMAGE_BATCH_MAX}")
+        if self.ocr_batch_size is not None and not (1 <= self.ocr_batch_size <= BatchConfig.OCR_BATCH_MAX):
+            raise ValueError(f"ocr_batch_size must be 1..{BatchConfig.OCR_BATCH_MAX}")
+        if not (1 <= self.decode_workers <= 16):
+            raise ValueError("decode_workers must be 1..16")
+        if not (1 <= self.thumb_workers <= 16):
+            raise ValueError("thumb_workers must be 1..16")
+        if not (1 <= self.video_prefetch_workers <= 8):
+            raise ValueError("video_prefetch_workers must be 1..8")
+        if not (1 <= self.video_max_frames <= 64):
+            raise ValueError("video_max_frames must be 1..64")
+        if self.video_frame_mode not in ("adaptive", "keyframes", "interval"):
+            raise ValueError(f"Unsupported video_frame_mode {self.video_frame_mode!r}")
+        if self.video_ocr_mode not in ("off", "sampled", "all"):
+            raise ValueError(f"Unsupported video_ocr_mode {self.video_ocr_mode!r}")
+        if self.video_hwaccel not in ("auto", "cuda", "none"):
+            raise ValueError(f"Unsupported video_hwaccel {self.video_hwaccel!r}")
+        if not (0 <= self.checkpoint_interval <= 10000):
+            raise ValueError("checkpoint_interval must be 0..10000")
+        if not (320 <= self.ocr_det_limit_side <= 2560):
+            raise ValueError("ocr_det_limit_side must be 320..2560")
+        if not (0.10 <= self.face_conf_threshold <= 0.95):
+            raise ValueError("face_conf_threshold must be 0.10..0.95")
+        if not (1 <= self.max_faces_per_image <= 64):
+            raise ValueError("max_faces_per_image must be 1..64")
+        if not (0.30 <= self.face_dedup_cosine <= 0.95):
+            raise ValueError("face_dedup_cosine must be 0.30..0.95")
+        if not (0.10 <= self.tag_general_threshold <= 0.95):
+            raise ValueError("tag_general_threshold must be 0.10..0.95")
+        if not (0.10 <= self.tag_character_threshold <= 0.99):
+            raise ValueError("tag_character_threshold must be 0.10..0.99")
+        if not (1 <= self.max_tags <= 128):
+            raise ValueError("max_tags must be 1..128")
+        if not (0.05 <= self.ocr_min_confidence <= 0.95):
+            raise ValueError("ocr_min_confidence must be 0.05..0.95")
+        if not (1 <= self.ocr_max_regions <= 256):
+            raise ValueError("ocr_max_regions must be 1..256")
+        if not (0.10 <= self.vad_threshold <= 0.95):
+            raise ValueError("vad_threshold must be 0.10..0.95")
+        if not (50 <= self.vad_min_speech_ms <= 5000):
+            raise ValueError("vad_min_speech_ms must be 50..5000")
+        if not (0.5 <= self.video_interval_seconds <= 30.0):
+            raise ValueError("video_interval_seconds must be 0.5..30.0")
+        if not (0.10 <= self.video_scene_threshold <= 0.90):
+            raise ValueError("video_scene_threshold must be 0.10..0.90")
+        if not (15.0 <= self.video_timeout_seconds <= 1800.0):
+            raise ValueError("video_timeout_seconds must be 15.0..1800.0")
+        for q_name, q_val in (
+            ("thumb_grid_quality", self.thumb_grid_quality),
+            ("thumb_preview_quality", self.thumb_preview_quality),
+            ("thumb_face_quality", self.thumb_face_quality),
+        ):
+            if not (40 <= q_val <= 100):
+                raise ValueError(f"{q_name} must be 40..100")
+        if not (0 <= self.keep_previous_snapshots <= 10):
+            raise ValueError("keep_previous_snapshots must be 0..10")
+        if not (8 <= self.max_shard_mb <= 256):
+            raise ValueError("max_shard_mb must be 8..256")
+        if not (64 <= self.rgb_cache_max_mb <= 4096):
+            raise ValueError("rgb_cache_max_mb must be 64..4096")
+        if not (1024 <= self.decode_max_dim <= 8192):
+            raise ValueError("decode_max_dim must be 1024..8192")
+
+    @classmethod
+    def from_preset(cls, preset: str = "balanced") -> ScanTuningConfig:
+        key = str(preset or "balanced").strip().lower()
+        if key not in SCAN_PRESETS:
+            raise ValueError(f"Unsupported scan preset {preset!r}")
+        return cls(**SCAN_PRESETS[key])
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> ScanTuningConfig:
+        if not raw:
+            return cls.from_preset("balanced")
+        preset_raw = str(raw.get("preset") or "balanced").strip().lower()
+        base = dict(SCAN_PRESETS.get(preset_raw, SCAN_PRESETS["balanced"]))
+        base["preset"] = preset_raw if preset_raw in ("fast", "balanced", "deep", "custom") else "balanced"
+
+        def _get(*keys: str, default: Any = None) -> Any:
+            for k in keys:
+                if k in raw:
+                    return raw[k]
+            return default
+
+        def _opt_batch(val: Any, high: int, default: int | None) -> int | None:
+            if val is None or val == "":
+                return default
+            if isinstance(val, bool):
+                raise ValueError("batch size must be integer or null")
+            iv = int(val)
+            if iv < 1 or iv > high:
+                raise ValueError(f"batch size must be 1..{high}, got {iv}")
+            return iv
+
+        return cls(
+            preset=base["preset"],
+            embedding_codec=str(
+                _get("embeddingCodec", "embedding_codec", default=base["embedding_codec"]) or CODEC_SQ8_V1
+            ).strip().lower(),  # type: ignore[arg-type]
+            image_batch_size=_opt_batch(
+                _get("imageBatchSize", "image_batch_size", default=base["image_batch_size"]),
+                BatchConfig.IMAGE_BATCH_MAX,
+                base["image_batch_size"],
+            ),
+            ocr_batch_size=_opt_batch(
+                _get("ocrBatchSize", "ocr_batch_size", default=base["ocr_batch_size"]),
+                BatchConfig.OCR_BATCH_MAX,
+                base["ocr_batch_size"],
+            ),
+            decode_workers=_opt_bounded_int(
+                _get("decodeWorkers", "decode_workers", default=base["decode_workers"]),
+                name="decodeWorkers",
+                low=1,
+                high=16,
+                default=int(base["decode_workers"]),
+            ),
+            thumb_workers=_opt_bounded_int(
+                _get("thumbWorkers", "thumb_workers", default=base["thumb_workers"]),
+                name="thumbWorkers",
+                low=1,
+                high=16,
+                default=int(base["thumb_workers"]),
+            ),
+            video_prefetch_workers=_opt_bounded_int(
+                _get("videoPrefetchWorkers", "video_prefetch_workers", default=base["video_prefetch_workers"]),
+                name="videoPrefetchWorkers",
+                low=1,
+                high=8,
+                default=int(base["video_prefetch_workers"]),
+            ),
+            video_max_frames=_opt_bounded_int(
+                _get("videoMaxFrames", "video_max_frames", default=base["video_max_frames"]),
+                name="videoMaxFrames",
+                low=1,
+                high=64,
+                default=int(base["video_max_frames"]),
+            ),
+            video_frame_mode=str(
+                _get("videoFrameMode", "video_frame_mode", default=base["video_frame_mode"]) or "adaptive"
+            ).strip().lower(),  # type: ignore[arg-type]
+            video_ocr_mode=str(
+                _get("videoOcrMode", "video_ocr_mode", default=base["video_ocr_mode"]) or "sampled"
+            ).strip().lower(),  # type: ignore[arg-type]
+            video_hwaccel=str(
+                _get("videoHwaccel", "video_hwaccel", default=base["video_hwaccel"]) or "auto"
+            ).strip().lower(),  # type: ignore[arg-type]
+            checkpoint_interval=_opt_bounded_int(
+                _get("checkpointInterval", "checkpoint_interval", default=base["checkpoint_interval"]),
+                name="checkpointInterval",
+                low=0,
+                high=10000,
+                default=int(base["checkpoint_interval"]),
+            ),
+            thumbnail_fsync=bool(_get("thumbnailFsync", "thumbnail_fsync", default=base["thumbnail_fsync"])),
+            ocr_det_limit_side=_opt_bounded_int(
+                _get("ocrDetLimitSide", "ocr_det_limit_side", default=base["ocr_det_limit_side"]),
+                name="ocrDetLimitSide",
+                low=320,
+                high=2560,
+                default=int(base["ocr_det_limit_side"]),
+            ),
+            face_conf_threshold=_opt_bounded_float(
+                _get("faceConfThreshold", "face_conf_threshold", default=base["face_conf_threshold"]),
+                name="faceConfThreshold",
+                low=0.10,
+                high=0.95,
+                default=float(base["face_conf_threshold"]),
+            ),
+            max_faces_per_image=_opt_bounded_int(
+                _get("maxFacesPerImage", "max_faces_per_image", default=base["max_faces_per_image"]),
+                name="maxFacesPerImage",
+                low=1,
+                high=64,
+                default=int(base["max_faces_per_image"]),
+            ),
+            face_dedup_cosine=_opt_bounded_float(
+                _get("faceDedupCosine", "face_dedup_cosine", default=base["face_dedup_cosine"]),
+                name="faceDedupCosine",
+                low=0.30,
+                high=0.95,
+                default=float(base["face_dedup_cosine"]),
+            ),
+            tag_general_threshold=_opt_bounded_float(
+                _get("tagGeneralThreshold", "tag_general_threshold", default=base["tag_general_threshold"]),
+                name="tagGeneralThreshold",
+                low=0.10,
+                high=0.95,
+                default=float(base["tag_general_threshold"]),
+            ),
+            tag_character_threshold=_opt_bounded_float(
+                _get("tagCharacterThreshold", "tag_character_threshold", default=base["tag_character_threshold"]),
+                name="tagCharacterThreshold",
+                low=0.10,
+                high=0.99,
+                default=float(base["tag_character_threshold"]),
+            ),
+            max_tags=_opt_bounded_int(
+                _get("maxTags", "max_tags", default=base["max_tags"]),
+                name="maxTags",
+                low=1,
+                high=128,
+                default=int(base["max_tags"]),
+            ),
+            include_rating_tags=bool(
+                _get("includeRatingTags", "include_rating_tags", default=base["include_rating_tags"])
+            ),
+            ocr_min_confidence=_opt_bounded_float(
+                _get("ocrMinConfidence", "ocr_min_confidence", default=base["ocr_min_confidence"]),
+                name="ocrMinConfidence",
+                low=0.05,
+                high=0.95,
+                default=float(base["ocr_min_confidence"]),
+            ),
+            ocr_max_regions=_opt_bounded_int(
+                _get("ocrMaxRegions", "ocr_max_regions", default=base["ocr_max_regions"]),
+                name="ocrMaxRegions",
+                low=1,
+                high=256,
+                default=int(base["ocr_max_regions"]),
+            ),
+            vad_threshold=_opt_bounded_float(
+                _get("vadThreshold", "vad_threshold", default=base["vad_threshold"]),
+                name="vadThreshold",
+                low=0.10,
+                high=0.95,
+                default=float(base["vad_threshold"]),
+            ),
+            vad_min_speech_ms=_opt_bounded_int(
+                _get("vadMinSpeechMs", "vad_min_speech_ms", default=base["vad_min_speech_ms"]),
+                name="vadMinSpeechMs",
+                low=50,
+                high=5000,
+                default=int(base["vad_min_speech_ms"]),
+            ),
+            video_interval_seconds=_opt_bounded_float(
+                _get("videoIntervalSeconds", "video_interval_seconds", default=base["video_interval_seconds"]),
+                name="videoIntervalSeconds",
+                low=0.5,
+                high=30.0,
+                default=float(base["video_interval_seconds"]),
+            ),
+            video_scene_threshold=_opt_bounded_float(
+                _get("videoSceneThreshold", "video_scene_threshold", default=base["video_scene_threshold"]),
+                name="videoSceneThreshold",
+                low=0.10,
+                high=0.90,
+                default=float(base["video_scene_threshold"]),
+            ),
+            video_timeout_seconds=_opt_bounded_float(
+                _get("videoTimeoutSeconds", "video_timeout_seconds", default=base["video_timeout_seconds"]),
+                name="videoTimeoutSeconds",
+                low=15.0,
+                high=1800.0,
+                default=float(base["video_timeout_seconds"]),
+            ),
+            generate_thumbnails=bool(
+                _get("generateThumbnails", "generate_thumbnails", default=base["generate_thumbnails"])
+            ),
+            thumb_grid_quality=_opt_bounded_int(
+                _get("thumbGridQuality", "thumb_grid_quality", default=base["thumb_grid_quality"]),
+                name="thumbGridQuality",
+                low=40,
+                high=100,
+                default=int(base["thumb_grid_quality"]),
+            ),
+            thumb_preview_quality=_opt_bounded_int(
+                _get("thumbPreviewQuality", "thumb_preview_quality", default=base["thumb_preview_quality"]),
+                name="thumbPreviewQuality",
+                low=40,
+                high=100,
+                default=int(base["thumb_preview_quality"]),
+            ),
+            thumb_face_quality=_opt_bounded_int(
+                _get("thumbFaceQuality", "thumb_face_quality", default=base["thumb_face_quality"]),
+                name="thumbFaceQuality",
+                low=40,
+                high=100,
+                default=int(base["thumb_face_quality"]),
+            ),
+            keep_previous_snapshots=_opt_bounded_int(
+                _get("keepPreviousSnapshots", "keep_previous_snapshots", default=base["keep_previous_snapshots"]),
+                name="keepPreviousSnapshots",
+                low=0,
+                high=10,
+                default=int(base["keep_previous_snapshots"]),
+            ),
+            max_shard_mb=_opt_bounded_int(
+                _get("maxShardMb", "max_shard_mb", default=base["max_shard_mb"]),
+                name="maxShardMb",
+                low=8,
+                high=256,
+                default=int(base["max_shard_mb"]),
+            ),
+            rgb_cache_max_mb=_opt_bounded_int(
+                _get("rgbCacheMaxMb", "rgb_cache_max_mb", default=base["rgb_cache_max_mb"]),
+                name="rgbCacheMaxMb",
+                low=64,
+                high=4096,
+                default=int(base["rgb_cache_max_mb"]),
+            ),
+            decode_max_dim=_opt_bounded_int(
+                _get("decodeMaxDim", "decode_max_dim", default=base["decode_max_dim"]),
+                name="decodeMaxDim",
+                low=1024,
+                high=8192,
+                default=int(base["decode_max_dim"]),
+            ),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "preset": self.preset,
+            "embeddingCodec": self.embedding_codec,
+            "imageBatchSize": self.image_batch_size,
+            "ocrBatchSize": self.ocr_batch_size,
+            "decodeWorkers": self.decode_workers,
+            "thumbWorkers": self.thumb_workers,
+            "videoPrefetchWorkers": self.video_prefetch_workers,
+            "videoMaxFrames": self.video_max_frames,
+            "videoFrameMode": self.video_frame_mode,
+            "videoOcrMode": self.video_ocr_mode,
+            "videoHwaccel": self.video_hwaccel,
+            "checkpointInterval": self.checkpoint_interval,
+            "thumbnailFsync": self.thumbnail_fsync,
+            "ocrDetLimitSide": self.ocr_det_limit_side,
+            "faceConfThreshold": self.face_conf_threshold,
+            "maxFacesPerImage": self.max_faces_per_image,
+            "faceDedupCosine": self.face_dedup_cosine,
+            "tagGeneralThreshold": self.tag_general_threshold,
+            "tagCharacterThreshold": self.tag_character_threshold,
+            "maxTags": self.max_tags,
+            "includeRatingTags": self.include_rating_tags,
+            "ocrMinConfidence": self.ocr_min_confidence,
+            "ocrMaxRegions": self.ocr_max_regions,
+            "vadThreshold": self.vad_threshold,
+            "vadMinSpeechMs": self.vad_min_speech_ms,
+            "videoIntervalSeconds": self.video_interval_seconds,
+            "videoSceneThreshold": self.video_scene_threshold,
+            "videoTimeoutSeconds": self.video_timeout_seconds,
+            "generateThumbnails": self.generate_thumbnails,
+            "thumbGridQuality": self.thumb_grid_quality,
+            "thumbPreviewQuality": self.thumb_preview_quality,
+            "thumbFaceQuality": self.thumb_face_quality,
+            "keepPreviousSnapshots": self.keep_previous_snapshots,
+            "maxShardMb": self.max_shard_mb,
+            "rgbCacheMaxMb": self.rgb_cache_max_mb,
+            "decodeMaxDim": self.decode_max_dim,
+        }
+
+
+def write_bytes_atomic_fast(
+    transport: StorageTransportLike,
+    rel_path: str,
+    data: bytes,
+    *,
+    fsync: bool = True,
+) -> None:
+    """Write atomically via transport, bypassing fsync only on LocalFsTransport."""
+    if not fsync:
+        from localalbum_scanner.transport import LocalFsTransport
+
+        if type(transport).write_bytes_atomic is LocalFsTransport.write_bytes_atomic:
+            transport.write_bytes_atomic(rel_path, data, fsync=False)
+            return
+    transport.write_bytes_atomic(rel_path, data)
 
 
 def compute_space_id(
@@ -329,18 +892,29 @@ class SemanticResult:
     def dimension(self) -> int:
         return len(self.vector)
 
-    def to_dict(self) -> dict[str, Any]:
-        blob = self.embedding_blob or encode_embedding(self.vector, codec_id=self.codec_id)
-        return {
+    def to_dict(
+        self,
+        *,
+        codec_id: str | None = None,
+        include_vector: bool = False,
+    ) -> dict[str, Any]:
+        target_codec = codec_id or self.codec_id
+        if target_codec == self.codec_id and self.embedding_blob is not None:
+            blob = self.embedding_blob
+        else:
+            blob = encode_embedding(self.vector, codec_id=target_codec)
+        payload: dict[str, Any] = {
             "spaceId": self.space_id,
             "dimension": self.dimension,
-            "codecId": self.codec_id,
+            "codecId": target_codec,
             "formatVersion": self.format_version,
             "modelVersion": self.model_version,
             "embeddingB64": base64.b64encode(blob).decode("ascii"),
-            "vector": list(self.vector),
             "syncTier": "PC_HIGH",
         }
+        if include_vector:
+            payload["vector"] = list(self.vector)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -1341,6 +1915,7 @@ def write_webp_thumbnails(
     grid_quality: int = 82,
     preview_quality: int = 85,
     face_quality: int = 82,
+    fsync: bool = True,
 ) -> dict[str, str]:
     """Generate and atomically write `grid`, `preview`, and `faces` WebP thumbnails."""
     written: dict[str, str] = {}
@@ -1348,9 +1923,19 @@ def write_webp_thumbnails(
     def _write_for_img(img: Image.Image) -> None:
         grid_rel = thumb_rel_path("grid", media_key)
         preview_rel = thumb_rel_path("preview", media_key)
-        transport.write_bytes_atomic(grid_rel, encode_webp_grid(img, quality=grid_quality))
+        write_bytes_atomic_fast(
+            transport,
+            grid_rel,
+            encode_webp_grid(img, quality=grid_quality),
+            fsync=fsync,
+        )
         written[grid_rel] = "grid"
-        transport.write_bytes_atomic(preview_rel, encode_webp_preview(img, quality=preview_quality))
+        write_bytes_atomic_fast(
+            transport,
+            preview_rel,
+            encode_webp_preview(img, quality=preview_quality),
+            fsync=fsync,
+        )
         written[preview_rel] = "preview"
 
         for det in faces:
@@ -1360,7 +1945,7 @@ def write_webp_thumbnails(
                 face_bytes = encode_webp_face_crop(det.crop_bytes, None, quality=face_quality)
             else:
                 face_bytes = encode_webp_face_crop(img, det.box_norm, quality=face_quality)
-            transport.write_bytes_atomic(face_rel, face_bytes)
+            write_bytes_atomic_fast(transport, face_rel, face_bytes, fsync=fsync)
             written[face_rel] = fk
 
     if isinstance(image_path, Image.Image):
@@ -1433,6 +2018,29 @@ def _validate_image_file(image_path: Path) -> None:
         rgb.load()
 
 
+def _decode_validated_rgb_image(image_path: Path, max_cache_dim: int = 3072) -> Image.Image:
+    """Open, EXIF-orient, validate, and optionally bound-resize one image to RGB."""
+    with Image.open(image_path) as opened:
+        rgb = _prepare_rgb_image(opened)
+        rgb.load()
+    if max(rgb.width, rgb.height) > max_cache_dim:
+        scale = max_cache_dim / float(max(rgb.width, rgb.height))
+        rgb = rgb.resize(
+            (max(1, int(round(rgb.width * scale))), max(1, int(round(rgb.height * scale)))),
+            Image.Resampling.BILINEAR,
+        )
+    return rgb
+
+
+@dataclass
+class _PreparedBatchInputs:
+    planned_stages: dict[str, list[str]]
+    local_paths: dict[str, Path]
+    decoded_images: dict[Path, Image.Image]
+    skipped_keys: set[str]
+    failures: list[tuple[str, str, str, str]]
+
+
 class ImagePipelineRunner:
     """Streams media into `SessionWorkspace` in bounded batches with immediate temp cleanup."""
 
@@ -1441,10 +2049,95 @@ class ImagePipelineRunner:
         backends: PipelineBackends,
         batch_config: BatchConfig | None = None,
         planner: StagePromotionPlanner | None = None,
+        tuning: ScanTuningConfig | None = None,
     ) -> None:
         self.backends = backends
         self.batch_config = batch_config or BatchConfig.for_device("cpu")
         self.planner = planner or StagePromotionPlanner(backends)
+        self.tuning = tuning or ScanTuningConfig.from_preset("balanced")
+
+    def _prepare_batch_inputs(
+        self,
+        transport: StorageTransportLike,
+        batch_items: list[MediaWorkItem],
+        batch_dir: Path,
+        *,
+        decode_workers: int,
+    ) -> _PreparedBatchInputs:
+        planned_stages: dict[str, list[str]] = {}
+        to_prepare: list[tuple[int, MediaWorkItem]] = []
+        for idx, item in enumerate(batch_items):
+            stages = self.planner.plan_item(item.media_key, item.existing_states)
+            planned_stages[item.media_key] = stages
+            if not stages and not item.generate_thumbnails:
+                continue
+            to_prepare.append((idx, item))
+
+        local_paths: dict[str, Path] = {}
+        decoded_images: dict[Path, Image.Image] = {}
+        skipped_keys: set[str] = set()
+        failures: list[tuple[str, str, str, str]] = []
+        resolve_local = getattr(transport, "resolve_local_read_path", None)
+        decode_max_dim = self.tuning.decode_max_dim
+
+        def _prep_one(entry: tuple[int, MediaWorkItem]) -> tuple[str, str, Path | None, Image.Image | None, str | None]:
+            idx, item = entry
+            ext = Path(item.rel_path).suffix.lower() or ".bin"
+            local_direct = resolve_local(item.rel_path) if callable(resolve_local) else None
+            if local_direct is not None:
+                try:
+                    img = _decode_validated_rgb_image(local_direct, max_cache_dim=decode_max_dim)
+                    return item.media_key, item.rel_path, local_direct, img, None
+                except _IMAGE_DECODE_ERRORS as exc:
+                    return item.media_key, item.rel_path, None, None, type(exc).__name__
+
+            # Never leak original filenames onto local scratch paths.
+            batch_dir.mkdir(parents=True, exist_ok=True)
+            local_file = batch_dir / f"item_{idx:05d}_{item.media_key[:16]}{ext}"
+            try:
+                transport.stream_to_file(item.rel_path, local_file)
+                img = _decode_validated_rgb_image(local_file, max_cache_dim=decode_max_dim)
+                return item.media_key, item.rel_path, local_file, img, None
+            except _IMAGE_DECODE_ERRORS as exc:
+                if isinstance(exc, TransportReadOnlyError):
+                    raise
+                local_file.unlink(missing_ok=True)
+                return item.media_key, item.rel_path, None, None, type(exc).__name__
+
+        if to_prepare:
+            workers = max(1, min(int(decode_workers), len(to_prepare)))
+            if workers == 1 or len(to_prepare) == 1:
+                prepped = [_prep_one(entry) for entry in to_prepare]
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    prepped = list(pool.map(_prep_one, to_prepare))
+
+            cache_bytes = 0
+            max_cache_bytes = int(self.tuning.rgb_cache_max_mb) * 1024 * 1024
+            for mk, rel_path, lpath, img, err_name in prepped:
+                if err_name is not None or lpath is None:
+                    skipped_keys.add(mk)
+                    failures.append((mk, rel_path, "decode", err_name or "DecodeError"))
+                    logger.warning(
+                        "Corrupt or unreadable image skipped for mediaKey=%s: %s",
+                        mk[:12],
+                        err_name or "DecodeError",
+                    )
+                    continue
+                local_paths[mk] = lpath
+                if img is not None:
+                    est_bytes = img.width * img.height * 3
+                    if cache_bytes + est_bytes <= max_cache_bytes:
+                        decoded_images[lpath] = img
+                        cache_bytes += est_bytes
+
+        return _PreparedBatchInputs(
+            planned_stages=planned_stages,
+            local_paths=local_paths,
+            decoded_images=decoded_images,
+            skipped_keys=skipped_keys,
+            failures=failures,
+        )
 
     def run_batches(
         self,
@@ -1456,34 +2149,88 @@ class ImagePipelineRunner:
         on_batch_complete: Callable[[int, Path], None] | None = None,
         on_stage_event: Callable[[str, int, int, float, int, int], None] | None = None,
         on_batch_summary: Callable[[int, int, list[ImageAnalysisResult]], None] | None = None,
+        retain_results: bool = True,
+        cancel_event: threading.Event | None = None,
+        on_item_failure: Callable[[str, str, str, str], None] | None = None,
     ) -> list[ImageAnalysisResult]:
         if not items:
             return []
 
+        from localalbum_scanner.transport import LocalFsTransport
+
         results: list[ImageAnalysisResult] = []
         batches = list(_chunked(items, self.batch_config.batch_size))
         total_batches = len(batches)
+        decode_workers = self.tuning.decode_workers
+        can_zero_copy = (
+            callable(getattr(transport, "resolve_local_read_path", None))
+            and isinstance(transport, LocalFsTransport)
+        )
+        allow_prefetch = on_batch_complete is None or can_zero_copy
+
         with SessionWorkspace(base_tmp=base_tmp) as ws_root:
-            for batch_idx, batch_items in enumerate(batches):
-                batch_dir = ws_root / f"batch_{batch_idx:05d}"
-                batch_dir.mkdir(parents=True, exist_ok=True)
-                try:
-                    batch_results = self._process_single_batch(
-                        transport=transport,
-                        batch_items=batch_items,
-                        batch_dir=batch_dir,
-                        run_vlm=run_vlm,
-                        batch_idx=batch_idx,
-                        total_batches=total_batches,
-                        on_stage_event=on_stage_event,
-                    )
-                    results.extend(batch_results)
-                finally:
-                    shutil.rmtree(batch_dir, ignore_errors=False)
-                if on_batch_summary is not None:
-                    on_batch_summary(batch_idx, total_batches, batch_results)
-                if on_batch_complete is not None:
-                    on_batch_complete(batch_idx, ws_root)
+            with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+                next_future = None
+                for batch_idx, batch_items in enumerate(batches):
+                    if cancel_event is not None and cancel_event.is_set():
+                        if next_future is not None:
+                            try:
+                                next_future.result()
+                            except Exception:
+                                pass
+                            nxt_orphan = ws_root / f"batch_{batch_idx:05d}"
+                            if nxt_orphan.exists():
+                                shutil.rmtree(nxt_orphan, ignore_errors=False)
+                        break
+
+                    batch_dir = ws_root / f"batch_{batch_idx:05d}"
+                    if next_future is not None:
+                        prepared = next_future.result()
+                        next_future = None
+                    else:
+                        prepared = self._prepare_batch_inputs(
+                            transport,
+                            batch_items,
+                            batch_dir,
+                            decode_workers=decode_workers,
+                        )
+
+                    if (
+                        allow_prefetch
+                        and batch_idx + 1 < total_batches
+                        and (cancel_event is None or not cancel_event.is_set())
+                    ):
+                        nxt_dir = ws_root / f"batch_{batch_idx + 1:05d}"
+                        next_future = prefetch_pool.submit(
+                            self._prepare_batch_inputs,
+                            transport,
+                            batches[batch_idx + 1],
+                            nxt_dir,
+                            decode_workers=decode_workers,
+                        )
+
+                    try:
+                        batch_results = self._process_single_batch(
+                            transport=transport,
+                            batch_items=batch_items,
+                            batch_dir=batch_dir,
+                            run_vlm=run_vlm,
+                            batch_idx=batch_idx,
+                            total_batches=total_batches,
+                            on_stage_event=on_stage_event,
+                            prepared=prepared,
+                            on_item_failure=on_item_failure,
+                        )
+                        if retain_results:
+                            results.extend(batch_results)
+                    finally:
+                        prepared.decoded_images.clear()
+                        if batch_dir.exists():
+                            shutil.rmtree(batch_dir, ignore_errors=False)
+                    if on_batch_summary is not None:
+                        on_batch_summary(batch_idx, total_batches, batch_results)
+                    if on_batch_complete is not None:
+                        on_batch_complete(batch_idx, ws_root)
         return results
 
     def _run_slot_with_isolation(
@@ -1538,35 +2285,24 @@ class ImagePipelineRunner:
         batch_idx: int = 0,
         total_batches: int = 1,
         on_stage_event: Callable[[str, int, int, float, int, int], None] | None = None,
+        prepared: _PreparedBatchInputs | None = None,
+        on_item_failure: Callable[[str, str, str, str], None] | None = None,
     ) -> list[ImageAnalysisResult]:
         active_configs = self.planner.active_configs
-        planned_stages: dict[str, list[str]] = {}
-        local_paths: dict[str, Path] = {}
-        skipped_keys: set[str] = set()
-
-        for idx, item in enumerate(batch_items):
-            stages = self.planner.plan_item(item.media_key, item.existing_states)
-            planned_stages[item.media_key] = stages
-            if not stages and not item.generate_thumbnails:
-                continue
-            ext = Path(item.rel_path).suffix.lower() or ".bin"
-            # Never leak original filenames onto local scratch paths.
-            local_file = batch_dir / f"item_{idx:05d}_{item.media_key[:16]}{ext}"
-            try:
-                transport.stream_to_file(item.rel_path, local_file)
-                _validate_image_file(local_file)
-            except _IMAGE_DECODE_ERRORS as exc:
-                if isinstance(exc, TransportReadOnlyError):
-                    raise
-                local_file.unlink(missing_ok=True)
-                skipped_keys.add(item.media_key)
-                logger.warning(
-                    "Corrupt or unreadable image skipped for mediaKey=%s: %s",
-                    item.media_key[:12],
-                    type(exc).__name__,
-                )
-                continue
-            local_paths[item.media_key] = local_file
+        if prepared is None:
+            prepared = self._prepare_batch_inputs(
+                transport,
+                batch_items,
+                batch_dir,
+                decode_workers=self.tuning.decode_workers,
+            )
+        planned_stages = prepared.planned_stages
+        local_paths = prepared.local_paths
+        decoded_images = prepared.decoded_images
+        skipped_keys = prepared.skipped_keys
+        if on_item_failure is not None:
+            for mk, rel_path, stage, err_name in prepared.failures:
+                on_item_failure(mk, rel_path, stage, err_name)
 
         sem_map: dict[str, SemanticResult] = {}
         scene_map: dict[str, SceneResult] = {}
@@ -1575,133 +2311,221 @@ class ImagePipelineRunner:
         quality_map: dict[str, QualityResult] = {}
         vlm_map: dict[str, VlmCaptionResult] = {}
 
-        if self.backends.semantic is not None:
-            sem_items = [
-                it
-                for it in batch_items
-                if it.media_key not in skipped_keys and STAGE_SEMANTIC in planned_stages[it.media_key]
-            ]
-            if sem_items:
-                t_stage = time.perf_counter()
-                if on_stage_event is not None:
-                    on_stage_event(STAGE_SEMANTIC, 0, len(sem_items), 0.0, batch_idx, total_batches)
-                space = get_semantic_space(self.backends.semantic)
-                for it, res in self._run_slot_with_isolation(
-                    sem_items,
-                    local_paths,
-                    skipped_keys,
-                    self.backends.semantic.embed_images,
-                ):
-                    if isinstance(res, SemanticResult):
-                        sem_map[it.media_key] = SemanticResult(
-                            vector=res.vector,
-                            space_id=res.space_id or space.space_id,
-                            codec_id=res.codec_id or space.codec_id,
-                            format_version=res.format_version,
-                            model_version=space.model_version,
-                            embedding_blob=res.embedding_blob,
-                        )
+        try:
+            from localalbum_scanner.onnx_backends import shared_batch_rgb_cache
+
+            rgb_ctx: Any = shared_batch_rgb_cache(decoded_images)
+        except Exception:  # pragma: no cover
+            import contextlib
+
+            rgb_ctx = contextlib.nullcontext(decoded_images)
+
+        with rgb_ctx:
+            if self.backends.semantic is not None:
+                sem_items = [
+                    it
+                    for it in batch_items
+                    if it.media_key not in skipped_keys and STAGE_SEMANTIC in planned_stages[it.media_key]
+                ]
+                if sem_items:
+                    t_stage = time.perf_counter()
+                    if on_stage_event is not None:
+                        on_stage_event(STAGE_SEMANTIC, 0, len(sem_items), 0.0, batch_idx, total_batches)
+                    space = get_semantic_space(self.backends.semantic)
+                    for it, res in self._run_slot_with_isolation(
+                        sem_items,
+                        local_paths,
+                        skipped_keys,
+                        self.backends.semantic.embed_images,
+                    ):
+                        if isinstance(res, SemanticResult):
+                            sem_map[it.media_key] = SemanticResult(
+                                vector=res.vector,
+                                space_id=res.space_id or space.space_id,
+                                codec_id=res.codec_id or space.codec_id,
+                                format_version=res.format_version,
+                                model_version=space.model_version,
+                                embedding_blob=res.embedding_blob,
+                            )
+                        else:
+                            vec = _to_finite_float_list(res)
+                            sem_map[it.media_key] = SemanticResult(
+                                vector=vec,
+                                space_id=space.space_id,
+                                codec_id=space.codec_id,
+                                format_version=space.format_version,
+                                model_version=space.model_version,
+                            )
+                    if on_stage_event is not None:
+                        on_stage_event(STAGE_SEMANTIC, len(sem_map), len(sem_items), (time.perf_counter() - t_stage) * 1000.0, batch_idx, total_batches)
+
+            if self.backends.scene is not None:
+                scene_items = [
+                    it
+                    for it in batch_items
+                    if it.media_key not in skipped_keys and STAGE_SCENE in planned_stages[it.media_key]
+                ]
+                if scene_items:
+                    t_stage = time.perf_counter()
+                    if on_stage_event is not None:
+                        on_stage_event(STAGE_SCENE, 0, len(scene_items), 0.0, batch_idx, total_batches)
+                    for it, res in self._run_slot_with_isolation(
+                        scene_items,
+                        local_paths,
+                        skipped_keys,
+                        self.backends.scene.classify_scenes,
+                    ):
+                        scene_map[it.media_key] = res
+                    if on_stage_event is not None:
+                        on_stage_event(STAGE_SCENE, len(scene_map), len(scene_items), (time.perf_counter() - t_stage) * 1000.0, batch_idx, total_batches)
+
+            if self.backends.face is not None:
+                face_items = [
+                    it
+                    for it in batch_items
+                    if it.media_key not in skipped_keys and STAGE_FACE in planned_stages[it.media_key]
+                ]
+                if face_items:
+                    t_stage = time.perf_counter()
+                    if on_stage_event is not None:
+                        on_stage_event(STAGE_FACE, 0, len(face_items), 0.0, batch_idx, total_batches)
+                    for it, dets in self._run_slot_with_isolation(
+                        face_items,
+                        local_paths,
+                        skipped_keys,
+                        self.backends.face.detect_faces,
+                    ):
+                        face_map[it.media_key] = [d.with_media_key(it.media_key) for d in dets]
+                    if on_stage_event is not None:
+                        on_stage_event(STAGE_FACE, len(face_map), len(face_items), (time.perf_counter() - t_stage) * 1000.0, batch_idx, total_batches)
+
+            if self.backends.ocr is not None:
+                ocr_items = [
+                    it
+                    for it in batch_items
+                    if it.media_key not in skipped_keys and STAGE_OCR in planned_stages[it.media_key]
+                ]
+                if ocr_items and on_stage_event is not None:
+                    on_stage_event(STAGE_OCR, 0, len(ocr_items), 0.0, batch_idx, total_batches)
+                t_ocr = time.perf_counter()
+                for sub_items in _chunked(ocr_items, self.batch_config.ocr_batch_size):
+                    for it, res in self._run_slot_with_isolation(
+                        sub_items,
+                        local_paths,
+                        skipped_keys,
+                        self.backends.ocr.recognize_text,
+                    ):
+                        ocr_map[it.media_key] = res
+                if ocr_items and on_stage_event is not None:
+                    on_stage_event(STAGE_OCR, len(ocr_map), len(ocr_items), (time.perf_counter() - t_ocr) * 1000.0, batch_idx, total_batches)
+
+            if self.backends.quality is not None:
+                qual_items = [
+                    it
+                    for it in batch_items
+                    if it.media_key not in skipped_keys and STAGE_QUALITY in planned_stages[it.media_key]
+                ]
+                if qual_items:
+                    for it, res in self._run_slot_with_isolation(
+                        qual_items,
+                        local_paths,
+                        skipped_keys,
+                        self.backends.quality.score_quality,
+                    ):
+                        quality_map[it.media_key] = res
+
+            if run_vlm and self.backends.vlm is not None:
+                vlm_items = [
+                    it
+                    for it in batch_items
+                    if it.media_key not in skipped_keys and it.media_key in local_paths
+                ]
+                if vlm_items:
+                    for it, res in self._run_slot_with_isolation(
+                        vlm_items,
+                        local_paths,
+                        skipped_keys,
+                        self.backends.vlm.caption_images,
+                    ):
+                        vlm_map[it.media_key] = res
+
+        thumb_fsync = self.tuning.thumbnail_fsync
+        grid_q = int(self.tuning.thumb_grid_quality)
+        preview_q = int(self.tuning.thumb_preview_quality)
+        face_q = int(self.tuning.thumb_face_quality)
+        eligible_for_thumbs = [it for it in batch_items if it.media_key not in skipped_keys]
+
+        def _write_item_thumbs(it: MediaWorkItem) -> tuple[str, dict[str, str], str | None]:
+            mk = it.media_key
+            faces = face_map.get(mk, [])
+            lpath = local_paths.get(mk)
+            if lpath is None:
+                return mk, {}, None
+            img_or_path: Path | Image.Image = decoded_images.get(lpath, lpath)
+            thumbs: dict[str, str] = {}
+            try:
+                if it.generate_thumbnails:
+                    thumbs = write_webp_thumbnails(
+                        transport,
+                        mk,
+                        img_or_path,
+                        faces=faces,
+                        grid_quality=grid_q,
+                        preview_quality=preview_q,
+                        face_quality=face_q,
+                        fsync=thumb_fsync,
+                    )
+                elif faces:
+                    if isinstance(img_or_path, Image.Image):
+                        for det in faces:
+                            fk = det.face_key or det.resolve_face_key(mk)
+                            face_rel = thumb_rel_path("faces", fk)
+                            face_bytes = (
+                                encode_webp_face_crop(det.crop_bytes, None, quality=face_q)
+                                if det.crop_bytes is not None
+                                else encode_webp_face_crop(img_or_path, det.box_norm, quality=face_q)
+                            )
+                            write_bytes_atomic_fast(transport, face_rel, face_bytes, fsync=thumb_fsync)
+                            thumbs[face_rel] = fk
                     else:
-                        vec = _to_finite_float_list(res)
-                        sem_map[it.media_key] = SemanticResult(
-                            vector=vec,
-                            space_id=space.space_id,
-                            codec_id=space.codec_id,
-                            format_version=space.format_version,
-                            model_version=space.model_version,
-                        )
-                if on_stage_event is not None:
-                    on_stage_event(STAGE_SEMANTIC, len(sem_map), len(sem_items), (time.perf_counter() - t_stage) * 1000.0, batch_idx, total_batches)
+                        with Image.open(img_or_path) as opened:
+                            for det in faces:
+                                fk = det.face_key or det.resolve_face_key(mk)
+                                face_rel = thumb_rel_path("faces", fk)
+                                face_bytes = (
+                                    encode_webp_face_crop(det.crop_bytes, None, quality=face_q)
+                                    if det.crop_bytes is not None
+                                    else encode_webp_face_crop(opened, det.box_norm, quality=face_q)
+                                )
+                                write_bytes_atomic_fast(transport, face_rel, face_bytes, fsync=thumb_fsync)
+                                thumbs[face_rel] = fk
+                return mk, thumbs, None
+            except _IMAGE_DECODE_ERRORS as exc:
+                if isinstance(exc, TransportReadOnlyError):
+                    raise
+                return mk, {}, type(exc).__name__
 
-        if self.backends.scene is not None:
-            scene_items = [
-                it
-                for it in batch_items
-                if it.media_key not in skipped_keys and STAGE_SCENE in planned_stages[it.media_key]
-            ]
-            if scene_items:
-                t_stage = time.perf_counter()
-                if on_stage_event is not None:
-                    on_stage_event(STAGE_SCENE, 0, len(scene_items), 0.0, batch_idx, total_batches)
-                for it, res in self._run_slot_with_isolation(
-                    scene_items,
-                    local_paths,
-                    skipped_keys,
-                    self.backends.scene.classify_scenes,
-                ):
-                    scene_map[it.media_key] = res
-                if on_stage_event is not None:
-                    on_stage_event(STAGE_SCENE, len(scene_map), len(scene_items), (time.perf_counter() - t_stage) * 1000.0, batch_idx, total_batches)
-
-        if self.backends.face is not None:
-            face_items = [
-                it
-                for it in batch_items
-                if it.media_key not in skipped_keys and STAGE_FACE in planned_stages[it.media_key]
-            ]
-            if face_items:
-                t_stage = time.perf_counter()
-                if on_stage_event is not None:
-                    on_stage_event(STAGE_FACE, 0, len(face_items), 0.0, batch_idx, total_batches)
-                for it, dets in self._run_slot_with_isolation(
-                    face_items,
-                    local_paths,
-                    skipped_keys,
-                    self.backends.face.detect_faces,
-                ):
-                    face_map[it.media_key] = [d.with_media_key(it.media_key) for d in dets]
-                if on_stage_event is not None:
-                    on_stage_event(STAGE_FACE, len(face_map), len(face_items), (time.perf_counter() - t_stage) * 1000.0, batch_idx, total_batches)
-
-        if self.backends.ocr is not None:
-            ocr_items = [
-                it
-                for it in batch_items
-                if it.media_key not in skipped_keys and STAGE_OCR in planned_stages[it.media_key]
-            ]
-            if ocr_items and on_stage_event is not None:
-                on_stage_event(STAGE_OCR, 0, len(ocr_items), 0.0, batch_idx, total_batches)
-            t_ocr = time.perf_counter()
-            for sub_items in _chunked(ocr_items, self.batch_config.ocr_batch_size):
-                for it, res in self._run_slot_with_isolation(
-                    sub_items,
-                    local_paths,
-                    skipped_keys,
-                    self.backends.ocr.recognize_text,
-                ):
-                    ocr_map[it.media_key] = res
-            if ocr_items and on_stage_event is not None:
-                on_stage_event(STAGE_OCR, len(ocr_map), len(ocr_items), (time.perf_counter() - t_ocr) * 1000.0, batch_idx, total_batches)
-
-        if self.backends.quality is not None:
-            qual_items = [
-                it
-                for it in batch_items
-                if it.media_key not in skipped_keys and STAGE_QUALITY in planned_stages[it.media_key]
-            ]
-            if qual_items:
-                for it, res in self._run_slot_with_isolation(
-                    qual_items,
-                    local_paths,
-                    skipped_keys,
-                    self.backends.quality.score_quality,
-                ):
-                    quality_map[it.media_key] = res
-
-        if run_vlm and self.backends.vlm is not None:
-            vlm_items = [
-                it
-                for it in batch_items
-                if it.media_key not in skipped_keys and it.media_key in local_paths
-            ]
-            if vlm_items:
-                for it, res in self._run_slot_with_isolation(
-                    vlm_items,
-                    local_paths,
-                    skipped_keys,
-                    self.backends.vlm.caption_images,
-                ):
-                    vlm_map[it.media_key] = res
+        thumbs_by_mk: dict[str, dict[str, str]] = {}
+        if eligible_for_thumbs:
+            tw = max(1, min(int(self.tuning.thumb_workers), len(eligible_for_thumbs)))
+            if tw == 1 or len(eligible_for_thumbs) == 1:
+                thumb_outcomes = [_write_item_thumbs(it) for it in eligible_for_thumbs]
+            else:
+                with ThreadPoolExecutor(max_workers=tw) as tpool:
+                    thumb_outcomes = list(tpool.map(_write_item_thumbs, eligible_for_thumbs))
+            for mk, thumbs, err_name in thumb_outcomes:
+                if err_name is not None:
+                    skipped_keys.add(mk)
+                    logger.warning(
+                        "Image thumbnail generation skipped for mediaKey=%s: %s",
+                        mk[:12],
+                        err_name,
+                    )
+                    if on_item_failure is not None:
+                        rel_match = next((it.rel_path for it in eligible_for_thumbs if it.media_key == mk), "")
+                        on_item_failure(mk, rel_match, "thumbnail", err_name)
+                else:
+                    thumbs_by_mk[mk] = thumbs
 
         batch_results: list[ImageAnalysisResult] = []
         for it in batch_items:
@@ -1710,32 +2534,7 @@ class ImagePipelineRunner:
                 continue
             stages = planned_stages[mk]
             faces = face_map.get(mk, [])
-            thumbs: dict[str, str] = {}
-            try:
-                if it.generate_thumbnails and mk in local_paths:
-                    thumbs = write_webp_thumbnails(transport, mk, local_paths[mk], faces=faces)
-                elif faces and mk in local_paths:
-                    with Image.open(local_paths[mk]) as opened:
-                        for det in faces:
-                            fk = det.face_key or det.resolve_face_key(mk)
-                            face_rel = thumb_rel_path("faces", fk)
-                            face_bytes = (
-                                encode_webp_face_crop(det.crop_bytes, None)
-                                if det.crop_bytes is not None
-                                else encode_webp_face_crop(opened, det.box_norm)
-                            )
-                            transport.write_bytes_atomic(face_rel, face_bytes)
-                            thumbs[face_rel] = fk
-            except _IMAGE_DECODE_ERRORS as exc:
-                if isinstance(exc, TransportReadOnlyError):
-                    raise
-                skipped_keys.add(mk)
-                logger.warning(
-                    "Image thumbnail generation skipped for mediaKey=%s: %s",
-                    mk[:12],
-                    type(exc).__name__,
-                )
-                continue
+            thumbs = thumbs_by_mk.get(mk, {})
 
             updated_states = [
                 StageState(

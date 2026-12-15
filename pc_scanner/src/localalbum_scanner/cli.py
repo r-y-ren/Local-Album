@@ -9,8 +9,10 @@ import os
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -22,15 +24,17 @@ from localalbum_scanner.lan_server import (
     LanUpgradeService,
     create_lan_http_server,
 )
-from localalbum_scanner.lease import DEFAULT_LEASE_TTL_MS, LeaseManager
+from localalbum_scanner.lease import DEFAULT_LEASE_TTL_MS, LeaseLostError, LeaseManager
 from localalbum_scanner.logging_guard import install_privacy_log_filter
 from localalbum_scanner.pipeline import (
     BatchConfig,
     ImagePipelineRunner,
     MediaWorkItem,
     PipelineBackends,
+    ScanTuningConfig,
     StagePromotionPlanner,
     encode_webp_face_crop,
+    write_bytes_atomic_fast,
 )
 from localalbum_scanner.protocol import (
     DEFAULT_IGNORE_DIR_NAMES,
@@ -47,7 +51,13 @@ from localalbum_scanner.protocol import (
 )
 from localalbum_scanner.snapshot_writer import SnapshotPayload, SnapshotWriter
 from localalbum_scanner.transport import LocalFsTransport
-from localalbum_scanner.video_pipeline import process_video
+from localalbum_scanner.video_pipeline import (
+    PreparedVideoInputs,
+    VideoAnalysisResult,
+    analyze_prepared_video,
+    analyze_prepared_videos_batch,
+    prepare_video_inputs,
+)
 from localalbum_scanner.web_app import (
     WebConsoleConfig,
     WebConsoleService,
@@ -202,6 +212,9 @@ def run_scan_command(
     tag_translations_csv: Path | str | None = None,
     auto_load_models: bool = False,
     text_packages: Mapping[str, bytes | Path] | None = None,
+    batch_config: BatchConfig | None = None,
+    tuning: ScanTuningConfig | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     root = Path(library_root).expanduser().resolve(strict=False)
     if not root.exists() or not root.is_dir():
@@ -229,7 +242,21 @@ def run_scan_command(
             eff_text_packages.setdefault(sp_id, pkg_path)
     else:
         eff_backends = PipelineBackends()
-    batch_cfg = BatchConfig.for_device(device)
+    eff_tuning = tuning if tuning is not None else ScanTuningConfig.from_preset("balanced")
+    from localalbum_scanner.onnx_backends import apply_tuning_to_backends
+
+    apply_tuning_to_backends(eff_backends, eff_tuning)
+    if eff_backends.ocr is not None and hasattr(eff_backends.ocr, "set_det_limit_side"):
+        eff_backends.ocr.set_det_limit_side(eff_tuning.ocr_det_limit_side)
+    batch_cfg = (
+        batch_config
+        if batch_config is not None
+        else BatchConfig.resolve(
+            device,
+            eff_tuning.image_batch_size,
+            eff_tuning.ocr_batch_size,
+        )
+    )
     planner = StagePromotionPlanner(eff_backends)
     eff_ignore_dirs = (
         DEFAULT_IGNORE_DIR_NAMES if ignore_dir_names is None else ignore_dir_names
@@ -250,7 +277,9 @@ def run_scan_command(
     ) or bool(run_vlm and eff_backends.vlm is not None)
     has_video_ai = has_image_ai or (eff_backends.asr is not None)
     should_gen_thumbs = (
-        True if generate_thumbnails is None else bool(generate_thumbnails)
+        eff_tuning.generate_thumbnails
+        if generate_thumbnails is None
+        else bool(generate_thumbnails)
     )
     ffprobe_bin = shutil.which("ffprobe")
 
@@ -303,6 +332,42 @@ def run_scan_command(
             if ai_sid not in eff_backends.active_stage_configs():
                 stage_states[ai_sid]["status"] = "skipped"
 
+        last_hb_ts = time.monotonic()
+        hb_interval_s = max(5.0, (float(ttl_ms) / 1000.0) / 3.0)
+        last_lease_state: list[Any] = [0.0, "discover", 0, 0]
+
+        def _maybe_heartbeat(*, force: bool = False) -> None:
+            nonlocal last_hb_ts
+            now_m = time.monotonic()
+            if not force and (now_m - last_hb_ts) < hb_interval_s:
+                return
+            last_hb_ts = now_m
+            try:
+                lease_mgr.heartbeat(
+                    progress=float(last_lease_state[0]),
+                    current_stage=str(last_lease_state[1]),
+                    processed_count=int(last_lease_state[2]),
+                    total_count=int(last_lease_state[3]),
+                )
+            except LeaseLostError:
+                raise
+            except Exception:
+                logger.debug("Lease heartbeat skipped", exc_info=True)
+
+        recent_failures: list[dict[str, Any]] = []
+        image_failed = 0
+
+        def _record_failure(media_key: str, _rel_path: str, stage: str, error_msg: str) -> None:
+            recent_failures.append(
+                {
+                    "mediaKey": str(media_key)[:16],
+                    "stage": str(stage),
+                    "error": str(error_msg)[:160],
+                }
+            )
+            if len(recent_failures) > 100:
+                del recent_failures[:-100]
+
         def _emit(
             frac: float,
             proc: int,
@@ -312,11 +377,16 @@ def run_scan_command(
             extra: dict[str, Any] | None = None,
             event: str | None = None,
         ) -> None:
+            last_lease_state[0] = max(0.0, min(1.0, float(frac)))
+            last_lease_state[1] = stage or "scan"
+            last_lease_state[2] = int(proc)
+            last_lease_state[3] = int(total)
             if detail_callback is not None:
                 payload: dict[str, Any] = {
                     "phaseLabel": phase_label or stage_labels.get(stage, stage),
                     "stages": [dict(stage_states[k]) for k in stage_labels],
                     "batchSize": int(batch_cfg.batch_size),
+                    "recentFailures": list(recent_failures[-25:]),
                 }
                 if extra:
                     payload.update(extra)
@@ -396,11 +466,22 @@ def run_scan_command(
             st = transport.stat(rel)
             if st is None or st.is_dir:
                 continue
-            head = transport.read_bytes(rel, offset=0, length=HEAD_FINGERPRINT_WINDOW_BYTES)
-            fp_head = compute_fingerprint_head(head)
-            mk = compute_media_key(meta.libraryId, rel, st.size, fp_head)
             ext_path = to_external_path(meta.libraryId, rel)
             prev_row = media_records.get(ext_path, {})
+            same_stat = (
+                mode != "full"
+                and prev_row.get("fileSize") == st.size
+                and prev_row.get("modifiedAtMs") == st.mtime_ms
+                and bool(prev_row.get("fingerprintHead"))
+                and bool(prev_row.get("mediaKey"))
+            )
+            if same_stat:
+                fp_head = str(prev_row["fingerprintHead"])
+                mk = str(prev_row["mediaKey"])
+            else:
+                head = transport.read_bytes(rel, offset=0, length=HEAD_FINGERPRINT_WINDOW_BYTES)
+                fp_head = compute_fingerprint_head(head)
+                mk = compute_media_key(meta.libraryId, rel, st.size, fp_head)
             suffix = Path(rel).suffix.lower()
             is_video = suffix in VIDEO_EXTENSIONS
             row_meta: dict[str, Any] = {
@@ -495,105 +576,7 @@ def run_scan_command(
         else:
             stage_states["video"]["total"] = len(video_items)
 
-        img_weight = 0.45 if video_items else 0.70
-        img_done_count = 0
-        img_skipped_count = 0
-        thumbs_count = 0
-        total_img_batches = max(
-            1, (len(image_items) + batch_cfg.batch_size - 1) // batch_cfg.batch_size
-        ) if image_items else 0
-
-        def _on_img_stage(
-            sid: str,
-            batch_done: int,
-            batch_total: int,
-            elapsed_ms: float,
-            b_idx: int,
-            b_count: int,
-        ) -> None:
-            st_entry = stage_states.get(sid)
-            if st_entry is None:
-                return
-            if elapsed_ms <= 0.0 and batch_done == 0:
-                st_entry["status"] = "active"
-                _emit(
-                    0.20 + img_weight * (img_done_count / float(max(1, len(image_items)))),
-                    img_done_count,
-                    len(rel_files),
-                    sid,
-                    f"图片批次 {b_idx + 1}/{b_count} · {stage_labels.get(sid, sid)}",
-                    extra={
-                        "imageTotal": len(image_items),
-                        "imageProcessed": img_done_count,
-                        "imageSkipped": img_skipped_count,
-                        "videoTotal": len(video_items),
-                        "thumbnailsGenerated": thumbs_count,
-                        "batchIndex": b_idx + 1,
-                        "totalBatches": b_count,
-                    },
-                )
-            else:
-                st_entry["completed"] = int(st_entry["completed"]) + int(batch_done)
-                st_entry["durationMs"] = round(float(st_entry["durationMs"]) + float(elapsed_ms), 1)
-                if b_idx + 1 >= b_count:
-                    st_entry["status"] = "done"
-
-        def _on_img_batch(b_idx: int, b_count: int, b_results: list[Any]) -> None:
-            nonlocal img_done_count, img_skipped_count, thumbs_count
-            img_done_count += len(b_results)
-            for item_res in b_results:
-                thumbs_count += len(getattr(item_res, "written_thumbnails", ()) or ())
-                if not getattr(item_res, "updated_states", ()) and getattr(item_res, "vlm", None) is None:
-                    img_skipped_count += 1
-            _emit(
-                0.20 + img_weight * (img_done_count / float(max(1, len(image_items)))),
-                img_done_count,
-                len(rel_files),
-                "images",
-                f"已完成图片 {img_done_count}/{len(image_items)}（批次 {b_idx + 1}/{b_count}）",
-                extra={
-                    "imageTotal": len(image_items),
-                    "imageProcessed": img_done_count,
-                    "imageSkipped": img_skipped_count,
-                    "videoTotal": len(video_items),
-                    "thumbnailsGenerated": thumbs_count,
-                    "batchIndex": b_idx + 1,
-                    "totalBatches": b_count,
-                },
-                event=f"图片批次 {b_idx + 1}/{b_count} 完成（累计 {img_done_count}/{len(image_items)}）",
-            )
-
-        runner = ImagePipelineRunner(eff_backends, batch_config=batch_cfg, planner=planner)
-        results = runner.run_batches(
-            transport,
-            image_items,
-            base_tmp=base_tmp,
-            run_vlm=run_vlm,
-            on_stage_event=_on_img_stage if detail_callback is not None else None,
-            on_batch_summary=_on_img_batch if detail_callback is not None else None,
-        )
-        for ai_sid in ("core:semantic", "core:scene", "core:face", "core:ocr"):
-            if stage_states[ai_sid]["status"] in ("pending", "active"):
-                stage_states[ai_sid]["status"] = "done" if image_items else "skipped"
-
-        _emit(
-            0.20 + img_weight,
-            len(results),
-            len(rel_files),
-            "images",
-            f"图片处理完成：{len(results)}/{len(image_items)}",
-            extra={
-                "imageTotal": len(image_items),
-                "imageProcessed": len(results),
-                "imageSkipped": img_skipped_count,
-                "videoTotal": len(video_items),
-                "thumbnailsGenerated": thumbs_count,
-                "batchIndex": total_img_batches,
-                "totalBatches": total_img_batches,
-            },
-        )
-
-        # Index all snapshot tables by canonical primary key for idempotent upserts
+        # Index all snapshot tables by canonical primary key for streaming incremental upserts
         analysis_by_key: dict[tuple[str, str], dict[str, Any]] = {}
         for r in compacted_out.payload.analysis_state:
             fp = str(r.get("filePath") or "")
@@ -664,9 +647,103 @@ def run_scan_command(
         spaces_list: list[str] = list(
             dict.fromkeys(str(s) for s in compacted_out.payload.spaces if str(s).strip())
         )
-        thumbs_to_publish: dict[str, bytes] = {}
+        writer = SnapshotWriter(
+            transport,
+            max_shard_bytes=int(eff_tuning.max_shard_mb) * 1024 * 1024,
+            keep_previous_snapshots=int(eff_tuning.keep_previous_snapshots),
+        )
+        current_prev_manifest = compacted_out.prev_manifest
+        pending_patch_rels = list(compacted_out.newly_compacted_patch_rels)
+        text_pkgs_synced = False
+        checkpoints_published = 0
+        items_since_checkpoint = 0
 
-        for res in results:
+        def _publish_current_snapshot(*, is_checkpoint: bool) -> Any:
+            nonlocal current_prev_manifest, text_pkgs_synced, checkpoints_published, items_since_checkpoint
+            _maybe_heartbeat(force=True)
+            payload = SnapshotPayload(
+                library_id=meta.libraryId,
+                media=sorted(media_records.values(), key=lambda r: str(r.get("filePath") or "")),
+                faces=sorted(
+                    faces_by_key.values(),
+                    key=lambda r: (
+                        str(r.get("filePath") or ""),
+                        str(r.get("faceKey") or r.get("faceId") or ""),
+                    ),
+                ),
+                embeddings=sorted(
+                    embeddings_by_key.values(),
+                    key=lambda r: (str(r.get("filePath") or ""), str(r.get("spaceId") or "")),
+                ),
+                video_segment_embeddings=sorted(
+                    video_segs_by_key.values(),
+                    key=lambda r: (
+                        str(r.get("filePath") or ""),
+                        str(r.get("spaceId") or ""),
+                        int(r.get("segmentIndex", 0)),
+                    ),
+                ),
+                fts=sorted(fts_by_path.values(), key=lambda r: str(r.get("filePath") or "")),
+                analysis_state=sorted(
+                    analysis_by_key.values(),
+                    key=lambda r: (str(r.get("filePath") or ""), str(r.get("stageId") or "")),
+                ),
+                feature_store=sorted(
+                    feature_by_key.values(),
+                    key=lambda r: (str(r.get("filePath") or ""), str(r.get("pluginId") or "")),
+                ),
+                face_cluster_meta=list(compacted_out.payload.face_cluster_meta),
+                face_cluster_prototypes=list(compacted_out.payload.face_cluster_prototypes),
+                face_cluster_tags=list(compacted_out.payload.face_cluster_tags),
+                custom_albums=list(compacted_out.payload.custom_albums),
+                custom_album_media=list(compacted_out.payload.custom_album_media),
+                user_tags=list(compacted_out.payload.user_tags),
+                media_tag_refs=list(compacted_out.payload.media_tag_refs),
+                deletion_tombstones=list(compacted_out.payload.deletion_tombstones),
+                spaces=spaces_list,
+                compacted_patches=list(compacted_out.payload.compacted_patches),
+                compacted_delta_offsets=dict(compacted_out.compacted_delta_offsets),
+            )
+            manifest = writer.publish_atomic(
+                payload,
+                prev_manifest=current_prev_manifest,
+            )
+            current_prev_manifest = manifest
+            compactor.persist_lww_state(manifest.snapshotDir, compacted_out)
+            if pending_patch_rels:
+                for patch_rel in pending_patch_rels:
+                    transport.delete_file(patch_rel)
+                pending_patch_rels.clear()
+            if eff_text_packages and not text_pkgs_synced:
+                from localalbum_scanner.pipeline import companion_package_rel_path
+
+                for sp_id, pkg_src in eff_text_packages.items():
+                    if sp_id not in spaces_list:
+                        continue
+                    rel_pkg = companion_package_rel_path(sp_id)
+                    safe_rel_pkg = (
+                        f".localalbum/models/{sp_id.replace(':', '_')}/text_package.zip"
+                        if os.name == "nt" and ":" in rel_pkg
+                        else rel_pkg
+                    )
+                    if not transport.exists(safe_rel_pkg):
+                        pkg_bytes = pkg_src if isinstance(pkg_src, (bytes, bytearray)) else Path(pkg_src).read_bytes()
+                        try:
+                            transport.write_bytes_atomic(safe_rel_pkg, bytes(pkg_bytes))
+                        except OSError:
+                            if ":" in safe_rel_pkg:
+                                fallback_rel = f".localalbum/models/{sp_id.replace(':', '_')}/text_package.zip"
+                                if not transport.exists(fallback_rel):
+                                    transport.write_bytes_atomic(fallback_rel, bytes(pkg_bytes))
+                            else:
+                                raise
+                text_pkgs_synced = True
+            items_since_checkpoint = 0
+            if is_checkpoint:
+                checkpoints_published += 1
+            return manifest
+
+        def _merge_image_result(res: Any) -> None:
             ext_path = to_external_path(meta.libraryId, res.rel_path)
             rec = media_records[ext_path]
             for st_obj in res.updated_states:
@@ -678,7 +755,10 @@ def run_scan_command(
                     "syncTier": st_obj.tier,
                 }
             if res.semantic is not None:
-                sem_dict = res.semantic.to_dict()
+                sem_dict = res.semantic.to_dict(
+                    codec_id=eff_tuning.embedding_codec,
+                    include_vector=False,
+                )
                 sem_dict["filePath"] = ext_path
                 sem_dict["mediaKey"] = res.media_key
                 embeddings_by_key[(ext_path, res.semantic.space_id)] = sem_dict
@@ -729,12 +809,16 @@ def run_scan_command(
             if res.fts_text:
                 fts_by_path[ext_path] = {"filePath": ext_path, "ftsText": res.fts_text}
 
-            for thumb_rel in res.written_thumbnails:
-                if thumb_rel not in thumbs_to_publish and transport.exists(thumb_rel):
-                    thumbs_to_publish[thumb_rel] = transport.read_bytes(thumb_rel)
-
-        processed_videos = 0
-        failed_videos = 0
+        images_to_run_count = sum(
+            1
+            for it in image_items
+            if bool(planner.plan_item(it.media_key, it.existing_states)) or it.generate_thumbnails
+        )
+        video_backends: PipelineBackends | None = None
+        video_stage_configs: dict[str, Any] = {}
+        videos_to_run: list[MediaWorkItem] = []
+        video_target_total = 0
+        video_skipped_count = 0
         if video_items and has_video_ai:
             video_backends = (
                 eff_backends
@@ -750,7 +834,6 @@ def run_scan_command(
                 )
             )
             video_stage_configs = video_backends.active_stage_configs()
-            videos_to_run: list[MediaWorkItem] = []
             for vit in video_items:
                 v_ext_path = to_external_path(meta.libraryId, vit.rel_path)
                 v_rec = media_records[v_ext_path]
@@ -766,241 +849,666 @@ def run_scan_command(
                 )
                 if planned_stages or needs_vlm or needs_asr:
                     videos_to_run.append(vit)
+            video_target_total = len(videos_to_run)
+            video_skipped_count = max(0, len(video_items) - video_target_total)
+            stage_states["video"]["total"] = video_target_total
+            if video_target_total == 0:
+                stage_states["video"]["status"] = "done"
 
+        img_weight = 0.45 if video_items else 0.70
+        img_done_count = 0
+        img_actual_done = 0
+        img_skipped_count = 0
+        thumbs_count = 0
+        total_img_batches = max(
+            1, (len(image_items) + batch_cfg.batch_size - 1) // batch_cfg.batch_size
+        ) if image_items else 0
+
+        def _on_img_failure(mk: str, rel_path: str, stage: str, err_name: str) -> None:
+            nonlocal image_failed
+            image_failed += 1
+            _record_failure(mk, rel_path, stage, err_name)
+
+        def _on_img_stage(
+            sid: str,
+            batch_done: int,
+            batch_total: int,
+            elapsed_ms: float,
+            b_idx: int,
+            b_count: int,
+        ) -> None:
+            st_entry = stage_states.get(sid)
+            if st_entry is None:
+                return
+            if elapsed_ms <= 0.0 and batch_done == 0:
+                st_entry["status"] = "active"
+                _emit(
+                    0.20 + img_weight * (img_done_count / float(max(1, len(image_items)))),
+                    img_done_count,
+                    len(rel_files),
+                    sid,
+                    f"图片批次 {b_idx + 1}/{b_count} · {stage_labels.get(sid, sid)}",
+                    extra={
+                        "imageTotal": len(image_items),
+                        "imageTargetTotal": images_to_run_count,
+                        "imageProcessed": img_done_count,
+                        "imageActualProcessed": img_actual_done,
+                        "imageSkipped": img_skipped_count,
+                        "imageFailed": image_failed,
+                        "videoTotal": len(video_items),
+                        "videoTargetTotal": video_target_total,
+                        "videoSkipped": video_skipped_count,
+                        "thumbnailsGenerated": thumbs_count,
+                        "batchIndex": b_idx + 1,
+                        "totalBatches": b_count,
+                    },
+                )
+            else:
+                st_entry["completed"] = int(st_entry["completed"]) + int(batch_done)
+                st_entry["durationMs"] = round(float(st_entry["durationMs"]) + float(elapsed_ms), 1)
+                if b_idx + 1 >= b_count:
+                    st_entry["status"] = "done"
+
+        last_img_batch_emit = 0.0
+
+        def _on_img_batch(b_idx: int, b_count: int, b_results: list[Any]) -> None:
+            nonlocal img_done_count, img_actual_done, img_skipped_count, thumbs_count, items_since_checkpoint, last_img_batch_emit
+            img_done_count += len(b_results)
+            batch_did_work = 0
+            for item_res in b_results:
+                _merge_image_result(item_res)
+                written_th = getattr(item_res, "written_thumbnails", ()) or ()
+                thumbs_count += len(written_th)
+                did_work = bool(
+                    getattr(item_res, "updated_states", ())
+                    or getattr(item_res, "vlm", None) is not None
+                    or written_th
+                )
+                if did_work:
+                    batch_did_work += 1
+                    img_actual_done += 1
+                    items_since_checkpoint += 1
+                else:
+                    img_skipped_count += 1
+            _maybe_heartbeat()
+            if (
+                batch_did_work > 0
+                and eff_tuning.checkpoint_interval > 0
+                and items_since_checkpoint >= eff_tuning.checkpoint_interval
+                and (cancel_event is None or not cancel_event.is_set())
+            ):
+                chk = _publish_current_snapshot(is_checkpoint=True)
+                last_img_batch_emit = time.perf_counter()
+                _emit(
+                    0.20 + img_weight * (img_done_count / float(max(1, len(image_items)))),
+                    img_done_count,
+                    len(rel_files),
+                    "images",
+                    f"检查点已保存（图片 {img_done_count}/{len(image_items)}）",
+                    extra={
+                        "imageTotal": len(image_items),
+                        "imageTargetTotal": images_to_run_count,
+                        "imageProcessed": img_done_count,
+                        "imageActualProcessed": img_actual_done,
+                        "imageSkipped": img_skipped_count,
+                        "imageFailed": image_failed,
+                        "videoTotal": len(video_items),
+                        "videoTargetTotal": video_target_total,
+                        "videoSkipped": video_skipped_count,
+                        "thumbnailsGenerated": thumbs_count,
+                        "checkpointsPublished": checkpoints_published,
+                        "batchIndex": b_idx + 1,
+                        "totalBatches": b_count,
+                    },
+                    event=f"检查点快照 {chk.snapshotVersion} 已保存（图片 {img_done_count}/{len(image_items)}）",
+                )
+                return
+
+            now_m = time.perf_counter()
+            if (
+                (detail_callback is not None or progress_callback is not None)
+                and (batch_did_work > 0 or (b_idx + 1) >= b_count or (now_m - last_img_batch_emit) >= 0.25)
+            ):
+                last_img_batch_emit = now_m
+                _emit(
+                    0.20 + img_weight * (img_done_count / float(max(1, len(image_items)))),
+                    img_done_count,
+                    len(rel_files),
+                    "images",
+                    f"已完成图片 {img_done_count}/{len(image_items)}（批次 {b_idx + 1}/{b_count}）",
+                    extra={
+                        "imageTotal": len(image_items),
+                        "imageTargetTotal": images_to_run_count,
+                        "imageProcessed": img_done_count,
+                        "imageActualProcessed": img_actual_done,
+                        "imageSkipped": img_skipped_count,
+                        "imageFailed": image_failed,
+                        "videoTotal": len(video_items),
+                        "videoTargetTotal": video_target_total,
+                        "videoSkipped": video_skipped_count,
+                        "thumbnailsGenerated": thumbs_count,
+                        "checkpointsPublished": checkpoints_published,
+                        "batchIndex": b_idx + 1,
+                        "totalBatches": b_count,
+                    },
+                    event=f"图片批次 {b_idx + 1}/{b_count} 完成（累计 {img_done_count}/{len(image_items)}）",
+                )
+
+        runner = ImagePipelineRunner(
+            eff_backends,
+            batch_config=batch_cfg,
+            planner=planner,
+            tuning=eff_tuning,
+        )
+        runner.run_batches(
+            transport,
+            image_items,
+            base_tmp=base_tmp,
+            run_vlm=run_vlm,
+            on_stage_event=_on_img_stage if detail_callback is not None else None,
+            on_batch_summary=_on_img_batch,
+            retain_results=False,
+            cancel_event=cancel_event,
+            on_item_failure=_on_img_failure,
+        )
+        for ai_sid in ("core:semantic", "core:scene", "core:face", "core:ocr"):
+            if stage_states[ai_sid]["status"] in ("pending", "active"):
+                stage_states[ai_sid]["status"] = "done" if image_items else "skipped"
+
+        _emit(
+            0.20 + img_weight,
+            img_done_count,
+            len(rel_files),
+            "images",
+            f"图片处理完成：{img_done_count}/{len(image_items)}",
+            extra={
+                "imageTotal": len(image_items),
+                "imageTargetTotal": images_to_run_count,
+                "imageProcessed": img_done_count,
+                "imageActualProcessed": img_actual_done,
+                "imageSkipped": img_skipped_count,
+                "imageFailed": image_failed,
+                "videoTotal": len(video_items),
+                "videoTargetTotal": video_target_total,
+                "videoSkipped": video_skipped_count,
+                "thumbnailsGenerated": thumbs_count,
+                "checkpointsPublished": checkpoints_published,
+                "batchIndex": total_img_batches,
+                "totalBatches": total_img_batches,
+            },
+        )
+
+        processed_videos = 0
+        failed_videos = 0
+        if video_items and has_video_ai and (cancel_event is None or not cancel_event.is_set()):
+            assert video_backends is not None
             if videos_to_run:
                 stage_states["video"]["status"] = "active"
                 stage_states["video"]["total"] = len(videos_to_run)
+                _emit(
+                    0.65,
+                    img_done_count,
+                    len(rel_files),
+                    "video",
+                    f"准备分析视频 0/{len(videos_to_run)}",
+                    extra={
+                        "videoTotal": len(video_items),
+                        "videoTargetTotal": video_target_total,
+                        "videoSkipped": video_skipped_count,
+                        "videoProcessed": 0,
+                        "videoFailed": 0,
+                        "imageTotal": len(image_items),
+                        "imageTargetTotal": images_to_run_count,
+                        "imageProcessed": img_done_count,
+                        "imageActualProcessed": img_actual_done,
+                        "imageSkipped": img_skipped_count,
+                        "imageFailed": image_failed,
+                        "thumbnailsGenerated": thumbs_count,
+                        "checkpointsPublished": checkpoints_published,
+                    },
+                )
                 t_vid_all = time.perf_counter()
+                need_audio = video_backends.asr is not None
+                resolve_local_v = getattr(transport, "resolve_local_read_path", None)
+
                 with SessionWorkspace(base_tmp=base_tmp) as ws_root:
                     total_vids = len(videos_to_run)
-                    for v_idx, vit in enumerate(videos_to_run):
-                        _emit(
-                            0.65 + 0.25 * (v_idx / float(total_vids)),
-                            len(results) + processed_videos,
-                            len(rel_files),
-                            "video",
-                            f"正在分析视频 {v_idx + 1}/{total_vids}（关键帧 + 语音转写）",
-                            extra={
-                                "videoTotal": len(video_items),
-                                "videoProcessed": processed_videos,
-                                "videoFailed": failed_videos,
-                            },
-                        )
-                        v_ext_path = to_external_path(meta.libraryId, vit.rel_path)
-                        v_rec = media_records[v_ext_path]
-                        v_ext = Path(vit.rel_path).suffix.lower() or ".mp4"
-                        local_video = ws_root / f"video_{vit.media_key[:16]}{v_ext}"
-                        try:
-                            transport.stream_to_file(vit.rel_path, local_video)
-                            vres = process_video(
-                                local_video,
+                    prefetch_depth = max(1, min(int(eff_tuning.video_prefetch_workers), total_vids))
+                    queue_depth = min(total_vids, max(prefetch_depth * 2, prefetch_depth + 4))
+                    thumb_workers = max(1, int(eff_tuning.thumb_workers))
+
+                    def _prepare_one_video(vit: MediaWorkItem) -> PreparedVideoInputs:
+                        local_direct = resolve_local_v(vit.rel_path) if callable(resolve_local_v) else None
+                        if local_direct is not None:
+                            return prepare_video_inputs(
+                                local_direct,
                                 ws_root,
-                                video_backends,
-                                media_key=vit.media_key,
-                                batch_config=batch_cfg,
+                                tuning=eff_tuning,
+                                need_audio=need_audio,
+                                asr_backend=video_backends.asr,
                             )
-                        except Exception as exc:
-                            failed_videos += 1
-                            logger.warning(
-                                "Video processing skipped for mediaKey=%s: %s",
-                                vit.media_key[:12],
-                                type(exc).__name__,
+                        v_ext = Path(vit.rel_path).suffix.lower() or ".mp4"
+                        temp_copy = ws_root / f"video_{vit.media_key[:16]}_{uuid.uuid4().hex[:6]}{v_ext}"
+                        try:
+                            transport.stream_to_file(vit.rel_path, temp_copy)
+                            return prepare_video_inputs(
+                                temp_copy,
+                                ws_root,
+                                tuning=eff_tuning,
+                                need_audio=need_audio,
+                                asr_backend=video_backends.asr,
                             )
-                            continue
                         finally:
-                            local_video.unlink(missing_ok=True)
+                            temp_copy.unlink(missing_ok=True)
 
-                        processed_videos += 1
-                        v_rec["syncTier"] = "PC_HIGH"
-                        if video_backends.ocr is not None or vres.ocr_text:
-                            v_rec["ocrText"] = vres.ocr_text
-                        if video_backends.vlm is not None or vres.vlm_summary:
-                            v_rec["vlmSummary"] = vres.vlm_summary
-                        if vres.ai_labels:
-                            v_rec["aiLabels"] = list(vres.ai_labels)
-                        if vres.scene_type:
-                            v_rec["sceneType"] = vres.scene_type
-                        if vres.media_domain:
-                            v_rec["mediaDomain"] = vres.media_domain
-                        if vres.quality_score is not None:
-                            v_rec["qualityScore"] = float(vres.quality_score)
+                    with (
+                        ThreadPoolExecutor(max_workers=prefetch_depth) as vpool,
+                        ThreadPoolExecutor(max_workers=thumb_workers) as vthumb_pool,
+                    ):
+                        pending_futures: dict[int, Any] = {}
+                        pending_thumb_futs: list[Any] = []
+                        next_submit = 0
 
-                        updated_seg_spaces = {seg.space_id for seg in vres.segment_embeddings}
-                        if updated_seg_spaces:
-                            stale_keys = [
-                                k
-                                for k in video_segs_by_key
-                                if k[0] == v_ext_path and k[1] in updated_seg_spaces
-                            ]
-                            for sk in stale_keys:
-                                video_segs_by_key.pop(sk, None)
-                        for seg in vres.segment_embeddings:
-                            seg_dict = seg.to_dict()
-                            seg_dict["filePath"] = v_ext_path
-                            seg_dict["mediaKey"] = vit.media_key
-                            video_segs_by_key[
-                                (v_ext_path, seg.space_id, int(seg.segment_index))
-                            ] = seg_dict
-                            if seg.space_id and seg.space_id not in spaces_list:
-                                spaces_list.append(seg.space_id)
+                        def _refill_prefetch() -> None:
+                            nonlocal next_submit
+                            while (
+                                next_submit < total_vids
+                                and len(pending_futures) < queue_depth
+                                and (cancel_event is None or not cancel_event.is_set())
+                            ):
+                                pending_futures[next_submit] = vpool.submit(
+                                    _prepare_one_video, videos_to_run[next_submit]
+                                )
+                                next_submit += 1
 
-                        for det in vres.faces:
-                            fk = _merge_detected_face(det, vit.media_key, v_ext_path)
-                            if fk is not None and det.crop_bytes is not None:
-                                thumbs_to_publish[thumb_rel_path("faces", fk)] = (
-                                    encode_webp_face_crop(det.crop_bytes, None)
+                        def _drain_video_thumbs(*, force: bool = False) -> None:
+                            if force:
+                                for tf in pending_thumb_futs:
+                                    tf.result()
+                                pending_thumb_futs.clear()
+                                return
+                            max_pending = thumb_workers * 4
+                            if len(pending_thumb_futs) < max_pending:
+                                return
+                            keep: list[Any] = []
+                            for idx_tf, tf in enumerate(pending_thumb_futs):
+                                if tf.done() or idx_tf < (len(pending_thumb_futs) - thumb_workers * 2):
+                                    tf.result()
+                                else:
+                                    keep.append(tf)
+                            pending_thumb_futs[:] = keep
+
+                        def _write_face_crop_task(crop_bytes: bytes, rel: str, quality: int, fsync_flag: bool) -> None:
+                            face_bytes = encode_webp_face_crop(crop_bytes, None, quality=quality)
+                            write_bytes_atomic_fast(transport, rel, face_bytes, fsync=fsync_flag)
+
+                        def _merge_single_video_result(vit: MediaWorkItem, vres: VideoAnalysisResult) -> None:
+                            nonlocal processed_videos, items_since_checkpoint, thumbs_count
+                            v_ext_path = to_external_path(meta.libraryId, vit.rel_path)
+                            v_rec = media_records[v_ext_path]
+                            processed_videos += 1
+                            items_since_checkpoint += 1
+                            v_rec["syncTier"] = "PC_HIGH"
+                            if vres.ocr_text or (
+                                video_backends.ocr is not None and eff_tuning.video_ocr_mode != "off"
+                            ):
+                                v_rec["ocrText"] = vres.ocr_text
+                            if video_backends.vlm is not None or vres.vlm_summary:
+                                v_rec["vlmSummary"] = vres.vlm_summary
+                            if vres.ai_labels:
+                                v_rec["aiLabels"] = list(vres.ai_labels)
+                            if vres.scene_type:
+                                v_rec["sceneType"] = vres.scene_type
+                            if vres.media_domain:
+                                v_rec["mediaDomain"] = vres.media_domain
+                            if vres.quality_score is not None:
+                                v_rec["qualityScore"] = float(vres.quality_score)
+
+                            updated_seg_spaces = {seg.space_id for seg in vres.segment_embeddings}
+                            if updated_seg_spaces:
+                                stale_keys = [
+                                    k
+                                    for k in video_segs_by_key
+                                    if k[0] == v_ext_path and k[1] in updated_seg_spaces
+                                ]
+                                for sk in stale_keys:
+                                    video_segs_by_key.pop(sk, None)
+                            for seg in vres.segment_embeddings:
+                                seg_dict = seg.to_dict(
+                                    codec_id=eff_tuning.embedding_codec,
+                                    include_vector=False,
+                                )
+                                seg_dict["filePath"] = v_ext_path
+                                seg_dict["mediaKey"] = vit.media_key
+                                video_segs_by_key[
+                                    (v_ext_path, seg.space_id, int(seg.segment_index))
+                                ] = seg_dict
+                                if seg.space_id and seg.space_id not in spaces_list:
+                                    spaces_list.append(seg.space_id)
+
+                            for det in vres.faces:
+                                fk = _merge_detected_face(det, vit.media_key, v_ext_path)
+                                if (
+                                    fk is not None
+                                    and det.crop_bytes is not None
+                                    and eff_tuning.generate_thumbnails
+                                ):
+                                    pending_thumb_futs.append(
+                                        vthumb_pool.submit(
+                                            _write_face_crop_task,
+                                            det.crop_bytes,
+                                            thumb_rel_path("faces", fk),
+                                            int(eff_tuning.thumb_face_quality),
+                                            bool(eff_tuning.thumbnail_fsync),
+                                        )
+                                    )
+                                    thumbs_count += 1
+
+                            fs_dict = vres.to_feature_store_dict(file_path=v_ext_path)
+                            feature_by_key[(v_ext_path, str(fs_dict["pluginId"]))] = fs_dict
+
+                            if vres.fts_text:
+                                fts_by_path[v_ext_path] = {
+                                    "filePath": v_ext_path,
+                                    "ftsText": vres.fts_text,
+                                }
+
+                            for st_cfg in video_stage_configs.values():
+                                analysis_by_key[(v_ext_path, st_cfg.stage_id)] = {
+                                    "filePath": v_ext_path,
+                                    "stageId": st_cfg.stage_id,
+                                    "providerId": st_cfg.provider_id,
+                                    "modelVersion": st_cfg.model_version,
+                                    "syncTier": "PC_HIGH",
+                                }
+
+                            if eff_tuning.generate_thumbnails and vres.cover_frame_bytes_grid:
+                                pending_thumb_futs.append(
+                                    vthumb_pool.submit(
+                                        write_bytes_atomic_fast,
+                                        transport,
+                                        thumb_rel_path("grid", vit.media_key),
+                                        vres.cover_frame_bytes_grid,
+                                        fsync=eff_tuning.thumbnail_fsync,
+                                    )
+                                )
+                                thumbs_count += 1
+                            if eff_tuning.generate_thumbnails and vres.cover_frame_bytes_preview:
+                                pending_thumb_futs.append(
+                                    vthumb_pool.submit(
+                                        write_bytes_atomic_fast,
+                                        transport,
+                                        thumb_rel_path("preview", vit.media_key),
+                                        vres.cover_frame_bytes_preview,
+                                        fsync=eff_tuning.thumbnail_fsync,
+                                    )
+                                )
+                                thumbs_count += 1
+
+                        def _record_video_prep_error(vit: MediaWorkItem, exc: BaseException) -> None:
+                            nonlocal failed_videos
+                            failed_videos += 1
+                            detail = f"{type(exc).__name__}: {str(exc)[:120]}" if str(exc) else type(exc).__name__
+                            _record_failure(vit.media_key, vit.rel_path, "video:prepare", detail)
+                            logger.warning(
+                                "Video prepare skipped for mediaKey=%s: %s",
+                                vit.media_key[:12],
+                                detail,
+                            )
+
+                        _refill_prefetch()
+                        target_frames = max(6, min(int(batch_cfg.batch_size), 16))
+                        max_videos_per_batch = 4
+                        v_cursor = 0
+
+                        try:
+                            while v_cursor < total_vids:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    break
+                                _refill_prefetch()
+
+                                batch_vits: list[MediaWorkItem] = []
+                                batch_preps: list[PreparedVideoInputs] = []
+                                batch_frames = 0
+
+                                # Await at least 1 valid prepared video
+                                while v_cursor < total_vids:
+                                    if cancel_event is not None and cancel_event.is_set():
+                                        break
+                                    if v_cursor not in pending_futures:
+                                        _refill_prefetch()
+                                        if v_cursor not in pending_futures:
+                                            break
+                                    fut = pending_futures.pop(v_cursor)
+                                    vit = videos_to_run[v_cursor]
+                                    v_cursor += 1
+                                    _refill_prefetch()
+                                    try:
+                                        prep = fut.result()
+                                    except Exception as exc:
+                                        _record_video_prep_error(vit, exc)
+                                        continue
+                                    batch_vits.append(vit)
+                                    batch_preps.append(prep)
+                                    batch_frames += len(prep.keyframes)
+                                    break
+
+                                if not batch_preps:
+                                    continue
+
+                                # Greedily coalesce contiguous already-ready (or nearly-ready) videos into micro-batch
+                                wait_limit = min(4, prefetch_depth)
+                                while (
+                                    v_cursor < total_vids
+                                    and len(batch_preps) < max_videos_per_batch
+                                    and batch_frames < target_frames
+                                    and v_cursor in pending_futures
+                                    and (cancel_event is None or not cancel_event.is_set())
+                                ):
+                                    nxt_fut = pending_futures[v_cursor]
+                                    try:
+                                        if nxt_fut.done():
+                                            nxt_prep = nxt_fut.result()
+                                        elif len(batch_preps) < wait_limit:
+                                            nxt_prep = nxt_fut.result(timeout=0.25)
+                                        else:
+                                            break
+                                    except FuturesTimeoutError:
+                                        break
+                                    except Exception as exc:
+                                        pending_futures.pop(v_cursor, None)
+                                        nxt_vit = videos_to_run[v_cursor]
+                                        v_cursor += 1
+                                        _refill_prefetch()
+                                        _record_video_prep_error(nxt_vit, exc)
+                                        continue
+
+                                    if len(batch_preps) >= 2 and (batch_frames + len(nxt_prep.keyframes)) > (target_frames + 4):
+                                        break
+                                    pending_futures.pop(v_cursor, None)
+                                    nxt_vit = videos_to_run[v_cursor]
+                                    v_cursor += 1
+                                    _refill_prefetch()
+                                    batch_vits.append(nxt_vit)
+                                    batch_preps.append(nxt_prep)
+                                    batch_frames += len(nxt_prep.keyframes)
+
+                                start_num = processed_videos + 1
+                                end_num = min(total_vids, processed_videos + len(batch_preps))
+                                _emit(
+                                    0.65 + 0.25 * (max(0, v_cursor - len(batch_preps)) / float(total_vids)),
+                                    img_done_count + processed_videos,
+                                    len(rel_files),
+                                    "video",
+                                    f"正在微批分析视频 {start_num}–{end_num}/{total_vids}（{len(batch_preps)} 条 / {batch_frames} 帧）",
+                                    extra={
+                                        "videoTotal": len(video_items),
+                                        "videoTargetTotal": video_target_total,
+                                        "videoSkipped": video_skipped_count,
+                                        "videoProcessed": processed_videos,
+                                        "videoFailed": failed_videos,
+                                        "imageTotal": len(image_items),
+                                        "imageTargetTotal": images_to_run_count,
+                                        "imageProcessed": img_done_count,
+                                        "imageActualProcessed": img_actual_done,
+                                        "imageSkipped": img_skipped_count,
+                                        "imageFailed": image_failed,
+                                        "thumbnailsGenerated": thumbs_count,
+                                        "checkpointsPublished": checkpoints_published,
+                                    },
                                 )
 
-                        fs_dict = vres.to_feature_store_dict(file_path=v_ext_path)
-                        feature_by_key[(v_ext_path, str(fs_dict["pluginId"]))] = fs_dict
+                                try:
+                                    batch_results = analyze_prepared_videos_batch(
+                                        batch_preps,
+                                        video_backends,
+                                        media_keys=[it.media_key for it in batch_vits],
+                                        batch_config=batch_cfg,
+                                        tuning=eff_tuning,
+                                        embedding_codec=eff_tuning.embedding_codec,
+                                        cleanup_on_error=False,
+                                    )
+                                except Exception:
+                                    for b_vit, b_prep in zip(batch_vits, batch_preps):
+                                        try:
+                                            b_res = analyze_prepared_video(
+                                                b_prep,
+                                                video_backends,
+                                                media_key=b_vit.media_key,
+                                                batch_config=batch_cfg,
+                                                tuning=eff_tuning,
+                                                embedding_codec=eff_tuning.embedding_codec,
+                                            )
+                                            _merge_single_video_result(b_vit, b_res)
+                                        except Exception as exc:
+                                            failed_videos += 1
+                                            detail = f"{type(exc).__name__}: {str(exc)[:120]}" if str(exc) else type(exc).__name__
+                                            _record_failure(b_vit.media_key, b_vit.rel_path, "video:analyze", detail)
+                                            logger.warning(
+                                                "Video processing skipped for mediaKey=%s: %s",
+                                                b_vit.media_key[:12],
+                                                detail,
+                                            )
+                                else:
+                                    for b_vit, b_res in zip(batch_vits, batch_results, strict=True):
+                                        _merge_single_video_result(b_vit, b_res)
 
-                        if vres.fts_text:
-                            fts_by_path[v_ext_path] = {
-                                "filePath": v_ext_path,
-                                "ftsText": vres.fts_text,
-                            }
+                                _drain_video_thumbs(force=False)
+                                _maybe_heartbeat()
+                                if (
+                                    eff_tuning.checkpoint_interval > 0
+                                    and items_since_checkpoint >= eff_tuning.checkpoint_interval
+                                    and (cancel_event is None or not cancel_event.is_set())
+                                ):
+                                    _drain_video_thumbs(force=True)
+                                    _publish_current_snapshot(is_checkpoint=True)
 
-                        for st_cfg in video_stage_configs.values():
-                            analysis_by_key[(v_ext_path, st_cfg.stage_id)] = {
-                                "filePath": v_ext_path,
-                                "stageId": st_cfg.stage_id,
-                                "providerId": st_cfg.provider_id,
-                                "modelVersion": st_cfg.model_version,
-                                "syncTier": "PC_HIGH",
-                            }
-
-                        if vres.cover_frame_bytes_grid:
-                            thumbs_to_publish[thumb_rel_path("grid", vit.media_key)] = (
-                                vres.cover_frame_bytes_grid
-                            )
-                        if vres.cover_frame_bytes_preview:
-                            thumbs_to_publish[
-                                thumb_rel_path("preview", vit.media_key)
-                            ] = vres.cover_frame_bytes_preview
-
-                        stage_states["video"]["completed"] = processed_videos
-                        stage_states["video"]["durationMs"] = round((time.perf_counter() - t_vid_all) * 1000.0, 1)
-                        frac = 0.65 + 0.25 * ((v_idx + 1) / float(total_vids))
-                        _emit(
-                            frac,
-                            len(results) + processed_videos,
-                            len(rel_files),
-                            "video",
-                            f"视频分析 {processed_videos}/{total_vids}",
-                            extra={
-                                "videoTotal": len(video_items),
-                                "videoProcessed": processed_videos,
-                                "videoFailed": failed_videos,
-                            },
-                            event=f"视频 #{vit.media_key[:8]} 分析完成（{processed_videos}/{total_vids}）",
-                        )
-                stage_states["video"]["status"] = "done"
+                                stage_states["video"]["completed"] = processed_videos
+                                stage_states["video"]["durationMs"] = round((time.perf_counter() - t_vid_all) * 1000.0, 1)
+                                frac = 0.65 + 0.25 * (v_cursor / float(total_vids))
+                                last_vit = batch_vits[-1]
+                                _emit(
+                                    frac,
+                                    img_done_count + processed_videos,
+                                    len(rel_files),
+                                    "video",
+                                    f"视频分析 {processed_videos}/{total_vids}",
+                                    extra={
+                                        "videoTotal": len(video_items),
+                                        "videoTargetTotal": video_target_total,
+                                        "videoSkipped": video_skipped_count,
+                                        "videoProcessed": processed_videos,
+                                        "videoFailed": failed_videos,
+                                        "imageTotal": len(image_items),
+                                        "imageTargetTotal": images_to_run_count,
+                                        "imageProcessed": img_done_count,
+                                        "imageActualProcessed": img_actual_done,
+                                        "imageSkipped": img_skipped_count,
+                                        "imageFailed": image_failed,
+                                        "thumbnailsGenerated": thumbs_count,
+                                        "checkpointsPublished": checkpoints_published,
+                                    },
+                                    event=(
+                                        f"视频微批（{len(batch_vits)} 条）完成（{processed_videos}/{total_vids}）"
+                                        if len(batch_vits) > 1
+                                        else f"视频 #{last_vit.media_key[:8]} 分析完成（{processed_videos}/{total_vids}）"
+                                    ),
+                                )
+                        finally:
+                            _drain_video_thumbs(force=True)
+                            for leftover_fut in pending_futures.values():
+                                if not leftover_fut.cancel():
+                                    try:
+                                        leftover_prep = leftover_fut.result(timeout=5.0)
+                                        if hasattr(leftover_prep, "cleanup"):
+                                            leftover_prep.cleanup()
+                                    except Exception:
+                                        pass
+                stage_states["video"]["status"] = (
+                    "paused" if (cancel_event is not None and cancel_event.is_set()) else "done"
+                )
         elif video_items:
             stage_states["video"]["status"] = "skipped"
 
+        was_paused = bool(cancel_event is not None and cancel_event.is_set())
+        processed_total = img_done_count + processed_videos
         stage_states["publish"]["status"] = "active"
         t_pub = time.perf_counter()
         _emit(
-            0.93,
-            len(results) + processed_videos,
-            len(rel_files),
-            "publish",
-            "正在原子发布快照并合并手机增量…",
-        )
-
-        final_payload = SnapshotPayload(
-            library_id=meta.libraryId,
-            media=sorted(media_records.values(), key=lambda r: str(r.get("filePath") or "")),
-            faces=sorted(
-                faces_by_key.values(),
-                key=lambda r: (
-                    str(r.get("filePath") or ""),
-                    str(r.get("faceKey") or r.get("faceId") or ""),
-                ),
-            ),
-            embeddings=sorted(
-                embeddings_by_key.values(),
-                key=lambda r: (str(r.get("filePath") or ""), str(r.get("spaceId") or "")),
-            ),
-            video_segment_embeddings=sorted(
-                video_segs_by_key.values(),
-                key=lambda r: (
-                    str(r.get("filePath") or ""),
-                    str(r.get("spaceId") or ""),
-                    int(r.get("segmentIndex", 0)),
-                ),
-            ),
-            fts=sorted(fts_by_path.values(), key=lambda r: str(r.get("filePath") or "")),
-            analysis_state=sorted(
-                analysis_by_key.values(),
-                key=lambda r: (str(r.get("filePath") or ""), str(r.get("stageId") or "")),
-            ),
-            feature_store=sorted(
-                feature_by_key.values(),
-                key=lambda r: (str(r.get("filePath") or ""), str(r.get("pluginId") or "")),
-            ),
-            face_cluster_meta=list(compacted_out.payload.face_cluster_meta),
-            face_cluster_prototypes=list(compacted_out.payload.face_cluster_prototypes),
-            face_cluster_tags=list(compacted_out.payload.face_cluster_tags),
-            custom_albums=list(compacted_out.payload.custom_albums),
-            custom_album_media=list(compacted_out.payload.custom_album_media),
-            user_tags=list(compacted_out.payload.user_tags),
-            media_tag_refs=list(compacted_out.payload.media_tag_refs),
-            deletion_tombstones=list(compacted_out.payload.deletion_tombstones),
-            spaces=spaces_list,
-            compacted_patches=list(compacted_out.payload.compacted_patches),
-            compacted_delta_offsets=dict(compacted_out.compacted_delta_offsets),
-        )
-        writer = SnapshotWriter(transport)
-        manifest = writer.publish_atomic(
-            final_payload,
-            thumbs=thumbs_to_publish or None,
-            prev_manifest=compacted_out.prev_manifest,
-        )
-        compactor.persist_lww_state(manifest.snapshotDir, compacted_out)
-        for patch_rel in compacted_out.newly_compacted_patch_rels:
-            transport.delete_file(patch_rel)
-        if eff_text_packages:
-            from localalbum_scanner.pipeline import companion_package_rel_path
-
-            for sp_id, pkg_src in eff_text_packages.items():
-                if sp_id not in spaces_list:
-                    continue
-                rel_pkg = companion_package_rel_path(sp_id)
-                if not transport.exists(rel_pkg):
-                    pkg_bytes = pkg_src if isinstance(pkg_src, (bytes, bytearray)) else Path(pkg_src).read_bytes()
-                    transport.write_bytes_atomic(rel_pkg, bytes(pkg_bytes))
-
-        processed_total = len(results) + processed_videos
-        stage_states["publish"].update(
-            {
-                "status": "done",
-                "completed": len(final_payload.media),
-                "total": len(final_payload.media),
-                "durationMs": round((time.perf_counter() - t_pub) * 1000.0, 1),
-            }
-        )
-        _emit(
-            1.0,
+            0.93 if not was_paused else max(0.2, min(0.95, float(last_lease_state[0]))),
             processed_total,
             len(rel_files),
             "publish",
-            f"快照发布完成（共 {len(final_payload.media)} 项媒体，忽略 {ignored_total} 项）",
+            "正在保存已暂停进度并发布快照…" if was_paused else "正在原子发布快照并合并手机增量…",
+        )
+
+        manifest = _publish_current_snapshot(is_checkpoint=False)
+
+        stage_states["publish"].update(
+            {
+                "status": "done",
+                "completed": manifest.mediaCount,
+                "total": manifest.mediaCount,
+                "durationMs": round((time.perf_counter() - t_pub) * 1000.0, 1),
+            }
+        )
+        final_frac = max(0.0, min(1.0, float(last_lease_state[0]))) if was_paused else 1.0
+        final_label = (
+            f"已暂停并保存进度（已完成 {processed_total} 项，下次点增量扫描可继续）"
+            if was_paused
+            else f"快照发布完成（共 {manifest.mediaCount} 项媒体，忽略 {ignored_total} 项）"
+        )
+        _emit(
+            final_frac,
+            processed_total,
+            len(rel_files),
+            "publish",
+            final_label,
             extra={
+                "paused": was_paused,
                 "imageTotal": len(image_items),
-                "imageProcessed": len(results),
+                "imageTargetTotal": images_to_run_count,
+                "imageProcessed": img_done_count,
+                "imageActualProcessed": img_actual_done,
+                "imageSkipped": img_skipped_count,
+                "imageFailed": image_failed,
                 "videoTotal": len(video_items),
+                "videoTargetTotal": video_target_total,
+                "videoSkipped": video_skipped_count,
                 "videoProcessed": processed_videos,
                 "videoFailed": failed_videos,
                 "ignoredCount": ignored_total,
                 "ignoredByNomedia": ignored_by_nomedia,
                 "ignoredByRule": ignored_by_rule,
-                "thumbnailsGenerated": len(thumbs_to_publish),
+                "thumbnailsGenerated": thumbs_count,
+                "checkpointsPublished": checkpoints_published,
             },
-            event=f"快照已原子发布（媒体 {len(final_payload.media)} · 缩略图 {len(thumbs_to_publish)}）",
+            event=f"快照已原子发布（媒体 {manifest.mediaCount} · 缩略图 {thumbs_count}"
+            + (" · 已暂停" if was_paused else "")
+            + "）",
         )
         if progress_callback is not None:
-            progress_callback(1.0, processed_total, len(rel_files), "published")
+            progress_callback(final_frac, processed_total, len(rel_files), "paused" if was_paused else "published")
 
         return {
             "libraryId": meta.libraryId,
@@ -1008,6 +1516,11 @@ def run_scan_command(
             "snapshotVersion": manifest.snapshotVersion,
             "mediaCount": manifest.mediaCount,
             "processedCount": processed_total,
+            "paused": was_paused,
+            "imageFailed": image_failed,
+            "videoFailed": failed_videos,
+            "checkpointsPublished": checkpoints_published,
+            "recentFailures": list(recent_failures[-25:]),
             "extScheme": EXT_SCHEME,
         }
 
@@ -1058,6 +1571,7 @@ def build_serve_server(
     tag_translations_csv: Path | str | None = None,
     auto_load_models: bool = False,
     run_scans_inline: bool = False,
+    on_shutdown_request: Callable[[], None] | None = None,
 ) -> Any:
     eff_text_packages: dict[str, bytes | Path] = dict(text_packages or {})
     runtime_state: dict[str, Any] = {
@@ -1190,13 +1704,25 @@ def build_serve_server(
         respect_nm = bool(job_req.get("respectNomedia", True))
         models_cfg = job_req.get("models") or {}
         eff_device = str(models_cfg.get("device") or device or "cpu")
+        scan_over = job_req.get("scan") if isinstance(job_req.get("scan"), Mapping) else {}
+        tuning_cfg = ScanTuningConfig.from_dict(scan_over)
+        batch_cfg = BatchConfig.resolve(
+            eff_device,
+            tuning_cfg.image_batch_size,
+            tuning_cfg.ocr_batch_size,
+        )
+        cancel_ev = job_req.get("_cancelEvent")
         eff_run_vlm = False
 
         total_libs = len(target_entries)
         total_processed = 0
         total_media = 0
+        any_paused = False
 
         for idx, (root_path, lib_alias) in enumerate(target_entries):
+            if cancel_ev is not None and cancel_ev.is_set():
+                any_paused = True
+                break
             def _lib_detail_progress(
                 frac: float,
                 lib_proc: int,
@@ -1265,6 +1791,9 @@ def build_serve_server(
                     root_path,
                     mode=mode,
                     device=eff_device,
+                    batch_config=batch_cfg,
+                    tuning=tuning_cfg,
+                    cancel_event=cancel_ev,
                     run_vlm=eff_run_vlm,
                     backends=runtime_state["backends"],
                     text_packages=runtime_state["text_packages"] or None,
@@ -1276,6 +1805,9 @@ def build_serve_server(
                 )
                 total_media += int(summary.get("mediaCount", 0))
                 total_processed += int(summary.get("processedCount", 0))
+                if summary.get("paused") or (cancel_ev is not None and cancel_ev.is_set()):
+                    any_paused = True
+                    break
                 update_progress(
                     (idx + 1) / float(total_libs),
                     total_processed,
@@ -1283,7 +1815,7 @@ def build_serve_server(
                     "publish",
                 )
 
-        return {"processedCount": total_processed, "totalCount": total_media}
+        return {"processedCount": total_processed, "totalCount": total_media, "paused": any_paused}
 
     def _reload_offline_models(models_cfg: dict[str, Any]) -> dict[str, Any]:
         from localalbum_scanner.onnx_backends import load_local_onnx_backends
@@ -1328,6 +1860,8 @@ def build_serve_server(
         runtime_state["skipped"] = list(bundle.skipped)
         runtime_state["modelDir"] = bundle.model_dir
         runtime_state["availableProviders"] = list(bundle.available_providers)
+        if console_ref:
+            _apply_console_scan_settings(console_ref[0].get_scan_settings())
         logger.info(
             "Hot-reloaded offline ONNX models: loaded=%d skipped=%d device=%s",
             len(bundle.loaded),
@@ -1340,6 +1874,23 @@ def build_serve_server(
             "skipped": list(bundle.skipped),
             "availableProviders": list(bundle.available_providers),
         }
+
+    console_ref: list[Any] = []
+
+    def _apply_console_scan_settings(settings_dict: Mapping[str, Any] | None = None) -> None:
+        if not console_ref:
+            return
+        lan_svc.set_batch_config(console_ref[0].resolved_batch_config())
+        try:
+            from localalbum_scanner.onnx_backends import apply_tuning_to_backends
+
+            raw_cfg = settings_dict if settings_dict is not None else console_ref[0].get_scan_settings()
+            apply_tuning_to_backends(
+                runtime_state["backends"],
+                ScanTuningConfig.from_dict(raw_cfg),
+            )
+        except Exception:
+            logger.debug("Failed to apply tuning settings to runtime backends", exc_info=True)
 
     console_cfg = WebConsoleConfig(
         host=host,
@@ -1360,7 +1911,11 @@ def build_serve_server(
         },
         initial_model_dir=runtime_state["modelDir"] or None,
         initial_device=device,
+        on_scan_settings=_apply_console_scan_settings,
+        on_shutdown_request=on_shutdown_request,
     )
+    console_ref.append(console_svc)
+    _apply_console_scan_settings(console_svc.get_scan_settings())
     return create_combined_http_server(lan_svc, console_svc, host=host, port=port)
 
 
@@ -1424,6 +1979,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-models",
         action="store_true",
         help="Skip auto-loading local offline ONNX models",
+    )
+    p_scan.add_argument(
+        "--preset",
+        default="balanced",
+        choices=["fast", "balanced", "deep"],
+        help="Scan speed/quality preset",
+    )
+    p_scan.add_argument(
+        "--embedding-codec",
+        default=None,
+        choices=["sq8-v1", "float32-le"],
+        help="Semantic embedding storage codec (default sq8-v1 from preset)",
     )
 
     p_compact = sub.add_parser("compact", help="Compact patches/ and deltas/ into a snapshot")
@@ -1502,6 +2069,11 @@ def main(
         logger.info("Swept %d orphaned session workspace(s) on startup", swept)
 
     if args.command == "scan":
+        cli_tuning = ScanTuningConfig.from_preset(getattr(args, "preset", "balanced"))
+        if getattr(args, "embedding_codec", None):
+            cli_tuning = ScanTuningConfig.from_dict(
+                {**cli_tuning.to_dict(), "embeddingCodec": args.embedding_codec}
+            )
         summary = run_scan_command(
             args.library,
             mode=args.mode,
@@ -1516,6 +2088,7 @@ def main(
             semantic_model=args.semantic_model,
             tag_translations_csv=args.tag_translations,
             auto_load_models=not args.no_models,
+            tuning=cli_tuning,
         )
         logger.info(
             "Scan complete: mode=%s snapshot=%s media=%d processed=%d",
@@ -1542,6 +2115,17 @@ def main(
         return 0
 
     if args.command == "serve":
+        stop_event = threading.Event()
+        tray_ref: list[Any] = []
+
+        def _on_web_shutdown() -> None:
+            stop_event.set()
+            if tray_ref:
+                try:
+                    tray_ref[0].stop()
+                except Exception:
+                    pass
+
         server = build_serve_server(
             host=args.host,
             port=args.port,
@@ -1555,6 +2139,7 @@ def main(
             semantic_model=args.semantic_model,
             tag_translations_csv=args.tag_translations,
             auto_load_models=(not args.no_models) and (not args.check),
+            on_shutdown_request=_on_web_shutdown,
         )
         if args.check:
             server.start()
@@ -1573,10 +2158,11 @@ def main(
                 tray_ctrl = SystemTrayController(
                     TrayConfig(console_url=server.base_url + "/")
                 )
+                tray_ref.append(tray_ctrl)
                 tray_ctrl.run()
             else:
-                while True:
-                    time.sleep(1.0)
+                while not stop_event.is_set():
+                    stop_event.wait(timeout=0.5)
         except KeyboardInterrupt:
             pass
         finally:

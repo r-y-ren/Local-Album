@@ -309,6 +309,7 @@ class DatabaseExporterTest {
         override suspend fun getMissingThumbnailsAfter(afterPath: String, limit: Int): List<MediaEntity> =
             store.toSortedMap().values.filter { it.filePath > afterPath && it.thumbnailPath == null && !it.isTrashed }.take(limit)
         override suspend fun getByFilePathLight(path: String): MediaEntity? = store[path]
+        override suspend fun getMediaKeyByFilePath(path: String): String? = getByFilePathLight(path)?.mediaKey
         override suspend fun getByFilePathsLight(paths: List<String>): List<MediaEntity> =
             paths.mapNotNull { store[it] }
         override fun observeNonTrashedByFilePaths(paths: List<String>): Flow<List<MediaEntity>> =
@@ -356,6 +357,10 @@ class DatabaseExporterTest {
         override suspend fun getByFilePaths(filePaths: List<String>): List<FaceEntity> = store.filter { it.filePath in filePaths }
         override suspend fun getClusteredAfter(afterId: Long, limit: Int): List<FaceEntity> =
             store.sortedBy { it.faceId }.filter { it.faceId > afterId && it.clusterId != null }.take(limit)
+        override suspend fun getUnclusteredOnlineAfter(afterId: Long, limit: Int): List<FaceEntity> =
+            store.sortedBy { it.faceId }.filter { it.faceId > afterId && it.clusterId == null }.take(limit)
+        override suspend fun countUnclusteredOnlineFaces(): Int =
+            store.count { it.clusterId == null }
         override suspend fun getMaintenanceBatchAfter(afterId: Long, limit: Int): List<FaceEntity> =
             store.sortedBy { it.faceId }.filter { it.faceId > afterId }.take(limit)
         override suspend fun getByCluster(clusterId: String): List<FaceEntity> = store.filter { it.clusterId == clusterId }

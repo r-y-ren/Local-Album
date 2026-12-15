@@ -7,6 +7,8 @@ import com.renyxin.localalbum.data.db.dao.MediaDao
 import com.renyxin.localalbum.data.db.entity.FaceClusterMetaEntity
 import com.renyxin.localalbum.data.db.entity.FaceClusterPrototypeEntity
 import com.renyxin.localalbum.data.db.entity.FaceEntity
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.util.UUID
 
 /**
@@ -40,86 +42,101 @@ class IncrementalFaceClusterAssigner(
         var pendingCount = 0
 
         filePaths.chunked(DATABASE_BATCH_SIZE).forEach { pathBatch ->
-            val parsed = faceDao.getByFilePaths(pathBatch).mapNotNull { face ->
-                runCatching {
-                    val vector = faceClusterer.parseEmbedding(face.embedding)
-                    if (FacePrototypePolicy.isValidEmbedding(vector)) ParsedFace(face, vector) else null
-                }.getOrNull()
-            }
-            if (parsed.isEmpty()) return@forEach
-
-            val chunkBlock: suspend () -> Unit = {
-                // 首次扫描无 active generation 时由首个有效批次原子创建并激活，避免按批次产生碎片簇；
-                // 每个有界块重新解析 active generation，确保跨块/并发发布后始终写入当前有效代次。
-                val activeGeneration = faceClusterDao.activeRun()?.generation
-                    ?: faceClusterDao.ensureActiveGeneration()
-                val candidates = findCandidates(parsed)
-                val assignedByFaceId = LinkedHashMap<Long, String>(parsed.size)
-                val unmatched = mutableListOf<ParsedFace>()
-                val ensuredMetaClusters = HashSet<String>()
-
-                // 多人合照中每张人脸独立归类到对应人物簇，使合照同时出现在所有出镜人物的相册中；
-                // media_items.faceClusterId 则保留面积最大人脸的主聚类 ID 以保持旧索引兼容。
-                parsed.forEach { item ->
-                    val candidate = candidates[item.face.faceId]
-                    if (candidate == null || candidate.distance > matchEps) {
-                        unmatched += item
-                    } else {
-                        assignedByFaceId[item.face.faceId] = candidate.clusterId
-                        updateActivePrototype(activeGeneration, candidate.clusterId, item.embedding)
-                        ensureClusterMeta(activeGeneration, candidate.clusterId, ensuredMetaClusters)
-                        matchedClusterIds += candidate.clusterId
-                    }
-                }
-
-                // 未命中 active 原型的人脸先在当前有界批次内聚类，再写入 active generation，
-                // 使后续批次也能命中同一人物。
-                pendingCount += assignNewClusters(
-                    unmatched = unmatched,
-                    activeGeneration = activeGeneration,
-                    assignedByFaceId = assignedByFaceId,
-                    matchedClusterIds = matchedClusterIds,
-                    ensuredMetaClusters = ensuredMetaClusters,
-                )
-                persistFaceAssignments(parsed, assignedByFaceId)
-            }
-
-            val db = database
-            if (db != null) {
-                db.withTransaction { chunkBlock() }
-            } else {
-                chunkBlock()
-            }
+            val faces = faceDao.getByFilePaths(pathBatch)
+            pendingCount += assignParsedChunk(faces, matchedClusterIds)
         }
         return AssignmentResult(matchedClusterIds.size, pendingCount)
     }
 
-    private suspend fun assignNewClusters(
-        unmatched: List<ParsedFace>,
-        activeGeneration: Long,
-        assignedByFaceId: MutableMap<Long, String>,
+    /**
+     * 对已读取的有界人脸批次执行增量人物归类，适用于外置卷/PC 导入的未聚类人脸。
+     */
+    suspend fun assignFaces(faces: List<FaceEntity>): AssignmentResult {
+        if (faces.isEmpty()) return AssignmentResult(0, 0)
+        val matchedClusterIds = linkedSetOf<String>()
+        var pendingCount = 0
+
+        faces.chunked(DATABASE_BATCH_SIZE).forEach { faceBatch ->
+            pendingCount += assignParsedChunk(faceBatch, matchedClusterIds)
+        }
+        return AssignmentResult(matchedClusterIds.size, pendingCount)
+    }
+
+    private suspend fun assignParsedChunk(
+        faces: List<FaceEntity>,
         matchedClusterIds: MutableSet<String>,
-        ensuredMetaClusters: MutableSet<String>,
     ): Int {
-        if (unmatched.isEmpty()) return 0
-        val result = faceClusterer.cluster(
-            unmatched.map { FaceClusterer.FaceSample(it.face.faceId, it.embedding) },
-        )
-        val clusterByFace = buildMap<Long, String> {
-            result.clusters.forEach { cluster ->
-                cluster.sampleIds.forEach { put(it, cluster.clusterId) }
+        val parsed = faces.mapNotNull { face ->
+            runCatching {
+                val vector = faceClusterer.parseEmbedding(face.embedding)
+                if (FacePrototypePolicy.isValidEmbedding(vector)) ParsedFace(face, vector) else null
+            }.getOrNull()
+        }
+        if (parsed.isEmpty()) return 0
+
+        // 只读原型扫描与批次内 DBSCAN 均在数据库事务外完成，避免长时间持有写锁阻塞 UI 查询
+        val hasActiveRun = faceClusterDao.activeRun() != null
+        val candidates = if (hasActiveRun) findCandidates(parsed) else emptyMap()
+        val matched = ArrayList<Pair<ParsedFace, String>>(parsed.size)
+        val unmatched = ArrayList<ParsedFace>()
+        parsed.forEach { item ->
+            val candidate = candidates[item.face.faceId]
+            if (candidate == null || candidate.distance > matchEps) {
+                unmatched += item
+            } else {
+                matched += item to candidate.clusterId
             }
-            // 单张人脸同样应在人物页可见并持久化原型，使后续批次能够命中同一人物。
-            result.noise.forEach { put(it, UUID.randomUUID().toString()) }
         }
-        unmatched.forEach { item ->
-            val clusterId = clusterByFace[item.face.faceId] ?: return@forEach
-            assignedByFaceId[item.face.faceId] = clusterId
-            updateActivePrototype(activeGeneration, clusterId, item.embedding)
-            ensureClusterMeta(activeGeneration, clusterId, ensuredMetaClusters)
-            matchedClusterIds += clusterId
+
+        val (newClusterByFaceId, chunkPendingCount) = if (unmatched.isNotEmpty()) {
+            val result = faceClusterer.cluster(
+                unmatched.map { FaceClusterer.FaceSample(it.face.faceId, it.embedding) },
+            )
+            val map = buildMap<Long, String> {
+                result.clusters.forEach { cluster ->
+                    cluster.sampleIds.forEach { put(it, cluster.clusterId) }
+                }
+                // 单张人脸同样应在人物页可见并持久化原型，使后续批次能够命中同一人物。
+                result.noise.forEach { put(it, UUID.randomUUID().toString()) }
+            }
+            map to result.noiseCount
+        } else {
+            emptyMap<Long, String>() to 0
         }
-        return result.noiseCount
+
+        val chunkBlock: suspend () -> Unit = {
+            // 首次扫描无 active generation 时由首个有效批次原子创建并激活，避免按批次产生碎片簇；
+            // 每个有界块重新解析 active generation，确保跨块/并发发布后始终写入当前有效代次。
+            val activeGeneration = faceClusterDao.activeRun()?.generation
+                ?: faceClusterDao.ensureActiveGeneration()
+            val assignedByFaceId = LinkedHashMap<Long, String>(parsed.size)
+            val ensuredMetaClusters = HashSet<String>()
+
+            // 多人合照中每张人脸独立归类到对应人物簇，使合照同时出现在所有出镜人物的相册中；
+            // media_items.faceClusterId 则保留面积最大人脸的主聚类 ID 以保持旧索引兼容。
+            matched.forEach { (item, clusterId) ->
+                assignedByFaceId[item.face.faceId] = clusterId
+                updateActivePrototype(activeGeneration, clusterId, item.embedding)
+                ensureClusterMeta(activeGeneration, clusterId, ensuredMetaClusters)
+                matchedClusterIds += clusterId
+            }
+            unmatched.forEach { item ->
+                val clusterId = newClusterByFaceId[item.face.faceId] ?: return@forEach
+                assignedByFaceId[item.face.faceId] = clusterId
+                updateActivePrototype(activeGeneration, clusterId, item.embedding)
+                ensureClusterMeta(activeGeneration, clusterId, ensuredMetaClusters)
+                matchedClusterIds += clusterId
+            }
+            persistFaceAssignments(parsed, assignedByFaceId)
+        }
+
+        val db = database
+        if (db != null) {
+            db.withTransaction { chunkBlock() }
+        } else {
+            chunkBlock()
+        }
+        return chunkPendingCount
     }
 
     private suspend fun ensureClusterMeta(
@@ -178,10 +195,13 @@ class IncrementalFaceClusterAssigner(
 
     private suspend fun findCandidates(faces: List<ParsedFace>): Map<Long, Candidate> {
         if (faces.isEmpty()) return emptyMap()
-        val nearest = mutableMapOf<Long, Candidate>()
+        val faceUnits = Array(faces.size) { i -> FacePrototypePolicy.normalizeIfValid(faces[i].embedding) }
+        val bestDist = FloatArray(faces.size) { Float.POSITIVE_INFINITY }
+        val bestCluster = arrayOfNulls<String>(faces.size)
         var afterClusterId = ""
         var afterPrototypeIndex = -1
         while (true) {
+            currentCoroutineContext().ensureActive()
             val page = faceClusterDao.activePrototypesAfter(
                 providerScope = providerScope,
                 modelScope = modelScope,
@@ -190,18 +210,16 @@ class IncrementalFaceClusterAssigner(
                 limit = PROTOTYPE_PAGE_SIZE,
             )
             if (page.isEmpty()) break
-            val parsedPrototypes = page.mapNotNull { entity ->
-                runCatching {
-                    val vector = faceClusterer.parseEmbedding(entity.embedding)
-                    if (FacePrototypePolicy.isValidEmbedding(vector)) entity.clusterId to vector else null
-                }.getOrNull()
-            }
-            faces.forEach { face ->
-                parsedPrototypes.forEach { (clusterId, prototype) ->
-                    val distance = FacePrototypePolicy.cosineDistance(face.embedding, prototype)
-                    val old = nearest[face.face.faceId]
-                    if (old == null || distance < old.distance) {
-                        nearest[face.face.faceId] = Candidate(clusterId, distance)
+            for (entity in page) {
+                val vector = runCatching { faceClusterer.parseEmbedding(entity.embedding) }.getOrNull() ?: continue
+                val protoUnit = FacePrototypePolicy.normalizeIfValid(vector) ?: continue
+                for (i in faces.indices) {
+                    val faceUnit = faceUnits[i] ?: continue
+                    if (faceUnit.size != protoUnit.size) continue
+                    val distance = FacePrototypePolicy.cosineDistanceNormalized(faceUnit, protoUnit)
+                    if (distance < bestDist[i]) {
+                        bestDist[i] = distance
+                        bestCluster[i] = entity.clusterId
                     }
                 }
             }
@@ -209,6 +227,11 @@ class IncrementalFaceClusterAssigner(
             afterClusterId = last.clusterId
             afterPrototypeIndex = last.prototypeIndex
             if (page.size < PROTOTYPE_PAGE_SIZE) break
+        }
+        val nearest = LinkedHashMap<Long, Candidate>(faces.size)
+        for (i in faces.indices) {
+            val cid = bestCluster[i] ?: continue
+            nearest[faces[i].face.faceId] = Candidate(cid, bestDist[i])
         }
         return nearest
     }
@@ -251,6 +274,7 @@ class IncrementalFaceClusterAssigner(
 
     companion object {
         private const val DATABASE_BATCH_SIZE = 500
-        private const val PROTOTYPE_PAGE_SIZE = 512
+        // 512d embedding 文本约 4.9KB/行；保持单页 ≤128 行（~627KB），避免溢出 Android 2MB CursorWindow
+        private const val PROTOTYPE_PAGE_SIZE = 128
     }
 }

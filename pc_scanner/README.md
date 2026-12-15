@@ -1,0 +1,64 @@
+# `pc_scanner` — LocalAlbum PC Companion & Portable Library Scanner
+
+Cross-platform offline ONNX AI pipeline, Web console, and LAN/USB phone upgrade service for LocalAlbum. Runs 100% locally with zero cloud uploads and zero media retention.
+
+## Directory Layout
+
+| Path | Responsibility |
+| --- | --- |
+| [`../LocalAlbum.py`](../LocalAlbum.py) | Native desktop launcher (`--device`, `--port`, `--model-dir`, `--no-browser`) |
+| [`../scripts/start_companion.bat`](../scripts/start_companion.bat) | Windows double-click / CMD one-click launcher (UTF-8 + PowerShell wrapper) |
+| [`../scripts/start_companion.ps1`](../scripts/start_companion.ps1) | Windows PowerShell launcher (activates `.venv`, surfaces CUDA & `ffmpeg` paths) |
+| [`../scripts/start_companion.sh`](../scripts/start_companion.sh) | Linux / macOS launcher (activates `.venv`, exports pip `nvidia/*/lib` to `LD_LIBRARY_PATH`) |
+| [`src/localalbum_scanner/pipeline.py`](src/localalbum_scanner/pipeline.py) | `BatchConfig`, `ScanTuningConfig` (4 presets + 36 options), `SQ8` quantization (`sq8-v1`), `StagePromotionPlanner`, `ImagePipelineRunner` |
+| [`src/localalbum_scanner/video_pipeline.py`](src/localalbum_scanner/video_pipeline.py) | Overlapped `ffmpeg`/`ffprobe` keyframe extraction (`ycgco` `setparams` + damaged-audio `-max_error_rate 1.0` resilience), background VAD+ASR, `analyze_prepared_videos_batch`, `shared_batch_rgb_cache` |
+| [`src/localalbum_scanner/onnx_backends.py`](src/localalbum_scanner/onnx_backends.py) | Offline ONNX Runtime backends (`xlm-roberta-large-vit-h-14`, `wd-eva02-large-tagger-v3`, `insightface-antelopev2`, `ppocr-v6det-v5rec`, `sensevoice-small-vad`), INT8 ASR CPU offload, VRAM-safe sub-batch caps, `text_package.zip` companion builder |
+| [`src/localalbum_scanner/cli.py`](src/localalbum_scanner/cli.py) | CLI subcommands (`scan`, `serve`, `compact`), atomic checkpoint snapshots, graceful pause, async WebP thumbnail workers |
+| [`src/localalbum_scanner/web_app.py`](src/localalbum_scanner/web_app.py) | Web console REST & SSE APIs (`/api/console/*`), directory picker, USB ADB reverse, tuning persistence |
+| [`src/localalbum_scanner/lan_server.py`](src/localalbum_scanner/lan_server.py) | `/api/lan/v1/` phone AI upgrade endpoints, model package serving & text companion caching |
+| [`src/localalbum_scanner/compactor.py`](src/localalbum_scanner/compactor.py) | Portable `.localalbum/` LWW patch compaction & incremental resume state |
+| [`src/localalbum_scanner/snapshot_writer.py`](src/localalbum_scanner/snapshot_writer.py) | Sharded NDJSON snapshot writer (`media`, `faces`, `embeddings`, `video_segments`, `fts`, `feature_store`, `analysis_state`) with atomic manifest commit |
+| [`src/localalbum_scanner/transport.py`](src/localalbum_scanner/transport.py) & [`lease.py`](src/localalbum_scanner/lease.py) | Local FS / SMB transport & distributed write-lease coordination |
+| [`web/static/`](web/static/) | Vanilla HTML/CSS/JS Web console UI (`index.html`, `app.js`, `styles.css`) |
+| [`tests/`](tests/) | Unit, pipeline, backend, and Tier 1–5 E2E test suites |
+
+## Setup & Launch
+
+From the repository root (the directory containing `LocalAlbum.py`):
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate              # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+python -m pip install -e "./pc_scanner[server,imaging]"
+python -m pip install onnxruntime-gpu  # or onnxruntime / onnxruntime-directml
+```
+
+Start the companion console:
+
+```bash
+# Cross-platform Python entrypoint
+python LocalAlbum.py
+
+# Or use the native one-click scripts
+./scripts/start_companion.sh           # Linux / macOS
+.\scripts\start_companion.ps1          # Windows PowerShell (or double-click scripts\start_companion.bat)
+```
+
+Optional CLI subcommands (installed as `localalbum-scanner` or run via `python -m localalbum_scanner.cli`):
+
+- `serve`: start Web console + LAN upgrade server (`LocalAlbum.py` invokes this automatically)
+- `scan <library_root> --mode full|incremental`: headless portable library scan
+- `compact <library_root>`: fold phone LWW patches back into the portable snapshot
+
+## Architecture Highlights
+
+- **Vector Quantization (`sq8-v1`)**: Stores 8-bit scalar-quantized embeddings (~75% smaller shards & mobile memory footprint) alongside lossless quantized `text_package.zip` download for Android semantic search.
+- **CPU/GPU Offload & Micro-Batching**: Quantized INT8 `SenseVoice-Small` + 1-thread `Silero VAD` automatically offload to `CPUExecutionProvider` inside background prefetch threads, freeing GPU VRAM while overlapping audio transcription with batched GPU vision stages (`semantic`, `scene`, `face`, `ocr`).
+- **8 GB VRAM Safety**: Internal per-model sub-batch bounds (`ViT-H/14 <= 8`, `WD-EVA02-Large <= 2`, `PP-OCR Det <= 4`, `ArcFace Rec <= 16`) and capped video micro-batches prevent Windows WDDM shared-memory thrashing.
+- **Checkpoints & Graceful Pause**: Periodic atomic checkpoints (`checkpointInterval`, default `500` items) and **暂停并保存进度** persist completed photos and videos immediately so the next incremental scan resumes seamlessly.
+
+## Testing
+
+```bash
+PYTHONPATH=pc_scanner/src python3 -m pytest pc_scanner/tests -q
+```

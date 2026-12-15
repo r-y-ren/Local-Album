@@ -586,4 +586,45 @@ class IncrementalFaceClusterAssignerTest {
         assertEquals("Two identical small valid faces in batch 1 must share 1 cluster", cid1, cid2)
         assertEquals(1, clusterDao.prototypesForCluster(1L, cid1, 3).size)
     }
+
+    @Test
+    fun `assignFaces clusters unclustered 512d external faces into isolated portable scope`() = runBlocking {
+        val store = InMemoryFaceStore()
+        val clusterDao = InMemoryFaceClusterDao(store.faces)
+
+        fun vec512(hotIndex: Int): String = FloatArray(512) { idx ->
+            if (idx == hotIndex) 1.0f else 0.0f
+        }.joinToString(",")
+
+        val extPath1 = "ext://pc-lib/2026/a1.jpg"
+        val extPath2 = "ext://pc-lib/2026/a2.jpg"
+        val extPathOther = "ext://pc-lib/2026/b1.jpg"
+        store.addFace(101L, extPath1, vec512(0))
+        store.addFace(102L, extPath2, vec512(0))
+        store.addFace(103L, extPathOther, vec512(1))
+        val f1 = store.faces.getValue(101L)
+        val f2 = store.faces.getValue(102L)
+        val f3 = store.faces.getValue(103L)
+
+        val assigner = IncrementalFaceClusterAssigner(
+            mediaDao = store.createMediaDaoMock(),
+            faceDao = store.createFaceDaoMock(),
+            faceClusterDao = clusterDao,
+            providerScope = "portable:face",
+            modelScope = "dim:512",
+        )
+        val result = assigner.assignFaces(listOf(f1, f2, f3))
+
+        assertEquals(2, result.matchedClusterCount)
+        val cid1 = requireNotNull(store.faces[101L]?.clusterId)
+        val cid2 = requireNotNull(store.faces[102L]?.clusterId)
+        val cid3 = requireNotNull(store.faces[103L]?.clusterId)
+        assertEquals(cid1, cid2)
+        assertTrue(cid1 != cid3)
+        assertEquals(cid1, store.mediaPrimaryCluster[extPath1])
+        assertEquals(cid3, store.mediaPrimaryCluster[extPathOther])
+        val proto = clusterDao.activePrototypesAfter("portable:face", "dim:512", "", -1, 10)
+        assertEquals(2, proto.size)
+        assertTrue(proto.all { it.providerScope == "portable:face" && it.modelScope == "dim:512" })
+    }
 }

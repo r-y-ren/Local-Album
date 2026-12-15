@@ -34,6 +34,11 @@ class FaceClusterer(
     companion object {
         const val DEFAULT_EPS = 0.4f
         const val DEFAULT_MIN_PTS = 2
+
+        private val POW10_DOUBLE = doubleArrayOf(
+            1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+            1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+        )
     }
 
     /**
@@ -95,8 +100,21 @@ class FaceClusterer(
         val clusterLabels = IntArray(n) { -1 } // -1 = 未分类, -2 = 噪声, >=0 = 聚类索引
         var clusterIdx = 0
 
-        // 预计算邻域（避免重复距离计算）
-        val neighborsCache = Array(n) { i -> regionQuery(i, samples) }
+        // 预归一化并用上三角对称计算邻域（距离矩阵计算量与归一化开方开销减半）
+        val normalized = Array(n) { i -> FacePrototypePolicy.normalizeIfValid(samples[i].embedding) }
+        val neighborsCache = Array(n) { i ->
+            if (normalized[i] != null) mutableListOf(i) else mutableListOf()
+        }
+        for (i in 0 until n) {
+            val embI = normalized[i] ?: continue
+            for (j in (i + 1) until n) {
+                val embJ = normalized[j] ?: continue
+                if (embI.size == embJ.size && FacePrototypePolicy.cosineDistanceNormalized(embI, embJ) <= eps) {
+                    neighborsCache[i].add(j)
+                    neighborsCache[j].add(i)
+                }
+            }
+        }
 
         for (i in 0 until n) {
             if (visited[i]) continue
@@ -165,25 +183,6 @@ class FaceClusterer(
     }
 
     /**
-     * 计算样本 i 的 eps 邻域（余弦距离 ≤ eps 的所有样本索引）。
-     */
-    private fun regionQuery(i: Int, samples: List<FaceSample>): List<Int> {
-        val embI = samples[i].embedding
-        if (!FacePrototypePolicy.isValidEmbedding(embI)) return emptyList()
-        val result = mutableListOf<Int>()
-        for (j in samples.indices) {
-            if (i == j) {
-                result.add(j)
-                continue
-            }
-            if (cosineDistance(embI, samples[j].embedding) <= eps) {
-                result.add(j)
-            }
-        }
-        return result
-    }
-
-    /**
      * 计算两个 L2 归一化向量的余弦距离 = 1 - cos(θ)。
      * 范围 [0, 2]，0 表示完全相同，2 表示完全相反。
      */
@@ -195,14 +194,13 @@ class FaceClusterer(
         for (i in a.indices) {
             val ai = a[i].toDouble()
             val bi = b[i].toDouble()
-            if (!ai.isFinite() || !bi.isFinite()) return 2f
             dot += ai * bi
             normA += ai * ai
             normB += bi * bi
         }
         val lenA = sqrt(normA)
         val lenB = sqrt(normB)
-        if (!lenA.isFinite() || !lenB.isFinite() || lenA <= 1e-6 || lenB <= 1e-6) return 2f
+        if (!dot.isFinite() || !lenA.isFinite() || !lenB.isFinite() || lenA <= 1e-6 || lenB <= 1e-6) return 2f
         val denom = lenA * lenB
         if (!denom.isFinite() || denom <= 0.0) return 2f
         val cosine = (dot / denom).toFloat()
@@ -214,16 +212,87 @@ class FaceClusterer(
      * 将特征向量从逗号分隔字符串解析为 FloatArray。
      */
     fun parseEmbedding(embeddingStr: String): FloatArray {
-        val trimmed = embeddingStr.trim()
-        require(trimmed.isNotEmpty()) { "Embedding string is empty" }
-        val parts = trimmed.split(",")
-        return FloatArray(parts.size) { index ->
-            val token = parts[index].trim()
-            require(token.isNotEmpty()) { "Empty token at index $index in embedding" }
-            val value = token.toFloat()
-            require(value.isFinite()) { "Non-finite value at index $index in embedding: $token" }
-            value
+        val len = embeddingStr.length
+        var start = 0
+        while (start < len && embeddingStr[start].isWhitespace()) start++
+        var end = len - 1
+        while (end >= start && embeddingStr[end].isWhitespace()) end--
+        require(start <= end) { "Embedding string is empty" }
+
+        var count = 1
+        for (i in start..end) {
+            if (embeddingStr[i] == ',') count++
         }
+        val result = FloatArray(count)
+        var outIdx = 0
+        var segStart = start
+        for (i in start..(end + 1)) {
+            if (i > end || embeddingStr[i] == ',') {
+                var tokStart = segStart
+                while (tokStart < i && embeddingStr[tokStart].isWhitespace()) tokStart++
+                var tokEnd = i - 1
+                while (tokEnd >= tokStart && embeddingStr[tokEnd].isWhitespace()) tokEnd--
+                require(tokStart <= tokEnd) { "Empty token at index $outIdx in embedding" }
+                val value = parseFloatSlice(embeddingStr, tokStart, tokEnd)
+                require(value.isFinite()) { "Non-finite value at index $outIdx in embedding" }
+                result[outIdx++] = value
+                segStart = i + 1
+            }
+        }
+        return result
+    }
+
+    /**
+     * 零分配 ASCII 浮点数切片解析：常见 `%.6f` 向量零 String 分配，
+     * 仅科学计数法或超 15 位高精度小数回退标准库解析。
+     */
+    private fun parseFloatSlice(str: String, start: Int, endInclusive: Int): Float {
+        var idx = start
+        var negative = false
+        val first = str[idx]
+        if (first == '-') {
+            negative = true
+            idx++
+        } else if (first == '+') {
+            idx++
+        }
+        require(idx <= endInclusive) { "Malformed float token" }
+
+        var mantissa = 0L
+        var sigDigits = 0
+        var fracDigits = 0
+        var seenDot = false
+        var hasDigit = false
+
+        while (idx <= endInclusive) {
+            val ch = str[idx]
+            when {
+                ch in '0'..'9' -> {
+                    hasDigit = true
+                    if (seenDot) {
+                        fracDigits++
+                        if (fracDigits > 15) {
+                            return str.substring(start, endInclusive + 1).toFloat()
+                        }
+                    }
+                    val digit = ch - '0'
+                    if (digit != 0 || sigDigits > 0) {
+                        sigDigits++
+                        if (sigDigits > 15) {
+                            return str.substring(start, endInclusive + 1).toFloat()
+                        }
+                        mantissa = mantissa * 10L + digit
+                    }
+                }
+                ch == '.' && !seenDot -> seenDot = true
+                ch == 'e' || ch == 'E' -> return str.substring(start, endInclusive + 1).toFloat()
+                else -> throw IllegalArgumentException("Malformed float token")
+            }
+            idx++
+        }
+        require(hasDigit) { "Malformed float token" }
+        val value = (mantissa.toDouble() / POW10_DOUBLE[fracDigits]).toFloat()
+        return if (negative) -value else value
     }
 
     /**

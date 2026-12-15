@@ -1,20 +1,20 @@
 # LocalAlbum 电脑伴侣使用指南
 
-[English](PC_COMPANION_GUIDE.en.md)
+[English](PC_COMPANION_GUIDE.en.md) · [手机端与模型指南](ANDROID_GUIDE.md) · [模型包规范](MODEL_PACKAGE_SPEC.zh.md)
 
 电脑伴侣把照片和视频的 AI 识别放到你自己的电脑上跑。推理用本机的 ONNX Runtime（CPU、NVIDIA CUDA、Windows DirectML 或 Apple CoreML），不调用云端推理接口，也不在电脑上保存媒体文件。
 
-**最低手机客户端：Full `0.4.0-rc.1`（versionCode 8）。** 低于这个版本的 Full（含稳定版 0.3.1）以及任何版本的 Lite 都没有「局域网电脑全量 AI 升级」，不能连接这一版网页伴侣。
+**推荐手机客户端：Full `0.4.0`（versionCode 9）；最低兼容 Full `0.4.0-rc.1`（versionCode 8）。** 低于 `0.4.0-rc.1` 的 Full（含 0.3.x）以及任何版本的 Lite 都没有「局域网电脑全量 AI 升级」，不能连接这一版网页伴侣。
 
-> 当前预发布是 **[v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1)**，测试还没有做完。这个 Release 同时提供手机 Full 安装包和网页伴侣压缩包。下载这两份即可，不需要克隆源代码。
+> 当前最新正式版是 **[v0.4.0](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0)**。这个 Release 同时提供手机 Full 安装包、Lite 安装包和网页伴侣压缩包。下载对应文件即可，不需要克隆源代码。
 >
-> 稳定版 0.3.1 没有这一版网页伴侣。请让手机安装包和伴侣压缩包来自同一次预发布。从源码试跑的步骤在文末 [本地测试](#本地测试)。
+> 请保持手机安装包与网页伴侣来自同一大版本 Release。从源码试跑的步骤在文末 [本地测试](#本地测试)。
 
 网页控制台打开后是这样：
 
-| 概览与进度 | 离线 AI 模型 | 手机连接 |
-| :--: | :--: | :--: |
-| <img src="../Renderings/Web%20Console%20Dashboard.jpg" alt="概览与进度" width="320" /> | <img src="../Renderings/Web%20Console%20Models.jpg" alt="离线 AI 模型" width="320" /> | <img src="../Renderings/Web%20Console%20Connect.jpg" alt="手机连接" width="320" /> |
+| 概览与进度 | 离线 AI 模型 | 识别参数 | 手机连接 |
+| :--: | :--: | :--: | :--: |
+| <img src="../Renderings/Web%20Console%20Dashboard.jpg" alt="概览与进度" width="240" /> | <img src="../Renderings/Web%20Console%20Models.jpg" alt="离线 AI 模型" width="240" /> | <img src="../Renderings/Web%20Console%20Settings.jpg" alt="识别参数" width="240" /> | <img src="../Renderings/Web%20Console%20Connect.jpg" alt="手机连接" width="240" /> |
 
 手机上对应的是：
 
@@ -30,8 +30,8 @@
 
 | 文件 | 装在哪里 |
 | --- | --- |
-| 文件名带 `fullRelease`、版本不低于 `0.4.0-rc.1` 的 APK | 手机 |
-| 网页伴侣压缩包 | 电脑。解压后能看到 `LocalAlbum.py`，以及 `dist/model_packages/` 里本次附带的离线模型 |
+| 文件名带 `fullRelease`、版本不低于 `0.4.0`（兼容 `0.4.0-rc.1`）的 APK | 手机 |
+| 网页伴侣压缩包（`LocalAlbum-companion-v0.4.0.zip`） | 电脑。解压后能看到 `LocalAlbum.py`，以及 `dist/model_packages/` 里本次附带的离线模型 |
 
 两份文件来自同一次发布，版本才对得上。带 `lite` 的 APK 不能连接电脑。
 
@@ -41,7 +41,7 @@
 
 ## 第 1 步：安装手机
 
-1. 从这一版 Release 下载 Full APK（`0.4.0-rc.1` 或更高），在手机上打开并安装。系统若询问未知来源，允许这一次。装好后在系统设置里确认版本不低于 `0.4.0-rc.1`。
+1. 从这一版 Release 下载 Full APK（推荐 `0.4.0`，最低兼容 `0.4.0-rc.1`），在手机上打开并安装。系统若询问未知来源，允许这一次。装好后在系统设置里确认版本。
 2. 打开 LocalAlbum，允许「照片和视频」（Android 13+）或「所有文件访问」（Android 10–12）。
 3. 进入 **设置 → 扫描文件夹根目录**，点 `+ DCIM` 或 `+ Pictures`，等照片页出现缩略图。
 4. 建议打开同一页上的 **仅由电脑执行 AI 识别**。之后手机只入库和生成缩略图，识别留给电脑。
@@ -87,10 +87,13 @@
    | 只有 CPU | `python -m pip install onnxruntime` |
    | Windows 核显或 AMD，使用 DirectML | `python -m pip install onnxruntime-directml` |
 
-5. 启动：
+5. 启动（也可直接双击 `scripts/start_companion.bat` 或运行对应启动脚本，自动激活 `.venv` 并配置 CUDA / `ffmpeg` 路径）：
 
    ```bash
    python LocalAlbum.py
+   # 或使用一键启动脚本：
+   # Windows PowerShell: .\scripts\start_companion.ps1（或直接双击 scripts\start_companion.bat）
+   # Linux / macOS:      ./scripts/start_companion.sh
    ```
 
 终端会打印本机地址 `http://127.0.0.1:8765`、局域网地址和推理设备，并打开浏览器。然后确认：
@@ -99,7 +102,7 @@
 - 左侧 **离线 AI 模型** 里能看到压缩包里的模型。这一页是空的，先确认解压后的 `dist/model_packages/` 里有文件，并重新从同一个 Release 下载。更大的电脑端模型可以用包内的 `scripts/export_pc_model_suite.py` 导出。
 - 端口被占用时，终端会写明新端口。手机上填这个端口。
 
-这个窗口要一直开着。关掉浏览器不会停止服务，在该终端按 **Ctrl+C** 才会停。
+这个窗口要一直开着。关掉浏览器不会停止服务；需要停机时，可点击网页控制台右上角的 **关闭服务**，或在该终端按 **Ctrl+C**。
 
 可选参数：`--device auto|cpu|cuda|directml|mps`、`--port`、`--model-dir`、`--no-browser`。
 
@@ -150,6 +153,12 @@
 
 ```bash
 cd 解压后的目录
+./scripts/start_companion.sh        # Linux / macOS；Windows 可直接双击 scripts\start_companion.bat
+```
+
+如果手动激活环境运行：
+
+```bash
 source .venv/bin/activate          # Windows PowerShell：.\.venv\Scripts\Activate.ps1
 python LocalAlbum.py
 ```
@@ -172,7 +181,39 @@ python LocalAlbum.py
 
 手机上改过的人物名字，用电脑上的 **压缩快照** 合并回去。
 
-**离线 AI 模型** 里更换模型后，点 **保存并热重载模型**。**忽略规则** 默认跟随手机，并跳过含 `.nomedia` 的目录。模型包字段见 [模型包规范](MODEL_PACKAGE_SPEC.md)。
+**离线 AI 模型** 里更换模型后，点 **保存并热重载模型**。**忽略规则** 默认跟随手机，并跳过含 `.nomedia` 的目录。模型包字段见 [模型包规范（中文）](MODEL_PACKAGE_SPEC.zh.md)，手机本机导入模型包与性能偏好说明见 [手机端使用与模型导入指南](ANDROID_GUIDE.md)。
+
+---
+
+## 识别参数与性能调优
+
+控制台左侧 **识别参数** 提供 **4 个档位** 和 **4 组折叠自定义项**（共 36 项可调参数），修改保存后对下一次本地扫描与手机升级生效：
+
+- **性能与画质档位**：
+  - **极速模式**：仅 I 帧快抽（`-skip_frame:v nokey`）、关闭视频 OCR、并发线程拉满，适合先快速建立可搜索引。
+  - **均衡模式（推荐）**：10 秒以上视频自动切入 I 帧快抽、代表帧采样 OCR（最多 4 帧）、每 500 条保存检查点。
+  - **深度精扫**：等距覆盖最多 24 帧、全关键帧 OCR、更细检查点间隔。
+  - **自定义**：手动微调任意展开项后自动切入，按硬件能力做精细平衡。
+- **向量存储格式（`sq8-v1`）**：默认启用 8-bit 标量量化（SQ8），索引体积与手机内存占用比原始 `float32-le` 减少约 **75%**，导入手机端无需二次转码；`float32-le` 仅建议用于精度对比排查。
+- **4 组可展开高级参数**：
+  1. **线程并发与视频抽帧**：解码/缩略图/视频预取并发、抽帧模式（`adaptive`/`keyframes`/`interval`）、等距间隔与场景敏感度阈值、视频 OCR 模式、`ffmpeg` 硬件解码与单视频超时。
+  2. **识别精度与数量阈值**：人脸置信度/单图上限/视频人脸聚类去重阈值、WD-Tagger 通用与角色阈值/最大标签数/Rating 开关、OCR 检测边长/最低置信度/最大文本框数、Silero VAD 概率阈值与最短语音片段。
+  3. **缩略图与快照存储**：是否生成 WebP 缩略图、网格/预览/人脸头像 WebP 质量、缩略图 `fsync` 开关、检查点落盘间隔（`0` 为关闭）、保留历史快照代次与分片体积上限。
+  4. **内存与解码缓存上限**：批解码 RGB 内存软上限（`rgbCacheMaxMb`）与超大图预解码长边上限（`decodeMaxDim`）。
+
+### 断点续跑与优雅暂停
+
+扫描超大媒体库时，默认每处理 `500` 条（`checkpointInterval`）自动发布一次增量快照。需要中途停下时，点概览页的 **暂停并保存进度**，程序会等待当前微批处理及缩略图写盘完成后原子发布断点快照；下次点击 **增量扫描** 会自动跳过已完成的照片和视频，直接从断点继续。
+
+> **架构优化提示**：当前伴侣会自动将量化版语音模型（如 `SenseVoice-Small` `model.int8.onnx`）卸载至 CPU 后台线程与视频抽帧并行重叠执行，大幅释放显卡显存；多个视频会合批送入 GPU 视觉阶段并复用解码帧缓存。
+
+### 不同硬件的推荐配置
+
+| 硬件规格 | 推荐关键参数 | 说明 |
+| --- | --- | --- |
+| **8 GB 显存笔记本 / 桌面独显**<br>（如 RTX 4060 / 4070 Laptop） | `preset="custom"`、`embeddingCodec="sq8-v1"`、`imageBatchSize=16`、`ocrBatchSize=8`、`decodeWorkers=6`、`thumbWorkers=6`、`videoPrefetchWorkers=6`、`videoFrameMode="keyframes"`、`videoMaxFrames=8`、`videoOcrMode="sampled"`、`videoTimeoutSeconds=180`、`rgbCacheMaxMb=1024` | 内部子批上限与 16/8 批大小可稳控显存在 6.2–6.8 GB，避免 Windows WDDM 共享内存颠簸 |
+| **12–24 GB 显存独显** | `imageBatchSize=24–32`、`ocrBatchSize=16`、`videoMaxFrames=12–24`、`videoFrameMode="adaptive"` | 充裕显存可放宽批大小与抽帧密度 |
+| **纯 CPU 环境** | `imageBatchSize=4`、`ocrBatchSize=4`、`videoFrameMode="keyframes"`、`videoOcrMode="off"` 或 `"sampled"` | 减少大帧率全解码与 OCR 压力 |
 
 ---
 
@@ -180,7 +221,7 @@ python LocalAlbum.py
 
 | 现象 | 处理 |
 | --- | --- |
-| Release 上找不到网页伴侣 | 打开预发布 [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1)，不要只看标记为 Latest 的稳定版 |
+| Release 上找不到网页伴侣 | 打开最新正式版 [v0.4.0](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0)，不要看 `0.3.x` 旧版本 |
 | 手机没有「局域网电脑全量 AI 升级」 | 客户端低于 Full `0.4.0-rc.1`，或装成了 Lite。改装同一 Release 里带 `fullRelease` 的包 |
 | **离线 AI 模型** 是空的 | 确认 `dist/model_packages/` 有模型文件。没有就重新下载同一个 Release 的压缩包 |
 | 终端写「未安装 onnxruntime」 | 在解压目录的 `.venv` 里只安装一种 ONNX Runtime，然后重新启动 |
@@ -188,13 +229,15 @@ python LocalAlbum.py
 | 地址对，但连不上 | 确认 `python LocalAlbum.py` 仍在运行，防火墙允许专用网络，手机不在隔离的访客网络，端口与终端一致 |
 | USB 转发提示没有 adb | 安装 Platform-Tools，新开终端执行 `adb devices`，并在手机上允许 USB 调试 |
 | 视频没有文字稿 | 模型页里要有语音槽位，且同一个终端里 `ffmpeg -version` 能运行 |
+| 8 GB 显卡扫描视频偶发极慢 | 在 **识别参数** 将 `imageBatchSize` 设为 `16`、`ocrBatchSize` 设为 `8`，视频抽帧选 `keyframes`，并启用 `sq8-v1` 防止显存溢出到主机内存 |
+| 日志中提示少数视频跳过 | 程序已自动兼容 `ycgco` 非标色彩空间并容忍局部损坏音轨；仅当文件本身截断损坏（如 `moov atom not found`）时才会在失败列表记录并跳过，不影响其余扫描 |
 | 第一次升级很慢 | 文本包大约 780 MB 或更大。第一次用 USB 或 5 GHz Wi-Fi，下完会留在手机上 |
 
 ---
 
 ## 本地测试
 
-这一节给从源码试跑的人。使用者的安装方式是上面的预发布压缩包，不是克隆仓库。
+这一节给从源码试跑的人。普通用户请直接下载上方正式版 Release 中的压缩包，无需克隆仓库。
 
 在仓库根目录（能看到 `LocalAlbum.py` 的那一层）：
 

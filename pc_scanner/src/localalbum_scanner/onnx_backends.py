@@ -23,19 +23,22 @@ Privacy guarantee: zero network calls, zero online/cloud VLM attachment (`vlm=No
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import io
 import json
 import logging
 import math
+import os
 import re
 import tempfile
 import threading
 import wave
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -417,17 +420,57 @@ def _l2_normalize(vec: np.ndarray) -> np.ndarray:
     return arr
 
 
-def _open_rgb_image(image_path: Path, max_dim: int | None = None) -> Image.Image:
-    with Image.open(image_path) as raw:
-        img = ImageOps.exif_transpose(raw)
-        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-            rgba = img.convert("RGBA")
-            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-            img = Image.alpha_composite(bg, rgba).convert("RGB")
-        elif img.mode != "RGB":
-            img = img.convert("RGB")
-        else:
-            img = img.copy()
+_BATCH_RGB_CACHE_TLS = threading.local()
+
+
+def _get_batch_rgb_cache() -> Mapping[Path, Image.Image] | None:
+    return getattr(_BATCH_RGB_CACHE_TLS, "current", None)
+
+
+@contextlib.contextmanager
+def shared_batch_rgb_cache(images: Mapping[Path, Image.Image] | None = None) -> Iterator[dict[Path, Image.Image]]:
+    """Bind a batch-scoped decoded RGB image map to the current thread."""
+    prev = getattr(_BATCH_RGB_CACHE_TLS, "current", None)
+    cache: dict[Path, Image.Image] = dict(images) if images else {}
+    _BATCH_RGB_CACHE_TLS.current = cache
+    try:
+        yield cache
+    finally:
+        _BATCH_RGB_CACHE_TLS.current = prev
+
+
+def _map_preprocess(fn: Any, paths: Sequence[Path], max_workers: int = 4) -> list[Any]:
+    n = len(paths)
+    if n <= 1:
+        return [fn(Path(p)) for p in paths]
+    workers = max(1, min(int(max_workers), n))
+    if workers <= 1:
+        return [fn(Path(p)) for p in paths]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(lambda p: fn(Path(p)), paths))
+
+
+def _open_rgb_image(
+    image_path: Path,
+    max_dim: int | None = None,
+    *,
+    rgb_cache: Mapping[Path, Image.Image] | None = None,
+) -> Image.Image:
+    cache = rgb_cache if rgb_cache is not None else _get_batch_rgb_cache()
+    cached = cache.get(image_path) if cache else None
+    if cached is not None:
+        img = cached
+    else:
+        with Image.open(image_path) as raw:
+            img = ImageOps.exif_transpose(raw)
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                img = Image.alpha_composite(bg, rgba).convert("RGB")
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            else:
+                img = img.copy()
     if max_dim is not None and max(img.width, img.height) > max_dim:
         scale = max_dim / float(max(img.width, img.height))
         new_w = max(1, int(round(img.width * scale)))
@@ -451,11 +494,47 @@ def _ensure_ort_dlls(ort: Any) -> None:
     _ORT_DLLS_PRELOADED = True
 
 
+def _make_ort_cpu_session(
+    ort: Any,
+    model_bytes: bytes,
+    *,
+    intra_threads: int = 1,
+    inter_threads: int = 1,
+) -> Any:
+    _ensure_ort_dlls(ort)
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    try:
+        opts.intra_op_num_threads = max(1, int(intra_threads))
+        opts.inter_op_num_threads = max(1, int(inter_threads))
+    except Exception:
+        pass
+    return ort.InferenceSession(model_bytes, sess_options=opts, providers=["CPUExecutionProvider"])
+
+
 def _make_ort_session(ort: Any, model_bytes: bytes, providers: Sequence[str]) -> Any:
     _ensure_ort_dlls(ort)
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    return ort.InferenceSession(model_bytes, sess_options=opts, providers=list(providers))
+    resolved_providers: list[Any] = []
+    for p in providers:
+        if p == "CUDAExecutionProvider":
+            resolved_providers.append(
+                (
+                    "CUDAExecutionProvider",
+                    {
+                        "cudnn_conv_algo_search": "HEURISTIC",
+                        "arena_extend_strategy": "kSameAsRequested",
+                        "do_copy_in_default_stream": "1",
+                    },
+                )
+            )
+        else:
+            resolved_providers.append(p)
+    try:
+        return ort.InferenceSession(model_bytes, sess_options=opts, providers=resolved_providers)
+    except TypeError:
+        return ort.InferenceSession(model_bytes, sess_options=opts, providers=list(providers))
 
 
 # ---------------------------------------------------------------------------
@@ -1221,8 +1300,13 @@ class ClipOnnxSemanticBackend:
     def space_id(self) -> str:
         return self._space_id
 
-    def _preprocess_one(self, image_path: Path) -> np.ndarray:
-        img = _open_rgb_image(image_path)
+    def _preprocess_one(
+        self,
+        image_path: Path,
+        *,
+        rgb_cache: Mapping[Path, Image.Image] | None = None,
+    ) -> np.ndarray:
+        img = _open_rgb_image(image_path, rgb_cache=rgb_cache)
         size = self.image_size
         w, h = img.size
         if w != size or h != size:
@@ -1251,8 +1335,13 @@ class ClipOnnxSemanticBackend:
     def embed_images(self, image_paths: Sequence[Path]) -> list[SemanticResult]:
         if not image_paths:
             return []
-        tensors = [self._preprocess_one(Path(p)) for p in image_paths]
+        rgb_cache = _get_batch_rgb_cache()
+        tensors = _map_preprocess(
+            lambda p: self._preprocess_one(p, rgb_cache=rgb_cache),
+            image_paths,
+        )
         raw_vecs: list[np.ndarray] = []
+        sub_batch = 8 if int(getattr(self, "embedding_dim", 1024)) >= 1024 else 16
         with self._lock:
             if self._fixed_batch_one or len(tensors) == 1:
                 for t in tensors:
@@ -1262,12 +1351,13 @@ class ClipOnnxSemanticBackend:
                     )
                     raw_vecs.append(np.asarray(out[0], dtype=np.float32))
             else:
-                batch = np.stack(tensors, axis=0).astype(np.float32, copy=False)
-                out = self._pool_visual_output(
-                    self._session.run([self._output_name], {self._input_name: batch})[0]
-                )
-                for row in out:
-                    raw_vecs.append(np.asarray(row, dtype=np.float32))
+                for start in range(0, len(tensors), sub_batch):
+                    batch = np.stack(tensors[start : start + sub_batch], axis=0).astype(np.float32, copy=False)
+                    out = self._pool_visual_output(
+                        self._session.run([self._output_name], {self._input_name: batch})[0]
+                    )
+                    for row in out:
+                        raw_vecs.append(np.asarray(row, dtype=np.float32))
 
         results: list[SemanticResult] = []
         for vec in raw_vecs:
@@ -1291,7 +1381,8 @@ class ClipOnnxSemanticBackend:
             return None
         sig_size, sig_mtime = self.pkg.stat_signature()
         cache_root.mkdir(parents=True, exist_ok=True)
-        out_path = cache_root / f"{self._space_id}_{sig_size}_{sig_mtime}_cpu_v2.zip"
+        safe_space_id = re.sub(r"[^A-Za-z0-9._-]", "_", self._space_id)
+        out_path = cache_root / f"{safe_space_id}_{sig_size}_{sig_mtime}_cpu_v2.zip"
         if out_path.is_file() and out_path.stat().st_size > 0:
             return out_path
 
@@ -1441,6 +1532,7 @@ class WdTaggerOnnxSceneBackend:
         inp = self._session.get_inputs()[0]
         self._input_name = inp.name
         self._output_name = self._session.get_outputs()[0].name
+        self._fixed_batch_one = bool(inp.shape and inp.shape[0] == 1)
         layout_cfg = str(contract.get("layout") or "").strip().lower()
         if layout_cfg in ("nhwc", "nchw"):
             self._is_nhwc = layout_cfg == "nhwc"
@@ -1449,8 +1541,13 @@ class WdTaggerOnnxSceneBackend:
             self._is_nhwc = len(shape) == 4 and shape[3] == 3
         self._lock = threading.Lock()
 
-    def _preprocess_one(self, image_path: Path) -> np.ndarray:
-        img = _open_rgb_image(image_path)
+    def _preprocess_one(
+        self,
+        image_path: Path,
+        *,
+        rgb_cache: Mapping[Path, Image.Image] | None = None,
+    ) -> np.ndarray:
+        img = _open_rgb_image(image_path, rgb_cache=rgb_cache)
         w, h = img.size
         # Pad to square with white background matching SmilingWolf WD-v3 training recipe
         side = max(w, h)
@@ -1473,26 +1570,54 @@ class WdTaggerOnnxSceneBackend:
             arr = np.transpose(arr, (2, 0, 1))
         return arr.astype(np.float32, copy=False)
 
+    def apply_tuning(self, tuning: Any) -> None:
+        if hasattr(tuning, "tag_general_threshold"):
+            self.general_threshold = float(tuning.tag_general_threshold)
+        if hasattr(tuning, "tag_character_threshold"):
+            self.character_threshold = float(tuning.tag_character_threshold)
+        if hasattr(tuning, "max_tags"):
+            self.max_tags = int(tuning.max_tags)
+        if hasattr(tuning, "include_rating_tags"):
+            self.include_rating = bool(tuning.include_rating_tags)
+
+    def _decode_scene_row(self, row: np.ndarray) -> SceneResult:
+        return decode_wd_tagger_probs(
+            row,
+            self.tags,
+            general_threshold=self.general_threshold,
+            character_threshold=self.character_threshold,
+            max_tags=self.max_tags,
+            include_rating=self.include_rating,
+            apply_sigmoid=self.apply_sigmoid,
+            translations=self.translations or None,
+        )
+
     def classify_scenes(self, image_paths: Sequence[Path]) -> list[SceneResult]:
         if not image_paths:
             return []
+        rgb_cache = _get_batch_rgb_cache()
+        tensors = _map_preprocess(
+            lambda p: self._preprocess_one(p, rgb_cache=rgb_cache),
+            image_paths,
+        )
+        if not self._fixed_batch_one and len(tensors) > 1:
+            sub_batch = 2 if int(getattr(self, "image_size", 448)) >= 448 else 8
+            try:
+                results: list[SceneResult] = []
+                for start in range(0, len(tensors), sub_batch):
+                    batch = np.stack(tensors[start : start + sub_batch], axis=0).astype(np.float32, copy=False)
+                    with self._lock:
+                        out = self._session.run([self._output_name], {self._input_name: batch})[0]
+                    results.extend(self._decode_scene_row(np.asarray(row)) for row in out)
+                return results
+            except Exception:
+                logger.debug("Scene model rejected a stacked batch; running one image at a time", exc_info=True)
         results: list[SceneResult] = []
-        for p in image_paths:
-            blob = np.expand_dims(self._preprocess_one(Path(p)), axis=0)
+        for tensor in tensors:
+            blob = np.expand_dims(tensor, axis=0)
             with self._lock:
                 out = self._session.run([self._output_name], {self._input_name: blob})[0]
-            results.append(
-                decode_wd_tagger_probs(
-                    out[0],
-                    self.tags,
-                    general_threshold=self.general_threshold,
-                    character_threshold=self.character_threshold,
-                    max_tags=self.max_tags,
-                    include_rating=self.include_rating,
-                    apply_sigmoid=self.apply_sigmoid,
-                    translations=self.translations or None,
-                )
-            )
+            results.append(self._decode_scene_row(np.asarray(out[0])))
         return results
 
 
@@ -1520,40 +1645,71 @@ class ImageClassifierOnnxSceneBackend:
             if ln.strip()
         ]
         self._session = _make_ort_session(ort, pkg.read_member(str(files["model"])), providers)
-        self._input_name = self._session.get_inputs()[0].name
+        inp = self._session.get_inputs()[0]
+        self._input_name = inp.name
         self._output_name = self._session.get_outputs()[0].name
+        self._fixed_batch_one = bool(inp.shape and inp.shape[0] == 1)
         self._lock = threading.Lock()
 
+    def _scene_from_logits(self, logits: np.ndarray) -> SceneResult:
+        shifted = logits - float(np.max(logits))
+        probs = np.exp(shifted)
+        probs /= max(float(np.sum(probs)), 1e-12)
+        top_idx = np.argsort(probs)[::-1][: self.top_k]
+        picked = [
+            (self.labels[i], float(probs[i]))
+            for i in top_idx
+            if 0 <= int(i) < len(self.labels) and float(probs[i]) >= 0.08
+        ]
+        if not picked:
+            return SceneResult()
+        return SceneResult(
+            scene_type=picked[0][0],
+            labels=[lbl for lbl, _ in picked],
+            confidence=picked[0][1],
+        )
+
+    def _classifier_tensor(
+        self,
+        image_path: Path,
+        *,
+        rgb_cache: Mapping[Path, Image.Image] | None = None,
+    ) -> np.ndarray:
+        img = _open_rgb_image(image_path, rgb_cache=rgb_cache).resize((self.width, self.height), Image.Resampling.BILINEAR)
+        arr = np.transpose(np.asarray(img, dtype=np.float32) / 255.0, (2, 0, 1))
+        return ((arr - self.mean) / self.std).astype(np.float32, copy=False)
+
     def classify_scenes(self, image_paths: Sequence[Path]) -> list[SceneResult]:
+        if not image_paths:
+            return []
+        rgb_cache = _get_batch_rgb_cache()
+        tensors = _map_preprocess(
+            lambda p: self._classifier_tensor(p, rgb_cache=rgb_cache),
+            image_paths,
+        )
+        if not self._fixed_batch_one and len(tensors) > 1:
+            try:
+                batch = np.stack(tensors, axis=0)
+                with self._lock:
+                    out = np.asarray(
+                        self._session.run([self._output_name], {self._input_name: batch})[0],
+                        dtype=np.float32,
+                    )
+                return [self._scene_from_logits(np.asarray(row, dtype=np.float32)) for row in out]
+            except Exception:
+                logger.debug(
+                    "Classifier rejected a stacked batch; running one image at a time",
+                    exc_info=True,
+                )
         out_list: list[SceneResult] = []
-        for p in image_paths:
-            img = _open_rgb_image(Path(p)).resize((self.width, self.height), Image.Resampling.BILINEAR)
-            arr = np.transpose(np.asarray(img, dtype=np.float32) / 255.0, (2, 0, 1))
-            blob = ((arr - self.mean) / self.std)[None, ...]
+        for tensor in tensors:
+            blob = tensor[None, ...]
             with self._lock:
                 logits = np.asarray(
                     self._session.run([self._output_name], {self._input_name: blob})[0][0],
                     dtype=np.float32,
                 )
-            shifted = logits - float(np.max(logits))
-            probs = np.exp(shifted)
-            probs /= max(float(np.sum(probs)), 1e-12)
-            top_idx = np.argsort(probs)[::-1][: self.top_k]
-            picked = [
-                (self.labels[i], float(probs[i]))
-                for i in top_idx
-                if 0 <= int(i) < len(self.labels) and float(probs[i]) >= 0.08
-            ]
-            if not picked:
-                out_list.append(SceneResult())
-            else:
-                out_list.append(
-                    SceneResult(
-                        scene_type=picked[0][0],
-                        labels=[lbl for lbl, _ in picked],
-                        confidence=picked[0][1],
-                    )
-                )
+            out_list.append(self._scene_from_logits(logits))
         return out_list
 
 
@@ -1570,73 +1726,138 @@ class ScrfdArcFaceOnnxBackend:
         self.rec_size = int(contract.get("recInputSize") or 112)
         self.strides = tuple(int(s) for s in (contract.get("scrfdStrides") or (8, 16, 32)))
         self.num_anchors = int(contract.get("scrfdNumAnchors") or 2)
+        self.conf_threshold = float(contract.get("confThreshold", 0.5))
+        self.max_faces = int(contract.get("maxFaces", 8))
         self._det_session = _make_ort_session(ort, pkg.read_member(str(files["detectorModel"])), providers)
         self._rec_session = _make_ort_session(ort, pkg.read_member(str(files["recognizerModel"])), providers)
         self._det_input_name = self._det_session.get_inputs()[0].name
         self._det_output_names = [o.name for o in self._det_session.get_outputs()]
-        self._rec_input_name = self._rec_session.get_inputs()[0].name
+        rec_inp = self._rec_session.get_inputs()[0]
+        self._rec_input_name = rec_inp.name
         self._rec_output_name = self._rec_session.get_outputs()[0].name
+        self._rec_fixed_batch_one = bool(rec_inp.shape and rec_inp.shape[0] == 1)
         self._lock = threading.Lock()
 
-    def _detect_one(self, image_path: Path) -> list[FaceDetection]:
-        img = _open_rgb_image(image_path, max_dim=3072)
+    def apply_tuning(self, tuning: Any) -> None:
+        if hasattr(tuning, "face_conf_threshold"):
+            self.conf_threshold = float(tuning.face_conf_threshold)
+        if hasattr(tuning, "max_faces_per_image"):
+            self.max_faces = int(tuning.max_faces_per_image)
+
+    def _prepare_det_item(
+        self,
+        image_path: Path,
+        *,
+        rgb_cache: Mapping[Path, Image.Image] | None = None,
+    ) -> tuple[Image.Image | None, int, int, float, np.ndarray | None]:
+        img = _open_rgb_image(image_path, max_dim=3072, rgb_cache=rgb_cache)
         orig_w, orig_h = img.size
         if orig_w <= 0 or orig_h <= 0:
-            return []
+            return None, 0, 0, 1.0, None
         scale = min(self.det_size / float(orig_w), self.det_size / float(orig_h))
         new_w = max(1, int(round(orig_w * scale)))
         new_h = max(1, int(round(orig_h * scale)))
         resized = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
         canvas = np.zeros((self.det_size, self.det_size, 3), dtype=np.float32)
         canvas[:new_h, :new_w, :] = np.asarray(resized, dtype=np.float32)
-        det_blob = np.transpose((canvas - 127.5) / 128.0, (2, 0, 1))[None, ...]
+        det_blob = np.transpose((canvas - 127.5) / 128.0, (2, 0, 1))
+        return img, orig_w, orig_h, scale, det_blob
 
-        with self._lock:
-            det_outs = self._det_session.run(self._det_output_names, {self._det_input_name: det_blob})
-
-        raw_faces = decode_scrfd_outputs(
-            det_outs,
-            input_size=self.det_size,
-            strides=self.strides,
-            num_anchors=self.num_anchors,
-            det_scale=scale,
-            orig_width=orig_w,
-            orig_height=orig_h,
-            conf_threshold=0.5,
-            nms_threshold=0.4,
-            max_faces=8,
-        )
-        if not raw_faces:
+    def _run_rec_batch(self, rec_tensors: list[np.ndarray]) -> list[np.ndarray]:
+        if not rec_tensors:
             return []
+        out_embs: list[np.ndarray] = []
+        if not self._rec_fixed_batch_one and len(rec_tensors) > 1:
+            try:
+                for start in range(0, len(rec_tensors), 16):
+                    chunk = np.stack(rec_tensors[start : start + 16], axis=0).astype(np.float32, copy=False)
+                    with self._lock:
+                        emb_out = self._rec_session.run(
+                            [self._rec_output_name], {self._rec_input_name: chunk}
+                        )[0]
+                    for row in emb_out:
+                        out_embs.append(_l2_normalize(row))
+                return out_embs
+            except Exception:
+                out_embs.clear()
+                logger.debug("Face recognizer rejected stacked batch; running per-crop", exc_info=True)
 
-        detections: list[FaceDetection] = []
-        for box_xyxy, score, kps in raw_faces:
-            aligned = _align_face_crop(img, box_xyxy, kps, rec_size=self.rec_size)
-            rec_arr = np.asarray(aligned, dtype=np.float32) / 127.5 - 1.0
-            rec_blob = np.transpose(rec_arr, (2, 0, 1))[None, ...]
+        for tensor in rec_tensors:
+            blob = np.expand_dims(tensor, axis=0).astype(np.float32, copy=False)
             with self._lock:
-                emb_out = self._rec_session.run([self._rec_output_name], {self._rec_input_name: rec_blob})[0]
-            emb = _l2_normalize(emb_out[0])
-            buf = io.BytesIO()
-            aligned.save(buf, format="WEBP", quality=82)
-            box_norm = (
-                float(box_xyxy[0]) / float(orig_w),
-                float(box_xyxy[1]) / float(orig_h),
-                float(box_xyxy[2]) / float(orig_w),
-                float(box_xyxy[3]) / float(orig_h),
-            )
-            detections.append(
-                FaceDetection(
-                    box_norm=box_norm,
-                    embedding=emb.astype(np.float32).tolist(),
-                    confidence=score,
-                    crop_bytes=buf.getvalue(),
-                )
-            )
-        return detections
+                emb_out = self._rec_session.run([self._rec_output_name], {self._rec_input_name: blob})[0]
+            out_embs.append(_l2_normalize(emb_out[0]))
+        return out_embs
+
+    def _detect_one(self, image_path: Path) -> list[FaceDetection]:
+        return self.detect_faces([image_path])[0]
 
     def detect_faces(self, image_paths: Sequence[Path]) -> list[list[FaceDetection]]:
-        return [self._detect_one(Path(p)) for p in image_paths]
+        if not image_paths:
+            return []
+        rgb_cache = _get_batch_rgb_cache()
+        prepped = _map_preprocess(
+            lambda p: self._prepare_det_item(p, rgb_cache=rgb_cache),
+            image_paths,
+        )
+        per_image_pending: list[list[tuple[tuple[float, float, float, float], float, bytes]]] = [
+            [] for _ in image_paths
+        ]
+        all_rec_tensors: list[np.ndarray] = []
+
+        for img_idx, (img, orig_w, orig_h, scale, det_chw) in enumerate(prepped):
+            if img is None or det_chw is None:
+                continue
+            det_blob = det_chw[None, ...]
+            with self._lock:
+                det_outs = self._det_session.run(
+                    self._det_output_names, {self._det_input_name: det_blob}
+                )
+            raw_faces = decode_scrfd_outputs(
+                det_outs,
+                input_size=self.det_size,
+                strides=self.strides,
+                num_anchors=self.num_anchors,
+                det_scale=scale,
+                orig_width=orig_w,
+                orig_height=orig_h,
+                conf_threshold=float(getattr(self, "conf_threshold", 0.5)),
+                nms_threshold=0.4,
+                max_faces=int(getattr(self, "max_faces", 8)),
+            )
+            for box_xyxy, score, kps in raw_faces:
+                aligned = _align_face_crop(img, box_xyxy, kps, rec_size=self.rec_size)
+                rec_arr = np.asarray(aligned, dtype=np.float32) / 127.5 - 1.0
+                rec_chw = np.transpose(rec_arr, (2, 0, 1))
+                buf = io.BytesIO()
+                aligned.save(buf, format="WEBP", quality=82)
+                box_norm = (
+                    float(box_xyxy[0]) / float(orig_w),
+                    float(box_xyxy[1]) / float(orig_h),
+                    float(box_xyxy[2]) / float(orig_w),
+                    float(box_xyxy[3]) / float(orig_h),
+                )
+                per_image_pending[img_idx].append((box_norm, score, buf.getvalue()))
+                all_rec_tensors.append(rec_chw)
+
+        all_embs = self._run_rec_batch(all_rec_tensors)
+        results: list[list[FaceDetection]] = []
+        cursor = 0
+        for pending in per_image_pending:
+            dets: list[FaceDetection] = []
+            for box_norm, score, crop_bytes in pending:
+                emb = all_embs[cursor]
+                cursor += 1
+                dets.append(
+                    FaceDetection(
+                        box_norm=box_norm,
+                        embedding=emb.astype(np.float32).tolist(),
+                        confidence=score,
+                        crop_bytes=crop_bytes,
+                    )
+                )
+            results.append(dets)
+        return results
 
 
 class PpOcrDbCtcOnnxBackend:
@@ -1649,6 +1870,8 @@ class PpOcrDbCtcOnnxBackend:
         self.model_id = pkg.model_id
         self.model_version = pkg.model_version
         self.det_max_side = int(contract.get("detMaxSide") or 960)
+        self.min_confidence = float(contract.get("minConfidence", 0.35))
+        self.max_regions = int(contract.get("maxRegions", 64))
         self.det_mean = np.asarray(
             contract.get("detMean") or [0.485, 0.456, 0.406], dtype=np.float32
         ).reshape(3, 1, 1)
@@ -1662,69 +1885,207 @@ class PpOcrDbCtcOnnxBackend:
         self.char_dict = [line.rstrip("\r\n") for line in dict_raw.splitlines()]
         self._det_session = _make_ort_session(ort, pkg.read_member(str(files["detectorModel"])), providers)
         self._rec_session = _make_ort_session(ort, pkg.read_member(str(files["recognizerModel"])), providers)
-        self._det_input_name = self._det_session.get_inputs()[0].name
+        det_inp = self._det_session.get_inputs()[0]
+        self._det_input_name = det_inp.name
+        self._det_fixed_batch_one = bool(det_inp.shape and det_inp.shape[0] == 1)
         self._det_output_name = self._det_session.get_outputs()[0].name
-        self._rec_input_name = self._rec_session.get_inputs()[0].name
+        rec_inp = self._rec_session.get_inputs()[0]
+        self._rec_input_name = rec_inp.name
+        self._rec_fixed_batch_one = bool(rec_inp.shape and rec_inp.shape[0] == 1)
         self._rec_output_name = self._rec_session.get_outputs()[0].name
         self._lock = threading.Lock()
 
-    def _recognize_one(self, image_path: Path) -> OcrResult:
-        img = _open_rgb_image(image_path, max_dim=2048)
+    def set_det_limit_side(self, max_side: int) -> None:
+        if 320 <= int(max_side) <= 2560:
+            self.det_max_side = int(max_side)
+
+    def apply_tuning(self, tuning: Any) -> None:
+        if hasattr(tuning, "ocr_det_limit_side"):
+            self.set_det_limit_side(int(tuning.ocr_det_limit_side))
+        if hasattr(tuning, "ocr_min_confidence"):
+            self.min_confidence = float(tuning.ocr_min_confidence)
+        if hasattr(tuning, "ocr_max_regions"):
+            self.max_regions = int(tuning.ocr_max_regions)
+
+    def _prepare_det_item(
+        self,
+        image_path: Path,
+        *,
+        rgb_cache: Mapping[Path, Image.Image] | None = None,
+    ) -> tuple[Image.Image | None, int, int, tuple[int, int] | None, np.ndarray | None]:
+        img = _open_rgb_image(image_path, max_dim=2048, rgb_cache=rgb_cache)
         orig_w, orig_h = img.size
         if orig_w <= 0 or orig_h <= 0:
-            return OcrResult()
+            return None, 0, 0, None, None
         max_side = max(orig_w, orig_h)
         ratio = self.det_max_side / float(max_side) if max_side > self.det_max_side else 1.0
-        rw = max(32, int(round(orig_w * ratio / 32.0)) * 32)
-        rh = max(32, int(round(orig_h * ratio / 32.0)) * 32)
+        rw = max(64, int(round(orig_w * ratio / 64.0)) * 64)
+        rh = max(64, int(round(orig_h * ratio / 64.0)) * 64)
         det_img = img.resize((rw, rh), Image.Resampling.BILINEAR)
         det_arr = np.transpose(np.asarray(det_img, dtype=np.float32) / 255.0, (2, 0, 1))
-        det_blob = ((det_arr - self.det_mean) / self.det_std)[None, ...]
+        det_chw = (det_arr - self.det_mean) / self.det_std
+        return img, orig_w, orig_h, (rw, rh), det_chw.astype(np.float32, copy=False)
 
-        with self._lock:
-            det_out = self._det_session.run([self._det_output_name], {self._det_input_name: det_blob})[0]
-        prob_map = np.asarray(det_out[0, 0], dtype=np.float32)
-        boxes = _extract_db_boxes(prob_map, orig_w, orig_h, max_regions=64)
-        if not boxes:
-            return OcrResult()
+    def _run_rec_bucketed(
+        self,
+        crops: list[tuple[int, np.ndarray, int]],
+    ) -> list[tuple[int, str, float]]:
+        """Run width-bucketed batched CTC recognition across crop tensors."""
+        if not crops:
+            return []
+        by_bucket: dict[int, list[int]] = {}
+        for idx, (_, _, bucket_w) in enumerate(crops):
+            by_bucket.setdefault(bucket_w, []).append(idx)
 
-        regions: list[str] = []
-        confs: list[float] = []
-        for x1, y1, x2, y2 in boxes:
-            crop = img.crop((x1, y1, x2, y2))
-            cw, ch = crop.size
-            if cw <= 0 or ch <= 0:
-                continue
-            if ch > cw * 1.6 and cw >= 12:
-                crop = crop.rotate(90, expand=True)
-                cw, ch = crop.size
-            target_w = max(8, min(self.rec_max_width, int(round(cw * (self.rec_height / float(ch))))))
-            rec_img = crop.resize((target_w, self.rec_height), Image.Resampling.BILINEAR)
-            rec_arr = np.asarray(rec_img, dtype=np.float32) / 127.5 - 1.0
-            rec_blob = np.transpose(rec_arr, (2, 0, 1))[None, ...]
-            with self._lock:
-                rec_out = self._rec_session.run([self._rec_output_name], {self._rec_input_name: rec_blob})[0]
-            text, conf = ctc_decode(rec_out[0], self.char_dict, blank_index=self.blank_index)
-            if text and conf >= 0.35:
-                regions.append(text)
-                confs.append(conf)
+        decoded: list[tuple[int, str, float] | None] = [None] * len(crops)
+        for bucket_w, idxs in by_bucket.items():
+            if not self._rec_fixed_batch_one and len(idxs) > 1:
+                try:
+                    for start in range(0, len(idxs), 32):
+                        sub_idxs = idxs[start : start + 32]
+                        batch = np.zeros(
+                            (len(sub_idxs), 3, self.rec_height, bucket_w),
+                            dtype=np.float32,
+                        )
+                        for b_row, c_idx in enumerate(sub_idxs):
+                            chw = crops[c_idx][1]
+                            batch[b_row, :, :, : chw.shape[2]] = chw
+                        with self._lock:
+                            rec_out = self._rec_session.run(
+                                [self._rec_output_name], {self._rec_input_name: batch}
+                            )[0]
+                        for b_row, c_idx in enumerate(sub_idxs):
+                            text, conf = ctc_decode(
+                                rec_out[b_row], self.char_dict, blank_index=self.blank_index
+                            )
+                            decoded[c_idx] = (crops[c_idx][0], text, conf)
+                    continue
+                except Exception:
+                    logger.debug(
+                        "OCR recognizer rejected bucketed batch width=%d; falling back per-crop",
+                        bucket_w,
+                        exc_info=True,
+                    )
 
-        if not regions:
-            return OcrResult()
-        return OcrResult(
-            text="\n".join(regions),
-            regions=regions,
-            confidence=float(np.mean(confs)),
-        )
+            for c_idx in idxs:
+                img_idx, chw, _ = crops[c_idx]
+                blob = np.expand_dims(chw, axis=0).astype(np.float32, copy=False)
+                with self._lock:
+                    rec_out = self._rec_session.run(
+                        [self._rec_output_name], {self._rec_input_name: blob}
+                    )[0]
+                text, conf = ctc_decode(
+                    rec_out[0], self.char_dict, blank_index=self.blank_index
+                )
+                decoded[c_idx] = (img_idx, text, conf)
+
+        return [item for item in decoded if item is not None]
+
+    def _recognize_one(self, image_path: Path) -> OcrResult:
+        return self.recognize_text([image_path])[0]
 
     def recognize_text(self, image_paths: Sequence[Path]) -> list[OcrResult]:
-        return [self._recognize_one(Path(p)) for p in image_paths]
+        if not image_paths:
+            return []
+        rgb_cache = _get_batch_rgb_cache()
+        prepped = _map_preprocess(
+            lambda p: self._prepare_det_item(p, rgb_cache=rgb_cache),
+            image_paths,
+        )
+
+        # Group detector runs by exact aligned (rw, rh) shape for same-aspect batching
+        det_prob_maps: list[np.ndarray | None] = [None] * len(image_paths)
+        by_shape: dict[tuple[int, int], list[int]] = {}
+        for idx, (_, _, _, shape_hw, det_chw) in enumerate(prepped):
+            if shape_hw is not None and det_chw is not None:
+                by_shape.setdefault(shape_hw, []).append(idx)
+
+        for shape_hw, idxs in by_shape.items():
+            if not self._det_fixed_batch_one and len(idxs) > 1:
+                try:
+                    for start in range(0, len(idxs), 4):
+                        sub_idxs = idxs[start : start + 4]
+                        batch = np.stack([prepped[i][4] for i in sub_idxs], axis=0)  # type: ignore[arg-type]
+                        with self._lock:
+                            det_out = self._det_session.run(
+                                [self._det_output_name], {self._det_input_name: batch}
+                            )[0]
+                        for b_row, i_orig in enumerate(sub_idxs):
+                            det_prob_maps[i_orig] = np.asarray(det_out[b_row, 0], dtype=np.float32)
+                    continue
+                except Exception:
+                    logger.debug(
+                        "OCR detector rejected stacked batch shape=%s; falling back per-image",
+                        shape_hw,
+                        exc_info=True,
+                    )
+
+            for i_orig in idxs:
+                det_chw = prepped[i_orig][4]
+                assert det_chw is not None
+                with self._lock:
+                    det_out = self._det_session.run(
+                        [self._det_output_name], {self._det_input_name: det_chw[None, ...]}
+                    )[0]
+                det_prob_maps[i_orig] = np.asarray(det_out[0, 0], dtype=np.float32)
+
+        max_regions = int(getattr(self, "max_regions", 64))
+        min_conf = float(getattr(self, "min_confidence", 0.35))
+        pending_crops: list[tuple[int, np.ndarray, int]] = []
+        for img_idx, (img, orig_w, orig_h, _, _) in enumerate(prepped):
+            prob_map = det_prob_maps[img_idx]
+            if img is None or prob_map is None:
+                continue
+            boxes = _extract_db_boxes(prob_map, orig_w, orig_h, max_regions=max_regions)
+            for x1, y1, x2, y2 in boxes:
+                crop = img.crop((x1, y1, x2, y2))
+                cw, ch = crop.size
+                if cw <= 0 or ch <= 0:
+                    continue
+                if ch > cw * 1.6 and cw >= 12:
+                    crop = crop.rotate(90, expand=True)
+                    cw, ch = crop.size
+                target_w = max(8, min(self.rec_max_width, int(round(cw * (self.rec_height / float(ch))))))
+                rec_img = crop.resize((target_w, self.rec_height), Image.Resampling.BILINEAR)
+                rec_arr = np.asarray(rec_img, dtype=np.float32) / 127.5 - 1.0
+                rec_chw = np.transpose(rec_arr, (2, 0, 1))
+                bucket_w = min(self.rec_max_width, max(32, ((target_w + 31) // 32) * 32))
+                pending_crops.append((img_idx, rec_chw, bucket_w))
+
+        decoded = self._run_rec_bucketed(pending_crops)
+        per_image_regions: list[list[str]] = [[] for _ in image_paths]
+        per_image_confs: list[list[float]] = [[] for _ in image_paths]
+        for img_idx, text, conf in decoded:
+            if text and conf >= min_conf:
+                per_image_regions[img_idx].append(text)
+                per_image_confs[img_idx].append(conf)
+
+        results: list[OcrResult] = []
+        for regions, confs in zip(per_image_regions, per_image_confs):
+            if not regions:
+                results.append(OcrResult())
+            else:
+                results.append(
+                    OcrResult(
+                        text="\n".join(regions),
+                        regions=regions,
+                        confidence=float(np.mean(confs)),
+                    )
+                )
+        return results
 
 
 class SenseVoiceVadOnnxAsrBackend:
     """Pure-ONNX `AsrBackend` pairing `Silero VAD` (v4/v5) + `SenseVoice-Small`."""
 
-    def __init__(self, pkg: DiscoveredModelPackage, ort: Any, providers: Sequence[str]) -> None:
+    def __init__(
+        self,
+        pkg: DiscoveredModelPackage,
+        ort: Any,
+        providers: Sequence[str],
+        *,
+        asr_device: str = "auto",
+    ) -> None:
         files = pkg.manifest.get("files") or {}
         contract = pkg.manifest.get("contract") or {}
         self.provider_id = pkg.provider_id
@@ -1754,20 +2115,51 @@ class SenseVoiceVadOnnxAsrBackend:
                 self.cmvn_means, self.cmvn_vars = parsed
         self._mel_fb = _kaldi_mel_filterbank(16000, 512, self.num_mels)
 
-        self._asr_session = _make_ort_session(ort, pkg.read_member(str(files["asrModel"])), providers)
+        asr_rel = str(files["asrModel"])
+        norm_asr_dev = str(asr_device or "auto").strip().lower()
+        is_quant_asr = (
+            "int8" in asr_rel.lower()
+            or "quant" in asr_rel.lower()
+            or bool(contract.get("preferCpu", False))
+        )
+        has_cuda = "CUDAExecutionProvider" in providers
+        use_cpu_asr = (norm_asr_dev == "cpu") or (norm_asr_dev == "auto" and is_quant_asr and has_cuda)
+        if use_cpu_asr:
+            intra_threads = min(4, max(2, (os.cpu_count() or 4) // 4))
+            self._asr_session = _make_ort_cpu_session(
+                ort,
+                pkg.read_member(asr_rel),
+                intra_threads=intra_threads,
+                inter_threads=1,
+            )
+            self.active_providers: list[str] = ["CPUExecutionProvider"]
+        else:
+            self._asr_session = _make_ort_session(ort, pkg.read_member(asr_rel), providers)
+            self.active_providers = list(providers)
         self._asr_inputs = {i.name: i for i in self._asr_session.get_inputs()}
         self._asr_output_name = self._asr_session.get_outputs()[0].name
 
         self._vad_session: Any | None = None
         self._vad_mode = "energy"
         if files.get("vadModel") and pkg.has_member(str(files["vadModel"])):
-            # Silero VAD is tiny stateful RNN; CPU avoids PCIe overhead per 32ms frame
-            self._vad_session = _make_ort_session(
-                ort, pkg.read_member(str(files["vadModel"])), ["CPUExecutionProvider"]
+            # Silero VAD is tiny stateful RNN; 1 CPU thread avoids threadpool spinning and PCIe overhead
+            self._vad_session = _make_ort_cpu_session(
+                ort,
+                pkg.read_member(str(files["vadModel"])),
+                intra_threads=1,
+                inter_threads=1,
             )
             vad_in_names = {i.name for i in self._vad_session.get_inputs()}
             self._vad_mode = "silero_v5" if "state" in vad_in_names else "silero_v4"
-        self._lock = threading.Lock()
+        self._vad_lock = threading.Lock()
+        self._asr_lock = threading.Lock()
+        self._lock = self._asr_lock
+
+    def apply_tuning(self, tuning: Any) -> None:
+        if hasattr(tuning, "vad_threshold"):
+            self.vad_threshold = float(tuning.vad_threshold)
+        if hasattr(tuning, "vad_min_speech_ms"):
+            self.min_speech_ms = int(tuning.vad_min_speech_ms)
 
     def _run_vad(self, samples: np.ndarray) -> list[tuple[int, int]]:
         total_ms = int(round(samples.size * 1000.0 / 16000.0))
@@ -1787,7 +2179,7 @@ class SenseVoiceVadOnnxAsrBackend:
             state = np.zeros((2, 1, 128), dtype=np.float32)
             context = np.zeros((1, 64), dtype=np.float32)
             sr_arr = np.array(16000, dtype=np.int64)
-            with self._lock:
+            with self._vad_lock:
                 for i in range(n_steps):
                     chunk = padded[i * win : (i + 1) * win][None, :]
                     x = np.concatenate([context, chunk], axis=1)
@@ -1801,7 +2193,7 @@ class SenseVoiceVadOnnxAsrBackend:
             h = np.zeros((2, 1, 64), dtype=np.float32)
             c = np.zeros((2, 1, 64), dtype=np.float32)
             sr_arr = np.array([16000], dtype=np.int64)
-            with self._lock:
+            with self._vad_lock:
                 for i in range(n_steps):
                     chunk = padded[i * win : (i + 1) * win][None, :]
                     out, h, c = self._vad_session.run(
@@ -1843,7 +2235,7 @@ class SenseVoiceVadOnnxAsrBackend:
                 feed[name] = np.array([self.language_id], dtype=idtype)
             elif "norm" in low or "itn" in low:
                 feed[name] = np.array([self.text_norm_id], dtype=idtype)
-        with self._lock:
+        with self._asr_lock:
             logits = self._asr_session.run([self._asr_output_name], feed)[0]
         return decode_sensevoice_ctc(logits[0], self.tokens, blank_id=self.blank_id)
 
@@ -2020,7 +2412,7 @@ def load_local_onnx_backends(
                         "providerId": pkg.provider_id,
                         "fileName": pkg.path.name,
                         "vadMode": asr_b._vad_mode,
-                        "providers": providers,
+                        "providers": getattr(asr_b, "active_providers", providers),
                     }
                 )
         except Exception as exc:
@@ -2030,3 +2422,22 @@ def load_local_onnx_backends(
     # Privacy invariant: never auto-attach any online/cloud VLM client
     bundle.backends.vlm = None
     return bundle
+
+
+def apply_tuning_to_backends(backends: PipelineBackends | None, tuning: Any) -> None:
+    """Propagate runtime thresholds and limits from `ScanTuningConfig` to loaded backends."""
+    if backends is None or tuning is None:
+        return
+    for slot in (
+        backends.semantic,
+        backends.scene,
+        backends.face,
+        backends.ocr,
+        backends.quality,
+        backends.asr,
+    ):
+        if slot is None:
+            continue
+        fn = getattr(slot, "apply_tuning", None)
+        if callable(fn):
+            fn(tuning)

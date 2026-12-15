@@ -31,17 +31,40 @@ from localalbum_scanner.lan_server import (
     register_lan_routes,
 )
 from localalbum_scanner.logging_guard import sanitize_text
-from localalbum_scanner.pipeline import CORE_STAGE_IDS, BatchConfig
+from localalbum_scanner.pipeline import (
+    CORE_STAGE_IDS,
+    SCAN_PRESETS,
+    BatchConfig,
+    ScanTuningConfig,
+)
 from localalbum_scanner.protocol import (
     DEFAULT_IGNORE_DIR_NAMES,
     validate_library_root_non_nested,
 )
+from localalbum_scanner.rate_tracker import SlidingRateTracker, format_rate_value
 
 logger = logging.getLogger(__name__)
 
 VALID_SCAN_MODES: frozenset[str] = frozenset(
     {"full", "incremental", "stage-upgrade", "compact"}
 )
+
+_IMAGE_RATE_STAGES: frozenset[str] = frozenset(
+    {"images", "core:semantic", "core:scene", "core:face", "core:ocr", "core:quality"}
+)
+_NON_RATE_STAGES: frozenset[str] = frozenset(
+    {"discover", "fingerprint", "publish", "compact"}
+)
+
+
+def _rate_phase_for_stage(stage: str | None) -> str:
+    if stage in _IMAGE_RATE_STAGES:
+        return "images"
+    if stage == "video":
+        return "video"
+    if stage in _NON_RATE_STAGES:
+        return str(stage)
+    return str(stage or "")
 
 _STATIC_MIME_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -104,11 +127,15 @@ class ScanProgressState:
     current_library_index: int = 0
     total_libraries: int = 0
     image_total: int = 0
+    image_target_total: int | None = None
     image_processed: int = 0
+    image_actual_processed: int | None = None
     image_skipped: int = 0
     image_failed: int = 0
     video_total: int = 0
+    video_target_total: int | None = None
     video_processed: int = 0
+    video_skipped: int = 0
     video_failed: int = 0
     ignored_count: int = 0
     ignored_by_nomedia: int = 0
@@ -119,10 +146,27 @@ class ScanProgressState:
     batch_size: int = 0
     stages: list[dict[str, Any]] = field(default_factory=list)
     recent_events: list[dict[str, Any]] = field(default_factory=list)
+    pause_requested: bool = False
+    stage_started_at_ms: int = 0
+    checkpoints_published: int = 0
+    recent_failures: list[dict[str, Any]] = field(default_factory=list)
     started_at_ms: int = 0
     updated_at_ms: int = 0
     completed_at_ms: int = 0
     last_error: str | None = None
+    _image_rate: SlidingRateTracker = field(default_factory=SlidingRateTracker, repr=False)
+    _video_rate: SlidingRateTracker = field(default_factory=SlidingRateTracker, repr=False)
+    _generic_rate: SlidingRateTracker = field(default_factory=SlidingRateTracker, repr=False)
+
+    def _effective_video_target(self) -> int:
+        if self.video_target_total is not None:
+            return self.video_target_total
+        for st in self.stages:
+            if isinstance(st, Mapping) and st.get("id") == "video":
+                st_total = int(st.get("total") or 0)
+                if st_total > 0:
+                    return st_total
+        return max(0, self.video_total - self.video_skipped)
 
     def to_dict(self, *, now_ms: int | None = None) -> dict[str, Any]:
         ref_ms = (
@@ -133,15 +177,73 @@ class ScanProgressState:
         elapsed_ms = max(0, ref_ms - self.started_at_ms) if self.started_at_ms > 0 else 0
         rate = 0.0
         eta_seconds: float | None = None
-        if elapsed_ms >= 250 and self.processed_count > 0:
-            rate = self.processed_count / (elapsed_ms / 1000.0)
-            if self.running and self.total_count > self.processed_count and rate > 0:
-                eta_seconds = round((self.total_count - self.processed_count) / rate, 1)
-        elif self.running and elapsed_ms >= 500 and 0.02 < self.progress < 0.999:
-            eta_seconds = round((elapsed_ms / 1000.0) * ((1.0 - self.progress) / self.progress), 1)
+        rate_unit = ""
+        eta_scope = ""
+        stage_ref = self.stage_started_at_ms or self.started_at_ms
+        stage_elapsed_s = max(0.0, (ref_ms - stage_ref) / 1000.0) if stage_ref > 0 else 0.0
+
+        actual_img = (
+            self.image_actual_processed
+            if self.image_actual_processed is not None
+            else max(0, self.image_processed - self.image_skipped)
+        )
+        eff_image_target = (
+            self.image_target_total
+            if self.image_target_total is not None
+            else max(0, self.image_total - self.image_skipped)
+        )
+        eff_video_target = self._effective_video_target()
+        phase = _rate_phase_for_stage(self.current_stage)
+
+        if phase == "video":
+            rate_unit = "video"
+            if self.video_processed > 0:
+                rate = self._video_rate.rate(ref_ms, running=self.running)
+                if rate <= 0.0 and stage_elapsed_s >= 0.25:
+                    rate = (self.video_processed + self.video_failed) / stage_elapsed_s
+                remaining = max(0, eff_video_target - self.video_processed - self.video_failed)
+                if self.running and remaining > 0 and rate > 0.0:
+                    eta_seconds = round(remaining / rate, 1)
+                    eta_scope = "scan"
+        elif phase == "images":
+            rate_unit = "image"
+            if actual_img > 0:
+                rate = self._image_rate.rate(ref_ms, running=self.running)
+                if rate <= 0.0 and stage_elapsed_s >= 0.25:
+                    rate = (actual_img + self.image_failed) / stage_elapsed_s
+                remaining = max(0, eff_image_target - actual_img - self.image_failed)
+                if self.running and remaining > 0 and rate > 0.0:
+                    eta_seconds = round(remaining / rate, 1)
+                    eta_scope = "stage" if eff_video_target > 0 else "scan"
+        elif phase in _NON_RATE_STAGES:
+            if not self.running and elapsed_ms >= 250:
+                actual_total = actual_img + self.video_processed
+                if actual_total > 0:
+                    rate = actual_total / (elapsed_ms / 1000.0)
+                    if self.video_processed > 0 and actual_img == 0:
+                        rate_unit = "video"
+                    elif actual_img > 0 and self.video_processed == 0:
+                        rate_unit = "image"
+                    else:
+                        rate_unit = "item"
+                elif self.processed_count > 0:
+                    rate = self.processed_count / (elapsed_ms / 1000.0)
+                    rate_unit = "item"
+        else:
+            rate_unit = "item"
+            if self.processed_count > 0:
+                rate = self._generic_rate.rate(ref_ms, running=self.running)
+                if rate <= 0.0 and elapsed_ms >= 250:
+                    rate = self.processed_count / (elapsed_ms / 1000.0)
+                remaining = max(0, self.total_count - self.processed_count)
+                if self.running and remaining > 0 and rate > 0.0:
+                    eta_seconds = round(remaining / rate, 1)
+                    eta_scope = "scan"
+
         return {
             "running": self.running,
             "status": self.status,
+            "pauseRequested": self.pause_requested,
             "jobId": self.job_id,
             "mode": self.mode,
             "libraryId": self.library_id,
@@ -154,11 +256,15 @@ class ScanProgressState:
             "currentLibraryIndex": self.current_library_index,
             "totalLibraries": self.total_libraries,
             "imageTotal": self.image_total,
+            "imageTargetTotal": self.image_target_total,
             "imageProcessed": self.image_processed,
+            "imageActualProcessed": actual_img,
             "imageSkipped": self.image_skipped,
             "imageFailed": self.image_failed,
             "videoTotal": self.video_total,
+            "videoTargetTotal": self.video_target_total,
             "videoProcessed": self.video_processed,
+            "videoSkipped": self.video_skipped,
             "videoFailed": self.video_failed,
             "ignoredCount": self.ignored_count,
             "ignoredByNomedia": self.ignored_by_nomedia,
@@ -168,10 +274,14 @@ class ScanProgressState:
             "totalBatches": self.total_batches,
             "batchSize": self.batch_size,
             "elapsedMs": elapsed_ms,
-            "itemsPerSecond": round(rate, 2),
+            "itemsPerSecond": format_rate_value(rate),
             "etaSeconds": eta_seconds,
+            "rateUnit": rate_unit,
+            "etaScope": eta_scope,
+            "checkpointsPublished": self.checkpoints_published,
             "stages": [dict(s) for s in self.stages],
             "recentEvents": [dict(e) for e in self.recent_events],
+            "recentFailures": [dict(f) for f in self.recent_failures],
             "startedAtMs": self.started_at_ms,
             "updatedAtMs": self.updated_at_ms,
             "completedAtMs": self.completed_at_ms,
@@ -232,9 +342,11 @@ class WebConsoleService:
         scan_runner: Callable[[dict[str, Any], Callable[[float, int, int, str | None], None]], dict[str, Any] | None] | None = None,
         on_watch_change: Callable[[dict[str, Any]], None] | None = None,
         on_models_reload: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        on_scan_settings: Callable[[dict[str, Any]], None] | None = None,
         model_status_provider: Callable[[], dict[str, Any]] | None = None,
         lan_activity_provider: Callable[[], dict[str, Any]] | None = None,
         on_lan_stats_reset: Callable[[], dict[str, Any]] | None = None,
+        on_shutdown_request: Callable[[], None] | None = None,
         initial_model_dir: str | None = None,
         initial_device: str | None = None,
         now_ms_fn: Callable[[], int] | None = None,
@@ -244,9 +356,12 @@ class WebConsoleService:
         self._scan_runner = scan_runner
         self._on_watch_change = on_watch_change
         self._on_models_reload = on_models_reload
+        self._on_scan_settings = on_scan_settings
         self._model_status_provider = model_status_provider
         self._lan_activity_provider = lan_activity_provider
         self._on_lan_stats_reset = on_lan_stats_reset
+        self._on_shutdown_request = on_shutdown_request
+        self._shutdown_requested: bool = False
         self._now_ms_fn = now_ms_fn or (lambda: int(time.time() * 1000))
         self._lock = threading.RLock()
 
@@ -260,6 +375,8 @@ class WebConsoleService:
         self._ignore_synced_at_ms: int = 0
         self._last_phone_ignore_snapshot: dict[str, Any] | None = None
         self._models: dict[str, Any] = _default_models_config()
+        self._scan: dict[str, Any] = ScanTuningConfig.from_preset("balanced").to_dict()
+        self._cancel_event: threading.Event | None = None
         if initial_model_dir:
             self._models["modelDir"] = str(initial_model_dir)
         if initial_device:
@@ -310,6 +427,9 @@ class WebConsoleService:
             watch = raw.get("watch")
             if isinstance(watch, Mapping):
                 self._apply_watch_unlocked(watch)
+            scan = raw.get("scan")
+            if isinstance(scan, Mapping):
+                self._apply_scan_unlocked(scan)
 
     def _save_config_unlocked(self) -> None:
         if self.config.config_path is None:
@@ -328,6 +448,7 @@ class WebConsoleService:
             "lastPhoneIgnoreSnapshot": self._last_phone_ignore_snapshot,
             "models": self._models,
             "watch": self._watch,
+            "scan": dict(self._scan),
         }
         tmp_path = cfg_path.with_name(f".{cfg_path.name}.{uuid.uuid4().hex}.tmp")
         try:
@@ -887,7 +1008,7 @@ class WebConsoleService:
                 "device": self._models["device"],
                 "modelDir": str(self._models.get("modelDir") or ""),
                 "tagTranslationsCsv": str(self._models.get("tagTranslationsCsv") or ""),
-                "batchConfig": asdict(BatchConfig.for_device(self._models["device"])),
+                "batchConfig": asdict(self._resolved_batch_unlocked()),
                 "slots": {k: dict(v) for k, v in self._models["slots"].items()},
                 "vlm": vlm_safe,
                 "asr": dict(self._models["asr"]),
@@ -900,7 +1021,122 @@ class WebConsoleService:
         with self._lock:
             self._apply_models_unlocked(payload)
             self._save_config_unlocked()
+        self._notify_scan_settings()
         return self.get_models()
+
+    def _parse_batch_override(self, value: Any, *, maximum: int, field: str) -> int | None:
+        if value is None or value == "":
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise BadRequestError(f"{field} must be an integer or null")
+        if value < 1 or value > maximum:
+            raise BadRequestError(f"{field} must be between 1 and {maximum}")
+        return value
+
+    def _apply_scan_unlocked(self, payload: Mapping[str, Any]) -> None:
+        if payload.get("useDeviceDefaults") is True:
+            self._scan["imageBatchSize"] = None
+            self._scan["ocrBatchSize"] = None
+            if len(payload) == 1:
+                return
+
+        preset_raw = str(payload.get("preset") or "").strip().lower()
+        tuning_keys: set[str] = set()
+        for camel_k in ScanTuningConfig.from_preset("balanced").to_dict():
+            if camel_k == "preset":
+                continue
+            tuning_keys.add(camel_k)
+            tuning_keys.add(re.sub(r"([A-Z])", r"_\1", camel_k).lower())
+        has_tuning_overrides = any(k in payload for k in tuning_keys)
+
+        try:
+            if preset_raw in SCAN_PRESETS and (
+                payload.get("applyPreset") is True or not has_tuning_overrides
+            ):
+                base_dict = ScanTuningConfig.from_preset(preset_raw).to_dict()
+                if has_tuning_overrides:
+                    merged = dict(base_dict)
+                    merged.update(payload)
+                    cfg = ScanTuningConfig.from_dict(merged)
+                else:
+                    cfg = ScanTuningConfig.from_preset(preset_raw)
+            else:
+                merged = dict(self._scan)
+                merged.update(payload)
+                if "imageBatchSize" in payload:
+                    merged["imageBatchSize"] = self._parse_batch_override(
+                        payload.get("imageBatchSize"),
+                        maximum=BatchConfig.IMAGE_BATCH_MAX,
+                        field="imageBatchSize",
+                    )
+                if "ocrBatchSize" in payload:
+                    merged["ocrBatchSize"] = self._parse_batch_override(
+                        payload.get("ocrBatchSize"),
+                        maximum=BatchConfig.OCR_BATCH_MAX,
+                        field="ocrBatchSize",
+                    )
+                if has_tuning_overrides and "preset" not in payload:
+                    merged["preset"] = "custom"
+                cfg = ScanTuningConfig.from_dict(merged)
+            BatchConfig.resolve(
+                str(self._models.get("device") or "cpu"),
+                cfg.image_batch_size,
+                cfg.ocr_batch_size,
+            )
+        except ValueError as exc:
+            raise BadRequestError(str(exc)) from exc
+        self._scan = cfg.to_dict()
+
+    def _resolved_batch_unlocked(self) -> BatchConfig:
+        return BatchConfig.resolve(
+            str(self._models.get("device") or "cpu"),
+            self._scan.get("imageBatchSize"),
+            self._scan.get("ocrBatchSize"),
+        )
+
+    def resolved_batch_config(self) -> BatchConfig:
+        with self._lock:
+            return self._resolved_batch_unlocked()
+
+    def get_scan_settings(self) -> dict[str, Any]:
+        with self._lock:
+            defaults = BatchConfig.for_device(str(self._models.get("device") or "cpu"))
+            resolved = self._resolved_batch_unlocked()
+            cfg = ScanTuningConfig.from_dict(self._scan).to_dict()
+            return {
+                **cfg,
+                "device": defaults.device,
+                "imageBatchSize": resolved.batch_size,
+                "ocrBatchSize": resolved.ocr_batch_size,
+                "imageBatchSizeOverride": self._scan.get("imageBatchSize"),
+                "ocrBatchSizeOverride": self._scan.get("ocrBatchSize"),
+                "deviceDefaults": {
+                    "imageBatchSize": defaults.batch_size,
+                    "ocrBatchSize": defaults.ocr_batch_size,
+                },
+                "limits": {
+                    "imageBatchMax": BatchConfig.IMAGE_BATCH_MAX,
+                    "ocrBatchMax": BatchConfig.OCR_BATCH_MAX,
+                },
+                "presets": {
+                    k: ScanTuningConfig.from_preset(k).to_dict()
+                    for k in ("fast", "balanced", "deep")
+                },
+            }
+
+    def update_scan_settings(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise BadRequestError("Scan settings payload must be a JSON object")
+        with self._lock:
+            self._apply_scan_unlocked(payload)
+            self._save_config_unlocked()
+        self._notify_scan_settings()
+        return self.get_scan_settings()
+
+    def _notify_scan_settings(self) -> None:
+        if self._on_scan_settings is None:
+            return
+        self._on_scan_settings(self.get_scan_settings())
 
     def list_model_packages(self, model_dir_override: str | None = None) -> dict[str, Any]:
         from localalbum_scanner.onnx_backends import default_model_dir, list_all_model_packages
@@ -986,6 +1222,7 @@ class WebConsoleService:
         now_ms = self._now_ms()
         with self._lock:
             data = self._progress.to_dict(now_ms=now_ms)
+            data["shuttingDown"] = self._shutdown_requested
             provider = self._lan_activity_provider
         if provider is not None:
             try:
@@ -993,6 +1230,10 @@ class WebConsoleService:
             except Exception:
                 logger.debug("Failed to read LAN activity snapshot", exc_info=True)
         return data
+
+    def set_shutdown_handler(self, on_shutdown_request: Callable[[], None] | None) -> None:
+        with self._lock:
+            self._on_shutdown_request = on_shutdown_request
 
     def reset_lan_stats(self) -> dict[str, Any]:
         with self._lock:
@@ -1019,13 +1260,51 @@ class WebConsoleService:
         stage: str | None = None,
         details: Mapping[str, Any] | None = None,
     ) -> None:
+        now_ms = self._now_ms()
         with self._lock:
             p = self._progress
+            prev_phase = _rate_phase_for_stage(p.current_stage)
+            prev_lib_idx = p.current_library_index
+
+            incoming_lib_idx = (
+                max(0, int(details["currentLibraryIndex"]))
+                if isinstance(details, Mapping)
+                and "currentLibraryIndex" in details
+                and details["currentLibraryIndex"] is not None
+                else p.current_library_index
+            )
+            lib_changed = incoming_lib_idx > 0 and prev_lib_idx > 0 and incoming_lib_idx != prev_lib_idx
+            if lib_changed:
+                p.stage_started_at_ms = now_ms
+                p._image_rate.reset(now_ms, 0)
+                p._video_rate.reset(now_ms, 0)
+                p._generic_rate.reset(now_ms, 0)
+                p.image_target_total = None
+                p.image_actual_processed = None
+                p.video_target_total = None
+                p.image_processed = 0
+                p.image_skipped = 0
+                p.image_failed = 0
+                p.video_processed = 0
+                p.video_skipped = 0
+                p.video_failed = 0
+
             p.progress = max(0.0, min(1.0, float(progress)))
             p.processed_count = max(0, int(processed))
             p.total_count = max(0, int(total))
             if stage is not None:
                 p.current_stage = stage
+            new_phase = _rate_phase_for_stage(p.current_stage)
+
+            if new_phase != prev_phase:
+                p.stage_started_at_ms = now_ms
+                if new_phase == "images":
+                    p._image_rate.reset(now_ms, 0)
+                elif new_phase == "video":
+                    p._video_rate.reset(now_ms, 0)
+                elif new_phase not in _NON_RATE_STAGES:
+                    p._generic_rate.reset(now_ms, 0)
+
             if isinstance(details, Mapping):
                 int_fields = (
                     ("currentLibraryIndex", "current_library_index"),
@@ -1036,6 +1315,7 @@ class WebConsoleService:
                     ("imageFailed", "image_failed"),
                     ("videoTotal", "video_total"),
                     ("videoProcessed", "video_processed"),
+                    ("videoSkipped", "video_skipped"),
                     ("videoFailed", "video_failed"),
                     ("ignoredCount", "ignored_count"),
                     ("ignoredByNomedia", "ignored_by_nomedia"),
@@ -1044,27 +1324,88 @@ class WebConsoleService:
                     ("batchIndex", "batch_index"),
                     ("totalBatches", "total_batches"),
                     ("batchSize", "batch_size"),
+                    ("checkpointsPublished", "checkpoints_published"),
                 )
                 for key, attr in int_fields:
                     if key in details and details[key] is not None:
                         setattr(p, attr, max(0, int(details[key])))
+                if "imageTargetTotal" in details and details["imageTargetTotal"] is not None:
+                    p.image_target_total = max(0, int(details["imageTargetTotal"]))
+                if "imageActualProcessed" in details and details["imageActualProcessed"] is not None:
+                    p.image_actual_processed = max(0, int(details["imageActualProcessed"]))
+                if "videoTargetTotal" in details and details["videoTargetTotal"] is not None:
+                    p.video_target_total = max(0, int(details["videoTargetTotal"]))
                 if "phaseLabel" in details and details["phaseLabel"] is not None:
                     p.phase_label = sanitize_text(str(details["phaseLabel"]))
                 if "currentLibraryAlias" in details and details["currentLibraryAlias"] is not None:
                     p.current_library_alias = sanitize_text(str(details["currentLibraryAlias"]))
                 if "stages" in details and isinstance(details["stages"], list):
                     p.stages = [dict(s) for s in details["stages"] if isinstance(s, Mapping)]
+                if "recentFailures" in details and isinstance(details["recentFailures"], list):
+                    p.recent_failures = [
+                        {
+                            "mediaKey": str(f.get("mediaKey") or "")[:16],
+                            "stage": str(f.get("stage") or ""),
+                            "error": sanitize_text(str(f.get("error") or ""))[:160],
+                        }
+                        for f in details["recentFailures"][-25:]
+                        if isinstance(f, Mapping)
+                    ]
                 if "event" in details and details["event"]:
                     p.recent_events.append(
                         {
-                            "atMs": self._now_ms(),
+                            "atMs": now_ms,
                             "stage": stage or p.current_stage or "scan",
                             "text": sanitize_text(str(details["event"])),
                         }
                     )
                     if len(p.recent_events) > 24:
                         del p.recent_events[:-24]
-            p.updated_at_ms = self._now_ms()
+
+            if new_phase == "images":
+                actual_img = (
+                    p.image_actual_processed
+                    if p.image_actual_processed is not None
+                    else max(0, p.image_processed - p.image_skipped)
+                )
+                if actual_img == 0 and p.image_failed == 0 and (stage == "images" or p.current_stage == "images"):
+                    p._image_rate.reset(now_ms, 0)
+                    p.stage_started_at_ms = now_ms
+                else:
+                    p._image_rate.ensure_started(p.stage_started_at_ms or now_ms, 0)
+                    if actual_img + p.image_failed > 0:
+                        p._image_rate.record(now_ms, actual_img + p.image_failed)
+            elif new_phase == "video":
+                p._video_rate.ensure_started(p.stage_started_at_ms or now_ms, 0)
+                if p.video_processed + p.video_failed > 0:
+                    p._video_rate.record(now_ms, p.video_processed + p.video_failed)
+            elif new_phase not in _NON_RATE_STAGES:
+                p._generic_rate.ensure_started(p.stage_started_at_ms or now_ms, 0)
+                if p.processed_count > 0:
+                    p._generic_rate.record(now_ms, p.processed_count)
+
+            p.updated_at_ms = now_ms
+
+    def stop_scan(self) -> dict[str, Any]:
+        """Request graceful pause: stop accepting remaining media and save partial snapshot."""
+        now_ms = self._now_ms()
+        with self._lock:
+            p = self._progress
+            if p.running and self._cancel_event is not None:
+                if not self._cancel_event.is_set():
+                    self._cancel_event.set()
+                    p.pause_requested = True
+                    p.recent_events.append(
+                        {
+                            "atMs": now_ms,
+                            "stage": p.current_stage or "scan",
+                            "text": "已请求暂停，正在保存已扫描进度并发布快照…",
+                        }
+                    )
+                    if len(p.recent_events) > 24:
+                        del p.recent_events[:-24]
+                    p.updated_at_ms = now_ms
+        return self.get_progress()
 
     def trigger_scan(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
@@ -1090,6 +1431,8 @@ class WebConsoleService:
                 raise BadRequestError("A scan or compaction job is already running")
             now_ms = self._now_ms()
             job_id = f"job-{uuid.uuid4().hex[:10]}"
+            cancel_event = threading.Event()
+            self._cancel_event = cancel_event
             self._progress = ScanProgressState(
                 running=True,
                 status="running",
@@ -1100,6 +1443,8 @@ class WebConsoleService:
                 processed_count=0,
                 total_count=0,
                 current_stage=mode,
+                pause_requested=False,
+                stage_started_at_ms=now_ms,
                 started_at_ms=now_ms,
                 updated_at_ms=now_ms,
             )
@@ -1109,10 +1454,12 @@ class WebConsoleService:
                 "libraryId": library_id,
                 "libraryPath": library_path,
                 "libraries": [lib.to_dict() for lib in self._libraries],
+                "scan": dict(self._scan),
                 "ignoreDirNames": list(self._ignore_dir_names),
                 "ignorePatterns": list(self._ignore_patterns),
                 "respectNomedia": bool(self._respect_nomedia),
                 "models": self.get_models(),
+                "_cancelEvent": cancel_event,
             }
             initial_snapshot = self._progress.to_dict()
 
@@ -1124,13 +1471,32 @@ class WebConsoleService:
                 with self._lock:
                     done_ms = self._now_ms()
                     self._progress.running = False
-                    self._progress.status = "completed"
-                    self._progress.progress = 1.0
+                    self._progress.pause_requested = False
+                    was_paused = bool(
+                        isinstance(summary, Mapping) and summary.get("paused")
+                    ) or cancel_event.is_set()
+                    if was_paused:
+                        self._progress.status = "paused"
+                    else:
+                        self._progress.status = "completed"
+                        self._progress.progress = 1.0
                     if isinstance(summary, Mapping):
                         if "processedCount" in summary:
                             self._progress.processed_count = int(summary["processedCount"])
                         if "totalCount" in summary:
                             self._progress.total_count = int(summary["totalCount"])
+                        if "checkpointsPublished" in summary:
+                            self._progress.checkpoints_published = int(summary["checkpointsPublished"])
+                        if isinstance(summary.get("recentFailures"), list):
+                            self._progress.recent_failures = [
+                                {
+                                    "mediaKey": str(f.get("mediaKey") or "")[:16],
+                                    "stage": str(f.get("stage") or ""),
+                                    "error": sanitize_text(str(f.get("error") or ""))[:160],
+                                }
+                                for f in summary["recentFailures"][-25:]
+                                if isinstance(f, Mapping)
+                            ]
                     self._progress.updated_at_ms = done_ms
                     self._progress.completed_at_ms = done_ms
             except Exception as exc:
@@ -1138,6 +1504,7 @@ class WebConsoleService:
                 with self._lock:
                     done_ms = self._now_ms()
                     self._progress.running = False
+                    self._progress.pause_requested = False
                     self._progress.status = "failed"
                     self._progress.last_error = sanitize_text(str(exc))
                     self._progress.updated_at_ms = done_ms
@@ -1158,11 +1525,70 @@ class WebConsoleService:
         worker.start()
         return initial_snapshot
 
+    def request_shutdown(self, *, delay_seconds: float = 0.25) -> dict[str, Any]:
+        """Gracefully pause any active scan, flush HTTP response, and invoke server shutdown."""
+        now_ms = self._now_ms()
+        eff_delay = max(0.0, min(5.0, float(delay_seconds)))
+        with self._lock:
+            already_requested = self._shutdown_requested
+            self._shutdown_requested = True
+            waiting_for_scan = bool(self._progress.running)
+            handler = self._on_shutdown_request
+            scan_threads = [t for t in self._scan_threads if t.is_alive()]
+            if waiting_for_scan and self._cancel_event is not None and not self._cancel_event.is_set():
+                self._cancel_event.set()
+                self._progress.pause_requested = True
+                self._progress.recent_events.append(
+                    {
+                        "atMs": now_ms,
+                        "stage": self._progress.current_stage or "scan",
+                        "text": "已请求关闭服务，正在安全保存已扫描进度并退出…",
+                    }
+                )
+                if len(self._progress.recent_events) > 24:
+                    del self._progress.recent_events[:-24]
+                self._progress.updated_at_ms = now_ms
+
+        if not already_requested and handler is not None:
+
+            def _deferred_shutdown() -> None:
+                if eff_delay > 0.0:
+                    time.sleep(eff_delay)
+                for t in scan_threads:
+                    t.join(timeout=60.0)
+                try:
+                    handler()
+                except Exception:
+                    logger.exception("Web console shutdown callback raised an error")
+
+            stopper = threading.Thread(
+                target=_deferred_shutdown,
+                name="localalbum-console-shutdown",
+                daemon=True,
+            )
+            stopper.start()
+
+        return {
+            "ok": True,
+            "shuttingDown": True,
+            "alreadyRequested": already_requested,
+            "waitingForScanSave": waiting_for_scan,
+            "handlerConfigured": handler is not None,
+            "message": (
+                "正在安全保存已扫描进度并关闭服务…"
+                if waiting_for_scan
+                else "正在安全关闭电脑伴侣服务…"
+            ),
+        }
+
     def shutdown(self) -> None:
         with self._lock:
+            cancel_ev = self._cancel_event
             threads = list(self._scan_threads)
+        if cancel_ev is not None:
+            cancel_ev.set()
         for t in threads:
-            t.join(timeout=2.0)
+            t.join(timeout=5.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1306,6 +1732,12 @@ def register_console_routes(router: ServiceRouter, service: WebConsoleService) -
         body = req.json() if req.body else None
         return ServiceResponse.json_response(service.reload_models(body))
 
+    def handle_get_scan_settings(_: ServiceRequest) -> ServiceResponse:
+        return ServiceResponse.json_response(service.get_scan_settings())
+
+    def handle_put_scan_settings(req: ServiceRequest) -> ServiceResponse:
+        return ServiceResponse.json_response(service.update_scan_settings(req.json()))
+
     def handle_get_watch(_: ServiceRequest) -> ServiceResponse:
         return ServiceResponse.json_response(service.get_watch())
 
@@ -1314,6 +1746,16 @@ def register_console_routes(router: ServiceRouter, service: WebConsoleService) -
 
     def handle_post_scans(req: ServiceRequest) -> ServiceResponse:
         return ServiceResponse.json_response(service.trigger_scan(req.json()))
+
+    def handle_post_scans_stop(_: ServiceRequest) -> ServiceResponse:
+        return ServiceResponse.json_response(service.stop_scan())
+
+    def handle_post_shutdown(req: ServiceRequest) -> ServiceResponse:
+        body = req.json() if req.body else {}
+        delay = 0.25
+        if isinstance(body, Mapping) and body.get("delaySeconds") is not None:
+            delay = max(0.0, min(5.0, float(body["delaySeconds"])))
+        return ServiceResponse.json_response(service.request_shutdown(delay_seconds=delay))
 
     def handle_get_progress(_: ServiceRequest) -> ServiceResponse:
         return ServiceResponse.json_response(service.get_progress())
@@ -1350,9 +1792,13 @@ def register_console_routes(router: ServiceRouter, service: WebConsoleService) -
     router.add_route("PUT", "/api/console/models", handle_put_models)
     router.add_route("GET", "/api/console/model-packages", handle_get_model_packages)
     router.add_route("POST", "/api/console/models/reload", handle_post_models_reload)
+    router.add_route("GET", "/api/console/scan-settings", handle_get_scan_settings)
+    router.add_route("PUT", "/api/console/scan-settings", handle_put_scan_settings)
     router.add_route("GET", "/api/console/watch", handle_get_watch)
     router.add_route("PUT", "/api/console/watch", handle_put_watch)
     router.add_route("POST", "/api/console/scans", handle_post_scans)
+    router.add_route("POST", "/api/console/scans/stop", handle_post_scans_stop)
+    router.add_route("POST", "/api/console/shutdown", handle_post_shutdown)
     router.add_route("GET", "/api/console/progress", handle_get_progress)
     router.add_route("GET", "/api/console/events", handle_get_events)
     router.on_shutdown(service.shutdown)
@@ -1551,6 +1997,17 @@ def register_console_fastapi_routes(app: Any, service: WebConsoleService) -> Non
         except (BadRequestError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=sanitize_text(str(exc))) from exc
 
+    @app.get("/api/console/scan-settings")
+    async def get_scan_settings() -> dict[str, Any]:
+        return service.get_scan_settings()
+
+    @app.put("/api/console/scan-settings")
+    async def put_scan_settings(request: Request) -> dict[str, Any]:
+        try:
+            return service.update_scan_settings(await request.json())
+        except (BadRequestError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=sanitize_text(str(exc))) from exc
+
     @app.get("/api/console/watch")
     async def get_watch() -> dict[str, Any]:
         return service.get_watch()
@@ -1568,6 +2025,23 @@ def register_console_fastapi_routes(app: Any, service: WebConsoleService) -> Non
             return service.trigger_scan(await request.json())
         except (BadRequestError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=sanitize_text(str(exc))) from exc
+
+    @app.post("/api/console/scans/stop")
+    async def post_scans_stop() -> dict[str, Any]:
+        return service.stop_scan()
+
+    @app.post("/api/console/shutdown")
+    async def post_shutdown(request: Request) -> dict[str, Any]:
+        delay = 0.25
+        raw_body = await request.body()
+        if raw_body:
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+                if isinstance(body, Mapping) and body.get("delaySeconds") is not None:
+                    delay = max(0.0, min(5.0, float(body["delaySeconds"])))
+            except Exception:
+                pass
+        return service.request_shutdown(delay_seconds=delay)
 
     @app.get("/api/console/network")
     async def get_network(request: Request) -> dict[str, Any]:

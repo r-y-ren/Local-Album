@@ -81,6 +81,12 @@
           <span>离线 AI 模型</span>
           <span id="nav-badge-models" class="nav-pill">0</span>
         </button>
+        <button type="button" class="nav-item" data-nav="scan">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+          </svg>
+          <span>识别参数</span>
+        </button>
         <button type="button" class="nav-item" data-nav="ignore">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>
@@ -137,6 +143,12 @@
             <button id="copy-lan-url-btn" type="button" class="btn-chip">复制</button>
           </div>
           <div id="status-badge" class="badge badge-idle">空闲</div>
+          <button id="shutdown-service-btn" type="button" class="btn-shutdown" title="安全关闭电脑伴侣服务" aria-label="关闭服务">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>
+            </svg>
+            <span id="shutdown-btn-label">关闭服务</span>
+          </button>
         </div>
       </header>
 
@@ -207,6 +219,7 @@
                 <button data-scan-mode="full" class="scan-btn btn btn-tonal">全量扫描</button>
                 <button data-scan-mode="stage-upgrade" class="scan-btn btn btn-tonal">阶段升级</button>
                 <button data-scan-mode="compact" class="scan-btn btn btn-outline">压缩快照</button>
+                <button id="scan-stop-btn" type="button" class="btn btn-danger" hidden>暂停并保存进度</button>
               </div>
             </div>
 
@@ -261,6 +274,14 @@
                 <span id="scan-log-count" class="tiny-chip mono-num">0</span>
               </summary>
               <ul id="scan-log-list" class="event-list"></ul>
+            </details>
+
+            <details id="scan-failures-details" class="log-drawer failure-drawer" hidden>
+              <summary>
+                <span>失败 / 跳过条目明细（已脱敏）</span>
+                <span id="scan-failure-count" class="tiny-chip mono-num">0</span>
+              </summary>
+              <ul id="scan-failures-list" class="event-list"></ul>
             </details>
           </section>
 
@@ -404,10 +425,10 @@
                 <div class="field">
                   <label class="field-label" for="model-device">计算设备</label>
                   <select id="model-device">
-                    <option value="cpu">CPU（批大小 4）</option>
-                    <option value="cuda">CUDA GPU（批大小 32 · NVIDIA）</option>
-                    <option value="directml">DirectML GPU（批大小 16 · Windows）</option>
-                    <option value="mps">Apple MPS（批大小 16 · macOS）</option>
+                    <option value="cpu">CPU</option>
+                    <option value="cuda">CUDA GPU（NVIDIA）</option>
+                    <option value="directml">DirectML GPU（Windows）</option>
+                    <option value="mps">Apple MPS（macOS）</option>
                   </select>
                 </div>
               </div>
@@ -476,6 +497,356 @@
               <div class="card-footer">
                 <span id="models-status" class="status-note"></span>
                 <button id="reload-models-btn" type="submit" class="btn btn-primary">保存并热重载模型</button>
+              </div>
+            </form>
+          </section>
+        </section>
+
+        <!-- VIEW: 识别与扫描参数 -->
+        <section id="view-scan" class="view-panel">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title-row">
+                  <h2>识别与扫描参数</h2>
+                  <span id="scan-device-pill" class="pill pill-accent">CPU</span>
+                </div>
+                <p class="card-desc">按这台电脑的显存和内存调整。保存后，下一次本机扫描和手机升级都会使用新的批大小，不用重启。</p>
+              </div>
+            </div>
+            <form id="scan-settings-form" class="stack-form">
+              <p id="scan-default-note" class="card-desc">正在读取当前设备的默认值…</p>
+              <input id="scan-preset-value" type="hidden" value="balanced" />
+              <div class="field">
+                <div class="setting-title">性能与画质档位</div>
+                <div id="scan-preset-grid" class="preset-grid">
+                  <button type="button" class="preset-card" data-scan-preset="fast">
+                    <span class="preset-name">极速模式</span>
+                    <span class="preset-desc">I 帧快抽 · 关闭视频 OCR · 高并发</span>
+                  </button>
+                  <button type="button" class="preset-card is-active" data-scan-preset="balanced">
+                    <span class="preset-name">均衡模式（推荐）</span>
+                    <span class="preset-desc">自适应关键帧 · 采样 OCR · 自动检查点</span>
+                  </button>
+                  <button type="button" class="preset-card" data-scan-preset="deep">
+                    <span class="preset-name">深度精扫</span>
+                    <span class="preset-desc">全区间 24 帧 · 全帧 OCR · 高分辨率</span>
+                  </button>
+                  <button type="button" class="preset-card" data-scan-preset="custom">
+                    <span class="preset-name">自定义</span>
+                    <span class="preset-desc">手动微调下方线程、采样与量化细节</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-copy">
+                  <div class="setting-title">向量存储格式</div>
+                  <div class="setting-desc">SQ8 INT8 量化可减少约 75% 向量体积与内存占用，导入手机无需二次转码；原始 Float32 仅用于排查精度对比。</div>
+                </div>
+                <select id="scan-embedding-codec" class="target-select scan-custom-input">
+                  <option value="sq8-v1">SQ8 量化 (sq8-v1，推荐)</option>
+                  <option value="float32-le">Float32 原始浮点 (float32-le)</option>
+                </select>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-copy">
+                  <div class="setting-title">图片批大小</div>
+                  <div class="setting-desc">一次读入并送进语义/场景/人脸模型的张数。显存或内存不够就调小。</div>
+                </div>
+                <input id="scan-image-batch" class="num-input mono-num scan-custom-input" type="number" min="1" max="64" value="4" />
+              </div>
+              <div class="setting-row">
+                <div class="setting-copy">
+                  <div class="setting-title">OCR 分组大小</div>
+                  <div class="setting-desc">一次交给文字识别阶段的图片数，调大可更好利用同宽度分桶批推理。</div>
+                </div>
+                <input id="scan-ocr-batch" class="num-input mono-num scan-custom-input" type="number" min="1" max="32" value="4" />
+              </div>
+
+              <div class="tuning-group-list">
+                <details id="scan-advanced-details" class="log-drawer">
+                  <summary>
+                    <span>线程并发与视频抽帧</span>
+                  </summary>
+                  <div class="advanced-grid">
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">解码预取线程数</div>
+                        <div class="setting-desc">并行解码与预处理图片的后台工作线程（1–16）。</div>
+                      </div>
+                      <input id="scan-decode-workers" class="num-input mono-num scan-custom-input" type="number" min="1" max="16" value="4" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">缩略图编码线程数</div>
+                        <div class="setting-desc">并行生成 WebP 网格/预览/人脸缩略图的线程数（1–16）。</div>
+                      </div>
+                      <input id="scan-thumb-workers" class="num-input mono-num scan-custom-input" type="number" min="1" max="16" value="4" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">视频抽帧并发数</div>
+                        <div class="setting-desc">提前使用 ffmpeg 解码后续视频的并发进程数（1–8）。</div>
+                      </div>
+                      <input id="scan-video-prefetch-workers" class="num-input mono-num scan-custom-input" type="number" min="1" max="8" value="2" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">单视频最大关键帧数</div>
+                        <div class="setting-desc">按整条视频时长均匀覆盖的最大抽帧数量（1–64）。</div>
+                      </div>
+                      <input id="scan-video-max-frames" class="num-input mono-num scan-custom-input" type="number" min="1" max="64" value="12" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">视频抽帧模式</div>
+                        <div class="setting-desc">I 帧直抽最快；自适应按时长切换；等距全区间最均匀。</div>
+                      </div>
+                      <select id="scan-video-frame-mode" class="target-select scan-custom-input">
+                        <option value="adaptive">自适应 (adaptive)</option>
+                        <option value="keyframes">仅 I 帧快抽 (keyframes)</option>
+                        <option value="interval">全区间均匀抽帧 (interval)</option>
+                      </select>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">等距抽帧间隔（秒）</div>
+                        <div class="setting-desc">固定间隔抽帧或回退等距采样时的最小时间步长（0.5–30）。</div>
+                      </div>
+                      <input id="scan-video-interval-seconds" class="num-input mono-num scan-custom-input" type="number" min="0.5" max="30" step="0.5" value="2.0" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">场景切换敏感度阈值</div>
+                        <div class="setting-desc">ffmpeg 场景变化检测阈值（0.10–0.90），越小越容易触发抽帧。</div>
+                      </div>
+                      <input id="scan-video-scene-threshold" class="num-input mono-num scan-custom-input" type="number" min="0.10" max="0.90" step="0.05" value="0.35" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">视频关键帧 OCR</div>
+                        <div class="setting-desc">采样最多对 4 张代表帧做 OCR；关闭可显著提速。</div>
+                      </div>
+                      <select id="scan-video-ocr-mode" class="target-select scan-custom-input">
+                        <option value="sampled">代表帧采样 OCR (sampled)</option>
+                        <option value="off">关闭视频 OCR (off)</option>
+                        <option value="all">全部关键帧 OCR (all)</option>
+                      </select>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">ffmpeg 硬件解码</div>
+                        <div class="setting-desc">自动检测 CUDA 硬件解码，失败自动回落软件解码。</div>
+                      </div>
+                      <select id="scan-video-hwaccel" class="target-select scan-custom-input">
+                        <option value="auto">自动检测 (auto)</option>
+                        <option value="cuda">优先 CUDA (cuda)</option>
+                        <option value="none">纯 CPU 软解 (none)</option>
+                      </select>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">ffmpeg 单视频超时（秒）</div>
+                        <div class="setting-desc">解码/抽帧/音轨提取单个子进程最长等待时间（15–1800）。</div>
+                      </div>
+                      <input id="scan-video-timeout-seconds" class="num-input mono-num scan-custom-input" type="number" min="15" max="1800" step="5" value="120" />
+                    </div>
+                  </div>
+                </details>
+
+                <details id="scan-thresholds-details" class="log-drawer">
+                  <summary>
+                    <span>识别精度与数量阈值</span>
+                  </summary>
+                  <div class="advanced-grid">
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">人脸检测置信度阈值</div>
+                        <div class="setting-desc">SCRFD 人脸框保留最低得分（0.10–0.95），越高误检越少。</div>
+                      </div>
+                      <input id="scan-face-conf-threshold" class="num-input mono-num scan-custom-input" type="number" min="0.10" max="0.95" step="0.05" value="0.50" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">单图最大人脸数</div>
+                        <div class="setting-desc">每张图片或视频帧最多保留的人脸数量（1–64）。</div>
+                      </div>
+                      <input id="scan-max-faces" class="num-input mono-num scan-custom-input" type="number" min="1" max="64" value="8" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">视频同人脸聚簇去重阈值</div>
+                        <div class="setting-desc">跨关键帧人脸特征余弦相似度阈值（0.30–0.95），越高拆分越细。</div>
+                      </div>
+                      <input id="scan-face-dedup-cosine" class="num-input mono-num scan-custom-input" type="number" min="0.30" max="0.95" step="0.05" value="0.65" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">通用标签置信度阈值</div>
+                        <div class="setting-desc">WD-Tagger 通用场景/内容标签触发阈值（0.10–0.95）。</div>
+                      </div>
+                      <input id="scan-tag-general-threshold" class="num-input mono-num scan-custom-input" type="number" min="0.10" max="0.95" step="0.05" value="0.35" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">角色标签置信度阈值</div>
+                        <div class="setting-desc">WD-Tagger 角色名识别触发阈值（0.10–0.99），通常高于通用阈值。</div>
+                      </div>
+                      <input id="scan-tag-character-threshold" class="num-input mono-num scan-custom-input" type="number" min="0.10" max="0.99" step="0.05" value="0.85" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">单媒体最大标签数</div>
+                        <div class="setting-desc">每张图片或视频最多写入索引的语义标签条数（1–128）。</div>
+                      </div>
+                      <input id="scan-max-tags" class="num-input mono-num scan-custom-input" type="number" min="1" max="128" value="32" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">保留评级标签 (Rating)</div>
+                        <div class="setting-desc">开启后会将 general/sensitive/questionable/explicit 评级也写入标签。</div>
+                      </div>
+                      <label class="toggle">
+                        <input id="scan-include-rating-tags" class="scan-custom-input" type="checkbox" checked />
+                        <span class="toggle-slider"></span>
+                      </label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">OCR 检测最大边长</div>
+                        <div class="setting-desc">DBNet 文本检测输入长边上限（320–2560，默认 960）。</div>
+                      </div>
+                      <input id="scan-ocr-det-limit" class="num-input mono-num scan-custom-input" type="number" min="320" max="2560" step="64" value="960" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">OCR 最小识别置信度</div>
+                        <div class="setting-desc">过滤低于此分数的零碎误识别文本块（0.05–0.95）。</div>
+                      </div>
+                      <input id="scan-ocr-min-confidence" class="num-input mono-num scan-custom-input" type="number" min="0.05" max="0.95" step="0.05" value="0.35" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">单图最大 OCR 文本框数</div>
+                        <div class="setting-desc">单图最多送入文字识别解码的检测框上限（1–256）。</div>
+                      </div>
+                      <input id="scan-ocr-max-regions" class="num-input mono-num scan-custom-input" type="number" min="1" max="256" value="64" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">语音检测 (VAD) 阈值</div>
+                        <div class="setting-desc">Silero VAD 判定人声片段的概率门槛（0.10–0.95）。</div>
+                      </div>
+                      <input id="scan-vad-threshold" class="num-input mono-num scan-custom-input" type="number" min="0.10" max="0.95" step="0.05" value="0.50" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">最短语音片段（毫秒）</div>
+                        <div class="setting-desc">短于此时长的人声碎片将被忽略，减少环境噪音误转写（50–5000）。</div>
+                      </div>
+                      <input id="scan-vad-min-speech-ms" class="num-input mono-num scan-custom-input" type="number" min="50" max="5000" step="50" value="250" />
+                    </div>
+                  </div>
+                </details>
+
+                <details id="scan-storage-details" class="log-drawer">
+                  <summary>
+                    <span>缩略图与快照存储</span>
+                  </summary>
+                  <div class="advanced-grid">
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">生成 WebP 缩略图</div>
+                        <div class="setting-desc">关闭后仅生成特征与快照索引，适合手机端已有原图缓存或极速纯算力场景。</div>
+                      </div>
+                      <label class="toggle">
+                        <input id="scan-generate-thumbnails" class="scan-custom-input" type="checkbox" checked />
+                        <span class="toggle-slider"></span>
+                      </label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">网格缩略图 WebP 质量</div>
+                        <div class="setting-desc">相册列表小图压缩质量（40–100）。</div>
+                      </div>
+                      <input id="scan-thumb-grid-quality" class="num-input mono-num scan-custom-input" type="number" min="40" max="100" value="82" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">预览缩略图 WebP 质量</div>
+                        <div class="setting-desc">大图/关键帧预览压缩质量（40–100）。</div>
+                      </div>
+                      <input id="scan-thumb-preview-quality" class="num-input mono-num scan-custom-input" type="number" min="40" max="100" value="85" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">人脸头像 WebP 质量</div>
+                        <div class="setting-desc">人物聚类卡片人脸裁剪图压缩质量（40–100）。</div>
+                      </div>
+                      <input id="scan-thumb-face-quality" class="num-input mono-num scan-custom-input" type="number" min="40" max="100" value="82" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">缩略图写入强刷盘 (fsync)</div>
+                        <div class="setting-desc">关闭可成倍提升大量 WebP 小文件写入速度（快照自身仍强 fsync）。</div>
+                      </div>
+                      <label class="toggle">
+                        <input id="scan-thumbnail-fsync" class="scan-custom-input" type="checkbox" />
+                        <span class="toggle-slider"></span>
+                      </label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">检查点落盘间隔（条数）</div>
+                        <div class="setting-desc">每处理多少条媒体自动发布一次增量快照以防断电丢失；0 为关闭。</div>
+                      </div>
+                      <input id="scan-checkpoint-interval" class="num-input mono-num scan-custom-input" type="number" min="0" max="10000" step="50" value="500" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">保留历史快照代次数量</div>
+                        <div class="setting-desc">硬盘根目录最多保留几份旧快照目录以便回滚（0–10）。</div>
+                      </div>
+                      <input id="scan-keep-previous-snapshots" class="num-input mono-num scan-custom-input" type="number" min="0" max="10" value="2" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">快照分片上限（MB）</div>
+                        <div class="setting-desc">单个媒体分片文件到达该体积后自动切分下一片（8–256）。</div>
+                      </div>
+                      <input id="scan-max-shard-mb" class="num-input mono-num scan-custom-input" type="number" min="8" max="256" step="8" value="64" />
+                    </div>
+                  </div>
+                </details>
+
+                <details id="scan-memory-details" class="log-drawer">
+                  <summary>
+                    <span>内存与解码缓存上限</span>
+                  </summary>
+                  <div class="advanced-grid">
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">图片解码 RGB 内存上限（MB）</div>
+                        <div class="setting-desc">单批原图解码像素总大小软上限，超出自动拆分批次防 OOM（64–4096）。</div>
+                      </div>
+                      <input id="scan-rgb-cache-max-mb" class="num-input mono-num scan-custom-input" type="number" min="64" max="4096" step="64" value="512" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-copy">
+                        <div class="setting-title">图片解码最大长边（像素）</div>
+                        <div class="setting-desc">超过此尺寸的超高像素原图预解码缩放上限（1024–8192）。</div>
+                      </div>
+                      <input id="scan-decode-max-dim" class="num-input mono-num scan-custom-input" type="number" min="1024" max="8192" step="256" value="3072" />
+                    </div>
+                  </div>
+                </details>
+              </div>
+              <div id="scan-settings-error" class="alert alert-danger" hidden></div>
+              <div class="card-footer">
+                <button id="scan-settings-reset" type="button" class="btn btn-outline">恢复此设备的默认值</button>
+                <button type="submit" class="btn btn-primary">保存识别参数</button>
               </div>
             </form>
           </section>
@@ -633,6 +1004,36 @@
         <div class="inline-controls">
           <button id="fs-cancel-btn" type="button" class="btn btn-ghost">取消</button>
           <button id="fs-confirm-btn" type="button" class="btn btn-primary">选择当前目录</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 安全关闭服务确认 / 断开提示弹窗 -->
+  <div id="shutdown-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="shutdown-modal-title">
+    <div class="modal-sheet is-compact">
+      <div class="modal-head">
+        <div>
+          <h3 id="shutdown-modal-title">确认关闭电脑伴侣服务</h3>
+          <p id="shutdown-modal-sub" class="modal-sub">将安全停止本机控制台与局域网升级服务</p>
+        </div>
+        <button id="shutdown-close-btn" type="button" class="icon-btn" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-copy">
+        <p id="shutdown-modal-msg">关闭后将停止本机 Web 控制台与手机 Wi-Fi / USB 升级服务，并释放显存与端口。</p>
+        <div id="shutdown-modal-warn" class="alert alert-danger" hidden></div>
+      </div>
+      <div id="shutdown-foot-confirm" class="modal-foot is-end">
+        <div class="inline-controls">
+          <button id="shutdown-cancel-btn" type="button" class="btn btn-ghost">取消</button>
+          <button id="shutdown-confirm-btn" type="button" class="btn btn-danger">确认关闭服务</button>
+        </div>
+      </div>
+      <div id="shutdown-foot-done" class="modal-foot is-end" hidden>
+        <div class="inline-controls">
+          <button id="shutdown-reconnect-btn" type="button" class="btn btn-primary">重新检测连接</button>
         </div>
       </div>
     </div>

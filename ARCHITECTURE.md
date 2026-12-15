@@ -1,6 +1,6 @@
 # LocalAlbum 架构文档（ARCHITECTURE）
 
-> 面向开发者的模块地图。产品行为、构建步骤和数据边界见 [README.md](README.md)；电脑伴侣的操作说明见 [docs/PC_COMPANION_GUIDE.md](docs/PC_COMPANION_GUIDE.md)（[English](docs/PC_COMPANION_GUIDE.en.md)）。
+> 面向开发者的模块地图。产品行为、构建步骤和数据边界见 [README.md](README.md)；手机端指南见 [docs/ANDROID_GUIDE.md](docs/ANDROID_GUIDE.md)；电脑伴侣说明见 [docs/PC_COMPANION_GUIDE.md](docs/PC_COMPANION_GUIDE.md)（[English](docs/PC_COMPANION_GUIDE.en.md)）；模型包规范见 [docs/MODEL_PACKAGE_SPEC.zh.md](docs/MODEL_PACKAGE_SPEC.zh.md)（[English](docs/MODEL_PACKAGE_SPEC.md)）。
 >
 > §2 的工具链版本与 `AppDatabase` 的 schema（当前 **37**）以仓库为准。后面若干子系统段落写于电脑伴侣和便携库落地之前，包级职责仍可当作导航，具体行为以代码为准。历史审查结论见 [plans/code-review-report.md](plans/code-review-report.md)。
 
@@ -14,8 +14,9 @@ The rest of this document is in Chinese.
 
 | 模块      | 路径           | 职责                                                                                                                |
 | --------- | -------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `:app`    | `app/`         | 应用本体。Kotlin + Compose，`full` / `lite` 双 product flavor（同模块双 edition）                                   |
+| `:app` | `app/` | 应用本体。Kotlin + Compose，`full` / `lite` 双 product flavor（同模块双 edition） |
 | `:opencv` | `opencv/java/` | OpenCV 5.0 上游 Java 绑定 + native `jniLibs`。生成代码不改动，仅替换了构建脚本（历史备份文件已于 2026-08 治理移除） |
+| `pc_scanner` | [`LocalAlbum.py`](LocalAlbum.py) / [`pc_scanner/`](pc_scanner/README.md) | 电脑伴侣 Python 子系统：本地 ONNX 管道、便携库 `.localalbum/` 快照生成、网页控制台与 `/api/lan/v1/` 升级服务 |
 
 `app` 内部按 Gradle source set 划分：
 
@@ -273,6 +274,15 @@ flowchart TD
 
 `DatabaseExporter` 导出索引/FTS/人脸/语义嵌入为 JSON；`DatabaseImporter` 以 staging + 单事务覆盖式导入（失败不提交部分数据）；`PostRestoreTaskSeeder` 恢复后重建分析/缩略图任务。
 
+### 5.13 电脑伴侣与便携库管道（`pc_scanner/`）
+
+跨平台 Python 伴侣模块位于 [`pc_scanner/`](pc_scanner/README.md)，入口为 [`LocalAlbum.py`](LocalAlbum.py) 及原生启动脚本 `scripts/start_companion.{bat,ps1,sh}`，详见 [pc_scanner/README.md](pc_scanner/README.md)：
+
+- **调优与量化（`pipeline.py`）**：`ScanTuningConfig` 提供 4 档预设（`fast`/`balanced`/`deep`/`custom`）与 36 项参数，默认产出 `sq8-v1` INT8 标量量化向量（与 Android `EmbeddingCodec.kt` / `VectorIndex.kt` 互通）；`ImagePipelineRunner` 支持按 `rgbCacheMaxMb` / `decodeMaxDim` 控制解压缩内存。
+- **视频微批与异步并行（`video_pipeline.py` / `cli.py`）**：后台线程池预执行 `ffmpeg` 抽帧（`-threads 2`、`-max_error_rate 1.0`、支持 `ycgco` 等非标色彩空间的 `setparams=colorspace=bt709` 主/被动回退，以及损坏音轨保留已抽关键帧）与 VAD+ASR；GPU 视觉阶段通过 `analyze_prepared_videos_batch` 和 `shared_batch_rgb_cache` 跨视频微批推理，缩略图由独立线程池异步写入。
+- **离线 ONNX 后端（`onnx_backends.py`）**：支持语义（`xlm-roberta-large-vit-h-14`，自动构建无损裁剪 `text_package.zip`）、标签（`wd-eva02-large-tagger-v3`）、人脸（`insightface-antelopev2`）、OCR（`ppocr-v6det-v5rec`）与语音（`sensevoice-small-vad`）。量化 INT8 ASR 自动卸载至 `CPUExecutionProvider`（`_vad_lock` / `_asr_lock` 分离），且各视觉模型内置子批上限（ViT-H/14 `<= 8`、WD-EVA02-Large `<= 2`、PP-OCR Det `<= 4`、ArcFace Rec `<= 16`）防止 8 GB 显存下 Windows WDDM 共享内存颠簸。
+- **快照与升级服务（`snapshot_writer.py` / `compactor.py` / `web_app.py` / `lan_server.py`）**：定期检查点与优雅暂停均走原子 manifest 发布并可合并手机端 LWW patch；Web 控制台通过 `/api/console/*` 与 SSE 驱动全流程，`/api/lan/v1/` 承接手机 LAN/USB 升级。
+
 ## 6. Full / Lite Edition 机制
 
 同一 `:app` 模块通过 product flavor（`full`/`lite`）+ 每 flavor 4 个贡献类实现编译期裁剪：
@@ -327,6 +337,7 @@ flowchart TD
 
 - 单元测试：`app/src/test` 63 个文件（管线、搜索、聚类、哈希、编解码、备份等纯逻辑）。
 - Instrumentation：`app/src/androidTest` 24 个文件，集中在 Room DAO、迁移（21→32）、FTS 与备份往返。
+- 电脑伴侣测试：`pc_scanner/tests/`（`PYTHONPATH=pc_scanner/src python3 -m pytest pc_scanner/tests -q`，当前 **226** 项单元测试与 Tier 1–5 E2E 用例，覆盖协议、管道晋升、SQ8 编解码、视频微批、ONNX 后端分流与 Web/LAN 服务）。
 - 已知缺口：真机 MediaStore/权限/WorkManager/原生库与进程恢复验证（见审查报告）。
 
 ## 11. 演进记录
@@ -343,4 +354,5 @@ flowchart TD
 | Lite phase 9   | 宿主 Release 证据链（`plans/evidence/`、CI release-evidence 任务）                                                                                                                                                                                                                                                                                         |
 | Schema v31→v32 | `MediaChangeEventEntity` 持久化变更日志支持 ScanWorker 恢复语义。导出 schema 现为 `app/schemas/` 下的 31–37                                                                                                                                                                                                                                                |
 | 0.3.x          | 电脑伴侣网页控制台、便携库 `.localalbum/` 快照、局域网 / USB 升级、冷归档；Room schema 现为 **v37**。用户路径见 README，不在本节展开                                                                                                                                                                                                                         |
+| 0.4.x          | 伴侣端全套大参数自定义调优（4 档位 / 36 项）、SQ8（`sq8-v1`）端云零转码互通、定期检查点与优雅暂停续扫、视频微批推理 + INT8 ASR CPU 卸载 + 8 GB 显存防溢出子批、FFmpeg `ycgco`/坏音轨容错与跨平台一键启动脚本 |
 | 2026-08 治理   | 依赖精简（删 4 条无用依赖 + Version Catalog 化零漂移）、死代码清理（14 文件约 2300 行 + 50 个未引用 string）、`ModelDownloadManagerV2` 单例收敛 + Mutex 加固、`SettingsRepository` combine 类型安全化、`ScanBenchmarkConfig` 拆分、`LocalAlbumApp.kt` 拆分（2838→881 行）、核心链路 KDoc 15 项 + 魔法值常量化 12 组；审计/清单报告见 `plans/phase2~4` 系列 |

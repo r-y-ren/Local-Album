@@ -950,6 +950,9 @@ interface MediaDao {
     @Query("SELECT * FROM media_items WHERE filePath = :path LIMIT 1")
     suspend fun getByFilePathLight(path: String): MediaEntity?
 
+    @Query("SELECT mediaKey FROM media_items WHERE filePath = :path LIMIT 1")
+    suspend fun getMediaKeyByFilePath(path: String): String?
+
     // Phase 3: 批量轻量查询，替代增量更新路径的 N+1 逐条查询（调用方需 chunked 规避 999 变量上限）
     @Query("SELECT * FROM media_items WHERE filePath IN (:paths)")
     suspend fun getByFilePathsLight(paths: List<String>): List<MediaEntity>

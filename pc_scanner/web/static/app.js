@@ -13,6 +13,10 @@ const VIEW_META = {
     title: "离线 AI 模型",
     subtitle: "100% 本地 ONNX Runtime 推理，支持 5 槽位切换与免重启热重载",
   },
+  scan: {
+    title: "识别参数",
+    subtitle: "按这台电脑的显存和内存调整图片批大小，下一次扫描和手机升级即生效",
+  },
   ignore: {
     title: "忽略规则",
     subtitle: "默认对齐并自动跟随手机端 LocalAlbum 正则与 .nomedia 规则",
@@ -33,10 +37,13 @@ const MODE_LABELS = {
 const STATUS_LABELS = {
   idle: "空闲",
   running: "运行中",
+  paused: "已暂停",
   completed: "已完成",
   failed: "失败",
   cancelled: "已取消",
 };
+
+let lastScanSettings = null;
 
 const STAGE_LABELS = {
   discover: "发现文件与过滤",
@@ -79,6 +86,8 @@ const state = {
   progressSource: "auto",
   lastProgressSnap: null,
   pollTimer: null,
+  serviceShuttingDown: false,
+  serviceStopped: false,
   fsModal: {
     targetId: "",
     mode: "dir",
@@ -110,6 +119,19 @@ function formatDurationMs(ms) {
   if (m < 60) return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   const h = Math.floor(m / 60);
   return `${h}:${String(m % 60).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function formatRate(val) {
+  const n = Math.max(0, Number(val || 0));
+  if (n >= 10) return n.toFixed(1);
+  if (n >= 0.1) return n.toFixed(2);
+  return n.toFixed(3);
+}
+
+function rateUnitLabel(unit) {
+  if (unit === "video") return "视/秒";
+  if (unit === "image") return "图/秒";
+  return "项/秒";
 }
 
 function formatClock(ms) {
@@ -231,6 +253,9 @@ function switchView(viewId) {
   }
   if (viewId === "connect") {
     refreshAdbStatus().catch(() => {});
+  }
+  if (viewId === "scan") {
+    refreshScanSettings().catch((err) => showToast(err.message, true));
   }
 }
 
@@ -681,6 +706,101 @@ async function refreshWatch() {
   el("watch-interval").value = Number(data.pollIntervalSeconds || 15);
 }
 
+const SCAN_TUNING_FIELDS = [
+  { id: "scan-embedding-codec", key: "embeddingCodec", type: "str", fallback: "sq8-v1" },
+  { id: "scan-image-batch", key: "imageBatchSize", type: "int", fallback: 4, defaultKey: "imageBatchSize" },
+  { id: "scan-ocr-batch", key: "ocrBatchSize", type: "int", fallback: 4, defaultKey: "ocrBatchSize" },
+  { id: "scan-decode-workers", key: "decodeWorkers", type: "int", fallback: 4 },
+  { id: "scan-thumb-workers", key: "thumbWorkers", type: "int", fallback: 4 },
+  { id: "scan-video-prefetch-workers", key: "videoPrefetchWorkers", type: "int", fallback: 2 },
+  { id: "scan-video-max-frames", key: "videoMaxFrames", type: "int", fallback: 12 },
+  { id: "scan-video-frame-mode", key: "videoFrameMode", type: "str", fallback: "adaptive" },
+  { id: "scan-video-interval-seconds", key: "videoIntervalSeconds", type: "float", fallback: 2.0 },
+  { id: "scan-video-scene-threshold", key: "videoSceneThreshold", type: "float", fallback: 0.35 },
+  { id: "scan-video-ocr-mode", key: "videoOcrMode", type: "str", fallback: "sampled" },
+  { id: "scan-video-hwaccel", key: "videoHwaccel", type: "str", fallback: "auto" },
+  { id: "scan-video-timeout-seconds", key: "videoTimeoutSeconds", type: "int", fallback: 120 },
+  { id: "scan-face-conf-threshold", key: "faceConfThreshold", type: "float", fallback: 0.50 },
+  { id: "scan-max-faces", key: "maxFacesPerImage", type: "int", fallback: 8 },
+  { id: "scan-face-dedup-cosine", key: "faceDedupCosine", type: "float", fallback: 0.65 },
+  { id: "scan-tag-general-threshold", key: "tagGeneralThreshold", type: "float", fallback: 0.35 },
+  { id: "scan-tag-character-threshold", key: "tagCharacterThreshold", type: "float", fallback: 0.85 },
+  { id: "scan-max-tags", key: "maxTags", type: "int", fallback: 32 },
+  { id: "scan-include-rating-tags", key: "includeRatingTags", type: "bool", fallback: true },
+  { id: "scan-ocr-det-limit", key: "ocrDetLimitSide", type: "int", fallback: 960 },
+  { id: "scan-ocr-min-confidence", key: "ocrMinConfidence", type: "float", fallback: 0.35 },
+  { id: "scan-ocr-max-regions", key: "ocrMaxRegions", type: "int", fallback: 64 },
+  { id: "scan-vad-threshold", key: "vadThreshold", type: "float", fallback: 0.50 },
+  { id: "scan-vad-min-speech-ms", key: "vadMinSpeechMs", type: "int", fallback: 250 },
+  { id: "scan-generate-thumbnails", key: "generateThumbnails", type: "bool", fallback: true },
+  { id: "scan-thumb-grid-quality", key: "thumbGridQuality", type: "int", fallback: 82 },
+  { id: "scan-thumb-preview-quality", key: "thumbPreviewQuality", type: "int", fallback: 85 },
+  { id: "scan-thumb-face-quality", key: "thumbFaceQuality", type: "int", fallback: 82 },
+  { id: "scan-thumbnail-fsync", key: "thumbnailFsync", type: "bool", fallback: false },
+  { id: "scan-checkpoint-interval", key: "checkpointInterval", type: "int", fallback: 500 },
+  { id: "scan-keep-previous-snapshots", key: "keepPreviousSnapshots", type: "int", fallback: 2 },
+  { id: "scan-max-shard-mb", key: "maxShardMb", type: "int", fallback: 64 },
+  { id: "scan-rgb-cache-max-mb", key: "rgbCacheMaxMb", type: "int", fallback: 512 },
+  { id: "scan-decode-max-dim", key: "decodeMaxDim", type: "int", fallback: 3072 },
+];
+
+function applyScanPresetUi(presetKey, values, deviceDefaults) {
+  const hiddenPreset = el("scan-preset-value");
+  if (hiddenPreset) hiddenPreset.value = presetKey || "balanced";
+  document.querySelectorAll("[data-scan-preset]").forEach((btn) => {
+    btn.classList.toggle("is-active", btn.getAttribute("data-scan-preset") === presetKey);
+  });
+  if (!values) return;
+  for (const field of SCAN_TUNING_FIELDS) {
+    const node = el(field.id);
+    if (!node) continue;
+    const devFallback = field.defaultKey && deviceDefaults ? deviceDefaults[field.defaultKey] : undefined;
+    const raw = values[field.key] ?? devFallback ?? field.fallback;
+    if (field.type === "bool") {
+      node.checked = Boolean(raw);
+    } else {
+      node.value = String(raw);
+    }
+  }
+}
+
+function collectScanTuningPayload() {
+  const payload = { preset: el("scan-preset-value")?.value || "balanced" };
+  for (const field of SCAN_TUNING_FIELDS) {
+    const node = el(field.id);
+    if (!node) continue;
+    if (field.type === "bool") {
+      payload[field.key] = Boolean(node.checked);
+    } else if (field.type === "str") {
+      payload[field.key] = String(node.value || field.fallback);
+    } else {
+      const parsed = Number(node.value);
+      payload[field.key] = Number.isFinite(parsed) ? parsed : field.fallback;
+    }
+  }
+  return payload;
+}
+
+async function refreshScanSettings() {
+  const data = await apiJson("/api/console/scan-settings");
+  lastScanSettings = data;
+  const pill = el("scan-device-pill");
+  if (pill) pill.textContent = String(data.device || "cpu").toUpperCase();
+  const imageInput = el("scan-image-batch");
+  const ocrInput = el("scan-ocr-batch");
+  if (imageInput) imageInput.max = String(data.limits?.imageBatchMax || 64);
+  if (ocrInput) ocrInput.max = String(data.limits?.ocrBatchMax || 32);
+  applyScanPresetUi(data.preset || "balanced", data, data.deviceDefaults);
+  const note = el("scan-default-note");
+  if (note && data.deviceDefaults) {
+    const custom = data.imageBatchSizeOverride != null || data.ocrBatchSizeOverride != null || data.preset === "custom";
+    note.textContent = custom
+      ? `当前档位：${data.preset || "custom"}。此设备（${data.device}）默认批大小为图片 ${data.deviceDefaults.imageBatchSize}、OCR ${data.deviceDefaults.ocrBatchSize}，向量编码 ${data.embeddingCodec || "sq8-v1"}。`
+      : `当前档位：${data.preset || "balanced"}（${data.device} 默认图片 ${data.deviceDefaults.imageBatchSize}、OCR ${data.deviceDefaults.ocrBatchSize}，向量 ${data.embeddingCodec || "sq8-v1"}）。`;
+  }
+  return data;
+}
+
 /* ---- USB ADB Reverse ---- */
 async function refreshAdbStatus() {
   const errEl = el("adb-error");
@@ -909,7 +1029,7 @@ function renderLanActivity(lan) {
   el("lan-ocr").textContent = String(lan.ocrExtracted || 0);
   el("lan-avg-ms").textContent =
     lan.avgItemMs > 0
-      ? `${formatDurationMs(lan.avgItemMs)} · ${Number(lan.itemsPerSecond || 0).toFixed(1)}/s`
+      ? `${formatDurationMs(lan.avgItemMs)} · ${formatRate(lan.itemsPerSecond)}/s`
       : "-";
   el("lan-fail-pkg").textContent = `${failTotal} / ${lan.textCompanionDownloads || 0}`;
 
@@ -1041,6 +1161,10 @@ function syncProgressUi(data) {
     badge.classList.add("badge-error");
     badge.textContent = "任务失败";
     navProg.hidden = true;
+  } else if (activeStatus === "paused") {
+    badge.classList.add("badge-idle");
+    badge.textContent = `已暂停 ${activePct}%`;
+    navProg.hidden = true;
   } else if (activeStatus === "completed") {
     badge.classList.add("badge-idle");
     badge.textContent = "已完成";
@@ -1093,8 +1217,11 @@ function syncProgressUi(data) {
       phaseEl.textContent = l.phaseLabel || `正在识别手机媒体 · ${labelForStage(l.currentStage)}`;
       const parts = [];
       if (l.elapsedMs > 0) parts.push(`已耗时 ${formatDurationMs(l.elapsedMs)}`);
-      if (l.itemsPerSecond > 0) parts.push(`${Number(l.itemsPerSecond).toFixed(1)} 项/秒`);
-      if (lanActive && l.etaSeconds != null) parts.push(`剩余约 ${formatDurationMs(l.etaSeconds * 1000)}`);
+      if (l.itemsPerSecond > 0) parts.push(`${formatRate(l.itemsPerSecond)} ${rateUnitLabel(l.rateUnit)}`);
+      if (lanActive && l.etaSeconds != null) {
+        const etaPrefix = l.etaScope === "stage" ? "本阶段剩余约" : "剩余约";
+        parts.push(`${etaPrefix} ${formatDurationMs(l.etaSeconds * 1000)}`);
+      }
       timingEl.textContent = parts.join(" · ") || STATUS_LABELS[lanStatus] || "";
     }
 
@@ -1120,7 +1247,7 @@ function syncProgressUi(data) {
     }
     el("m-speed").textContent =
       l.itemsPerSecond > 0
-        ? `${Number(l.itemsPerSecond).toFixed(1)}/s${lanActive && l.etaSeconds != null ? ` · ${formatDurationMs(l.etaSeconds * 1000)}` : ""}`
+        ? `${formatRate(l.itemsPerSecond)}/s${lanActive && l.etaSeconds != null ? ` · ${formatDurationMs(l.etaSeconds * 1000)}` : ""}`
         : "-";
 
     showError(el("scan-error"), "");
@@ -1134,12 +1261,15 @@ function syncProgressUi(data) {
 
     if (scanRunning) {
       scanPill.className = "pill pill-live";
-      scanPill.textContent = `${labelForMode(data.mode)}中`;
+      scanPill.textContent = data.pauseRequested ? "正在暂停保存…" : `${labelForMode(data.mode)}中`;
       fill.classList.add("is-running");
     } else if (scanStatus === "failed") {
       scanPill.className = "pill pill-danger";
       scanPill.textContent = "失败";
       fill.classList.add("is-error");
+    } else if (scanStatus === "paused") {
+      scanPill.className = "pill pill-warn";
+      scanPill.textContent = "已暂停（可增量续扫）";
     } else if (scanStatus === "completed") {
       scanPill.className = "pill pill-ok";
       scanPill.textContent = `${labelForMode(data.mode)}完成`;
@@ -1162,16 +1292,27 @@ function syncProgressUi(data) {
       phaseEl.textContent = `${libPrefix}${data.phaseLabel || labelForStage(data.currentStage)}`;
       const parts = [];
       if (data.elapsedMs > 0) parts.push(`已耗时 ${formatDurationMs(data.elapsedMs)}`);
-      if (data.itemsPerSecond > 0) parts.push(`${Number(data.itemsPerSecond).toFixed(1)} 项/秒`);
-      if (scanRunning && data.etaSeconds != null) parts.push(`剩余约 ${formatDurationMs(data.etaSeconds * 1000)}`);
+      if (data.itemsPerSecond > 0) parts.push(`${formatRate(data.itemsPerSecond)} ${rateUnitLabel(data.rateUnit)}`);
+      if (scanRunning && data.etaSeconds != null) {
+        const etaPrefix = data.etaScope === "stage" ? "本阶段剩余约" : "剩余约";
+        parts.push(`${etaPrefix} ${formatDurationMs(data.etaSeconds * 1000)}`);
+      }
       timingEl.textContent = parts.join(" · ") || STATUS_LABELS[scanStatus] || "";
     }
 
     el("m-total").textContent = `${data.processedCount || 0} / ${data.totalCount || 0}`;
-    const imgSkip = data.imageSkipped > 0 ? ` (略${data.imageSkipped})` : "";
-    el("m-images").textContent = `${data.imageProcessed || 0} / ${data.imageTotal || 0}${imgSkip}`;
-    const vidFail = data.videoFailed > 0 ? ` (败${data.videoFailed})` : "";
-    el("m-videos").textContent = `${data.videoProcessed || 0} / ${data.videoTotal || 0}${vidFail}`;
+    const imgNotes = [];
+    if (data.imageSkipped > 0) imgNotes.push(`略${data.imageSkipped}`);
+    if (data.imageFailed > 0) imgNotes.push(`败${data.imageFailed}`);
+    const imgNoteStr = imgNotes.length > 0 ? ` (${imgNotes.join(" · ")})` : "";
+    el("m-images").textContent = `${data.imageProcessed || 0} / ${data.imageTotal || 0}${imgNoteStr}`;
+    const vidNotes = [];
+    if (data.videoSkipped > 0) vidNotes.push(`略${data.videoSkipped}`);
+    if (data.videoFailed > 0) vidNotes.push(`败${data.videoFailed}`);
+    const vidNoteStr = vidNotes.length > 0 ? ` (${vidNotes.join(" · ")})` : "";
+    const vidDenom =
+      data.videoSkipped > 0 && data.videoTargetTotal != null ? data.videoTargetTotal : (data.videoTotal || 0);
+    el("m-videos").textContent = `${data.videoProcessed || 0} / ${vidDenom}${vidNoteStr}`;
     const ign = Number(data.ignoredCount || 0);
     el("m-ignored").textContent =
       ign > 0 ? `${ign} (.nm ${data.ignoredByNomedia || 0})` : "0";
@@ -1183,17 +1324,40 @@ function syncProgressUi(data) {
         : "-";
     el("m-speed").textContent =
       data.itemsPerSecond > 0
-        ? `${Number(data.itemsPerSecond).toFixed(1)}/s${scanRunning && data.etaSeconds != null ? ` · ${formatDurationMs(data.etaSeconds * 1000)}` : ""}`
+        ? `${formatRate(data.itemsPerSecond)}/s${scanRunning && data.etaSeconds != null ? ` · ${formatDurationMs(data.etaSeconds * 1000)}` : ""}`
         : "-";
 
     showError(el("scan-error"), scanStatus === "failed" ? data.lastError || "扫描失败" : "");
     renderStages(data.stages);
     renderEventList(el("scan-log-list"), el("scan-log-count"), data.recentEvents || []);
+    const failDetails = el("scan-failures-details");
+    const failCount = el("scan-failure-count");
+    const failList = el("scan-failures-list");
+    const failures = Array.isArray(data.recentFailures) ? data.recentFailures : [];
+    if (failDetails && failCount && failList) {
+      failDetails.hidden = failures.length === 0;
+      failCount.textContent = String(failures.length);
+      failList.innerHTML = "";
+      for (const f of failures) {
+        const li = document.createElement("li");
+        const mk = f.mediaKey || "-";
+        const st = f.stage || "scan";
+        const err = f.error || "";
+        li.textContent = `[${st}] #${mk} · ${err}`;
+        failList.appendChild(li);
+      }
+    }
   }
 
   document.querySelectorAll(".scan-btn").forEach((btn) => {
     btn.disabled = scanRunning;
   });
+  const stopBtn = el("scan-stop-btn");
+  if (stopBtn) {
+    stopBtn.hidden = !scanRunning;
+    stopBtn.disabled = !scanRunning || Boolean(data.pauseRequested);
+    stopBtn.textContent = data.pauseRequested ? "正在保存已扫进度…" : "暂停并保存进度";
+  }
 
   renderLanActivity(lan);
 
@@ -1250,16 +1414,214 @@ function scheduleNextPoll(fast) {
 }
 
 async function pollProgress() {
+  if (state.serviceStopped) return;
   const dot = el("sse-indicator");
   try {
     const data = await apiJson("/api/console/progress");
-    dot.textContent = "服务在线";
-    dot.className = "status-dot is-online";
+    if (state.serviceStopped) return;
+    if (dot) {
+      dot.textContent = data.shuttingDown ? "正在关闭…" : "服务在线";
+      dot.className = data.shuttingDown ? "status-dot is-offline" : "status-dot is-online";
+    }
+    if (data.shuttingDown && !state.serviceShuttingDown) {
+      state.serviceShuttingDown = true;
+      const btn = el("shutdown-service-btn");
+      const lbl = el("shutdown-btn-label");
+      if (btn) btn.disabled = true;
+      if (lbl) lbl.textContent = "正在关闭…";
+    }
     renderProgress(data);
   } catch (_) {
-    dot.textContent = "重连中…";
-    dot.className = "status-dot is-offline";
+    if (state.serviceShuttingDown) {
+      markServiceStopped();
+      return;
+    }
+    if (dot) {
+      dot.textContent = "重连中…";
+      dot.className = "status-dot is-offline";
+    }
     scheduleNextPoll(false);
+  }
+}
+
+function openShutdownModal() {
+  const modal = el("shutdown-modal");
+  const titleEl = el("shutdown-modal-title");
+  const subEl = el("shutdown-modal-sub");
+  const msgEl = el("shutdown-modal-msg");
+  const warnEl = el("shutdown-modal-warn");
+  const closeBtn = el("shutdown-close-btn");
+  const confirmFoot = el("shutdown-foot-confirm");
+  const doneFoot = el("shutdown-foot-done");
+  const confirmBtn = el("shutdown-confirm-btn");
+  if (!modal) return;
+
+  if (state.serviceStopped) {
+    markServiceStopped();
+    return;
+  }
+
+  const snap = state.lastProgressSnap || {};
+  const scanRunning = Boolean(snap.running);
+  const lanActive = Boolean(snap.lanActivity && snap.lanActivity.active);
+
+  if (titleEl) titleEl.textContent = "确认关闭电脑伴侣服务";
+  if (subEl) subEl.textContent = "将安全停止本机控制台与局域网升级服务";
+  if (msgEl) {
+    msgEl.textContent = scanRunning
+      ? "当前有扫描任务正在运行：确认后将先安全暂停扫描并保存已完成部分的快照，再退出电脑伴侣。"
+      : "关闭后将停止本机 Web 控制台与手机 Wi-Fi / USB 升级服务，并释放显存与端口。";
+  }
+  if (warnEl) {
+    const warnings = [];
+    if (scanRunning) warnings.push("有便携库扫描正在进行，将自动保存检查点快照后再退出（下次增量扫描可续扫）。");
+    if (lanActive) warnings.push("有手机正在进行局域网 / USB 识别，关闭会中断当前手机升级请求。");
+    if (warnings.length > 0) {
+      warnEl.textContent = warnings.join(" ");
+      warnEl.hidden = false;
+    } else {
+      warnEl.textContent = "";
+      warnEl.hidden = true;
+    }
+  }
+  if (closeBtn) closeBtn.hidden = false;
+  if (confirmFoot) confirmFoot.hidden = false;
+  if (doneFoot) doneFoot.hidden = true;
+  if (confirmBtn) {
+    confirmBtn.disabled = Boolean(state.serviceShuttingDown);
+    confirmBtn.textContent = state.serviceShuttingDown ? "正在关闭…" : "确认关闭服务";
+  }
+  modal.hidden = false;
+}
+
+function closeShutdownModal() {
+  if (state.serviceStopped) return;
+  const modal = el("shutdown-modal");
+  if (modal) modal.hidden = true;
+}
+
+function markServiceStopped() {
+  state.serviceStopped = true;
+  state.serviceShuttingDown = false;
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+
+  const dot = el("sse-indicator");
+  if (dot) {
+    dot.textContent = "服务已关闭";
+    dot.className = "status-dot is-offline";
+  }
+  const badge = el("status-badge");
+  if (badge) {
+    badge.className = "badge badge-idle";
+    badge.textContent = "已关闭";
+  }
+  const navProg = el("nav-badge-progress");
+  if (navProg) navProg.hidden = true;
+  const btn = el("shutdown-service-btn");
+  const lbl = el("shutdown-btn-label");
+  if (btn) btn.disabled = true;
+  if (lbl) lbl.textContent = "已关闭";
+
+  const modal = el("shutdown-modal");
+  const titleEl = el("shutdown-modal-title");
+  const subEl = el("shutdown-modal-sub");
+  const msgEl = el("shutdown-modal-msg");
+  const warnEl = el("shutdown-modal-warn");
+  const closeBtn = el("shutdown-close-btn");
+  const confirmFoot = el("shutdown-foot-confirm");
+  const doneFoot = el("shutdown-foot-done");
+  if (titleEl) titleEl.textContent = "服务已安全关闭";
+  if (subEl) subEl.textContent = "端口与推理资源已释放";
+  if (msgEl) {
+    msgEl.textContent =
+      "电脑伴侣已停止并释放端口与显存。后续如需继续使用，请重新运行 LocalAlbum.py 后点击下方按钮或刷新页面。";
+  }
+  if (warnEl) {
+    warnEl.textContent = "";
+    warnEl.hidden = true;
+  }
+  if (closeBtn) closeBtn.hidden = true;
+  if (confirmFoot) confirmFoot.hidden = true;
+  if (doneFoot) doneFoot.hidden = false;
+  if (modal) modal.hidden = false;
+}
+
+async function confirmShutdownService() {
+  const confirmBtn = el("shutdown-confirm-btn");
+  const cancelBtn = el("shutdown-cancel-btn");
+  const shutBtn = el("shutdown-service-btn");
+  const shutLbl = el("shutdown-btn-label");
+  const msgEl = el("shutdown-modal-msg");
+  if (confirmBtn) {
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = "正在关闭…";
+  }
+  if (cancelBtn) cancelBtn.disabled = true;
+
+  try {
+    const res = await apiJson("/api/console/shutdown", { method: "POST", body: "{}" });
+    state.serviceShuttingDown = true;
+    if (cancelBtn) cancelBtn.disabled = false;
+    if (shutBtn) shutBtn.disabled = true;
+    if (shutLbl) shutLbl.textContent = "正在关闭…";
+    const badge = el("status-badge");
+    if (badge) {
+      badge.className = "badge badge-idle";
+      badge.textContent = "正在关闭…";
+    }
+    if (res.waitingForScanSave) {
+      if (msgEl) msgEl.textContent = "已请求关闭，正在等待当前扫描保存快照并安全退出，请稍候…";
+      showToast("已请求关闭，正在暂停扫描并保存快照…");
+    } else {
+      if (msgEl) msgEl.textContent = "正在安全退出服务并释放端口…";
+      showToast("正在安全关闭电脑伴侣服务…");
+    }
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+    state.pollTimer = setTimeout(pollProgress, 450);
+  } catch (err) {
+    if (confirmBtn) {
+      confirmBtn.disabled = false;
+      confirmBtn.textContent = "确认关闭服务";
+    }
+    if (cancelBtn) cancelBtn.disabled = false;
+    showToast(err.message, true);
+  }
+}
+
+async function retryReconnectAfterShutdown() {
+  const btn = el("shutdown-reconnect-btn");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "检测中…";
+  }
+  try {
+    const data = await apiJson("/api/console/progress");
+    state.serviceStopped = false;
+    state.serviceShuttingDown = Boolean(data.shuttingDown);
+    const shutBtn = el("shutdown-service-btn");
+    const shutLbl = el("shutdown-btn-label");
+    if (shutBtn) shutBtn.disabled = Boolean(data.shuttingDown);
+    if (shutLbl) shutLbl.textContent = data.shuttingDown ? "正在关闭…" : "关闭服务";
+    const cancelBtn = el("shutdown-cancel-btn");
+    if (cancelBtn) cancelBtn.disabled = false;
+    const modal = el("shutdown-modal");
+    if (modal) modal.hidden = true;
+    renderProgress(data);
+    await Promise.allSettled([refreshNetworkAndCapabilities(), refreshLibraries(), refreshModels()]);
+    showToast("已重新连接到电脑伴侣服务");
+  } catch (_) {
+    showToast("尚未检测到服务运行，请先重新启动 LocalAlbum.py", true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "重新检测连接";
+    }
   }
 }
 
@@ -1693,6 +2055,92 @@ function initActions() {
   });
 
   el("refresh-adb-btn")?.addEventListener("click", () => refreshAdbStatus());
+
+  el("shutdown-service-btn")?.addEventListener("click", openShutdownModal);
+  el("shutdown-close-btn")?.addEventListener("click", closeShutdownModal);
+  el("shutdown-cancel-btn")?.addEventListener("click", closeShutdownModal);
+  el("shutdown-confirm-btn")?.addEventListener("click", confirmShutdownService);
+  el("shutdown-reconnect-btn")?.addEventListener("click", retryReconnectAfterShutdown);
+  el("shutdown-modal")?.addEventListener("click", (e) => {
+    if (e.target === el("shutdown-modal")) closeShutdownModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      const m = el("shutdown-modal");
+      if (m && !m.hidden) closeShutdownModal();
+    }
+  });
+
+  el("scan-stop-btn")?.addEventListener("click", async () => {
+    const stopBtn = el("scan-stop-btn");
+    if (stopBtn) stopBtn.disabled = true;
+    try {
+      const updated = await apiJson("/api/console/scans/stop", { method: "POST", body: "{}" });
+      renderProgress(updated);
+      showToast("已发送暂停请求，正在保存当前进度并发布快照…");
+    } catch (err) {
+      showError(el("scan-error"), err.message);
+      showToast(err.message, true);
+      if (stopBtn) stopBtn.disabled = false;
+    }
+  });
+
+  document.querySelectorAll("[data-scan-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = btn.getAttribute("data-scan-preset") || "balanced";
+      const hiddenPreset = el("scan-preset-value");
+      if (hiddenPreset) hiddenPreset.value = preset;
+      document.querySelectorAll("[data-scan-preset]").forEach((b) => {
+        b.classList.toggle("is-active", b === btn);
+      });
+      if (lastScanSettings && lastScanSettings.presets && lastScanSettings.presets[preset]) {
+        applyScanPresetUi(preset, lastScanSettings.presets[preset], lastScanSettings.deviceDefaults);
+      }
+    });
+  });
+
+  document.querySelectorAll(".scan-custom-input").forEach((inp) => {
+    inp.addEventListener("change", () => {
+      const hiddenPreset = el("scan-preset-value");
+      if (hiddenPreset) hiddenPreset.value = "custom";
+      document.querySelectorAll("[data-scan-preset]").forEach((b) => {
+        b.classList.toggle("is-active", b.getAttribute("data-scan-preset") === "custom");
+      });
+    });
+  });
+
+  el("scan-settings-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = el("scan-settings-error");
+    showError(errEl, "");
+    try {
+      await apiJson("/api/console/scan-settings", {
+        method: "PUT",
+        body: JSON.stringify(collectScanTuningPayload()),
+      });
+      await refreshScanSettings();
+      showToast("识别与加速参数已保存，下一次扫描会使用");
+    } catch (err) {
+      showError(errEl, err.message);
+      showToast(err.message, true);
+    }
+  });
+
+  el("scan-settings-reset")?.addEventListener("click", async () => {
+    const errEl = el("scan-settings-error");
+    showError(errEl, "");
+    try {
+      await apiJson("/api/console/scan-settings", {
+        method: "PUT",
+        body: JSON.stringify({ preset: "balanced", applyPreset: true, useDeviceDefaults: true }),
+      });
+      await refreshScanSettings();
+      showToast("已恢复均衡档位与当前设备默认值");
+    } catch (err) {
+      showError(errEl, err.message);
+      showToast(err.message, true);
+    }
+  });
 }
 
 function connectProgressSse() {
@@ -1730,6 +2178,7 @@ async function bootstrap() {
     refreshLibraries(),
     refreshIgnoreRules(),
     refreshModels(),
+    refreshScanSettings(),
     refreshWatch(),
     refreshAdbStatus(),
   ]);

@@ -1,20 +1,20 @@
 # LocalAlbum PC companion
 
-[中文](PC_COMPANION_GUIDE.md)
+[中文](PC_COMPANION_GUIDE.md) · [Android & models guide](ANDROID_GUIDE.en.md) · [Model package spec](MODEL_PACKAGE_SPEC.md)
 
 The companion runs photo and video AI on a computer you control, using local ONNX Runtime (CPU, NVIDIA CUDA, Windows DirectML, or Apple CoreML). It does not call a cloud inference API, and it does not keep your media files.
 
-**Minimum phone client: Full `0.4.0-rc.1` (versionCode 8).** Older Full builds, including stable 0.3.1, and every Lite build have no **局域网电脑全量 AI 升级** (LAN full AI upgrade) screen and cannot connect to this companion. The Android UI is Chinese; the labels below are the words on screen.
+**Recommended phone client: Full `0.4.0` (versionCode 9); minimum compatible: Full `0.4.0-rc.1` (versionCode 8).** Older Full builds (`0.3.x` and earlier) and every Lite build have no **局域网电脑全量 AI 升级** (LAN full AI upgrade) screen and cannot connect to this companion. The Android UI is Chinese; the labels below are the words on screen.
 
-> The current pre-release is **[v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1)** and is not fully tested. That Release carries the Full phone APK and the web companion archive. Download those two files. Cloning the source tree is not required.
+> The latest stable release is **[v0.4.0](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0)**. That Release carries the Full APK, Lite APK, and the web companion archive. Download those files without cloning the source tree.
 >
-> Stable 0.3.1 does not include this companion. Keep the APK and the companion archive from the same pre-release. Source-tree steps are under [Local testing](#local-testing).
+> Keep the phone APK and the companion archive from the same major Release. Source-tree steps are under [Local testing](#local-testing).
 
 The console looks like this:
 
-| Dashboard and progress | Offline models | Phone connection |
-| :--: | :--: | :--: |
-| <img src="../Renderings/Web%20Console%20Dashboard.jpg" alt="Dashboard and progress" width="320" /> | <img src="../Renderings/Web%20Console%20Models.jpg" alt="Offline model slots" width="320" /> | <img src="../Renderings/Web%20Console%20Connect.jpg" alt="Wi-Fi and USB connection" width="320" /> |
+| Dashboard and progress | Offline models | Recognition settings | Phone connection |
+| :--: | :--: | :--: | :--: |
+| <img src="../Renderings/Web%20Console%20Dashboard.jpg" alt="Dashboard and progress" width="240" /> | <img src="../Renderings/Web%20Console%20Models.jpg" alt="Offline model slots" width="240" /> | <img src="../Renderings/Web%20Console%20Settings.jpg" alt="Recognition settings" width="240" /> | <img src="../Renderings/Web%20Console%20Connect.jpg" alt="Wi-Fi and USB connection" width="240" /> |
 
 Matching phone screens:
 
@@ -30,8 +30,8 @@ On **this version’s** Release page, not an older one, download:
 
 | File | Where it goes |
 | --- | --- |
-| The APK whose name contains `fullRelease` and whose version is at least `0.4.0-rc.1` | The phone |
-| The web companion archive | The computer. After unpacking it, `LocalAlbum.py` is in that folder, and this pre-release’s offline models are in `dist/model_packages/` |
+| The APK whose name contains `fullRelease` (version `0.4.0` recommended; min `0.4.0-rc.1`) | The phone |
+| The web companion archive (`LocalAlbum-companion-v0.4.0.zip`) | The computer. After unpacking it, `LocalAlbum.py` is in that folder, and bundled offline models are in `dist/model_packages/` |
 
 Both files come from the same Release. The `lite` APK cannot connect to the computer.
 
@@ -41,7 +41,7 @@ The computer also needs Python 3.10 or newer to run the unpacked companion. Git 
 
 ## Step 1. Install the phone app
 
-1. Download the Full APK (`0.4.0-rc.1` or newer) from this version’s Release and install it on the phone. If Android asks about an unknown source, allow it once. After install, confirm the app version is at least `0.4.0-rc.1`.
+1. Download the Full APK (`0.4.0` recommended; minimum `0.4.0-rc.1`) from this Release and install it on the phone. If Android asks about an unknown source, allow it once. After install, confirm the app version.
 2. Open LocalAlbum and allow Photos and videos (Android 13+) or all-files access (Android 10–12).
 3. Open **设置 → 扫描文件夹根目录** (Settings → scan-folder roots), tap `+ DCIM` or `+ Pictures`, and wait for thumbnails.
 4. Turn on **仅由电脑执行 AI 识别** (PC-only AI) on that screen if the phone should only ingest files and build thumbnails.
@@ -82,10 +82,13 @@ Do not start an upgrade before the computer is running.
    | CPU only | `python -m pip install onnxruntime` |
    | Windows iGPU or AMD, using DirectML | `python -m pip install onnxruntime-directml` |
 
-5. Start it:
+5. Start it (or run one of the native launch scripts under `scripts/`, which activate `.venv` and add CUDA / `ffmpeg` paths automatically):
 
    ```bash
    python LocalAlbum.py
+   # One-click scripts:
+   # Windows PowerShell: .\scripts\start_companion.ps1 (or double-click scripts\start_companion.bat)
+   # Linux / macOS:      ./scripts/start_companion.sh
    ```
 
 The terminal prints `http://127.0.0.1:8765`, a LAN address, and the device, then opens a browser. Check:
@@ -94,7 +97,7 @@ The terminal prints `http://127.0.0.1:8765`, a LAN address, and the device, then
 - **离线 AI 模型** (Offline models) lists the models from the archive. If the page is empty, check `dist/model_packages/` and download the archive again from the same Release. Larger PC models can be exported with `scripts/export_pc_model_suite.py` inside the archive.
 - If the port changed, the banner prints the new one. Use that port on the phone.
 
-Leave the window open. Closing the browser does not stop the server. Stop it with **Ctrl+C**.
+Leave the window open. Closing the browser does not stop the server; stop it cleanly from the web console header (**关闭服务**) or press **Ctrl+C** in the terminal.
 
 Optional flags: `--device auto|cpu|cuda|directml|mps`, `--port`, `--model-dir`, `--no-browser`.
 
@@ -145,6 +148,12 @@ Keep the unpacked folder.
 
 ```bash
 cd /path/to/unpacked/companion
+./scripts/start_companion.sh        # Linux / macOS; on Windows double-click scripts\start_companion.bat
+```
+
+Or activate manually:
+
+```bash
 source .venv/bin/activate          # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 python LocalAlbum.py
 ```
@@ -167,7 +176,39 @@ Leave **便携库目录** (Portable library folders) empty when the computer is 
 
 **压缩快照** (Compact snapshot) folds renamed people and other phone-side edits back into the snapshot.
 
-After a model change, click **保存并热重载模型** (Save and hot-reload models). Ignore rules follow the phone and skip directories that contain `.nomedia`. Package fields are in the [model package specification](MODEL_PACKAGE_SPEC.md).
+After a model change, click **保存并热重载模型** (Save and hot-reload models). Ignore rules follow the phone and skip directories that contain `.nomedia`. Package fields are in the [model package specification](MODEL_PACKAGE_SPEC.md), and on-phone `.zip` model import, charging schedules, and preferences are covered in the [Android & offline model guide](ANDROID_GUIDE.en.md).
+
+---
+
+## Recognition settings & performance tuning
+
+**识别参数** (Recognition settings) provides **4 presets** and **4 collapsible custom groups** (36 controls total). Saved changes apply to the next local scan and phone upgrade:
+
+- **Presets**:
+  - **极速模式 (`fast`)**: fast I-frame extraction (`-skip_frame:v nokey`), video OCR off, higher worker concurrency for quick indexing.
+  - **均衡模式（推荐） (`balanced`)**: automatic I-frame skip for videos >= 10s, sampled video OCR (up to 4 frames), checkpoints every 500 items.
+  - **深度精扫 (`deep`)**: uniform interval extraction up to 24 frames, OCR on all keyframes, finer checkpoint interval.
+  - **自定义 (`custom`)**: activated automatically when you fine-tune individual sliders or thresholds.
+- **Embedding storage format (`sq8-v1`)**: default 8-bit scalar quantization reduces index size and phone memory usage by ~75% compared to `float32-le`, with zero transcoding on import. Keep `float32-le` only for precision debugging.
+- **4 collapsible custom parameter groups**:
+  1. **线程并发与视频抽帧** (Concurrency & video sampling): decode/thumb/video prefetch threads, `videoFrameMode`, interval & scene threshold, `videoOcrMode`, `ffmpeg` hwaccel, and per-video timeout.
+  2. **识别精度与数量阈值** (Precision & limits): face confidence / max faces / intra-video cosine dedup, WD-Tagger general & character thresholds / max tags / rating tags toggle, OCR max side / min confidence / max regions, and Silero VAD threshold / min speech duration.
+  3. **缩略图与快照存储** (Thumbnails & snapshot storage): toggle WebP generation, grid/preview/face WebP quality, thumbnail `fsync`, checkpoint interval (`0` disables), retained historical snapshots, and shard size limit.
+  4. **内存与解码缓存上限** (Memory & decode caps): per-batch RGB decode memory cap (`rgbCacheMaxMb`) and max decode long side (`decodeMaxDim`).
+
+### Checkpoints & graceful pause
+
+During long scans, checkpoints publish automatically every `500` processed items (`checkpointInterval`). Clicking **暂停并保存进度** (Pause & save progress) finishes the active micro-batch, drains pending thumbnails, and commits an atomic snapshot so the next **增量扫描** skips already completed images and videos.
+
+> **Pipeline note**: Quantized INT8 speech models (such as `SenseVoice-Small` `model.int8.onnx`) automatically run on CPU background threads in parallel with `ffmpeg` prefetching, freeing GPU VRAM while multiple prepared videos are micro-batched through the vision models using a shared frame decode cache.
+
+### Recommended profiles by hardware
+
+| Hardware tier | Suggested values | Notes |
+| --- | --- | --- |
+| **8 GB VRAM laptop/desktop GPU**<br>(e.g., RTX 4060 / 4070 Laptop) | `preset="custom"`, `embeddingCodec="sq8-v1"`, `imageBatchSize=16`, `ocrBatchSize=8`, `decodeWorkers=6`, `thumbWorkers=6`, `videoPrefetchWorkers=6`, `videoFrameMode="keyframes"`, `videoMaxFrames=8`, `videoOcrMode="sampled"`, `videoTimeoutSeconds=180`, `rgbCacheMaxMb=1024` | Keeps VRAM around 6.2–6.8 GB with internal model sub-batching and avoids Windows WDDM shared-memory thrashing |
+| **12–24 GB VRAM GPU** | `imageBatchSize=24–32`, `ocrBatchSize=16`, `videoMaxFrames=12–24`, `videoFrameMode="adaptive"` | Higher VRAM headroom supports larger batches and denser keyframes |
+| **CPU only** | `imageBatchSize=4`, `ocrBatchSize=4`, `videoFrameMode="keyframes"`, `videoOcrMode="off"` or `"sampled"` | Minimizes CPU frame decode and OCR overhead |
 
 ---
 
@@ -175,7 +216,7 @@ After a model change, click **保存并热重载模型** (Save and hot-reload mo
 
 | What you see | What to do |
 | --- | --- |
-| The Release has no companion archive | Open the pre-release [v0.4.0-rc.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0-rc.1). The release marked Latest is the stable build and does not include this companion |
+| The Release has no companion archive | Open the latest stable Release [v0.4.0](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0), not older `0.3.x` releases |
 | The phone has no LAN-upgrade card | The client is older than Full `0.4.0-rc.1`, or Lite is installed. Install the `fullRelease` APK from the same Release as the companion |
 | **离线 AI 模型** is empty | Check that `dist/model_packages/` contains model files. If it does not, download the companion archive from the same Release again |
 | The banner says onnxruntime is missing | Install one ONNX Runtime in the unpacked folder’s `.venv`, then start again |
@@ -183,13 +224,15 @@ After a model change, click **保存并热重载模型** (Save and hot-reload mo
 | The address looks right and still fails | `python LocalAlbum.py` is still running, the firewall allows private networks, the phone is not on an isolated guest Wi-Fi, and the port matches the banner |
 | USB forwarding cannot find adb | Install Platform-Tools, run `adb devices` in a new terminal, and accept USB debugging on the phone |
 | A video has no transcript | The speech model is listed, and `ffmpeg -version` works in that terminal |
+| Slow video scanning on an 8 GB GPU | Set `imageBatchSize=16`, `ocrBatchSize=8`, `videoFrameMode="keyframes"`, and `sq8-v1` under **识别参数** to avoid WDDM VRAM spill-over |
+| A few videos are skipped with errors | Non-standard color spaces (`ycgco`) and damaged audio tracks (`-max_error_rate 1.0`) are handled automatically; only truncated/corrupt files (`moov atom not found`) are recorded in the failure drawer and skipped |
 | The first upgrade is slow | The text package is about 780 MB or larger. Use USB or 5 GHz Wi-Fi once; the phone keeps the file |
 
 ---
 
 ## Local testing
 
-This section is for running the source tree. The user install is the pre-release archive above, not a clone of the repository.
+This section is for running the source tree. End users should install the stable Release archive above rather than cloning the repository.
 
 From the repository root, the folder that contains `LocalAlbum.py`:
 

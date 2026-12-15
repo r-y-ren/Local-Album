@@ -26,9 +26,15 @@ object EditionUiContribution {
         onMediaClick: (MediaItem, MediaQueryContext) -> Unit,
     ): Boolean = false
 
+    const val hasPrimaryQuickAccessEntry: Boolean = false
+
     @Composable
     @Suppress("UNUSED_PARAMETER")
-    fun primaryQuickAccessEntry(onNavigate: (String) -> Unit) = Unit
+    fun primaryQuickAccessEntry(
+        onNavigate: (String) -> Unit,
+        isDragging: Boolean = false,
+        onClickEnabled: Boolean = true,
+    ) = Unit
 
     @Composable
     @Suppress("UNUSED_PARAMETER")

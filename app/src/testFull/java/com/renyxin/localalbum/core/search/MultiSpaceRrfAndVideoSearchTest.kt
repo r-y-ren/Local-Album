@@ -19,6 +19,8 @@ import com.renyxin.localalbum.core.plugin.modelimport.providers.ImportedOnnxSess
 import com.renyxin.localalbum.core.plugin.modelimport.providers.ImportedOnnxTensorInput
 import com.renyxin.localalbum.data.db.AppDatabase
 import com.renyxin.localalbum.data.db.dao.EmbeddingDao
+import com.renyxin.localalbum.data.db.dao.VideoSegmentEmbeddingDao
+import com.renyxin.localalbum.data.db.dao.VideoSegmentSearchRow
 import com.renyxin.localalbum.data.db.entity.MediaEmbedding
 import com.renyxin.localalbum.data.db.entity.MediaEntity
 import com.renyxin.localalbum.data.db.entity.VideoSegmentEmbeddingEntity
@@ -621,6 +623,182 @@ class MultiSpaceRrfAndVideoSearchTest {
         )
         val similar = repo.findSimilarMedia(anchorPath, topK = 10)
         assertEquals(listOf(onlineMatchPath), similar.map { it.filePath })
+    }
+
+    @Test
+    fun `compact index caches video segment matrix and invalidates on offline toggle and invalidate call`() = runTest {
+        val spaceId = "sem:video_cache_space"
+        val v1Path = "/storage/emulated/0/DCIM/v_cache_1.mp4"
+        val v2Path = "/storage/emulated/0/DCIM/v_cache_2.mp4"
+        db.mediaDao().insertAll(
+            listOf(
+                MediaEntity(
+                    filePath = v1Path,
+                    fileName = "v_cache_1.mp4",
+                    parentPath = "/storage/emulated/0/DCIM",
+                    mediaType = MediaType.VIDEO,
+                    fileSize = 4096L,
+                    capturedAtMs = 1_000L,
+                    modifiedAtMs = 1_000L,
+                    isOnline = true,
+                ),
+                MediaEntity(
+                    filePath = v2Path,
+                    fileName = "v_cache_2.mp4",
+                    parentPath = "/storage/emulated/0/DCIM",
+                    mediaType = MediaType.VIDEO,
+                    fileSize = 4096L,
+                    capturedAtMs = 2_000L,
+                    modifiedAtMs = 2_000L,
+                    libraryId = "lib-vcache",
+                    relativePath = "v_cache_2.mp4",
+                    isOnline = true,
+                ),
+            ),
+        )
+        db.videoSegmentEmbeddingDao().insertAll(
+            listOf(
+                VideoSegmentEmbeddingEntity(v1Path, spaceId, 0, 0L, 4_000L, EmbeddingCodec.encodeQuantized(unitVec(0.2f, 0.98f)), 2),
+                VideoSegmentEmbeddingEntity(v1Path, spaceId, 1, 12_000L, 16_000L, EmbeddingCodec.encodeQuantized(unitVec(0.85f, 0.527f)), 2),
+                VideoSegmentEmbeddingEntity(v2Path, spaceId, 0, 20_000L, 25_000L, EmbeddingCodec.encode(unitVec(0.95f, 0.312f)), 2, codecId = EmbeddingCodec.CODEC_ID),
+            ),
+        )
+
+        var videoDbPageCalls = 0
+        val spyVideoDao = object : VideoSegmentEmbeddingDao by db.videoSegmentEmbeddingDao() {
+            override suspend fun getSearchRowsPagedAfterInSpace(
+                spaceId: String,
+                afterPath: String?,
+                afterSegment: Int,
+                limit: Int,
+            ): List<VideoSegmentSearchRow> {
+                videoDbPageCalls++
+                return db.videoSegmentEmbeddingDao().getSearchRowsPagedAfterInSpace(spaceId, afterPath, afterSegment, limit)
+            }
+        }
+        val exactIndex = ExactPagedVectorIndex(
+            embeddingDao = db.embeddingDao(),
+            decode = { EmbeddingCodec.decode(requireNotNull(it.embeddingBlob)) },
+            cosineSimilarity = ::cosineSimilarityUnitSafe,
+            videoSegmentEmbeddingDao = spyVideoDao,
+        )
+        val compactIndex = CompactQuantizedVectorIndex(
+            embeddingDao = db.embeddingDao(),
+            fallback = exactIndex,
+            videoSegmentEmbeddingDao = spyVideoDao,
+        )
+
+        val res1 = compactIndex.search(spaceId, floatArrayOf(1f, 0f), topK = 5, minSimilarity = 0.2f)
+        assertEquals(1, videoDbPageCalls)
+        assertEquals(listOf(v2Path, v1Path), res1.results.map { it.filePath })
+        assertEquals(20_000L, res1.results[0].bestSegmentStartMs)
+        assertEquals(12_000L, res1.results[1].bestSegmentStartMs)
+
+        // Second query hits in-memory video matrix with 0 extra SQLite page reads
+        val res2 = compactIndex.search(spaceId, floatArrayOf(1f, 0f), topK = 5, minSimilarity = 0.2f)
+        assertEquals(1, videoDbPageCalls)
+        assertEquals(res1.results.map { it.filePath }, res2.results.map { it.filePath })
+
+        // Toggling volume offline immediately excludes v2 without explicit invalidate()
+        db.mediaDao().setVolumeOnlineState("lib-vcache", online = false)
+        val resOffline = compactIndex.search(spaceId, floatArrayOf(1f, 0f), topK = 5, minSimilarity = 0.2f)
+        assertEquals(listOf(v1Path), resOffline.results.map { it.filePath })
+
+        // Restore online + insert higher-scoring segment + invalidate -> rebuilt cleanly
+        db.mediaDao().setVolumeOnlineState("lib-vcache", online = true)
+        db.videoSegmentEmbeddingDao().insertAll(
+            listOf(
+                VideoSegmentEmbeddingEntity(v1Path, spaceId, 2, 30_000L, 35_000L, EmbeddingCodec.encodeQuantized(unitVec(0.999f, 0.044f)), 2),
+            ),
+        )
+        CompactQuantizedVectorIndex.invalidate(spaceId)
+        val callsBeforeRebuild = videoDbPageCalls
+        val resRebuilt = compactIndex.search(spaceId, floatArrayOf(1f, 0f), topK = 5, minSimilarity = 0.2f)
+        assertTrue(videoDbPageCalls > callsBeforeRebuild)
+        assertEquals(v1Path, resRebuilt.results.first().filePath)
+        assertEquals(30_000L, resRebuilt.results.first().bestSegmentStartMs)
+    }
+
+    @Test
+    fun `compact index Tier 2 streaming SQ8 fallback handles oversized images and video segments across pages`() = runTest {
+        val spaceId = "sem:tier2_streaming_space"
+        val photos = (1..4).map { i -> "/storage/emulated/0/DCIM/stream_p_$i.jpg" }
+        val videos = (1..3).map { i -> "/storage/emulated/0/DCIM/stream_v_$i.mp4" }
+        db.mediaDao().insertAll(
+            photos.mapIndexed { idx, p ->
+                MediaEntity(
+                    filePath = p,
+                    fileName = "stream_p_${idx + 1}.jpg",
+                    parentPath = "/storage/emulated/0/DCIM",
+                    mediaType = MediaType.IMAGE,
+                    fileSize = 1024L,
+                    capturedAtMs = 1_000L + idx,
+                    modifiedAtMs = 1_000L + idx,
+                    isOnline = true,
+                )
+            } + videos.mapIndexed { idx, v ->
+                MediaEntity(
+                    filePath = v,
+                    fileName = "stream_v_${idx + 1}.mp4",
+                    parentPath = "/storage/emulated/0/DCIM",
+                    mediaType = MediaType.VIDEO,
+                    fileSize = 2048L,
+                    capturedAtMs = 2_000L + idx,
+                    modifiedAtMs = 2_000L + idx,
+                    isOnline = true,
+                )
+            },
+        )
+        db.embeddingDao().insertEmbeddings(
+            listOf(
+                MediaEmbedding(photos[0], "", 1, 100L, "p", EmbeddingCodec.encodeQuantized(unitVec(0.92f, 0.391f)), "p", "m", 2, spaceId),
+                MediaEmbedding(photos[1], "", 1, 100L, "p", EmbeddingCodec.encodeQuantized(unitVec(0.40f, 0.916f)), "p", "m", 2, spaceId),
+                MediaEmbedding(photos[2], "", 1, 100L, "p", EmbeddingCodec.encode(unitVec(0.80f, 0.600f)), "p", "m", 2, spaceId, codecId = EmbeddingCodec.CODEC_ID),
+                MediaEmbedding(photos[3], "", 1, 100L, "p", EmbeddingCodec.encodeQuantized(unitVec(0.10f, 0.995f)), "p", "m", 2, spaceId),
+            ),
+        )
+        db.videoSegmentEmbeddingDao().insertAll(
+            listOf(
+                VideoSegmentEmbeddingEntity(videos[0], spaceId, 0, 1_000L, 4_000L, EmbeddingCodec.encodeQuantized(unitVec(0.30f, 0.954f)), 2),
+                VideoSegmentEmbeddingEntity(videos[0], spaceId, 1, 9_000L, 12_000L, EmbeddingCodec.encodeQuantized(unitVec(0.98f, 0.199f)), 2),
+                VideoSegmentEmbeddingEntity(videos[0], spaceId, 2, 15_000L, 18_000L, EmbeddingCodec.encodeQuantized(unitVec(0.50f, 0.866f)), 2),
+                VideoSegmentEmbeddingEntity(videos[1], spaceId, 0, 5_000L, 9_000L, EmbeddingCodec.encodeQuantized(unitVec(0.86f, 0.510f)), 2),
+                VideoSegmentEmbeddingEntity(videos[1], spaceId, 1, 14_000L, 18_000L, EmbeddingCodec.encodeQuantized(unitVec(0.20f, 0.980f)), 2),
+                VideoSegmentEmbeddingEntity(videos[2], spaceId, 0, 22_000L, 26_000L, EmbeddingCodec.encodeQuantized(unitVec(0.65f, 0.760f)), 2),
+                VideoSegmentEmbeddingEntity(videos[2], spaceId, 1, 28_000L, 32_000L, EmbeddingCodec.encodeQuantized(unitVec(0.60f, 0.800f)), 2),
+            ),
+        )
+
+        val exactIndex = ExactPagedVectorIndex(
+            embeddingDao = db.embeddingDao(),
+            pageSize = 2,
+            decode = { EmbeddingCodec.decode(requireNotNull(it.embeddingBlob)) },
+            cosineSimilarity = ::cosineSimilarityUnitSafe,
+            videoSegmentEmbeddingDao = db.videoSegmentEmbeddingDao(),
+        )
+        // Force Tier 2 streaming SQ8 path via tiny vector & byte caps + pageSize=2
+        val streamingCompactIndex = CompactQuantizedVectorIndex(
+            embeddingDao = db.embeddingDao(),
+            fallback = exactIndex,
+            pageSize = 2,
+            maxCachedVectors = 2,
+            videoSegmentEmbeddingDao = db.videoSegmentEmbeddingDao(),
+            maxCachedVideoSegments = 2,
+            maxImageMatrixBytes = 1L,
+            maxVideoMatrixBytes = 1L,
+        )
+
+        val query = floatArrayOf(1f, 0f)
+        val exactRes = exactIndex.search(spaceId, query, topK = 5, minSimilarity = 0.2f)
+        val streamRes = streamingCompactIndex.search(spaceId, query, topK = 5, minSimilarity = 0.2f, excludedPath = null)
+        assertEquals(exactRes.results.map { it.filePath }, streamRes.results.map { it.filePath })
+        assertEquals(videos[0], streamRes.results.first().filePath)
+        assertEquals(9_000L, streamRes.results.first().bestSegmentStartMs)
+
+        // excludedPath suppresses matching anchor cleanly on Tier 2 streaming path too
+        val excludedRes = streamingCompactIndex.search(spaceId, query, topK = 5, minSimilarity = 0.2f, excludedPath = videos[0])
+        assertTrue(excludedRes.results.none { it.filePath == videos[0] })
+        assertEquals(photos[0], excludedRes.results.first().filePath)
     }
 
     private fun unitVec(x: Float, y: Float): FloatArray {

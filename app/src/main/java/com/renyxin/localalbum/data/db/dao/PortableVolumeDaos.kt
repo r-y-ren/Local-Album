@@ -56,6 +56,18 @@ interface LibraryVolumeDao {
     suspend fun deleteById(libraryId: String): Int
 }
 
+data class VideoSegmentSearchRow(
+    val filePath: String,
+    val segmentIndex: Int,
+    val startMs: Long,
+    val embeddingBlob: ByteArray,
+)
+
+data class VideoSegmentTierRow(
+    val filePath: String,
+    val syncTier: String,
+)
+
 @Dao
 interface VideoSegmentEmbeddingDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -64,6 +76,41 @@ interface VideoSegmentEmbeddingDao {
 
     @Query("SELECT * FROM video_segment_embeddings WHERE filePath = :filePath AND spaceId = :spaceId ORDER BY segmentIndex ASC")
     suspend fun getByFilePathInSpace(filePath: String, spaceId: String): List<VideoSegmentEmbeddingEntity>
+
+    @Query("""
+        SELECT COUNT(*) FROM video_segment_embeddings v
+        INNER JOIN media_items m ON m.filePath = v.filePath
+        WHERE v.spaceId = :spaceId
+          AND m.isTrashed = 0 AND m.isOnline = 1
+    """)
+    suspend fun getCountInSpace(spaceId: String): Int
+
+    @Query("""
+        SELECT v.filePath, v.segmentIndex, v.startMs, v.embeddingBlob
+        FROM video_segment_embeddings v
+        INNER JOIN media_items m ON m.filePath = v.filePath
+        WHERE v.spaceId = :spaceId
+          AND m.isTrashed = 0 AND m.isOnline = 1
+          AND (:afterPath IS NULL OR v.filePath > :afterPath OR (v.filePath = :afterPath AND v.segmentIndex > :afterSegment))
+        ORDER BY v.filePath ASC, v.segmentIndex ASC
+        LIMIT :limit
+    """)
+    suspend fun getSearchRowsPagedAfterInSpace(
+        spaceId: String,
+        afterPath: String?,
+        afterSegment: Int,
+        limit: Int,
+    ): List<VideoSegmentSearchRow>
+
+    @Query("""
+        SELECT DISTINCT filePath, syncTier
+        FROM video_segment_embeddings
+        WHERE spaceId = :spaceId AND filePath IN (:filePaths)
+    """)
+    suspend fun getSyncTiersByFilePathsInSpace(
+        filePaths: List<String>,
+        spaceId: String,
+    ): List<VideoSegmentTierRow>
 
     @Query("""
         SELECT v.* FROM video_segment_embeddings v
