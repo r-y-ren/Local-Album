@@ -1267,6 +1267,7 @@ private fun ZoomableImageContent(
     }
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 internal fun VideoContent(
     filePath: String,

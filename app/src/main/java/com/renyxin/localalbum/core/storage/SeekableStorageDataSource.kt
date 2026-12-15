@@ -13,6 +13,9 @@ import androidx.media3.datasource.TransferListener
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
 
+private const val SEEKABLE_BLOCK_SIZE: Int = 262_144 // 256 KiB
+private const val SEEKABLE_MAX_CACHED_BLOCKS: Int = 4 // 1 MiB total LRU
+
 /**
  * Media3 [DataSource] reading `ext://<libraryId>/<relPath>` via [StorageBackend.openRandomAccess]
  * with a `256 KiB` block buffer and `4 × 256 KiB = 1 MiB` per-stream LRU read-ahead cache.
@@ -228,8 +231,8 @@ open class SeekableStorageDataSource(
     }
 
     companion object {
-        const val BLOCK_SIZE: Int = 262_144 // 256 KiB
-        const val MAX_CACHED_BLOCKS: Int = 4 // 1 MiB total LRU
+        const val BLOCK_SIZE: Int = SEEKABLE_BLOCK_SIZE
+        const val MAX_CACHED_BLOCKS: Int = SEEKABLE_MAX_CACHED_BLOCKS
 
         fun toMedia3Uri(extPath: String): Uri {
             val parts = MediaLocator.parseExternalPath(extPath)
@@ -282,12 +285,12 @@ class StorageMediaDataSource(
 
     private val lock = Any()
     private val blockCache = object : LinkedHashMap<Long, ByteArray>(
-        SeekableStorageDataSource.MAX_CACHED_BLOCKS + 1,
+        SEEKABLE_MAX_CACHED_BLOCKS + 1,
         0.75f,
         true,
     ) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean =
-            size > SeekableStorageDataSource.MAX_CACHED_BLOCKS
+            size > SEEKABLE_MAX_CACHED_BLOCKS
     }
 
     override fun getSize(): Long = reader.length
@@ -299,7 +302,7 @@ class StorageMediaDataSource(
         if (total >= 0L && position >= total) return -1
 
         synchronized(lock) {
-            val blockSize = SeekableStorageDataSource.BLOCK_SIZE
+            val blockSize = SEEKABLE_BLOCK_SIZE
             val blockIndex = position / blockSize
             val blockOffset = (position % blockSize).toInt()
             val block = getOrReadBlock(blockIndex, total, blockSize)

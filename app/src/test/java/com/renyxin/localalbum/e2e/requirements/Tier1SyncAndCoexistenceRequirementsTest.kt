@@ -989,11 +989,46 @@ class Tier1SyncAndCoexistenceRequirementsTest {
             assertEquals(expectedManual, actualManual)
         }
 
-        // Verify required shared assets exist in main/assets, and full-only assets exist in full/assets
+        // Verify tracked shared assets exist on disk and gitignored shared assets are provisioned by download_models.sh
+        assertTrue(
+            "Tracked shared model MobileNet-v3-Large.tflite must exist under app/src/main/assets/models/",
+            File(root, "app/src/main/assets/models/MobileNet-v3-Large.tflite").isFile,
+        )
+        val downloadScript = File(root, "scripts/download_models.sh").readText()
+        val assetRules = policy.getJSONArray("assetRules")
         val mainRequired = litePolicy.getJSONArray("requiredAssetPaths")
         for (i in 0 until mainRequired.length()) {
-            val rel = mainRequired.getString(i).removePrefix("assets/")
-            assertTrue("Missing shared asset app/src/main/assets/$rel", File(root, "app/src/main/assets/$rel").isFile)
+            val assetPath = mainRequired.getString(i)
+            val rel = assetPath.removePrefix("assets/")
+            val fileName = rel.substringAfter("models/")
+            val rule = (0 until assetRules.length())
+                .map { assetRules.getJSONObject(it) }
+                .firstOrNull { it.getString("pattern") == assetPath }
+            assertTrue("Missing assetRule for $assetPath", rule != null)
+            assertEquals("main", rule!!.getString("sourceSet"))
+            val reqEditions = (0 until rule.getJSONArray("requiredForEditions").length())
+                .map { rule.getJSONArray("requiredForEditions").getString(it) }
+                .toSet()
+            assertTrue("Expected full & lite requiredForEditions for $assetPath", reqEditions.containsAll(setOf("full", "lite")))
+            val existsOnDisk = File(root, "app/src/main/assets/$rel").isFile
+            val provisionedByScript = downloadScript.contains("\"\$SHARED_ASSETS_DIR/$fileName\"")
+            assertTrue(
+                "Missing shared asset app/src/main/assets/$rel (neither on disk nor provisioned to \$SHARED_ASSETS_DIR/$fileName)",
+                existsOnDisk || provisionedByScript,
+            )
+        }
+        // Full-only asset prefixes/files must never contain files under shared app/src/main/assets/
+        for (i in 0 until assetRules.length()) {
+            val rule = assetRules.getJSONObject(i)
+            if (rule.getString("sourceSet") != "full") continue
+            val rel = rule.getString("pattern").removePrefix("assets/")
+            val target = File(root, "app/src/main/assets/$rel")
+            val hasFilesInShared = when (rule.getString("matchType")) {
+                "exact" -> target.isFile
+                "prefix" -> target.exists() && target.walkTopDown().any { it.isFile }
+                else -> false
+            }
+            assertFalse("Full-only asset $rel must not live under app/src/main/assets/", hasFilesInShared)
         }
         val gradleToml = File(root, "gradle/libs.versions.toml").readText()
         assertTrue(gradleToml.contains("smbj = \"0.13.0\""))
