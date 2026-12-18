@@ -1477,6 +1477,20 @@ input[type="number"].num-input,
   line-height: 1.38;
 }
 
+.companion-dl-row {
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.companion-dl-row[hidden] {
+  display: none;
+}
+
 .runtime-list {
   display: flex;
   flex-direction: column;

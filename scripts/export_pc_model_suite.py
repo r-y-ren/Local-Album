@@ -10,9 +10,10 @@ ready for `localalbum-scanner serve --model-dir <out-dir>`):
 2. `wd-tagger`  - `SmilingWolf/wd-eva02-large-tagger-v3` (448x448 ONNX + optional EN->ZH CSV).
 3. `antelopev2` - InsightFace `antelopev2` (`scrfd_10g_bnkps.onnx` + `glintr100.onnx`, 512-d).
 4. `sensevoice` - `SenseVoice-Small` ONNX + `Silero VAD` ONNX (`asr` slot for video pipeline).
+5. `ppocr`      - `ppocr-v6det-v5rec.zip` (PP-OCR v6 Small Det + v5 Mobile Rec, aligned BGR/v2 contract).
 
-Existing `ppocr-v6det-v5rec.zip` already works out of the box and requires no repackaging.
-Note: Network downloads occur ONLY when explicitly invoked with `--download`.
+`all` downloads and packages all 5 slots into `--out-dir` in one command.
+Note: Network downloads occur ONLY when explicitly invoked with `--download` (or `all`).
 """
 
 from __future__ import annotations
@@ -26,11 +27,16 @@ import shutil
 import sys
 import tempfile
 import unicodedata
+import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+DEFAULT_PPOCR_URL = (
+    "https://github.com/r-y-ren/Local-Album/releases/download/v0.3.0/ppocr-v6det-v5rec.zip"
+)
 
 SPACE_MARKER = "\u2581"
 _BYTE_TOKEN_RE = re.compile(r"^<0x[0-9A-Fa-f]{2}>$")
@@ -1071,10 +1077,112 @@ def cmd_sensevoice(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ensure_ppocr_manifest_v2(zip_path: Path) -> bool:
+    """Ensure `ppocr-v6det-v5rec.zip` carries v2 BGR contract fields and modelVersion >= 2."""
+    with zipfile.ZipFile(zip_path, "r") as zin:
+        if "manifest.json" not in zin.namelist():
+            raise SystemExit(f"Invalid PP-OCR package (missing manifest.json): {zip_path}")
+        manifest = json.loads(zin.read("manifest.json").decode("utf-8"))
+        cur_ver = int(manifest.get("modelVersion", 1))
+        contract = manifest.setdefault("contract", {})
+        needs_update = (
+            cur_ver < 2
+            or contract.get("colorOrder") != "bgr"
+            or contract.get("detThresh") != 0.2
+            or contract.get("boxThresh") != 0.45
+            or contract.get("unclipRatio") != 1.4
+        )
+        if not needs_update:
+            return False
+        manifest["modelVersion"] = max(2, cur_ver)
+        contract["colorOrder"] = "bgr"
+        contract["detThresh"] = 0.2
+        contract["boxThresh"] = 0.45
+        contract["unclipRatio"] = 1.4
+        new_manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode(
+            "utf-8"
+        )
+        tmp_path = zip_path.with_suffix(".zip.rewrite.tmp")
+        try:
+            with zipfile.ZipFile(tmp_path, "w") as zout:
+                for info in zin.infolist():
+                    out_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                    out_info.compress_type = info.compress_type
+                    out_info.external_attr = info.external_attr
+                    if info.filename == "manifest.json":
+                        zout.writestr(out_info, new_manifest_bytes)
+                    else:
+                        with (
+                            zin.open(info, "r") as src,
+                            zout.open(out_info, "w", force_zip64=True) as dst,
+                        ):
+                            shutil.copyfileobj(src, dst, length=1024 * 1024)
+            os.replace(tmp_path, zip_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    return True
+
+
+def cmd_ppocr(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "ppocr-v6det-v5rec.zip"
+
+    src_zip = getattr(args, "src_zip", None)
+    force = bool(getattr(args, "force", False))
+    download = bool(getattr(args, "download", False))
+    url = str(getattr(args, "url", DEFAULT_PPOCR_URL) or DEFAULT_PPOCR_URL).strip()
+
+    if src_zip:
+        src_p = Path(src_zip).expanduser().resolve()
+        if not src_p.is_file():
+            raise SystemExit(f"PP-OCR source zip not found: {src_p}")
+        tmp_path = out_path.with_suffix(".zip.tmp")
+        try:
+            shutil.copyfile(src_p, tmp_path)
+            if not zipfile.is_zipfile(tmp_path):
+                raise SystemExit(f"Invalid zip file: {src_p}")
+            _ensure_ppocr_manifest_v2(tmp_path)
+            os.replace(tmp_path, out_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        print(f"[OK] Wrote model package: {out_path}")
+        return 0
+
+    if out_path.is_file() and not force:
+        if not zipfile.is_zipfile(out_path):
+            raise SystemExit(f"Existing PP-OCR file is corrupted (re-run with --force): {out_path}")
+        updated = _ensure_ppocr_manifest_v2(out_path)
+        suffix = " (updated manifest to v2)" if updated else ""
+        print(f"[OK] Verified model package: {out_path}{suffix}")
+        return 0
+
+    if download:
+        tmp_path = out_path.with_suffix(".zip.tmp")
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "LocalAlbum-Model-Exporter/1.0"},
+        )
+        print(f"Downloading PP-OCR package from {url} ...")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as dst:
+                shutil.copyfileobj(resp, dst, length=1024 * 1024)
+            if not zipfile.is_zipfile(tmp_path):
+                raise SystemExit(f"Downloaded file is not a valid zip: {url}")
+            _ensure_ppocr_manifest_v2(tmp_path)
+            os.replace(tmp_path, out_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        print(f"[OK] Wrote model package: {out_path}")
+        return 0
+
+    raise SystemExit("Pass --download or --src-zip <path> to package ppocr-v6det-v5rec.zip")
+
+
 def cmd_all(args: argparse.Namespace) -> int:
     for label, fn, sub_ns in (
         (
-            "1/4 xlm-roberta-large-vit-h-14",
+            "1/5 xlm-roberta-large-vit-h-14",
             cmd_xlmr_clip,
             argparse.Namespace(
                 out_dir=args.out_dir,
@@ -1091,7 +1199,7 @@ def cmd_all(args: argparse.Namespace) -> int:
             ),
         ),
         (
-            "2/4 wd-eva02-large-tagger-v3",
+            "2/5 wd-eva02-large-tagger-v3",
             cmd_wd_tagger,
             argparse.Namespace(
                 out_dir=args.out_dir,
@@ -1105,7 +1213,7 @@ def cmd_all(args: argparse.Namespace) -> int:
             ),
         ),
         (
-            "3/4 antelopev2",
+            "3/5 antelopev2",
             cmd_antelopev2,
             argparse.Namespace(
                 out_dir=args.out_dir,
@@ -1115,7 +1223,7 @@ def cmd_all(args: argparse.Namespace) -> int:
             ),
         ),
         (
-            "4/4 sensevoice-small-vad",
+            "4/5 sensevoice-small-vad",
             cmd_sensevoice,
             argparse.Namespace(
                 out_dir=args.out_dir,
@@ -1125,6 +1233,17 @@ def cmd_all(args: argparse.Namespace) -> int:
                 vad_repo_id="onnx-community/silero-vad",
                 vad_onnx=None,
                 precision=args.asr_precision,
+            ),
+        ),
+        (
+            "5/5 ppocr-v6det-v5rec",
+            cmd_ppocr,
+            argparse.Namespace(
+                out_dir=args.out_dir,
+                src_zip=None,
+                download=True,
+                url=getattr(args, "ppocr_url", DEFAULT_PPOCR_URL),
+                force=False,
             ),
         ),
     ):
@@ -1196,12 +1315,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_sv.add_argument("--precision", choices=["int8", "fp32"], default="int8")
     p_sv.set_defaults(func=cmd_sensevoice)
 
-    p_all = sub.add_parser("all", help="Download & package all 4 new offline models into --out-dir")
+    p_ppocr = sub.add_parser("ppocr", help="Download or verify PP-OCR v6 Det + v5 Rec package")
+    p_ppocr.add_argument("--src-zip", default=None, help="Existing local ppocr-v6det-v5rec.zip to import & align")
+    p_ppocr.add_argument("--download", action="store_true", help="Download official ppocr-v6det-v5rec.zip")
+    p_ppocr.add_argument("--url", default=DEFAULT_PPOCR_URL, help="Source URL for ppocr-v6det-v5rec.zip")
+    p_ppocr.add_argument("--force", action="store_true", help="Re-download even if ppocr-v6det-v5rec.zip exists")
+    p_ppocr.set_defaults(func=cmd_ppocr)
+
+    p_all = sub.add_parser(
+        "all",
+        help="Download & package all 5 offline PC models (including PP-OCR) into --out-dir",
+    )
     p_all.add_argument("--visual-precision", choices=["fp16", "fp32", "int8"], default="fp16")
     p_all.add_argument("--text-precision", choices=["fp16", "fp32", "int8"], default="fp16")
     p_all.add_argument("--companion-precision", choices=["fp16_weights", "int8", "fp32", "same"], default="fp16_weights")
     p_all.add_argument("--asr-precision", choices=["int8", "fp32"], default="int8")
     p_all.add_argument("--zh-csv", default=None, help="Optional static EN->ZH CSV for wd-tagger")
+    p_all.add_argument("--ppocr-url", default=DEFAULT_PPOCR_URL, help="Source URL for ppocr-v6det-v5rec.zip")
     p_all.set_defaults(func=cmd_all)
     return p
 

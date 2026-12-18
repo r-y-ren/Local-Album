@@ -12,7 +12,7 @@
 | --- | --- | --- | --- | --- |
 | **随包内置默认模型** | Full / Lite | 手机本机 | 安装 APK 即带齐，开箱可用 | 无需额外下载；Full 默认支持语义搜图、人物人脸、OCR 与场景；Lite 仅在手动触发时运行场景与画质 |
 | **手机离线导入 `.zip` 模型包** | Full | 手机本机 | 从 Release 下载 `.zip` 后通过系统文件选择器导入 | 在手机端升级/替换为更快或更高精度模型（如 `EVA02-CLIP-B/16` 提速或切换 `L/14@336`） |
-| **电脑伴侣 + 文本伴侣包（语义搜索必需）** | Full `0.4.1`+（兼容 `0.4.0-rc.1`+） | 电脑推理 + 手机端文本编码检索 | 局域网升级自动下发 `text_package.zip` 并缓存，或手动导入 `.localalbum/models/<spaceId>/text_package.zip` | 最强效果与最高速度：手机不发热。**使用电脑升级的语义搜索必须配有对应文本伴侣包**；缓存后离开电脑仍可做自然语言搜图，见 [电脑伴侣指南](PC_COMPANION_GUIDE.md) |
+| **电脑伴侣 + 文本伴侣包（语义搜索必需）** | Full `0.4.1`+（兼容 `0.4.0-rc.1`+） | 电脑推理 + 手机端文本编码检索 | LAN 升级自动下发，或直接下载高阶伴侣包 [xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.4.1/xlm-roberta-large-vit-h-14_text_package.zip) / 从伴侣网页 **下载文本伴侣包 (.zip)** 导入 | 最强效果与最高速度：手机不发热。**使用电脑升级的语义搜索必须配有对应文本伴侣包**；缓存后离开电脑仍可做自然语言搜图，见 [电脑伴侣指南](PC_COMPANION_GUIDE.md) |
 
 > **小提示**：照片页顶部的快捷入口卡片（**收藏 / 精选 / 重复照片 / 人物 / 搜索**）支持**长按后左右拖拽调整显示顺序**，松手后自动记住位置（Lite 版不含「人物」卡片）。
 
@@ -33,6 +33,7 @@
 | `insightface-buffalo-l.zip` | 人脸（`face`） | InsightFace `buffalo_l`（SCRFD-10G + Glint360K 512 维特征，兼容人物聚类与换脸） |
 | `mobilenet-v3-large.zip` | 场景（`scene`） | MobileNet V3 Large（ImageNet-1K 1000 类轻量化 TFLite 场景分类） |
 | `ppocr-v6det-v5rec.zip` | 文字（`ocr`） | PaddleOCR v6 Small 检测 + v5 Mobile 识别（约 21 MB，中英文/数字混合识别） |
+| `xlm-roberta-large-vit-h-14_text_package.zip` | 文本伴侣（`text_only_companion`） | 高阶电脑语义模型 `xlm-roberta-large-vit-h-14` 对应的手机端文本伴侣包（约 783 MiB，发布于 **[v0.4.1 Release](https://github.com/r-y-ren/Local-Album/releases/download/v0.4.1/xlm-roberta-large-vit-h-14_text_package.zip)**；电脑升级/外置库用该模型时必装） |
 
 > 如果你希望自行打包 HuggingFace、OpenCLIP 或自定义训练的 ONNX / TFLite 模型导入手机，请参考 [模型包规范（中文）](MODEL_PACKAGE_SPEC.zh.md) 并使用 `scripts/package_model_zip.py` 打包校验。
 
@@ -46,7 +47,7 @@
    - **点选刚导入的模型** 设为当前启用；
    - **恢复默认**：随时一键回退回安装包内置模型；
    - **删除模型包**：点击删除清理磁盘与编译缓存（若正在使用，会自动安全回退为默认内置模型）。
-   - **文本伴侣管理**：电脑伴侣升级后的语义搜索**必须搭配对应文本伴侣包**才能把查询词编码到电脑向量空间；使用仅由电脑扫好的外置盘 / NAS 或清理过应用数据后，请通过同一入口手动导入 `.localalbum/models/<spaceId>/text_package.zip`（并在 **文本伴侣** 栏核对维度/大小或按需删除）。
+   - **文本伴侣管理**：电脑伴侣升级后的语义搜索**必须搭配对应文本伴侣包**才能把查询词编码到电脑向量空间；使用仅由电脑扫好的外置盘 / NAS 或清理过应用数据后，可在电脑控制台 **离线 AI 模型 → 下载文本伴侣包 (.zip)** 下载（或拷取 `.localalbum/models/<spaceId>/text_package.zip`）后通过同一入口导入，并在 **文本伴侣** 栏核对维度/大小或按需删除。
 
 ### 2.3 重要：切换模型后请手动执行「分析重建」
 

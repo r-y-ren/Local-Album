@@ -14,7 +14,7 @@ This guide covers daily usage on Android (focused on the **Full** edition, notin
 | --- | --- | --- | --- | --- |
 | **Bundled built-in models** | Full / Lite | On phone | Shipped inside the APK | Zero extra setup. Full runs semantic, people, OCR, and scene; Lite runs scene/quality only when requested manually |
 | **Offline `.zip` import on phone** | Full | On phone | Download `.zip` packages from GitHub Releases and import locally | Upgrading or swapping models on-device (for example, `EVA02-CLIP-B/16` for speed or `L/14@336` for precision) |
-| **PC companion + Text Companion Package (`text_package.zip` required)** | Full `0.4.1`+ (compat `0.4.0-rc.1`+) | On PC + on-device text encoder | Auto-downloaded during LAN/USB upgrade, or imported manually from `.localalbum/models/<spaceId>/text_package.zip` | Maximum accuracy and speed with zero phone heat. **PC-upgraded semantic search requires the matching `text_package.zip` on the phone**; once installed, text-to-photo search works offline without the PC. See [PC companion guide](PC_COMPANION_GUIDE.en.md) |
+| **PC companion + Text Companion Package (`text_package.zip` required)** | Full `0.4.1`+ (compat `0.4.0-rc.1`+) | On PC + on-device text encoder | Auto-synced on LAN upgrade, downloaded directly ([xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.4.1/xlm-roberta-large-vit-h-14_text_package.zip)), or exported from the Web Console (**离线 AI 模型 → 下载文本伴侣包 (.zip)**) | Maximum accuracy and speed with zero phone heat. **PC-upgraded semantic search requires the matching `text_package.zip` on the phone**; once installed, text-to-photo search works offline without the PC. See [PC companion guide](PC_COMPANION_GUIDE.en.md) |
 
 > **Tip**: You can **long-press and drag** the top Quick Access cards (**收藏 / 精选 / 重复照片 / 人物 / 搜索**) on the Photos tab to customize their order; your layout is saved automatically (Lite excludes the **人物** card).
 
@@ -35,6 +35,7 @@ Download these ready-to-import packages from **[v0.3.0 Release](https://github.c
 | `insightface-buffalo-l.zip` | `face` | InsightFace `buffalo_l` (SCRFD-10G + Glint360K 512-d, compatible with people clustering and face swap) |
 | `mobilenet-v3-large.zip` | `scene` | Lightweight MobileNet V3 Large (ImageNet-1K 1000-class TFLite classifier) |
 | `ppocr-v6det-v5rec.zip` | `ocr` | PaddleOCR v6 Small detector + v5 Mobile recognizer (~21 MB, Chinese/English/digits) |
+| `xlm-roberta-large-vit-h-14_text_package.zip` | `text_only_companion` | Phone query encoder (~783 MiB) required for the high-tier `xlm-roberta-large-vit-h-14` PC semantic model ([v0.4.1 Release download](https://github.com/r-y-ren/Local-Album/releases/download/v0.4.1/xlm-roberta-large-vit-h-14_text_package.zip)) |
 
 To package your own HuggingFace, OpenCLIP, or custom ONNX/TFLite weights, follow [MODEL_PACKAGE_SPEC.md](MODEL_PACKAGE_SPEC.md) and `scripts/package_model_zip.py`.
 
@@ -48,7 +49,7 @@ To package your own HuggingFace, OpenCLIP, or custom ONNX/TFLite weights, follow
    - **Switch** to the imported model;
    - **Fall back to default** (revert to the built-in APK model);
    - **Delete** an unused package to reclaim storage and compiled cache (deleting the active package automatically falls back to default).
-   - **Text companion packs (`文本伴侣`)**: semantic search over PC-upgraded libraries **requires the matching `text_package.zip`** to encode queries into the PC embedding space. When mounting a PC-scanned USB/NAS drive for the first time or after clearing app data, import `.localalbum/models/<spaceId>/text_package.zip` here and verify it under **文本伴侣**.
+   - **Text companion packs (`文本伴侣`)**: semantic search over PC-upgraded libraries **requires the matching `text_package.zip`** to encode queries into the PC embedding space. When mounting a PC-scanned USB/NAS drive for the first time or after clearing app data, click **下载文本伴侣包 (.zip)** in the Web Console's **离线 AI 模型** view (or copy `.localalbum/models/<spaceId>/text_package.zip`), import it here, and verify it under **文本伴侣**.
 
 ### 2.3 Important: Manually Rebuild Affected Stages After Switching
 

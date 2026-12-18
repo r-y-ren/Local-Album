@@ -1563,6 +1563,96 @@ def test_wd_tagger_gpu_sub_batch_8_and_halving_fallback(tmp_path: Path) -> None:
     assert be_half._max_sub_batch == 4
 
 
+def test_export_pc_model_suite_ppocr_and_all_5_models(tmp_path: Path, monkeypatch) -> None:
+    import argparse
+    import importlib.util
+    import io
+    import urllib.request
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "export_pc_model_suite.py"
+    spec = importlib.util.spec_from_file_location("export_pc_model_suite_ppocr_test", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    v1_zip = tmp_path / "ppocr-v1.zip"
+    with zipfile.ZipFile(v1_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps({"slot": "ocr", "modelId": "ppocr-v6det-v5rec", "modelVersion": 1, "contract": {}}),
+        )
+        zf.writestr("det.onnx", b"fake-det")
+
+    out_dir = tmp_path / "out_models"
+    rc = mod.cmd_ppocr(
+        argparse.Namespace(out_dir=str(out_dir), src_zip=str(v1_zip), download=False, url="", force=False)
+    )
+    assert rc == 0
+    dest_zip = out_dir / "ppocr-v6det-v5rec.zip"
+    assert dest_zip.is_file()
+    with zipfile.ZipFile(dest_zip, "r") as zf:
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert manifest["modelVersion"] == 2
+        assert manifest["contract"]["colorOrder"] == "bgr"
+        assert manifest["contract"]["detThresh"] == 0.2
+        assert manifest["contract"]["boxThresh"] == 0.45
+        assert manifest["contract"]["unclipRatio"] == 1.4
+        assert zf.read("det.onnx") == b"fake-det"
+
+    # Re-running on existing valid v2 zip skips cleanly without modification
+    assert mod._ensure_ppocr_manifest_v2(dest_zip) is False
+    assert (
+        mod.cmd_ppocr(
+            argparse.Namespace(out_dir=str(out_dir), src_zip=None, download=False, url="", force=False)
+        )
+        == 0
+    )
+
+    # Mocked --download downloads & upgrades a v1 archive cleanly
+    dl_buf = io.BytesIO()
+    with zipfile.ZipFile(dl_buf, "w") as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps({"slot": "ocr", "modelId": "ppocr-v6det-v5rec", "modelVersion": 1, "contract": {}}),
+        )
+    dl_bytes = dl_buf.getvalue()
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.close()
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=120: _FakeResp(dl_bytes))
+    dl_dir = tmp_path / "dl_models"
+    assert (
+        mod.cmd_ppocr(
+            argparse.Namespace(
+                out_dir=str(dl_dir),
+                src_zip=None,
+                download=True,
+                url="https://example.invalid/ppocr.zip",
+                force=True,
+            )
+        )
+        == 0
+    )
+    with zipfile.ZipFile(dl_dir / "ppocr-v6det-v5rec.zip", "r") as zf:
+        assert json.loads(zf.read("manifest.json").decode("utf-8"))["modelVersion"] == 2
+
+    # cmd_all must invoke all 5 model slots including ppocr
+    called: list[str] = []
+    monkeypatch.setattr(mod, "cmd_xlmr_clip", lambda ns: called.append("xlmr") or 0)
+    monkeypatch.setattr(mod, "cmd_wd_tagger", lambda ns: called.append("wd") or 0)
+    monkeypatch.setattr(mod, "cmd_antelopev2", lambda ns: called.append("face") or 0)
+    monkeypatch.setattr(mod, "cmd_sensevoice", lambda ns: called.append("asr") or 0)
+    monkeypatch.setattr(mod, "cmd_ppocr", lambda ns: called.append("ppocr") or 0)
+    all_ns = mod.build_parser().parse_args(["--out-dir", str(out_dir), "all"])
+    assert all_ns.func(all_ns) == 0
+    assert called == ["xlmr", "wd", "face", "asr", "ppocr"]
+
+
 
 
 

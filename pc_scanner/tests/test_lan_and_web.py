@@ -1894,6 +1894,19 @@ def test_run_scan_command_video_micro_batch_and_error_isolation(
     assert by_rel["2026/CLIP_2.mp4"].get("syncTier") == "PC_HIGH"
 
 
+def test_web_static_exposes_text_companion_download_button() -> None:
+    static_dir = Path(__file__).resolve().parents[1] / "web" / "static"
+    index_html = (static_dir / "index.html").read_text(encoding="utf-8")
+    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+    styles_css = (static_dir / "styles.css").read_text(encoding="utf-8")
+
+    assert 'id="text-companion-download-row"' in index_html
+    assert 'id="download-text-companion-btn"' in index_html
+    assert ".companion-dl-row" in styles_css
+    assert "download-text-companion-btn" in app_js
+    assert "/api/lan/v1/models/${encodeURIComponent(semLoaded.spaceId)}/text_package.zip" in app_js
+
+
 
 
 

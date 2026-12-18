@@ -616,6 +616,21 @@ function renderRuntimeModelStatus(pkgData, activeDevice) {
   const availProvs = pkgData.availableProviders || [];
   const devShort = formatDeviceShort(activeDevice || el("model-device")?.value || "cpu");
 
+  const dlRow = el("text-companion-download-row");
+  const dlBtn = el("download-text-companion-btn");
+  const semLoaded = loaded.find((x) => x.slot === "core:semantic" && x.textCompanion && x.spaceId);
+  if (dlRow && dlBtn) {
+    if (semLoaded) {
+      dlBtn.href = `/api/lan/v1/models/${encodeURIComponent(semLoaded.spaceId)}/text_package.zip`;
+      const safeName = (semLoaded.modelId || "semantic").replace(/[^A-Za-z0-9._-]/g, "_");
+      dlBtn.setAttribute("download", `${safeName}_text_package.zip`);
+      dlRow.hidden = false;
+    } else {
+      dlRow.hidden = true;
+      dlBtn.removeAttribute("href");
+    }
+  }
+
   badgeEl.textContent = loaded.length > 0 ? `已加载 ${loaded.length} 项 · 纯离线` : "纯离线 · 未加载";
   badgeEl.className = `pill ${loaded.length > 0 ? "pill-ok" : "pill-warn"}`;
   el("nav-badge-models").textContent = String(loaded.length);
