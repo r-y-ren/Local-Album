@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
@@ -190,6 +191,20 @@ def thumb_rel_path(kind: Literal["grid", "preview", "faces"], key: str) -> str:
     return f"{THUMBS_DIR_REL}/{kind}/{norm_key[0:2]}/{norm_key[2:4]}/{norm_key}.webp"
 
 
+def _canonical_root_key(raw: str | Path) -> tuple[str, ...]:
+    s = str(raw).strip()
+    if s.lower().startswith("smb://"):
+        from urllib.parse import unquote, urlparse
+
+        u = urlparse(s)
+        host = (u.hostname or "").lower()
+        port = str(u.port or 445)
+        segs = [unquote(seg).lower() for seg in u.path.split("/") if seg and seg != "."]
+        return ("smb", f"{host}:{port}", *segs)
+    p = Path(raw).expanduser().resolve(strict=False)
+    return ("fs", *[part.lower() if os.name == "nt" else part for part in p.parts])
+
+
 def validate_library_root_non_nested(
     candidate_root: str | Path,
     existing_roots: Sequence[str | Path],
@@ -199,24 +214,29 @@ def validate_library_root_non_nested(
         raise ValueError("candidate_root must be a non-empty path")
     if not str(candidate_root).strip():
         raise ValueError("candidate_root must not be empty")
-    cand = Path(candidate_root).expanduser().resolve(strict=False)
+    cand_key = _canonical_root_key(candidate_root)
 
     for existing in existing_roots:
         if not isinstance(existing, (str, Path)):
             continue
         if not str(existing).strip():
             continue
-        ex = Path(existing).expanduser().resolve(strict=False)
-        if cand == ex or cand.is_relative_to(ex) or ex.is_relative_to(cand):
+        ex_key = _canonical_root_key(existing)
+        if cand_key[0] != ex_key[0]:
+            continue
+        n = min(len(cand_key), len(ex_key))
+        if cand_key[:n] == ex_key[:n]:
             raise ValueError(
-                f"Library root {cand} nests or overlaps existing library root {ex}"
+                f"Library root {candidate_root} nests or overlaps existing library root {existing}"
             )
 
-    for parent in cand.parents:
-        if (parent / LOCALALBUM_DIR).exists():
-            raise ValueError(
-                f"Library root {cand} is nested inside existing portable library at {parent}"
-            )
+    if cand_key[0] == "fs":
+        cand = Path(candidate_root).expanduser().resolve(strict=False)
+        for parent in cand.parents:
+            if (parent / LOCALALBUM_DIR).exists():
+                raise ValueError(
+                    f"Library root {cand} is nested inside existing portable library at {parent}"
+                )
 
 
 def _compile_ignore_patterns(ignore_patterns: Sequence[str] | None) -> list[re.Pattern[str]]:

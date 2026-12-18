@@ -691,4 +691,46 @@ class SeekableDataSourceAndShareCacheTest {
         override suspend fun getTrashedCount(): Int = trashedPaths.size
         override suspend fun getDirectorySummaries(): List<com.renyxin.localalbum.data.db.dao.DirectorySummary> = emptyList()
     }
+
+    @Test
+    fun portableMediaCoilFetcher_rethrowsTransportErrorInsteadOfFallingBackToOriginal() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Application>()
+        val requestedPaths = mutableListOf<String>()
+        val backend = object : StorageBackend {
+            override val libraryId: String = "lib-coil-err"
+            override val channel: StorageChannel = StorageChannel.SMB
+            override val isWritable: Boolean = false
+            override suspend fun exists(relPath: String): Boolean = false
+            override suspend fun stat(relPath: String): StorageFileStat? = null
+            override suspend fun listFiles(relDir: String): List<StorageEntry> = emptyList()
+            override suspend fun openInputStream(relPath: String): InputStream {
+                requestedPaths.add(relPath)
+                throw IOException("SMB read timed out")
+            }
+            override suspend fun openRandomAccess(relPath: String): SeekableMediaReader {
+                throw UnsupportedOperationException()
+            }
+            override suspend fun writeAtomic(relPath: String, writer: suspend (OutputStream) -> Unit) = Unit
+            override suspend fun writeStreamAtomic(relPath: String, inputProvider: suspend () -> InputStream) = Unit
+            override suspend fun appendLine(relPath: String, line: String) = Unit
+            override suspend fun deleteFile(relPath: String): Boolean = false
+            override suspend fun probeWritable(): Boolean = false
+        }
+        val registry = StorageBackendRegistry().apply { register(backend) }
+        val loader = ImageLoader.Builder(ctx).build()
+        val factory = PortableMediaCoilFetcher.Factory(ctx, registry) { "0123456789abcdef0123456789abcdef" }
+        val fetcher = factory.create(
+            PortableMediaRequest(
+                filePath = "ext://lib-coil-err/DCIM/large_photo.jpg",
+                sizeClass = ThumbnailIdentity.SIZE_GRID,
+                mediaKey = "0123456789abcdef0123456789abcdef",
+            ),
+            Options(ctx),
+            loader,
+        )!!
+
+        val thrown = runCatching { fetcher.fetch() }.exceptionOrNull()
+        assertTrue("Expected transport IOException to propagate", thrown is IOException)
+        assertEquals(listOf(".localalbum/thumbs/grid/01/23/0123456789abcdef0123456789abcdef.webp"), requestedPaths)
+    }
 }

@@ -148,6 +148,10 @@ data class SemanticSearchResult(
     val mediaItem: MediaItem,
     val similarity: Float,
     val initialSeekMs: Long? = null,
+    val tier: com.renyxin.localalbum.core.search.SearchMatchTier =
+        com.renyxin.localalbum.core.search.SearchMatchTier.HIGH,
+    val matchSource: com.renyxin.localalbum.core.search.SearchMatchSource =
+        com.renyxin.localalbum.core.search.SearchMatchSource.VISUAL_ONLY,
 )
 
 enum class MediaSourceScope {
@@ -321,6 +325,10 @@ class AlbumRepository(
 
         /** 失败任务页每条车道（分析/缩略图）的最大展示行数。 */
         private const val FAILURE_LIST_LIMIT = 200
+
+        /** 语义搜索内部有界候选池上限（支持自适应分档、全候选池筛选与渐进加载更多）。 */
+        private const val SEMANTIC_CANDIDATE_POOL_LIMIT = 400
+        private const val SEMANTIC_FTS_CANDIDATE_LIMIT = 150
 
         /** 突发写入期间轻量/重型 Room Flow 自适应合并节流间隔与滑动突发窗口。 */
         private const val ROOM_FAST_BURST_THROTTLE_MS = 400L
@@ -1721,7 +1729,7 @@ class AlbumRepository(
      *
      * @param query 自然语言查询（中文或英文）
      */
-    suspend fun semanticSearch(query: String) = withContext(Dispatchers.IO) {
+    suspend fun semanticSearch(query: String, visualOnly: Boolean = false) = withContext(Dispatchers.IO) {
         if (!semanticSearchEnabled) {
             clearSemanticSearch()
             return@withContext
@@ -1736,14 +1744,14 @@ class AlbumRepository(
 
         _semanticSearchState.value = SemanticSearchState.SEARCHING
         val searchPreferences = com.renyxin.localalbum.core.analysis.AiAnalysisPreferencesRuntime.current
-        val requestedLimit = searchPreferences.semanticSearchResultCount.coerceAtLeast(1)
-        val trashPadding = trashedCount.value.coerceIn(0, requestedLimit)
-        val fetchTopK = requestedLimit + trashPadding
+        val candidateLimit = SEMANTIC_CANDIDATE_POOL_LIMIT
+        val trashPadding = trashedCount.value.coerceIn(0, 100)
+        val fetchTopK = candidateLimit + trashPadding
 
-        // 1. FTS4 有界关键词召回（命中文件名、OCR、人物名、AI 标签、AIGC 提示词与模型）
-        val ftsQuery = toFtsQueryOrNull(trimmed)
+        // 1. FTS4 有界关键词召回（命中文件名、OCR、人物名、AI 标签、AIGC 提示词与模型）；纯视觉模式跳过 FTS4
+        val ftsQuery = if (visualOnly) null else toFtsQueryOrNull(trimmed)
         val keywordPaths = if (ftsQuery != null) {
-            runCatching { mediaDao.searchTopPathsByFts(ftsQuery, 100) }.getOrDefault(emptyList())
+            runCatching { mediaDao.searchTopPathsByFts(ftsQuery, SEMANTIC_FTS_CANDIDATE_LIMIT) }.getOrDefault(emptyList())
         } else {
             emptyList()
         }
@@ -1757,18 +1765,24 @@ class AlbumRepository(
         )
         val diagnostics = multi?.primaryDiagnostics
 
-        // 3. 倒数排名融合（RRF）：多空间 + FTS4 统一按排名融合
+        // 3. 自适应分档 + 倒数排名融合（RRF）：每空间独立按分布分档后再融合
+        val tierPolicy = com.renyxin.localalbum.core.search.HybridSearchRanker.AdaptiveTierPolicy.forStrictness(
+            searchPreferences.semanticSearchStrictness,
+        )
         val fused = com.renyxin.localalbum.core.search.HybridSearchRanker.fuseMultiSpaceResults(
             semanticLists = multi?.resultsBySpace?.values?.toList().orEmpty(),
             keywordPaths = keywordPaths,
             limit = fetchTopK,
+            tierPolicy = tierPolicy,
         )
 
         if (fused.isEmpty()) {
             _lastSemanticQuery.value = trimmed
             _semanticSearchResults.value = emptyList()
             _semanticSearchState.value = when {
-                searcher == null || (diagnostics != null && !diagnostics.queryEncoded && multi?.anySpaceSucceeded != true) ->
+                searcher == null ||
+                    (multi?.anySpaceSucceeded != true &&
+                        (multi?.anyCompanionEncodeFailed == true || diagnostics?.queryEncoded == false)) ->
                     SemanticSearchState.MODEL_NOT_READY
                 diagnostics?.indexState == com.renyxin.localalbum.core.search.SemanticSearcher.IndexState.SPACE_MISMATCH &&
                     multi?.anySpaceSucceeded != true ->
@@ -1795,8 +1809,10 @@ class AlbumRepository(
                 mediaItem = entity.toMediaItem(),
                 similarity = hit.displayScore,
                 initialSeekMs = hit.bestTimestampMs,
+                tier = hit.tier,
+                matchSource = hit.matchSource,
             )
-        }.take(requestedLimit)
+        }.take(candidateLimit)
         _lastSemanticQuery.value = trimmed
         _semanticSearchResults.value = semanticResults
         _semanticSearchState.value = if (semanticResults.isNotEmpty()) SemanticSearchState.SUCCESS else SemanticSearchState.NO_RESULTS

@@ -37,10 +37,40 @@ from localalbum_scanner.pipeline import (
     BatchConfig,
     ScanTuningConfig,
 )
+from urllib.parse import quote
 from localalbum_scanner.protocol import (
     DEFAULT_IGNORE_DIR_NAMES,
     validate_library_root_non_nested,
 )
+from localalbum_scanner.transport import SmbTransport, is_smb_uri, parse_smb_uri
+
+
+def _sanitize_smb_display_uri(raw_uri: str) -> str:
+    try:
+        info = parse_smb_uri(raw_uri)
+    except ValueError:
+        return raw_uri
+    base = info["normalized_uri"]
+    user = info.get("username")
+    if user:
+        prefix = f"smb://{user}@"
+        return base.replace("smb://", prefix, 1)
+    return str(base)
+
+
+def _format_smb_uri(info: Mapping[str, Any], subdir: str, *, include_creds: bool = True) -> str:
+    host = str(info["server"])
+    port = int(info.get("port") or 445)
+    share = quote(str(info["share"]), safe="")
+    auth = ""
+    if include_creds and (info.get("username") is not None or info.get("password") is not None):
+        u = quote(str(info.get("username") or ""), safe="")
+        p = info.get("password")
+        auth = f"{u}:{quote(str(p), safe='')}@" if p is not None else f"{u}@"
+    host_port = f"{host}:{port}" if port != 445 else host
+    base = f"smb://{auth}{host_port}/{share}"
+    clean_sub = "/".join(quote(seg, safe="") for seg in str(subdir or "").split("/") if seg)
+    return f"{base}/{clean_sub}" if clean_sub else base
 from localalbum_scanner.rate_tracker import SlidingRateTracker, format_rate_value
 
 logger = logging.getLogger(__name__)
@@ -485,6 +515,12 @@ class WebConsoleService:
 
     def _enrich_library_dict(self, lib: LibraryEntry) -> dict[str, Any]:
         d = lib.to_dict()
+        if is_smb_uri(lib.path):
+            d["exists"] = True
+            d["hasLocalAlbum"] = True
+            d["isRemote"] = True
+            d["displayPath"] = _sanitize_smb_display_uri(lib.path)
+            return d
         p = Path(lib.path)
         exists = False
         has_meta = False
@@ -495,6 +531,8 @@ class WebConsoleService:
             pass
         d["exists"] = exists
         d["hasLocalAlbum"] = has_meta
+        d["isRemote"] = False
+        d["displayPath"] = lib.path
         return d
 
     def list_libraries(self) -> dict[str, Any]:
@@ -504,7 +542,16 @@ class WebConsoleService:
     def add_library(self, raw_path: str, *, alias: str = "") -> dict[str, Any]:
         if not isinstance(raw_path, str) or not raw_path.strip():
             raise BadRequestError("Library path must be a non-empty string")
-        resolved = str(Path(raw_path).expanduser().resolve(strict=False))
+        if is_smb_uri(raw_path):
+            try:
+                smb_info = parse_smb_uri(raw_path)
+            except ValueError as exc:
+                raise BadRequestError(str(exc)) from exc
+            resolved = str(smb_info["normalized_uri"])
+            default_alias = str(smb_info["alias"])
+        else:
+            resolved = str(Path(raw_path).expanduser().resolve(strict=False))
+            default_alias = Path(resolved).name or resolved
         with self._lock:
             existing_paths = [lib.path for lib in self._libraries]
             try:
@@ -514,19 +561,25 @@ class WebConsoleService:
             entry = LibraryEntry(
                 id=f"lib-{uuid.uuid4().hex[:12]}",
                 path=resolved,
-                alias=alias.strip() or Path(resolved).name or resolved,
+                alias=alias.strip() or default_alias,
                 added_at_ms=self._now_ms(),
             )
             self._libraries.append(entry)
             self._save_config_unlocked()
-            return {"library": entry.to_dict(), "libraries": [l.to_dict() for l in self._libraries]}
+            return {"library": self._enrich_library_dict(entry), "libraries": [self._enrich_library_dict(l) for l in self._libraries]}
 
     def remove_library(self, *, library_id: str | None = None, path: str | None = None) -> dict[str, Any]:
         if not library_id and not path:
             raise BadRequestError("Must provide library_id or path to delete")
-        norm_path = (
-            str(Path(path).expanduser().resolve(strict=False)) if path else None
-        )
+        if path and is_smb_uri(path):
+            try:
+                norm_path: str | None = str(parse_smb_uri(path)["normalized_uri"])
+            except ValueError:
+                norm_path = path.strip()
+        elif path:
+            norm_path = str(Path(path).expanduser().resolve(strict=False))
+        else:
+            norm_path = None
         with self._lock:
             kept: list[LibraryEntry] = []
             removed: LibraryEntry | None = None
@@ -736,7 +789,83 @@ class WebConsoleService:
                 ("根目录 (/)", Path("/")),
             ):
                 _add(label, cand)
+        with self._lock:
+            smb_libs = [lib.path for lib in self._libraries if is_smb_uri(lib.path)]
+        for raw_smb in smb_libs:
+            try:
+                info = parse_smb_uri(raw_smb)
+            except ValueError:
+                continue
+            share_uri = _format_smb_uri(info, "", include_creds=True)
+            share_label = f"SMB ({info['server']}/{info['share']})"
+            if share_uri not in seen:
+                seen.add(share_uri)
+                roots.append({"label": share_label, "path": share_uri})
+            full_uri = _format_smb_uri(info, info.get("subdir", ""), include_creds=True)
+            if full_uri not in seen:
+                seen.add(full_uri)
+                roots.append({"label": f"SMB 库 ({info['alias']})", "path": full_uri})
         return {"roots": roots, "home": str(home)}
+
+    def _list_smb_dirs(
+        self,
+        raw_uri: str,
+        *,
+        show_hidden: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            info = parse_smb_uri(raw_uri)
+        except ValueError as exc:
+            raise BadRequestError(str(exc)) from exc
+        subdir = str(info.get("subdir") or "")
+        transport = SmbTransport(
+            server=info["server"],
+            share=info["share"],
+            subdir=subdir,
+            port=int(info["port"]),
+            username=info["username"],
+            password=info["password"],
+            read_only=True,
+        )
+        try:
+            child_dirs = transport.list_child_dirs("", show_hidden=show_hidden)
+            has_cur_lib = transport.exists(".localalbum/library.json")
+        except FileNotFoundError as exc:
+            raise ResourceNotFoundError(f"SMB 目录不存在: {exc}") from exc
+        except RuntimeError as exc:
+            raise BadRequestError(str(exc)) from exc
+        except OSError as exc:
+            raise BadRequestError(f"连接 SMB 共享失败: {exc}") from exc
+
+        cur_uri = _format_smb_uri(info, subdir, include_creds=True)
+        if subdir:
+            parent_sub = subdir.rsplit("/", 1)[0] if "/" in subdir else ""
+            parent_uri: str | None = _format_smb_uri(info, parent_sub, include_creds=True)
+        else:
+            parent_uri = None
+
+        entries = [
+            {
+                "name": d["name"],
+                "path": _format_smb_uri(
+                    info,
+                    f"{subdir}/{d['relPath']}" if subdir else str(d["relPath"]),
+                    include_creds=True,
+                ),
+                "isDir": True,
+                "hasLocalAlbum": bool(d.get("hasLocalAlbum", False)),
+                "hasModelManifest": False,
+            }
+            for d in child_dirs
+        ]
+        return {
+            "currentPath": cur_uri,
+            "parentPath": parent_uri,
+            "hasLocalAlbum": has_cur_lib,
+            "isRemote": True,
+            "entries": entries[:400],
+            "truncated": len(entries) > 400,
+        }
 
     def list_fs_dirs(
         self,
@@ -745,6 +874,8 @@ class WebConsoleService:
         include_csv: bool = False,
         show_hidden: bool = False,
     ) -> dict[str, Any]:
+        if raw_path and is_smb_uri(raw_path):
+            return self._list_smb_dirs(raw_path, show_hidden=show_hidden)
         target = Path(raw_path).expanduser() if (raw_path and raw_path.strip()) else Path.home()
         try:
             resolved = target.resolve(strict=False)
@@ -1453,6 +1584,9 @@ class WebConsoleService:
                 "mode": mode,
                 "libraryId": library_id,
                 "libraryPath": library_path,
+                "forceStages": list(payload["forceStages"])
+                if isinstance(payload.get("forceStages"), list)
+                else None,
                 "libraries": [lib.to_dict() for lib in self._libraries],
                 "scan": dict(self._scan),
                 "ignoreDirNames": list(self._ignore_dir_names),

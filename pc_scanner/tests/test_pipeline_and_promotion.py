@@ -956,3 +956,207 @@ def test_scan_tuning_config_custom_fields_and_bounds() -> None:
             ScanTuningConfig(**bad_kwargs)
 
 
+def test_stage_upgrade_clears_stale_media_domain_and_preserves_semantic_face(tmp_path: Path) -> None:
+    import json
+    from PIL import Image
+    from localalbum_scanner.cli import run_scan_command
+    from localalbum_scanner.pipeline import (
+        FaceDetection,
+        OcrResult,
+        PipelineBackends,
+        SceneResult,
+        SemanticResult,
+    )
+
+    lib_dir = tmp_path / "lib"
+    (lib_dir / "DCIM").mkdir(parents=True)
+    Image.new("RGB", (64, 64), (100, 150, 200)).save(lib_dir / "DCIM" / "p.jpg")
+
+    calls = {"sem": 0, "face": 0, "scene": 0, "ocr": 0}
+
+    class _Sem:
+        provider_id = "sem_p"
+        model_id = "xlmr"
+        model_version = 1
+        embedding_dim = 4
+        space_id = "sem:test"
+        def embed_images(self, paths):
+            calls["sem"] += len(paths)
+            return [SemanticResult(vector=[0.5, 0.5, 0.5, 0.5], space_id="sem:test", model_version=1) for _ in paths]
+
+    class _Face:
+        provider_id = "face_p"
+        model_id = "antelopev2"
+        model_version = 1
+        def detect_faces(self, paths):
+            calls["face"] += len(paths)
+            return [[FaceDetection(box_norm=(0.1, 0.1, 0.4, 0.4), embedding=[1.0, 0.0], confidence=0.95)] for _ in paths]
+
+    class _SceneV3:
+        provider_id = "scene_p"
+        model_id = "wd"
+        model_version = 3
+        def classify_scenes(self, paths):
+            calls["scene"] += len(paths)
+            return [SceneResult(scene_type="smile", media_domain="illustration", labels=["smile"], confidence=0.9) for _ in paths]
+
+    class _OcrV1:
+        provider_id = "ocr_p"
+        model_id = "ppocr"
+        model_version = 1
+        def recognize_text(self, paths):
+            calls["ocr"] += len(paths)
+            return [OcrResult(text="OLD", regions=["OLD"], confidence=0.9) for _ in paths]
+
+    run_scan_command(
+        lib_dir,
+        mode="incremental",
+        generate_thumbnails=False,
+        backends=PipelineBackends(semantic=_Sem(), face=_Face(), scene=_SceneV3(), ocr=_OcrV1()),
+    )
+    assert calls == {"sem": 1, "face": 1, "scene": 1, "ocr": 1}
+
+    # Upgrade ONLY scene (v3->v4 returning media_domain=None) and ocr (v1->v2)
+    class _SceneV4(_SceneV3):
+        model_version = 4
+        def classify_scenes(self, paths):
+            calls["scene"] += len(paths)
+            return [SceneResult(scene_type="smile", media_domain=None, labels=["smile", "微笑"], confidence=0.92) for _ in paths]
+
+    class _OcrV2(_OcrV1):
+        model_version = 2
+        def recognize_text(self, paths):
+            calls["ocr"] += len(paths)
+            return [OcrResult(text="NEW_BGR", regions=["NEW_BGR"], confidence=0.96) for _ in paths]
+
+    summary = run_scan_command(
+        lib_dir,
+        mode="stage-upgrade",
+        generate_thumbnails=False,
+        backends=PipelineBackends(semantic=_Sem(), face=_Face(), scene=_SceneV4(), ocr=_OcrV2()),
+    )
+    assert calls == {"sem": 1, "face": 1, "scene": 2, "ocr": 2}
+
+    from localalbum_scanner.compactor import Compactor
+    from localalbum_scanner.transport import LocalFsTransport
+
+    payload, manifest = Compactor(LocalFsTransport(lib_dir)).load_current_snapshot()
+    assert manifest is not None and manifest.snapshotVersion == summary["snapshotVersion"]
+    media_row = payload.media[0]
+    fts_row = payload.fts[0]
+
+    assert "mediaDomain" not in media_row  # stale "illustration" cleared!
+    assert media_row["ocrText"] == "NEW_BGR"
+    assert "微笑" in media_row["aiLabels"]
+    assert "NEW_BGR" in fts_row["ftsText"] and "微笑" in fts_row["ftsText"]
+    assert len(payload.embeddings) == 1 and len(payload.faces) == 1  # untouched semantic & face preserved!
+
+
+def test_web_console_accepts_smb_library_uri(tmp_path: Path, monkeypatch) -> None:
+    from localalbum_scanner.transport import SmbTransport
+    from localalbum_scanner.web_app import WebConsoleConfig, WebConsoleService
+
+    svc = WebConsoleService(
+        config=WebConsoleConfig(config_path=tmp_path / "console.json", run_scans_inline=True)
+    )
+    added = svc.add_library("smb://192.168.8.1/Renyxin7/Media/Gallery")
+    assert added["library"]["path"] == "smb://192.168.8.1/Renyxin7/Media/Gallery"
+    assert added["library"]["alias"] == "Gallery"
+    assert added["library"]["isRemote"] is True
+    assert added["library"]["exists"] is True
+
+    roots = svc.list_fs_roots()
+    assert any(r["path"] == "smb://192.168.8.1/Renyxin7" for r in roots["roots"])
+
+    monkeypatch.setattr(
+        SmbTransport,
+        "list_child_dirs",
+        lambda self, rel_dir="", *, show_hidden=False: [
+            {"name": "Gallery", "relPath": "Gallery", "hasLocalAlbum": True},
+        ],
+    )
+    monkeypatch.setattr(SmbTransport, "exists", lambda self, rel_path: False)
+    listing = svc.list_fs_dirs("smb://192.168.8.1/Renyxin7/Media")
+    assert listing["isRemote"] is True
+    assert listing["currentPath"] == "smb://192.168.8.1/Renyxin7/Media"
+    assert listing["parentPath"] == "smb://192.168.8.1/Renyxin7"
+    assert listing["entries"] == [
+        {
+            "name": "Gallery",
+            "path": "smb://192.168.8.1/Renyxin7/Media/Gallery",
+            "isDir": True,
+            "hasLocalAlbum": True,
+            "hasModelManifest": False,
+        }
+    ]
+
+
+def test_image_pipeline_runner_2batch_prefetch_and_cancel_cleanup(tmp_path: Path) -> None:
+    import threading
+    from PIL import Image
+    from localalbum_scanner.pipeline import (
+        BatchConfig,
+        ImagePipelineRunner,
+        MediaWorkItem,
+        PipelineBackends,
+        ScanTuningConfig,
+        SceneResult,
+    )
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    for i in range(5):
+        Image.new("RGB", (32, 32), (i * 40, 80, 120)).save(src_dir / f"img_{i}.jpg")
+
+    class _RemoteLikeTransport:
+        # Deliberately omit resolve_local_read_path to exercise prefetch_depth=2 remote path
+        def stream_to_file(self, rel_path: str, local_path: Path) -> int:
+            data = (src_dir / rel_path).read_bytes()
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            local_path.write_bytes(data)
+            return len(data)
+
+        def write_bytes_atomic(self, rel_path: str, data: bytes) -> None:
+            return None
+
+    class _SceneStub:
+        provider_id = "scene_p"
+        model_id = "wd"
+        model_version = 1
+
+        def classify_scenes(self, paths):
+            return [SceneResult(scene_type="outdoor", labels=["outdoor"], confidence=0.9) for _ in paths]
+
+    runner = ImagePipelineRunner(
+        PipelineBackends(scene=_SceneStub()),
+        batch_config=BatchConfig(device="cpu", batch_size=1, ocr_batch_size=1),
+        tuning=ScanTuningConfig.from_dict({"decodeWorkers": 2}),
+    )
+    items = [MediaWorkItem(media_key=f"{i:064x}", rel_path=f"img_{i}.jpg") for i in range(5)]
+
+    scratch_root = tmp_path / "scratch"
+    res = runner.run_batches(_RemoteLikeTransport(), items, base_tmp=scratch_root)
+    assert len(res) == 5
+    assert list(scratch_root.iterdir()) == []
+
+    cancel_ev = threading.Event()
+    seen_batches: list[int] = []
+
+    def _cancel_after_one(b_idx: int, _total: int, _b_res) -> None:
+        seen_batches.append(b_idx)
+        if b_idx == 1:
+            cancel_ev.set()
+
+    res_cancelled = runner.run_batches(
+        _RemoteLikeTransport(),
+        items,
+        base_tmp=scratch_root,
+        cancel_event=cancel_ev,
+        on_batch_summary=_cancel_after_one,
+    )
+    assert len(res_cancelled) == 2
+    assert seen_batches == [0, 1]
+    assert list(scratch_root.iterdir()) == []
+
+
+

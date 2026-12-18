@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "localalbum-scanner"
-version = "0.4.0"
+version = "0.4.1"
 description = "Cross-platform PC companion scanner, AI pipeline, and LAN upgrade service for LocalAlbum portable libraries"
 requires-python = ">=3.10"
 dependencies = [
@@ -47,6 +47,9 @@ include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+localalbum_scanner = ["data/*.csv"]
 
 [tool.setuptools.data-files]
 "share/localalbum-scanner/web/static" = [

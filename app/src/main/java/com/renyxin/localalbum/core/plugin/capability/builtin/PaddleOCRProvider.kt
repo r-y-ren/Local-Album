@@ -53,19 +53,19 @@ class PaddleOCRProvider(
          * 无需填充；原固定 320 宽在行宽超过 6.7:1 后水平压扁，长文本行字形失真丢字。
          */
         private const val REC_IMG_MAX_W = 1280
-        private const val DET_THRESH = 0.3f
+        private const val DET_THRESH = 0.2f
         private const val MIN_BOX_AREA = 100
         /** 概率图坐标下检测框的最短边（官方 det_db_min_size≈3），滤表格线/下划线。 */
         private const val MIN_BOX_SIDE = 3
         private const val MIN_REC_BOX_WIDTH = 12
         private const val MIN_REC_BOX_HEIGHT = 10
         /**
-         * DB unclip 外扩系数（官方 det_db_unclip_ratio=1.6）：DB 概率图是收缩过的
-         * 文本区，按 offset = 面积×ratio/周长 外扩才能覆盖完整字形。
+         * DB unclip 外扩系数（对齐 PP-OCRv6_small_det inference.yml 的 unclip_ratio=1.4）：
+         * DB 概率图是收缩过的文本区，按 offset = 面积×ratio/周长 外扩覆盖完整字形。
          */
-        private const val UNCLIP_RATIO = 1.6f
-        /** 框内平均概率阈值（官方 det_db_box_thresh=0.6），过滤背景纹理误检。 */
-        private const val BOX_SCORE_THRESH = 0.6f
+        private const val UNCLIP_RATIO = 1.4f
+        /** 框内平均概率阈值（对齐 PP-OCRv6_small_det inference.yml 的 box_thresh=0.45），过滤背景纹理误检。 */
+        private const val BOX_SCORE_THRESH = 0.45f
         // 预处理等比缩放后短边/右侧的填充色 = ImageNet 均值（与官方"归一化后补 0"等价）
         /** OCR 解码源图的最长边上限：识别 crop 取自源图，上限直接决定小字可读性。 */
         private const val DECODE_MAX_DIM = 2048
@@ -77,12 +77,13 @@ class PaddleOCRProvider(
         /** 文本行识别微批大小（按宽高比排序分桶，不支持动态 batch 时自动回退单行推理）。 */
         private const val REC_BATCH_SIZE = 4
 
-        // 检测使用 ImageNet 归一化
+        // 检测使用 PaddleOCR 官方 BGR 通道序 + ImageNet mean/std 归一化
+        // （PP-OCRv6_small_det_infer/inference.yml: DecodeImage img_mode=BGR）
         private val DET_MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
         private val DET_STD = floatArrayOf(0.229f, 0.224f, 0.225f)
-        private val DET_LUT_R = FloatArray(256) { (it / 255f - DET_MEAN[0]) / DET_STD[0] }
-        private val DET_LUT_G = FloatArray(256) { (it / 255f - DET_MEAN[1]) / DET_STD[1] }
-        private val DET_LUT_B = FloatArray(256) { (it / 255f - DET_MEAN[2]) / DET_STD[2] }
+        private val DET_LUT_C0 = FloatArray(256) { (it / 255f - DET_MEAN[0]) / DET_STD[0] }
+        private val DET_LUT_C1 = FloatArray(256) { (it / 255f - DET_MEAN[1]) / DET_STD[1] }
+        private val DET_LUT_C2 = FloatArray(256) { (it / 255f - DET_MEAN[2]) / DET_STD[2] }
         private val REC_NORM_LUT = FloatArray(256) { it / 127.5f - 1f }
         // PP-OCRv5 多语言字典（18383 字符），配合 PP-OCRv5_mobile_rec 模型（输出 18385 类 = 18384 字符 + 1 blank）。
         // 原 ppocr_keys_v1.txt 仅 6623 字符（PP-OCRv4），与 PP-OCRv5 模型输出维度不匹配，
@@ -365,7 +366,7 @@ class PaddleOCRProvider(
         return regions
     }
 
-    /** 检测预处理：NCHW，ImageNet 归一化（单遍 256 项 LUT + 批量写入 DirectBuffer，避免数百万次 JNI put） */
+    /** 检测预处理：NCHW（BGR 通道序，对齐 PaddleOCR DecodeImage），ImageNet 归一化（单遍 LUT） */
     internal fun preprocessDet(bitmap: Bitmap): java.nio.FloatBuffer {
         val w = bitmap.width
         val h = bitmap.height
@@ -373,16 +374,16 @@ class PaddleOCRProvider(
         val px = IntArray(planeSize)
         bitmap.getPixels(px, 0, w, 0, 0, w, h)
         val floats = FloatArray(planeSize * 3)
-        val lutR = DET_LUT_R
-        val lutG = DET_LUT_G
-        val lutB = DET_LUT_B
-        val gOffset = planeSize
-        val bOffset = planeSize * 2
+        val lutC0 = DET_LUT_C0
+        val lutC1 = DET_LUT_C1
+        val lutC2 = DET_LUT_C2
+        val c1Offset = planeSize
+        val c2Offset = planeSize * 2
         for (i in 0 until planeSize) {
             val p = px[i]
-            floats[i] = lutR[(p shr 16) and 0xFF]
-            floats[gOffset + i] = lutG[(p shr 8) and 0xFF]
-            floats[bOffset + i] = lutB[p and 0xFF]
+            floats[i] = lutC0[p and 0xFF]                  // B -> channel 0
+            floats[c1Offset + i] = lutC1[(p shr 8) and 0xFF] // G -> channel 1
+            floats[c2Offset + i] = lutC2[(p shr 16) and 0xFF] // R -> channel 2
         }
         val buf = ByteBuffer.allocateDirect(planeSize * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         buf.put(floats)
@@ -493,7 +494,7 @@ class PaddleOCRProvider(
         return mapped.toTypedArray()
     }
 
-    /** 批量识别预处理：NCHW，归一化到 [-1,1]，右侧不足 maxW 部分补 0.0f（单遍 LUT）。 */
+    /** 批量识别预处理：NCHW（BGR 通道序，对齐 PaddleOCR），归一化到 [-1,1]，右侧不足 maxW 部分补 0.0f。 */
     internal fun preprocessRecBatch(bitmaps: List<Bitmap>, maxW: Int): java.nio.FloatBuffer {
         val b = bitmaps.size
         val h = REC_IMG_H
@@ -505,20 +506,20 @@ class PaddleOCRProvider(
             val w = bitmap.width.coerceAtMost(maxW)
             val px = IntArray(w * h)
             bitmap.getPixels(px, 0, w, 0, 0, w, h)
-            val rBase = batchIdx * sampleSize
-            val gBase = rBase + planeSize
-            val bBase = gBase + planeSize
+            val c0Base = batchIdx * sampleSize
+            val c1Base = c0Base + planeSize
+            val c2Base = c1Base + planeSize
             for (y in 0 until h) {
                 val srcRow = y * w
                 val dstRow = y * maxW
-                val rRow = rBase + dstRow
-                val gRow = gBase + dstRow
-                val bRow = bBase + dstRow
+                val c0Row = c0Base + dstRow
+                val c1Row = c1Base + dstRow
+                val c2Row = c2Base + dstRow
                 for (x in 0 until w) {
                     val p = px[srcRow + x]
-                    arr[rRow + x] = lut[(p shr 16) and 0xFF]
-                    arr[gRow + x] = lut[(p shr 8) and 0xFF]
-                    arr[bRow + x] = lut[p and 0xFF]
+                    arr[c0Row + x] = lut[p and 0xFF]
+                    arr[c1Row + x] = lut[(p shr 8) and 0xFF]
+                    arr[c2Row + x] = lut[(p shr 16) and 0xFF]
                 }
             }
         }
@@ -528,7 +529,7 @@ class PaddleOCRProvider(
         return buf
     }
 
-    /** 识别预处理：NCHW，归一化到 [-1,1] (x/127.5 - 1)，单遍 LUT + 批量写入 DirectBuffer */
+    /** 识别预处理：NCHW（BGR 通道序），归一化到 [-1,1] (x/127.5 - 1)，单遍 LUT + 批量写入 DirectBuffer */
     internal fun preprocessRec(bitmap: Bitmap): java.nio.FloatBuffer {
         val w = bitmap.width
         val h = bitmap.height
@@ -537,13 +538,13 @@ class PaddleOCRProvider(
         bitmap.getPixels(px, 0, w, 0, 0, w, h)
         val floats = FloatArray(planeSize * 3)
         val lut = REC_NORM_LUT
-        val gOffset = planeSize
-        val bOffset = planeSize * 2
+        val c1Offset = planeSize
+        val c2Offset = planeSize * 2
         for (i in 0 until planeSize) {
             val p = px[i]
-            floats[i] = lut[(p shr 16) and 0xFF]
-            floats[gOffset + i] = lut[(p shr 8) and 0xFF]
-            floats[bOffset + i] = lut[p and 0xFF]
+            floats[i] = lut[p and 0xFF]
+            floats[c1Offset + i] = lut[(p shr 8) and 0xFF]
+            floats[c2Offset + i] = lut[(p shr 16) and 0xFF]
         }
         val buf = ByteBuffer.allocateDirect(planeSize * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         buf.put(floats)

@@ -56,7 +56,7 @@ from localalbum_scanner.workspace import (
     sweep_orphaned_session_workspaces,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.4.1"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # transport
@@ -66,6 +66,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "TransportError": ("localalbum_scanner.transport", "TransportError"),
     "TransportReadOnlyError": ("localalbum_scanner.transport", "TransportReadOnlyError"),
     "TransportFileStat": ("localalbum_scanner.transport", "TransportFileStat"),
+    "is_smb_uri": ("localalbum_scanner.transport", "is_smb_uri"),
+    "parse_smb_uri": ("localalbum_scanner.transport", "parse_smb_uri"),
+    "open_library_transport": ("localalbum_scanner.transport", "open_library_transport"),
     # lease
     "DEFAULT_LEASE_TTL_MS": ("localalbum_scanner.lease", "DEFAULT_LEASE_TTL_MS"),
     "DEFAULT_LEASE_HEARTBEAT_INTERVAL_MS": (

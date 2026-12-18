@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-18
+
+### Added
+
+- **Native Remote SMB (`smb://`) Mounting & Selective `stage-upgrade` (`pc_scanner`)**: Added `SmbTransport` remote share mounting and directory browsing (`连接 SMB 共享…`) directly inside the Web Console with OpenWrt/guest `ksmbd` support, 4-worker parallel BFS discovery reading cached `smb_info`, selective `--force-stages` / `stage-upgrade` execution, audio-only ASR fast path, and partial timeline marker merging preserving untouched marker kinds.
+- **Unified AI Plugin & Text Companion Management (Full & UI)**: Unified `text_package.zip` offline importing into the existing **本地导入模型包 (.zip)** flow (`PluginManagerScreen`, `PluginViewModel`, `TextCompanionRegistry`) and added a dedicated **文本伴侣** slot entry under **AI 模型列表** to inspect embedding dimensions/sizes and remove companion packs cleanly.
+- **Built-In WD-Tagger EN→ZH Translation Table**: Bundled `pc_scanner/src/localalbum_scanner/data/wd_tag_translations_zh.csv` (`1,466` unique mappings) into `localalbum-scanner` and `WdTaggerOnnxSceneBackend` (`modelVersion = 4`).
+- **Clearer Download & Text Companion Documentation**: Added top-of-README bilingual download/model quick-reference tables (`README.md`) and explicit notices across `README.md`, `docs/PC_COMPANION_GUIDE*.md`, `docs/ANDROID_GUIDE*.md`, and `pc_scanner/README.md` stating that semantic search against PC-upgraded libraries requires the matching `text_package.zip` text companion package on the phone.
+
+### Changed
+
+- **Adaptive Tiered Semantic Search & Mode Switching (`HybridSearchRanker`, `SemanticSearcher`, `SearchScreen`)**: Improved candidate merging, adaptive tiered thresholding, and single unified pagination controls across local and PC-upgraded external libraries, plus working **智能混合 / 纯视觉** mode toggles.
+- **Remote SMB & GPU Pipeline Throughput (`pc_scanner`)**: Added unchanged-table snapshot shard reuse with reference-protected pruning (`SnapshotWriter`, `cli.py`), 2-batch remote prefetch + persistent decode pool (`ImagePipelineRunner`), `1 MiB` SMB streaming chunks, `smbprotocol` per-packet `INFO` log suppression, and GPU adaptive sub-batching (`WD-EVA02-Large <= 8` with automatic OOM halving fallback, `PP-OCR Det <= 8`).
+- **High-Fidelity Text Companion Export**: Defaulted `export_pc_model_suite.py` Android companion encoding to `fp16_weights` (FP16 weights with FP32 compute, >0.9999 fidelity under 1 GiB) with `nfkcNormalize: true`.
+
+### Fixed
+
+- **AI Recognition Accuracy**: Auto-loaded 560-dim SenseVoice-Small CMVN from ONNX `custom_metadata_map` (`parse_onnx_metadata_cmvn`); aligned PP-OCRv6 Det + v5 Rec RGB→BGR channel order, 32-multiple padding, OpenCV `minAreaRect` tilted crops, and thresholds across PC & Android; removed the false `len(generals) >= 4 -> "illustration"` heuristic in `decode_wd_tagger_probs`; auto-detected `Precompiled`/`NFKC` normalizers in `SentencePieceTokenizer` (`nfkcNormalize`).
+- **Media Viewer & Search Stability**: Fixed non-functional video sharing (including external/SMB videos cached via `ExternalShareCache`), fixed video smart-timeline bubble UI disappearing mid-interaction, fixed empty "相似图片" results across multi-space/PC embeddings, and eliminated spurious "语义模型已切换需重建索引" prompts.
+- **OpenWrt / SMB Connection Resilience**: Hardened `SmbConnectionPool`, `SmbStorageBackend`, and `PortableMediaCoilFetcher` against transient SMB disconnects and stale idle sessions.
+
 ## [0.4.0] - 2026-12-15
 
 ### Added

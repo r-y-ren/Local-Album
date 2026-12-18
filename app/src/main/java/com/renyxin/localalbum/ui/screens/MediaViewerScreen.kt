@@ -55,6 +55,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +67,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import me.saket.telephoto.zoomable.coil.ZoomableAsyncImage
@@ -87,6 +89,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items as rowItems
 import androidx.compose.foundation.lazy.itemsIndexed as rowItemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -247,6 +250,7 @@ fun MediaViewerScreen(
     var showSimilarDialog by remember { mutableStateOf(false) }
     var similarLoading by remember { mutableStateOf(false) }
     var similarItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var sharingPath by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
 
     val favoriteOverrides = remember { mutableStateMapOf<String, Boolean>() }
@@ -867,6 +871,11 @@ fun MediaViewerScreen(
                     initialSeekMs = initialSeekMs?.takeIf { it >= 0L && item.filePath == initialPath },
                     loadVideoMarkers = loadVideoMarkers,
                     onSeekTo = onVideoSeekTo,
+                    keepChromeOpen = sharingPath != null ||
+                        showDeleteConfirm ||
+                        showExifDialog ||
+                        showOcrDialog ||
+                        showSimilarDialog,
                 )
             }
         }
@@ -946,68 +955,85 @@ fun MediaViewerScreen(
                         }
                     }
                     // Share button
-                    IconButton(onClick = {
-                        val targetPath = currentItem.filePath
-                        val targetType = currentItem.type
-                        if (MediaLocator.isExternalPath(targetPath)) {
-                            val cache = resolvedShareCache
-                            if (cache == null) {
-                                Toast.makeText(context, "无法生成分享链接", Toast.LENGTH_SHORT).show()
-                                return@IconButton
-                            }
-                            coroutineScope.launch {
-                                val cachedFile = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                    cache.getOrFetch(targetPath)
+                    val isSharingCurrent = sharingPath != null
+                    IconButton(
+                        enabled = !isSharingCurrent,
+                        onClick = {
+                            val targetPath = currentItem.filePath
+                            val targetType = currentItem.type
+                            if (MediaLocator.isExternalPath(targetPath)) {
+                                val cache = resolvedShareCache
+                                if (cache == null) {
+                                    Toast.makeText(context, "无法生成分享链接", Toast.LENGTH_SHORT).show()
+                                    return@IconButton
                                 }
-                                val shareUri = cachedFile?.let { file ->
-                                    runCatching {
-                                        FileProvider.getUriForFile(
-                                            context,
-                                            "${context.packageName}.fileprovider",
-                                            file,
-                                        )
-                                    }.getOrNull()
+                                sharingPath = targetPath
+                                coroutineScope.launch {
+                                    val slowNoticeJob = launch {
+                                        kotlinx.coroutines.delay(350L)
+                                        val msg = if (targetType == MediaType.VIDEO) "正在准备分享视频…" else "正在准备分享…"
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                    try {
+                                        val cachedFile = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                            cache.getOrFetch(targetPath)
+                                        }
+                                        slowNoticeJob.cancel()
+                                        val shareUri = cachedFile?.let { file ->
+                                            runCatching {
+                                                FileProvider.getUriForFile(
+                                                    context,
+                                                    "${context.packageName}.fileprovider",
+                                                    file,
+                                                )
+                                            }.getOrNull()
+                                        }
+                                        if (shareUri == null) {
+                                            Toast.makeText(context, "无法生成分享链接", Toast.LENGTH_SHORT).show()
+                                            return@launch
+                                        }
+                                        launchSingleMediaShare(context, shareUri, targetPath, targetType)
+                                    } finally {
+                                        slowNoticeJob.cancel()
+                                        if (sharingPath == targetPath) {
+                                            sharingPath = null
+                                        }
+                                    }
                                 }
+                            } else {
+                                val localFile = File(targetPath)
+                                if (!localFile.isFile) {
+                                    Toast.makeText(context, "文件不存在，无法分享", Toast.LENGTH_SHORT).show()
+                                    return@IconButton
+                                }
+                                val shareUri = runCatching {
+                                    FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.fileprovider",
+                                        localFile,
+                                    )
+                                }.getOrNull()
                                 if (shareUri == null) {
                                     Toast.makeText(context, "无法生成分享链接", Toast.LENGTH_SHORT).show()
-                                    return@launch
+                                    return@IconButton
                                 }
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = if (targetType == MediaType.IMAGE) "image/*" else "video/*"
-                                    putExtra(Intent.EXTRA_STREAM, shareUri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                runCatching {
-                                    context.startActivity(Intent.createChooser(shareIntent, "分享媒体"))
-                                }
+                                launchSingleMediaShare(context, shareUri, targetPath, targetType)
                             }
+                        },
+                    ) {
+                        if (isSharingCurrent) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                            )
                         } else {
-                            val shareUri = runCatching {
-                                FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    File(targetPath),
-                                )
-                            }.getOrNull()
-                            if (shareUri == null) {
-                                Toast.makeText(context, "无法生成分享链接", Toast.LENGTH_SHORT).show()
-                                return@IconButton
-                            }
-                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = if (targetType == MediaType.IMAGE) "image/*" else "video/*"
-                                putExtra(Intent.EXTRA_STREAM, shareUri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            runCatching {
-                                context.startActivity(Intent.createChooser(shareIntent, "分享媒体"))
-                            }
+                            Icon(
+                                Icons.Default.Share,
+                                contentDescription = "分享",
+                                tint = Color.White,
+                            )
                         }
-                    }) {
-                        Icon(
-                            Icons.Default.Share,
-                            contentDescription = "分享",
-                            tint = Color.White,
-                        )
                     }
                     // Favorite button
                     val isFavorite = favoriteOverrides[currentItem.filePath] ?: currentItem.isFavorite
@@ -1283,6 +1309,7 @@ internal fun VideoContent(
     loadVideoMarkers: (suspend (String) -> List<VideoTimelineMarker>)? = null,
     onSeekTo: ((Long) -> Unit)? = null,
     playerFactory: ((Context) -> androidx.media3.common.Player)? = null,
+    keepChromeOpen: Boolean = false,
 ) {
     val context = LocalContext.current
 
@@ -1301,6 +1328,11 @@ internal fun VideoContent(
     var playbackSpeed by remember { mutableFloatStateOf(1f) }
     // 标记用户是否正在拖拽进度条，避免轮询与手动拖拽冲突导致位置跳变
     var isUserSeeking by remember { mutableStateOf(false) }
+    var speedMenuExpanded by remember { mutableStateOf(false) }
+    var chromeInteractionToken by remember { mutableIntStateOf(0) }
+    var isMarkerInteracting by remember { mutableStateOf(false) }
+    var isControlBarPressed by remember { mutableStateOf(false) }
+    val bumpChromeInteraction: () -> Unit = { chromeInteractionToken++ }
     var pendingInitialSeekMs by remember(filePath, initialSeekMs) {
         mutableStateOf(initialSeekMs?.takeIf { it >= 0L })
     }
@@ -1446,15 +1478,21 @@ internal fun VideoContent(
         }
     }
 
-    // 自动隐藏 chrome：仅播放中的视频页启动 3s 计时（暂停/海报/重播态常驻；图片页不受影响）
-    LaunchedEffect(chromeVisible, isPlaying, isCurrentPage) {
-        if (chromeVisible && isPlaying && isCurrentPage) {
-            kotlinx.coroutines.delay(3000)
+    // 自动隐藏 chrome：仅播放中的视频页启动 4s 计时；任何控制栏/标记气泡交互期间暂停计时并在结束后重置
+    val holdChromeOpen = keepChromeOpen ||
+        isUserSeeking ||
+        isMarkerInteracting ||
+        isControlBarPressed ||
+        speedMenuExpanded
+    LaunchedEffect(chromeVisible, isPlaying, isCurrentPage, holdChromeOpen, chromeInteractionToken) {
+        if (chromeVisible && isPlaying && isCurrentPage && !holdChromeOpen) {
+            kotlinx.coroutines.delay(4000)
             onChromeAutoHide()
         }
     }
 
     val jumpToMarker: (VideoTimelineMarker) -> Unit = { marker ->
+        bumpChromeInteraction()
         val clamped = if (duration > 0L) {
             marker.timestampMs.coerceIn(0L, duration)
         } else {
@@ -1593,6 +1631,8 @@ internal fun VideoContent(
                 markers = markers,
                 currentPositionMs = currentPosition,
                 onMarkerClick = jumpToMarker,
+                onInteractingChanged = { isMarkerInteracting = it },
+                onInteractionPulse = bumpChromeInteraction,
             )
         }
 
@@ -1603,12 +1643,23 @@ internal fun VideoContent(
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
-            var speedMenuExpanded by remember { mutableStateOf(false) }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .background(Color.Black.copy(alpha = 0.68f))
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val anyPressed = event.changes.any { it.pressed }
+                                if (anyPressed != isControlBarPressed || event.type == PointerEventType.Press) {
+                                    isControlBarPressed = anyPressed
+                                    bumpChromeInteraction()
+                                }
+                            }
+                        }
+                    }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
                 if (markers.isNotEmpty()) {
@@ -1616,6 +1667,8 @@ internal fun VideoContent(
                         markers = markers,
                         currentPositionMs = currentPosition,
                         onMarkerClick = jumpToMarker,
+                        onInteractingChanged = { isMarkerInteracting = it },
+                        onInteractionPulse = bumpChromeInteraction,
                         modifier = Modifier.padding(bottom = 6.dp),
                     )
                 }
@@ -1625,11 +1678,13 @@ internal fun VideoContent(
                         value = if (duration > 0) (currentPosition.toFloat() / duration).coerceIn(0f, 1f) else 0f,
                         onValueChange = { fraction ->
                             isUserSeeking = true
+                            bumpChromeInteraction()
                             currentPosition = (fraction * duration).toLong()
                         },
                         onValueChangeFinished = {
                             player?.seekTo(currentPosition)
                             isUserSeeking = false
+                            bumpChromeInteraction()
                         },
                         modifier = Modifier.fillMaxWidth(),
                         colors = androidx.compose.material3.SliderDefaults.colors(
@@ -1681,6 +1736,7 @@ internal fun VideoContent(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         IconButton(onClick = {
+                            bumpChromeInteraction()
                             val target = (currentPosition - 10_000L).coerceAtLeast(0L)
                             currentPosition = target
                             player?.seekTo(target)
@@ -1692,6 +1748,7 @@ internal fun VideoContent(
                             )
                         }
                         IconButton(onClick = {
+                            bumpChromeInteraction()
                             if (isPlaying) player?.pause() else player?.play()
                         }) {
                             Icon(
@@ -1702,6 +1759,7 @@ internal fun VideoContent(
                             )
                         }
                         IconButton(onClick = {
+                            bumpChromeInteraction()
                             val maxDur = duration.coerceAtLeast(0L)
                             val target = if (maxDur > 0L) (currentPosition + 10_000L).coerceAtMost(maxDur) else currentPosition + 10_000L
                             currentPosition = target
@@ -1718,7 +1776,10 @@ internal fun VideoContent(
                     // Compact speed selector pill (avoids narrow-screen crowding)
                     Box {
                         Surface(
-                            onClick = { speedMenuExpanded = true },
+                            onClick = {
+                                bumpChromeInteraction()
+                                speedMenuExpanded = true
+                            },
                             shape = RoundedCornerShape(999.dp),
                             color = Color.White.copy(alpha = if (abs(playbackSpeed - 1f) < 0.01f) 0.14f else 0.28f),
                             modifier = Modifier.defaultMinSize(minWidth = 56.dp, minHeight = 36.dp),
@@ -1754,6 +1815,7 @@ internal fun VideoContent(
                                         { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
                                     } else null,
                                     onClick = {
+                                        bumpChromeInteraction()
                                         playbackSpeed = speed
                                         player?.setPlaybackSpeed(speed)
                                         speedMenuExpanded = false
@@ -1777,6 +1839,8 @@ private fun VideoTimelineMarkerRow(
     currentPositionMs: Long,
     onMarkerClick: (VideoTimelineMarker) -> Unit,
     modifier: Modifier = Modifier,
+    onInteractingChanged: (Boolean) -> Unit = {},
+    onInteractionPulse: () -> Unit = {},
 ) {
     val activeIndex = remember(markers, currentPositionMs) {
         if (markers.isEmpty()) -1
@@ -1792,8 +1856,36 @@ private fun VideoTimelineMarkerRow(
             best
         }
     }
+    val listState = rememberLazyListState()
+    var isPointerDown by remember { mutableStateOf(false) }
+    val interacting = listState.isScrollInProgress || isPointerDown
+    LaunchedEffect(interacting) {
+        onInteractingChanged(interacting)
+        if (!interacting) {
+            onInteractionPulse()
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            onInteractingChanged(false)
+        }
+    }
     LazyRow(
-        modifier = modifier.fillMaxWidth(),
+        state = listState,
+        modifier = modifier
+            .fillMaxWidth()
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val anyPressed = event.changes.any { it.pressed }
+                        if (anyPressed != isPointerDown || event.type == PointerEventType.Press) {
+                            isPointerDown = anyPressed
+                            onInteractionPulse()
+                        }
+                    }
+                }
+            },
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         rowItemsIndexed(markers, key = { idx, it -> "$idx:${it.timestampMs}:${it.kind}" }) { idx, marker ->
@@ -1937,6 +2029,48 @@ private fun formatMediaDomain(domain: String): String {
         "screenshot" -> "屏幕截图"
         "document" -> "文档 / 资料"
         else -> domain
+    }
+}
+
+private fun launchSingleMediaShare(
+    context: Context,
+    shareUri: android.net.Uri,
+    path: String,
+    targetType: MediaType,
+) {
+    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+        type = resolveShareMimeType(path, targetType)
+        putExtra(Intent.EXTRA_STREAM, shareUri)
+        clipData = ClipData.newRawUri("", shareUri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    val chooser = Intent.createChooser(shareIntent, "分享媒体").apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    runCatching {
+        context.startActivity(chooser)
+    }.onFailure {
+        Toast.makeText(context, "无法打开系统分享", Toast.LENGTH_SHORT).show()
+    }
+}
+
+internal fun resolveShareMimeType(path: String, type: MediaType): String {
+    val ext = path.substringAfterLast('/', "").substringAfterLast('.', "").lowercase()
+    return when (ext) {
+        "mp4", "m4v" -> "video/mp4"
+        "mkv" -> "video/x-matroska"
+        "mov" -> "video/quicktime"
+        "webm" -> "video/webm"
+        "3gp" -> "video/3gpp"
+        "avi" -> "video/x-msvideo"
+        "jpg", "jpeg", "jfif" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        "heic" -> "image/heic"
+        "heif" -> "image/heif"
+        "avif" -> "image/avif"
+        else -> if (type == MediaType.IMAGE) "image/*" else "video/*"
     }
 }
 

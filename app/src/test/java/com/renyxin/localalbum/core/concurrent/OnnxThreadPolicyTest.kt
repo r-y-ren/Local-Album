@@ -173,9 +173,9 @@ class OnnxThreadPolicyTest {
             detBmp.getPixels(detPx, 0, 64, 0, 0, 64, 32)
             for (i in 0 until detPlane) {
                 val p = detPx[i]
-                assertEquals((((p shr 16 and 0xFF) / 255f) - detMean[0]) / detStd[0], detBuf.get(i), 0f)
+                assertEquals((((p and 0xFF) / 255f) - detMean[0]) / detStd[0], detBuf.get(i), 0f)
                 assertEquals((((p shr 8 and 0xFF) / 255f) - detMean[1]) / detStd[1], detBuf.get(detPlane + i), 0f)
-                assertEquals((((p and 0xFF) / 255f) - detMean[2]) / detStd[2], detBuf.get(detPlane * 2 + i), 0f)
+                assertEquals((((p shr 16 and 0xFF) / 255f) - detMean[2]) / detStd[2], detBuf.get(detPlane * 2 + i), 0f)
             }
 
             val recBuf = provider.preprocessRec(recBmp1)
@@ -184,9 +184,9 @@ class OnnxThreadPolicyTest {
             recBmp1.getPixels(recPx1, 0, 20, 0, 0, 20, 48)
             for (i in 0 until recPlane) {
                 val p = recPx1[i]
-                assertEquals((p shr 16 and 0xFF) / 127.5f - 1f, recBuf.get(i), 0f)
+                assertEquals((p and 0xFF) / 127.5f - 1f, recBuf.get(i), 0f)
                 assertEquals((p shr 8 and 0xFF) / 127.5f - 1f, recBuf.get(recPlane + i), 0f)
-                assertEquals((p and 0xFF) / 127.5f - 1f, recBuf.get(recPlane * 2 + i), 0f)
+                assertEquals((p shr 16 and 0xFF) / 127.5f - 1f, recBuf.get(recPlane * 2 + i), 0f)
             }
 
             val batchBuf = provider.preprocessRecBatch(listOf(recBmp1, recBmp2), maxW = 32)
@@ -201,14 +201,14 @@ class OnnxThreadPolicyTest {
                     assertEquals(0f, batchBuf.get(batchPlane * 2 + idx), 0f)
                 }
             }
-            // Valid columns [0..19] on sample 0 match recBuf identically
+            // Valid columns [0..19] on sample 0 match recBuf identically (BGR channel order)
             for (y in 0 until 48) {
                 for (x in 0 until 20) {
                     val p = recPx1[y * 20 + x]
                     val dst = y * 32 + x
-                    assertEquals((p shr 16 and 0xFF) / 127.5f - 1f, batchBuf.get(dst), 0f)
+                    assertEquals((p and 0xFF) / 127.5f - 1f, batchBuf.get(dst), 0f)
                     assertEquals((p shr 8 and 0xFF) / 127.5f - 1f, batchBuf.get(batchPlane + dst), 0f)
-                    assertEquals((p and 0xFF) / 127.5f - 1f, batchBuf.get(batchPlane * 2 + dst), 0f)
+                    assertEquals((p shr 16 and 0xFF) / 127.5f - 1f, batchBuf.get(batchPlane * 2 + dst), 0f)
                 }
             }
         } finally {

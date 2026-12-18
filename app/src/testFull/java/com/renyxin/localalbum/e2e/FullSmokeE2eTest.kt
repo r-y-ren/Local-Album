@@ -144,9 +144,10 @@ class FullSmokeE2eTest {
         ComposeE2eUtils.waitUntilExists(composeRule, hasSetTextAction()).performTextInput("海边日落")
         ComposeE2eUtils.pumpAndSettle(composeRule, advanceMs = 500L, cycles = 3)
 
-        // Assert semantic hit and "%" relevance score badge appear
+        // Assert semantic hit and adaptive search toolbar appear (without misleading raw cosine "%" badge)
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "beach_sunset.png").assertIsDisplayed()
-        ComposeE2eUtils.waitUntilText(composeRule, "%", substring = true).assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "按相关度").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "智能混合").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("office_desk.png").assertDoesNotExist()
     }
 

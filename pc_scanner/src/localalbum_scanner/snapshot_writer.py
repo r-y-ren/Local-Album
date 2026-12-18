@@ -93,6 +93,22 @@ def _parse_version_tuple(version: str | None) -> tuple[int, int] | None:
     return int(m.group(1)), int(m.group(2))
 
 
+def _extract_shard_snapshot_versions(shards: Sequence[SnapshotShard]) -> set[str]:
+    versions: set[str] = set()
+    prefix = f"{SNAPSHOTS_DIR_REL}/"
+    for shard in shards:
+        rel = str(shard.relPath or "")
+        if not rel.startswith(prefix):
+            continue
+        rest = rel[len(prefix) :]
+        if "/" not in rest:
+            continue
+        ver_dir = rest.split("/", 1)[0]
+        if _VERSION_RE.fullmatch(ver_dir):
+            versions.add(ver_dir)
+    return versions
+
+
 class SnapshotWriter:
     """Stages NDJSON shards in `.staging/<taskId>`, verifies checksums, and swaps manifest last."""
 
@@ -177,7 +193,12 @@ class SnapshotWriter:
             seq = 1
         return eff_ts, f"v_{eff_ts}_{seq:04d}"
 
-    def _prune_old_snapshots(self, current_version: str) -> None:
+    def _prune_old_snapshots(
+        self,
+        current_version: str,
+        *,
+        protected_versions: set[str] | None = None,
+    ) -> None:
         try:
             files = self._transport.list_rel_files(SNAPSHOTS_DIR_REL, recursive=True)
         except Exception:
@@ -202,11 +223,39 @@ class SnapshotWriter:
             key=lambda v: _parse_version_tuple(v) or (0, 0),
             reverse=True,
         )
+        protected: set[str] = set(protected_versions or ())
+        protected.add(current_version)
+        for kept_ver in sorted_versions[: self._keep_previous_snapshots]:
+            try:
+                raw_m = self._transport.read_bytes(f"{SNAPSHOTS_DIR_REL}/{kept_ver}/manifest.json")
+                kept_manifest = SnapshotManifest.from_json(raw_m.decode("utf-8"))
+                protected.update(_extract_shard_snapshot_versions(kept_manifest.shards))
+            except Exception:
+                pass
+
         for stale in sorted_versions[self._keep_previous_snapshots :]:
+            if stale in protected:
+                continue
             try:
                 self._transport.delete_tree(f"{SNAPSHOTS_DIR_REL}/{stale}")
             except Exception:
                 pass
+
+    def _try_reuse_table_shards(
+        self,
+        table_name: str,
+        baseline_manifest: SnapshotManifest | None,
+    ) -> list[SnapshotShard] | None:
+        if baseline_manifest is None:
+            return None
+        prev_shards = [s for s in baseline_manifest.shards if s.name == table_name]
+        if not prev_shards:
+            return None
+        for shard in prev_shards:
+            st = self._transport.stat(shard.relPath)
+            if st is None or getattr(st, "is_dir", False) or getattr(st, "size", -1) != shard.byteSize:
+                return None
+        return list(prev_shards)
 
     def _write_table_shards_streaming(
         self,
@@ -308,6 +357,7 @@ class SnapshotWriter:
         text_packages: Mapping[str, bytes] | None = None,
         prev_manifest: SnapshotManifest | None = None,
         on_progress: Callable[[str, int, int], None] | None = None,
+        reuse_unchanged_tables: Iterable[str] | None = None,
     ) -> SnapshotManifest:
         tid = uuid.uuid4().hex if task_id is None else task_id
         if not isinstance(tid, str) or not _TASK_ID_RE.fullmatch(tid):
@@ -342,26 +392,33 @@ class SnapshotWriter:
             self._transport.makedirs(staging_dir_rel)
 
             shards: list[SnapshotShard] = []
+            written_shards: list[SnapshotShard] = []
+            reusable_set = set(reuse_unchanged_tables or ())
             total_tables = len(SNAPSHOT_TABLE_NAMES)
             for table_idx, table_name in enumerate(SNAPSHOT_TABLE_NAMES, start=1):
                 if on_progress is not None:
                     on_progress("writing_shards", table_idx, total_tables)
+                if table_name in reusable_set:
+                    reused = self._try_reuse_table_shards(table_name, baseline_manifest)
+                    if reused is not None:
+                        shards.extend(reused)
+                        continue
                 rows = payload.table_rows(table_name)
-                shards.extend(
-                    self._write_table_shards_streaming(
-                        table_name,
-                        rows,
-                        staging_dir_rel=staging_dir_rel,
-                        final_dir_rel=final_dir_rel,
-                    )
+                new_shards = self._write_table_shards_streaming(
+                    table_name,
+                    rows,
+                    staging_dir_rel=staging_dir_rel,
+                    final_dir_rel=final_dir_rel,
                 )
+                shards.extend(new_shards)
+                written_shards.extend(new_shards)
 
             self._transport.rename_atomic(staging_dir_rel, final_dir_rel)
             moved_to_final = True
 
             # Fail-closed verification on disk before swapping manifest.current.json
-            total_shards = len(shards)
-            for shard_idx, shard in enumerate(shards, start=1):
+            total_shards = len(written_shards)
+            for shard_idx, shard in enumerate(written_shards, start=1):
                 if on_progress is not None:
                     on_progress("verifying_shards", shard_idx, total_shards)
                 self._verify_shard_checksum(shard)
@@ -399,5 +456,8 @@ class SnapshotWriter:
                     pass
             raise
 
-        self._prune_old_snapshots(snapshot_version)
+        self._prune_old_snapshots(
+            snapshot_version,
+            protected_versions=_extract_shard_snapshot_versions(shards),
+        )
         return manifest

@@ -400,3 +400,207 @@ def test_local_fs_resolve_local_read_path_fast_write_and_streaming_progress(
     assert any(st == "writing_shards" for st, _, _ in progress_events)
     assert any(st == "verifying_shards" for st, _, _ in progress_events)
 
+
+def test_smb_uri_parsing_guest_session_and_exclude_dir_stats(tmp_path: Path) -> None:
+    from localalbum_scanner.protocol import validate_library_root_non_nested
+    from localalbum_scanner.transport import (
+        LocalFsTransport,
+        SmbTransport,
+        is_smb_uri,
+        open_library_transport,
+        parse_smb_uri,
+    )
+
+    assert is_smb_uri("smb://192.168.8.1/Renyxin7/Media/Gallery")
+    assert not is_smb_uri(str(tmp_path))
+
+    info = parse_smb_uri("smb://192.168.8.1/Renyxin7/Media/Gallery/")
+    assert info["server"] == "192.168.8.1"
+    assert info["port"] == 445
+    assert info["share"] == "Renyxin7"
+    assert info["subdir"] == "Media/Gallery"
+    assert info["alias"] == "Gallery"
+    assert info["normalized_uri"] == "smb://192.168.8.1/Renyxin7/Media/Gallery"
+
+    validate_library_root_non_nested(
+        "smb://192.168.8.1/Renyxin7/Media/Gallery",
+        ["smb://192.168.8.1/OtherShare/Photos", str(tmp_path)],
+    )
+    with pytest.raises(ValueError):
+        validate_library_root_non_nested(
+            "smb://192.168.8.1/Renyxin7/Media/Gallery/Sub",
+            ["smb://192.168.8.1/Renyxin7/Media/Gallery"],
+        )
+
+    opened_smb, alias = open_library_transport("smb://192.168.8.1/Renyxin7/Media/Gallery")
+    assert isinstance(opened_smb, SmbTransport)
+    assert alias == "Gallery"
+
+    # Guest session fallback when mock register_session rejects require_signing kwarg
+    reg_calls: list[dict] = []
+
+    class _MockEntry:
+        def __init__(self, name: str, is_dir: bool, size: int = 0) -> None:
+            self.name = name
+            self._is_dir = is_dir
+            self._size = size
+            from datetime import datetime, timezone
+
+            self.smb_info = (
+                None
+                if is_dir
+                else type(
+                    "SmbInfo",
+                    (),
+                    {
+                        "end_of_file": size,
+                        "last_write_time": datetime(2025, 1, 2, tzinfo=timezone.utc),
+                    },
+                )()
+            )
+
+        def is_dir(self, follow_symlinks: bool = True) -> bool:
+            return self._is_dir
+
+        def is_file(self, follow_symlinks: bool = True) -> bool:
+            return not self._is_dir
+
+        def stat(self, follow_symlinks: bool = True):
+            raise AssertionError("entry.stat() must NOT be called when entry.smb_info is populated")
+
+    class _MockSmbClient:
+        def register_session(self, server, username=None, password=None, port=445):
+            reg_calls.append({"server": server, "username": username, "password": password, "port": port})
+
+        def stat(self, unc):
+            return type("S", (), {"st_size": 0, "st_mtime": 1700.0, "st_mode": 0o40755})()
+
+        def scandir(self, unc):
+            if unc.endswith("\\Gallery"):
+                return [
+                    _MockEntry(".localalbum", True),
+                    _MockEntry("DCIM", True),
+                    _MockEntry("top.jpg", False, 123),
+                ]
+            if unc.endswith("\\DCIM"):
+                return [_MockEntry("photo.jpg", False, 456)]
+            raise AssertionError(f"Should not recurse into excluded dir: {unc}")
+
+    guest_smb = SmbTransport("192.168.8.1", "Renyxin7", "Media/Gallery", smb_client=_MockSmbClient())
+    file_stats = guest_smb.list_rel_file_stats("", recursive=True, exclude_dir_names={".localalbum"})
+    assert [(s.rel_path, s.size) for s in file_stats] == [("DCIM/photo.jpg", 456), ("top.jpg", 123)]
+    assert reg_calls == [{"server": "192.168.8.1", "username": "guest", "password": "", "port": 445}]
+
+    # LocalFsTransport directory exclusion check
+    (tmp_path / ".localalbum" / "thumbs").mkdir(parents=True)
+    (tmp_path / ".localalbum" / "thumbs" / "skip.webp").write_bytes(b"x")
+    (tmp_path / "DCIM").mkdir()
+    (tmp_path / "DCIM" / "keep.jpg").write_bytes(b"hello")
+    lfs = LocalFsTransport(tmp_path)
+    assert [s.rel_path for s in lfs.list_rel_file_stats("", exclude_dir_names={".localalbum"})] == ["DCIM/keep.jpg"]
+
+
+def test_smb_transport_silences_protocol_logs_and_uses_1mb_chunk_default() -> None:
+    import inspect
+    import logging
+
+    smb_logger = logging.getLogger("smbprotocol")
+    client_logger = logging.getLogger("smbclient")
+    prev_smb_lvl = smb_logger.level
+    prev_cli_lvl = client_logger.level
+    try:
+        smb_logger.setLevel(logging.INFO)
+        client_logger.setLevel(logging.INFO)
+        client = type("_FakeClient", (), {"register_session": lambda *a, **k: None})()
+        tr = SmbTransport("192.168.8.1", "Renyxin7", smb_client=client)
+        tr._ensure_client()
+        assert smb_logger.level == logging.WARNING
+        assert client_logger.level == logging.WARNING
+    finally:
+        smb_logger.setLevel(prev_smb_lvl)
+        client_logger.setLevel(prev_cli_lvl)
+
+    sig = inspect.signature(SmbTransport.stream_to_file)
+    assert sig.parameters["chunk_size"].default == 1_048_576
+
+
+def test_snapshot_writer_reuses_unchanged_tables_and_protects_pruning(tmp_path: Path) -> None:
+    class _SpyTransport(LocalFsTransport):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.writes: list[str] = []
+            self.reads: list[str] = []
+
+        def write_bytes_atomic(self, rel_path: str, data: bytes, *, fsync: bool = True) -> None:
+            self.writes.append(rel_path)
+            super().write_bytes_atomic(rel_path, data, fsync=fsync)
+
+        def read_bytes(self, rel_path: str, offset: int = 0, length: int | None = None) -> bytes:
+            self.reads.append(rel_path)
+            return super().read_bytes(rel_path, offset=offset, length=length)
+
+    spy = _SpyTransport(tmp_path)
+    ts_box = [1_700_000_000_000]
+    writer = SnapshotWriter(spy, keep_previous_snapshots=1, now_ms_fn=lambda: ts_box[0])
+
+    media_rows = [{"filePath": "ext://lib-1/DCIM/a.jpg", "mediaKey": f"{1:064x}"}]
+    face_rows = [{"filePath": "ext://lib-1/DCIM/a.jpg", "faceKey": "fk1"}]
+    emb_rows = [{"filePath": "ext://lib-1/DCIM/a.jpg", "spaceId": "sem:v1"}]
+
+    m1 = writer.publish_atomic(
+        SnapshotPayload(library_id="lib-1", media=media_rows, faces=face_rows, embeddings=emb_rows, spaces=["sem:v1"]),
+        task_id="t1",
+    )
+    m1_faces_shard = [s for s in m1.shards if s.name == "faces"][0]
+    m1_emb_shard = [s for s in m1.shards if s.name == "embeddings"][0]
+
+    spy.writes.clear()
+    spy.reads.clear()
+    ts_box[0] += 1000
+    m2 = writer.publish_atomic(
+        SnapshotPayload(library_id="lib-1", media=media_rows, faces=face_rows, embeddings=emb_rows, spaces=["sem:v1"]),
+        task_id="t2",
+        prev_manifest=m1,
+        reuse_unchanged_tables={"faces", "embeddings"},
+    )
+    m2_faces_shard = [s for s in m2.shards if s.name == "faces"][0]
+    m2_emb_shard = [s for s in m2.shards if s.name == "embeddings"][0]
+    assert m2_faces_shard.relPath == m1_faces_shard.relPath
+    assert m2_emb_shard.relPath == m1_emb_shard.relPath
+    assert not any(
+        w.endswith("/faces.ndjson") or w.endswith("/embeddings.ndjson")
+        for w in spy.writes
+    )
+    assert any(w.endswith("/media.ndjson") for w in spy.writes)
+    assert any(r == f"{m2.snapshotDir}/media.ndjson" for r in spy.reads)
+    assert not any(r.endswith("/faces.ndjson") or r.endswith("/embeddings.ndjson") for r in spy.reads)
+
+    # Publish m3, m4, m5 still reusing m1's faces shard -> m1 must NOT be pruned, while m2 and m3 ARE pruned!
+    prev_m = m2
+    for idx in range(3, 6):
+        ts_box[0] += 1000
+        prev_m = writer.publish_atomic(
+            SnapshotPayload(library_id="lib-1", media=media_rows, faces=face_rows, embeddings=emb_rows, spaces=["sem:v1"]),
+            task_id=f"t{idx}",
+            prev_manifest=prev_m,
+            reuse_unchanged_tables={"faces", "embeddings"},
+        )
+    assert spy.exists(m1_faces_shard.relPath)
+    assert spy.exists(m1.snapshotDir)
+    assert not spy.exists(m2.snapshotDir)
+    assert not spy.exists(f"{SNAPSHOTS_DIR_REL}/v_1700000002000_0001")
+
+    # Delete the referenced m1 faces shard file -> fail-closed fallback must rewrite faces into m6 cleanly
+    assert spy.delete_file(m1_faces_shard.relPath) is True
+    ts_box[0] += 1000
+    m6 = writer.publish_atomic(
+        SnapshotPayload(library_id="lib-1", media=media_rows, faces=face_rows, embeddings=emb_rows, spaces=["sem:v1"]),
+        task_id="t6",
+        prev_manifest=prev_m,
+        reuse_unchanged_tables={"faces", "embeddings"},
+    )
+    m6_faces_shard = [s for s in m6.shards if s.name == "faces"][0]
+    assert m6_faces_shard.relPath.startswith(f"{m6.snapshotDir}/")
+    assert spy.exists(m6_faces_shard.relPath)
+
+

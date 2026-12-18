@@ -15,8 +15,10 @@ import coil.request.Options
 import com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
 import com.renyxin.localalbum.data.source.MediaSource
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import okio.Buffer
 import okio.buffer
 import okio.source
@@ -128,9 +130,7 @@ class PortableMediaCoilFetcher(
         if (data.sizeClass == MediaCoilModel.SIZE_FACES && !faceKey.isNullOrBlank()) {
             val faceThumbRel = runCatching { MediaLocator.thumbRelPath("faces", faceKey) }.getOrNull()
             if (faceThumbRel != null) {
-                val bytes = runCatching {
-                    backend.openInputStream(faceThumbRel).use { it.readBytes() }
-                }.getOrNull()
+                val bytes = readOptionalThumbnailBytes(backend, faceThumbRel)
                 if (bytes != null && bytes.isNotEmpty()) {
                     return cacheAndWrapSmallBytes(bytes, "image/webp", diskKey)
                 }
@@ -151,9 +151,7 @@ class PortableMediaCoilFetcher(
                 }
                 val thumbRel = runCatching { MediaLocator.thumbRelPath(thumbKind, resolvedKey) }.getOrNull()
                 if (thumbRel != null) {
-                    val bytes = runCatching {
-                        backend.openInputStream(thumbRel).use { it.readBytes() }
-                    }.getOrNull()
+                    val bytes = readOptionalThumbnailBytes(backend, thumbRel)
                     if (bytes != null && bytes.isNotEmpty()) {
                         return cacheAndWrapSmallBytes(bytes, "image/webp", diskKey)
                     }
@@ -183,6 +181,22 @@ class PortableMediaCoilFetcher(
             mimeType = guessMimeType(parts.relativePath),
             dataSource = DataSource.NETWORK,
         )
+    }
+
+    private suspend fun readOptionalThumbnailBytes(
+        backend: StorageBackend,
+        relPath: String,
+    ): ByteArray? = try {
+        backend.openInputStream(relPath).use { it.readBytes() }
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: FileNotFoundException) {
+        null
+    } catch (t: Throwable) {
+        if (SmbConnectionPool.isTransportOrSessionError(t)) {
+            throw t
+        }
+        null
     }
 
     private fun cacheAndWrapSmallBytes(

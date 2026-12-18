@@ -30,6 +30,7 @@ From the repository root (the directory containing `LocalAlbum.py`):
 python3 -m venv .venv
 source .venv/bin/activate              # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 python -m pip install -e "./pc_scanner[server,imaging]"
+python -m pip install -e "./pc_scanner[server,imaging,smb]"  # optional: direct smb:// share scanning
 python -m pip install onnxruntime-gpu  # or onnxruntime / onnxruntime-directml
 ```
 
@@ -52,9 +53,9 @@ Optional CLI subcommands (installed as `localalbum-scanner` or run via `python -
 
 ## Architecture Highlights
 
-- **Vector Quantization (`sq8-v1`)**: Stores 8-bit scalar-quantized embeddings (~75% smaller shards & mobile memory footprint) alongside lossless quantized `text_package.zip` download for Android semantic search.
+- **Vector Quantization (`sq8-v1`) & Required Text Companion (`text_package.zip`)**: Stores 8-bit scalar-quantized embeddings (~75% smaller shards & mobile memory footprint). Android semantic search against PC-upgraded libraries **requires the matching `text_package.zip` text companion package on the phone** — auto-served via `/api/lan/v1/models/<spaceId>/text_package.zip`, written to `.localalbum/models/<spaceId>/text_package.zip` during portable/SMB scans, and manually importable under Android **设置 → 更多功能 → AI 插件管理 → 本地导入模型包 (.zip)** (see [PC Companion Guide](../docs/PC_COMPANION_GUIDE.md) and [Android Guide](../docs/ANDROID_GUIDE.md)).
 - **CPU/GPU Offload & Micro-Batching**: Quantized INT8 `SenseVoice-Small` + 1-thread `Silero VAD` automatically offload to `CPUExecutionProvider` inside background prefetch threads, freeing GPU VRAM while overlapping audio transcription with batched GPU vision stages (`semantic`, `scene`, `face`, `ocr`).
-- **8 GB VRAM Safety**: Internal per-model sub-batch bounds (`ViT-H/14 <= 8`, `WD-EVA02-Large <= 2`, `PP-OCR Det <= 4`, `ArcFace Rec <= 16`) and capped video micro-batches prevent Windows WDDM shared-memory thrashing.
+- **8 GB VRAM Safety & Adaptive GPU Sub-Batching**: Internal per-model sub-batch bounds (`ViT-H/14 <= 8`, `WD-EVA02-Large <= 8` on GPU with automatic halving fallback on OOM, `PP-OCR Det <= 8` on GPU, `ArcFace Rec <= 16`) and capped video micro-batches maximize GPU utilization while preventing Windows WDDM shared-memory thrashing.
 - **Checkpoints & Graceful Pause**: Periodic atomic checkpoints (`checkpointInterval`, default `500` items) and **暂停并保存进度** persist completed photos and videos immediately so the next incremental scan resumes seamlessly.
 
 ## Testing

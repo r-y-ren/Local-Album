@@ -342,8 +342,13 @@ class SmbStorageBackend(
         override fun close() {
             if (closed) return
             closed = true
+            if (sawTransportError || !lease.session.isConnected) {
+                lease.release(invalidate = true)
+                runCatching { delegate.close() }
+                return
+            }
             try {
-                delegate.close()
+                guardedIo { delegate.close() }
             } finally {
                 lease.release(invalidate = sawTransportError || !lease.session.isConnected)
             }
@@ -378,8 +383,18 @@ class SmbStorageBackend(
         override fun close() {
             if (closed) return
             closed = true
+            if (sawTransportError || !lease.session.isConnected) {
+                lease.release(invalidate = true)
+                runCatching { delegate.close() }
+                return
+            }
             try {
                 delegate.close()
+            } catch (t: Throwable) {
+                if (SmbConnectionPool.isTransportOrSessionError(t)) {
+                    sawTransportError = true
+                }
+                throw t
             } finally {
                 lease.release(invalidate = sawTransportError || !lease.session.isConnected)
             }

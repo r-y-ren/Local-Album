@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -19,7 +20,8 @@ import urllib.error
 import urllib.request
 import zipfile
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (
@@ -2063,6 +2065,7 @@ class ImagePipelineRunner:
         batch_dir: Path,
         *,
         decode_workers: int,
+        decode_pool: ThreadPoolExecutor | None = None,
     ) -> _PreparedBatchInputs:
         planned_stages: dict[str, list[str]] = {}
         to_prepare: list[tuple[int, MediaWorkItem]] = []
@@ -2108,6 +2111,8 @@ class ImagePipelineRunner:
             workers = max(1, min(int(decode_workers), len(to_prepare)))
             if workers == 1 or len(to_prepare) == 1:
                 prepped = [_prep_one(entry) for entry in to_prepare]
+            elif decode_pool is not None:
+                prepped = list(decode_pool.map(_prep_one, to_prepare))
             else:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     prepped = list(pool.map(_prep_one, to_prepare))
@@ -2167,47 +2172,64 @@ class ImagePipelineRunner:
             and isinstance(transport, LocalFsTransport)
         )
         allow_prefetch = on_batch_complete is None or can_zero_copy
+        prefetch_depth = 0 if not allow_prefetch else (1 if can_zero_copy else 2)
 
-        with SessionWorkspace(base_tmp=base_tmp) as ws_root:
-            with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
-                next_future = None
+        with (
+            SessionWorkspace(base_tmp=base_tmp) as ws_root,
+            (
+                ThreadPoolExecutor(max_workers=max(1, int(decode_workers)))
+                if int(decode_workers) > 1
+                else contextlib.nullcontext()
+            ) as decode_pool,
+            ThreadPoolExecutor(max_workers=max(1, prefetch_depth)) as prefetch_pool,
+        ):
+            pending_prefetches: deque[tuple[int, Path, Future[_PreparedBatchInputs]]] = deque()
+            next_submit_idx = 0
+
+            def _enqueue_prefetch() -> None:
+                nonlocal next_submit_idx
+                while (
+                    next_submit_idx < total_batches
+                    and len(pending_prefetches) < prefetch_depth
+                    and (cancel_event is None or not cancel_event.is_set())
+                ):
+                    p_dir = ws_root / f"batch_{next_submit_idx:05d}"
+                    p_fut = prefetch_pool.submit(
+                        self._prepare_batch_inputs,
+                        transport,
+                        batches[next_submit_idx],
+                        p_dir,
+                        decode_workers=decode_workers,
+                        decode_pool=decode_pool,
+                    )
+                    pending_prefetches.append((next_submit_idx, p_dir, p_fut))
+                    next_submit_idx += 1
+
+            try:
+                if prefetch_depth > 0:
+                    _enqueue_prefetch()
+
                 for batch_idx, batch_items in enumerate(batches):
                     if cancel_event is not None and cancel_event.is_set():
-                        if next_future is not None:
-                            try:
-                                next_future.result()
-                            except Exception:
-                                pass
-                            nxt_orphan = ws_root / f"batch_{batch_idx:05d}"
-                            if nxt_orphan.exists():
-                                shutil.rmtree(nxt_orphan, ignore_errors=False)
                         break
 
-                    batch_dir = ws_root / f"batch_{batch_idx:05d}"
-                    if next_future is not None:
+                    if pending_prefetches and pending_prefetches[0][0] == batch_idx:
+                        _, batch_dir, next_future = pending_prefetches.popleft()
                         prepared = next_future.result()
-                        next_future = None
                     else:
+                        batch_dir = ws_root / f"batch_{batch_idx:05d}"
+                        if next_submit_idx <= batch_idx:
+                            next_submit_idx = batch_idx + 1
                         prepared = self._prepare_batch_inputs(
                             transport,
                             batch_items,
                             batch_dir,
                             decode_workers=decode_workers,
+                            decode_pool=decode_pool,
                         )
 
-                    if (
-                        allow_prefetch
-                        and batch_idx + 1 < total_batches
-                        and (cancel_event is None or not cancel_event.is_set())
-                    ):
-                        nxt_dir = ws_root / f"batch_{batch_idx + 1:05d}"
-                        next_future = prefetch_pool.submit(
-                            self._prepare_batch_inputs,
-                            transport,
-                            batches[batch_idx + 1],
-                            nxt_dir,
-                            decode_workers=decode_workers,
-                        )
+                    if prefetch_depth > 0:
+                        _enqueue_prefetch()
 
                     try:
                         batch_results = self._process_single_batch(
@@ -2231,6 +2253,16 @@ class ImagePipelineRunner:
                         on_batch_summary(batch_idx, total_batches, batch_results)
                     if on_batch_complete is not None:
                         on_batch_complete(batch_idx, ws_root)
+            finally:
+                while pending_prefetches:
+                    _, orphan_dir, orphan_fut = pending_prefetches.popleft()
+                    if not orphan_fut.cancel():
+                        try:
+                            orphan_fut.result()
+                        except Exception:
+                            pass
+                    if orphan_dir.exists():
+                        shutil.rmtree(orphan_dir, ignore_errors=True)
         return results
 
     def _run_slot_with_isolation(

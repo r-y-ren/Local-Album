@@ -236,6 +236,155 @@ def slice_embedding_matrix(weight: np.ndarray, kept_old_ids: list[int]) -> np.nd
     return np.ascontiguousarray(arr[idx])
 
 
+def convert_onnx_weights_to_fp16_storage(
+    src_onnx: Path,
+    dst_onnx: Path,
+    *,
+    min_elements: int = 4096,
+) -> dict[str, int]:
+    """Store large FP32 ONNX weight initializers as FP16 while executing all math in FP32 on CPU.
+
+    Why this exists:
+    - Android ONNX Runtime 1.19.2 CPUExecutionProvider lacks MLFloat16 compute kernels for
+      `LayerNormalization`, `Erf`, `Softmax`, and `MatMul`.
+    - Naive per-tensor `quantize_dynamic(..., QUInt8)` crushes XLM-R-Large word embeddings and
+      24-layer Transformer FFN weights into ~22-35 discrete levels, causing severe text-space collapse.
+    - Storing 2D+ weight tensors (`>= min_elements`) as `FLOAT16` and inserting `Cast(FLOAT16 -> FLOAT)`
+      keeps every compute op in standard FP32 (cosine fidelity > 0.9999 vs pristine FP32) while halving
+      on-disk & ZIP size (~845 MiB raw / ~760 MiB zip, comfortably below Android's 1 GiB single-entry
+      and archive security limits).
+    - For `Gather`-only tables (e.g., `word_embeddings` [132939, 1024]), `Gather` reads `FLOAT16`
+      directly and `Cast(FLOAT16 -> FLOAT)` is inserted *after* `Gather`, preventing ORT constant
+      folding from expanding the 260 MiB embedding table back to 520 MiB FP32 in mobile RAM.
+    """
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    model = onnx.load(str(src_onnx), load_external_data=True)
+    graph = model.graph
+
+    init_by_name = {init.name: init for init in graph.initializer}
+    consumers: dict[str, list[tuple[int, int]]] = {}
+    for n_idx, node in enumerate(graph.node):
+        for i_idx, inp_name in enumerate(node.input):
+            if inp_name in init_by_name:
+                consumers.setdefault(inp_name, []).append((n_idx, i_idx))
+
+    used_names: set[str] = (
+        set(init_by_name.keys())
+        | {vi.name for vi in graph.input}
+        | {vi.name for vi in graph.output}
+        | {vi.name for vi in graph.value_info}
+    )
+    for node in graph.node:
+        used_names.update(node.input)
+        used_names.update(node.output)
+
+    def _fresh_name(base: str) -> str:
+        cand = base
+        suffix = 0
+        while cand in used_names:
+            suffix += 1
+            cand = f"{base}_{suffix}"
+        used_names.add(cand)
+        return cand
+
+    converted_gather_tables = 0
+    converted_cast_before = 0
+    skipped_overflow = 0
+    bytes_saved = 0
+
+    new_initializers = []
+    casts_before_node: dict[int, list[Any]] = {}
+    casts_after_node: dict[int, list[Any]] = {}
+
+    for init in graph.initializer:
+        if init.data_type != TensorProto.FLOAT or len(init.dims) < 2:
+            new_initializers.append(init)
+            continue
+        n_elem = 1
+        for d in init.dims:
+            n_elem *= int(d)
+        if n_elem < min_elements:
+            new_initializers.append(init)
+            continue
+        usage = consumers.get(init.name)
+        if not usage:
+            new_initializers.append(init)
+            continue
+
+        arr_f32 = numpy_helper.to_array(init)
+        arr_f16 = arr_f32.astype(np.float16)
+        if not np.isfinite(arr_f16).all():
+            skipped_overflow += 1
+            new_initializers.append(init)
+            continue
+
+        all_gather_data = all(
+            graph.node[n_idx].op_type == "Gather" and i_idx == 0
+            for n_idx, i_idx in usage
+        )
+        bytes_saved += n_elem * 2
+
+        if all_gather_data:
+            fp16_init = numpy_helper.from_array(arr_f16, name=init.name)
+            new_initializers.append(fp16_init)
+            for n_idx, _ in usage:
+                g_node = graph.node[n_idx]
+                orig_out = g_node.output[0]
+                fp16_out = _fresh_name(f"{orig_out}__fp16")
+                g_node.output[0] = fp16_out
+                cast_node = helper.make_node(
+                    "Cast",
+                    inputs=[fp16_out],
+                    outputs=[orig_out],
+                    to=TensorProto.FLOAT,
+                    name=_fresh_name(f"{g_node.name or 'Gather'}_cast_fp32"),
+                )
+                casts_after_node.setdefault(n_idx, []).append(cast_node)
+            converted_gather_tables += 1
+        else:
+            fp16_name = _fresh_name(f"{init.name}__fp16")
+            fp16_init = numpy_helper.from_array(arr_f16, name=fp16_name)
+            new_initializers.append(fp16_init)
+            first_consumer_idx = min(n_idx for n_idx, _ in usage)
+            cast_node = helper.make_node(
+                "Cast",
+                inputs=[fp16_name],
+                outputs=[init.name],
+                to=TensorProto.FLOAT,
+                name=_fresh_name(f"CastWeight_{init.name}_fp32"),
+            )
+            casts_before_node.setdefault(first_consumer_idx, []).append(cast_node)
+            converted_cast_before += 1
+
+    rebuilt_nodes = []
+    for n_idx, node in enumerate(graph.node):
+        if n_idx in casts_before_node:
+            rebuilt_nodes.extend(casts_before_node[n_idx])
+        rebuilt_nodes.append(node)
+        if n_idx in casts_after_node:
+            rebuilt_nodes.extend(casts_after_node[n_idx])
+
+    del graph.initializer[:]
+    graph.initializer.extend(new_initializers)
+    del graph.node[:]
+    graph.node.extend(rebuilt_nodes)
+    fp16_init_names = {i.name for i in new_initializers if i.data_type == TensorProto.FLOAT16}
+    kept_vi = [vi for vi in graph.value_info if vi.name not in fp16_init_names]
+    del graph.value_info[:]
+    graph.value_info.extend(kept_vi)
+
+    model.ir_version = min(model.ir_version, 10)
+    onnx.save_model(model, str(dst_onnx), save_as_external_data=False)
+    return {
+        "convertedGatherTables": converted_gather_tables,
+        "convertedWeightTensors": converted_cast_before,
+        "skippedOverflow": skipped_overflow,
+        "bytesSaved": bytes_saved,
+    }
+
+
 def _write_package_zip_or_dir(
     out_root: Path,
     package_name: str,
@@ -402,14 +551,15 @@ def cmd_xlmr_clip(args: argparse.Namespace) -> int:
                 projected = self.text.proj(pooled)
                 return torch.nn.functional.normalize(projected.float(), dim=-1)
 
-        companion_prec = getattr(args, "companion_precision", "int8") or "int8"
+        companion_prec = getattr(args, "companion_precision", "fp16_weights") or "fp16_weights"
         if companion_prec == "same":
             companion_prec = args.text_precision
-        need_companion = companion_prec != args.text_precision or txt_fp16
+        companion_only = bool(getattr(args, "companion_only", False))
+        need_companion = companion_only or companion_prec != args.text_precision or txt_fp16
         if need_companion and companion_prec == "fp16":
-            # Android ONNX Runtime 1.19.2 CPUExecutionProvider lacks MLFloat16 kernels for
-            # LayerNormalization/Erf/Softmax/MatMul, so always ship an INT8/FP32 CPU companion.
-            companion_prec = "int8"
+            # Android ONNX Runtime 1.19.2 CPUExecutionProvider lacks MLFloat16 compute kernels for
+            # LayerNormalization/Erf/Softmax/MatMul; use lossless FP16-weight storage + FP32 compute.
+            companion_prec = "fp16_weights"
 
         comp_raw = tmp / "text_companion_fp32_raw.onnx"
         if need_companion:
@@ -420,7 +570,8 @@ def cmd_xlmr_clip(args: argparse.Namespace) -> int:
 
         with torch.no_grad():
             dummy_img = torch.randn(1, 3, image_size, image_size, dtype=torch.float32)
-            dummy_ids = torch.zeros(1, max_seq_len, dtype=torch.long)
+            # XLM-RoBERTa uses <pad>=1 (NOT 0, which is <s>)
+            dummy_ids = torch.full((1, max_seq_len), 1, dtype=torch.long)
             dummy_ids[0, 0] = 0
             dummy_ids[0, 1] = 2
             dummy_mask = torch.zeros(1, max_seq_len, dtype=torch.long)
@@ -442,6 +593,101 @@ def cmd_xlmr_clip(args: argparse.Namespace) -> int:
                 opset_version=17,
                 do_constant_folding=True,
             )
+
+        def _finalize_onnx(src_onnx: Path, dst_onnx: Path, precision: str) -> Path:
+            if precision in ("fp32", "fp16"):
+                m = onnx.load(str(src_onnx), load_external_data=True)
+                m.ir_version = min(m.ir_version, 10)
+                onnx.save_model(m, str(dst_onnx), save_as_external_data=False)
+                return dst_onnx
+            if precision == "fp16_weights":
+                stats_fp16 = convert_onnx_weights_to_fp16_storage(src_onnx, dst_onnx)
+                print(
+                    f"      fp16_weights: gather_tables={stats_fp16['convertedGatherTables']}, "
+                    f"weight_tensors={stats_fp16['convertedWeightTensors']}, "
+                    f"saved={stats_fp16['bytesSaved'] / (1024**2):.1f} MiB"
+                )
+                return dst_onnx
+            if precision == "int8":
+                from onnxruntime.quantization import QuantType, quantize_dynamic
+
+                # Exclude Gather (word_embeddings) and final CLIP projection head to avoid
+                # severe per-tensor quantization collapse; use per-channel symmetric QInt8 on MatMul.
+                m_inspect = onnx.load(str(src_onnx), load_external_data=False)
+                exclude_nodes = [
+                    n.name for n in m_inspect.graph.node if n.name and "/proj/" in n.name
+                ]
+                quantize_dynamic(
+                    model_input=str(src_onnx),
+                    model_output=str(dst_onnx),
+                    weight_type=QuantType.QInt8,
+                    per_channel=True,
+                    op_types_to_quantize=["MatMul"],
+                    nodes_to_exclude=exclude_nodes,
+                    use_external_data_format=False,
+                )
+                m = onnx.load(str(dst_onnx), load_external_data=True)
+                m.ir_version = min(m.ir_version, 10)
+                onnx.save_model(m, str(dst_onnx), save_as_external_data=False)
+                return dst_onnx
+            raise ValueError(f"Unsupported precision: {precision}")
+
+        if companion_only:
+            with torch.no_grad():
+                emb_dim = int(txt_fp32_wrapper(dummy_ids, dummy_mask).shape[-1])
+            comp_final = _finalize_onnx(comp_raw, tmp / "text_model.onnx", companion_prec)
+            print(
+                f"[4/5] Finalized standalone companion text encoder: "
+                f"{comp_final.stat().st_size / (1024**2):.1f} MiB ({companion_prec})"
+            )
+            companion_manifest = {
+                "schemaVersion": 2,
+                "slotId": "semantic",
+                "mode": "text_only_companion",
+                "architectureFamily": "clip_dual_encoder_onnx",
+                "providerId": "imported:semantic:xlmr_large_vith14",
+                "modelId": "xlm-roberta-large-vit-h-14",
+                "displayName": "XLM-R-Large ViT-H/14 (LAION-5B, CN/EN/JP Pruned)",
+                "modelVersion": int(args.model_version),
+                "runtime": "onnx",
+                "files": {
+                    "textModel": "text_model.onnx",
+                    "tokenizerJson": "tokenizer.json",
+                },
+                "contract": {
+                    "embeddingDim": emb_dim,
+                    "contextLength": max_seq_len,
+                    "maxSeqLen": max_seq_len,
+                    "tokenizerType": "sentencepiece",
+                    "lowercase": False,
+                    "nfkcNormalize": True,
+                    "skipEnglishTranslation": True,
+                    "l2Normalize": True,
+                    "pooling": "first_output",
+                    "sotTokenId": 0,
+                    "eotTokenId": 2,
+                    "inputBindings": {
+                        "input_ids": "input_ids",
+                        "attention_mask": "attention_mask",
+                        "token_type_ids": None,
+                        "dtype": "int64",
+                    },
+                },
+                "description": (
+                    f"OpenCLIP {model_name} ({pretrained}), lossless CN/EN/JP vocab-pruned "
+                    f"({stats['originalVocabSize']}->{stats['prunedVocabSize']}), "
+                    f"companion={companion_prec}"
+                ),
+            }
+            print("[5/5] Packaging standalone text_only_companion ZIP ...")
+            _write_package_zip_or_dir(
+                Path(args.out_dir),
+                "xlm-roberta-large-vit-h-14_text_package",
+                companion_manifest,
+                {"text_model.onnx": comp_final, "tokenizer.json": pruned_tok_bytes},
+                allow_dir_fallback=False,
+            )
+            return 0
 
         vis_wrapper = _VisualWrapper(model.visual, vis_fp16).eval()
         txt_wrapper = _TextWrapper(model.text, txt_fp16).eval()
@@ -481,27 +727,6 @@ def cmd_xlmr_clip(args: argparse.Namespace) -> int:
             opset_version=17,
             do_constant_folding=True,
         )
-
-        def _finalize_onnx(src_onnx: Path, dst_onnx: Path, precision: str) -> Path:
-            if precision in ("fp32", "fp16"):
-                m = onnx.load(str(src_onnx), load_external_data=True)
-                m.ir_version = min(m.ir_version, 10)
-                onnx.save_model(m, str(dst_onnx), save_as_external_data=False)
-                return dst_onnx
-            if precision == "int8":
-                from onnxruntime.quantization import QuantType, quantize_dynamic
-
-                quantize_dynamic(
-                    model_input=str(src_onnx),
-                    model_output=str(dst_onnx),
-                    weight_type=QuantType.QUInt8,
-                    use_external_data_format=False,
-                )
-                m = onnx.load(str(dst_onnx), load_external_data=True)
-                m.ir_version = min(m.ir_version, 10)
-                onnx.save_model(m, str(dst_onnx), save_as_external_data=False)
-                return dst_onnx
-            raise ValueError(f"Unsupported precision: {precision}")
 
         vis_name = f"xlmr_vith14_visual_{args.visual_precision}.onnx"
         txt_name = f"xlmr_vith14_text_pruned_{args.text_precision}.onnx"
@@ -556,7 +781,7 @@ def cmd_xlmr_clip(args: argparse.Namespace) -> int:
                 "contextLength": max_seq_len,
                 "pooling": "first_output",
                 "lowercase": False,
-                "nfkcNormalize": False,
+                "nfkcNormalize": True,
                 "skipEnglishTranslation": True,
                 "l2Normalize": True,
                 "sotTokenId": 0,
@@ -627,6 +852,18 @@ def cmd_wd_tagger(args: argparse.Namespace) -> int:
                 return 2
             files_map["tagTranslations"] = "tag_translations_zh.csv"
             members["tag_translations_zh.csv"] = zh_path
+        else:
+            default_zh = (
+                Path(__file__).resolve().parent.parent
+                / "pc_scanner"
+                / "src"
+                / "localalbum_scanner"
+                / "data"
+                / "wd_tag_translations_zh.csv"
+            )
+            if default_zh.is_file():
+                files_map["tagTranslations"] = "tag_translations_zh.csv"
+                members["tag_translations_zh.csv"] = default_zh
 
         manifest = {
             "schemaVersion": 1,
@@ -635,7 +872,7 @@ def cmd_wd_tagger(args: argparse.Namespace) -> int:
             "providerId": "imported:scene:wd_eva02_large_tagger_v3",
             "modelId": "wd-eva02-large-tagger-v3",
             "displayName": "WD EVA02-Large Tagger v3 (448, Danbooru)",
-            "modelVersion": 3,
+            "modelVersion": 4,
             "runtime": "onnx",
             "description": "Uncensored multi-label Danbooru tagger (general, character, rating)",
             "files": files_map,
@@ -916,9 +1153,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_xlmr.add_argument("--text-precision", choices=["fp16", "fp32", "int8"], default="fp16")
     p_xlmr.add_argument(
         "--companion-precision",
-        choices=["int8", "fp32", "same"],
-        default="int8",
-        help="Precision of Android-CPU text_package.zip encoder (int8 avoids missing FP16 CPU kernels on ORT 1.19)",
+        choices=["fp16_weights", "int8", "fp32", "same"],
+        default="fp16_weights",
+        help=(
+            "Precision of Android-CPU text_package.zip encoder "
+            "(fp16_weights stores weights in FP16 and runs all math in FP32 for >0.9999 fidelity under 1 GiB)"
+        ),
+    )
+    p_xlmr.add_argument(
+        "--companion-only",
+        action="store_true",
+        help="Export only the standalone Android text_only_companion ZIP without re-exporting the visual encoder",
     )
     p_xlmr.add_argument("--model-version", type=int, default=1)
     p_xlmr.add_argument("--no-cjk", action="store_true")
@@ -954,7 +1199,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_all = sub.add_parser("all", help="Download & package all 4 new offline models into --out-dir")
     p_all.add_argument("--visual-precision", choices=["fp16", "fp32", "int8"], default="fp16")
     p_all.add_argument("--text-precision", choices=["fp16", "fp32", "int8"], default="fp16")
-    p_all.add_argument("--companion-precision", choices=["int8", "fp32", "same"], default="int8")
+    p_all.add_argument("--companion-precision", choices=["fp16_weights", "int8", "fp32", "same"], default="fp16_weights")
     p_all.add_argument("--asr-precision", choices=["int8", "fp32"], default="int8")
     p_all.add_argument("--zh-csv", default=None, help="Optional static EN->ZH CSV for wd-tagger")
     p_all.set_defaults(func=cmd_all)

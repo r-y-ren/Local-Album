@@ -14,7 +14,7 @@ This guide covers daily usage on Android (focused on the **Full** edition, notin
 | --- | --- | --- | --- | --- |
 | **Bundled built-in models** | Full / Lite | On phone | Shipped inside the APK | Zero extra setup. Full runs semantic, people, OCR, and scene; Lite runs scene/quality only when requested manually |
 | **Offline `.zip` import on phone** | Full | On phone | Download `.zip` packages from GitHub Releases and import locally | Upgrading or swapping models on-device (for example, `EVA02-CLIP-B/16` for speed or `L/14@336` for precision) |
-| **PC companion + cached `text_package.zip`** | Full `0.4.0`+ (compat `0.4.0-rc.1`+) | On PC + on-device query encoder | Started via `LocalAlbum.py`; phone caches `text_package.zip` once | Maximum accuracy and speed with zero phone heat; once cached, text-to-photo search works offline without the PC. See [PC companion guide](PC_COMPANION_GUIDE.en.md) |
+| **PC companion + Text Companion Package (`text_package.zip` required)** | Full `0.4.1`+ (compat `0.4.0-rc.1`+) | On PC + on-device text encoder | Auto-downloaded during LAN/USB upgrade, or imported manually from `.localalbum/models/<spaceId>/text_package.zip` | Maximum accuracy and speed with zero phone heat. **PC-upgraded semantic search requires the matching `text_package.zip` on the phone**; once installed, text-to-photo search works offline without the PC. See [PC companion guide](PC_COMPANION_GUIDE.en.md) |
 
 > **Tip**: You can **long-press and drag** the top Quick Access cards (**收藏 / 精选 / 重复照片 / 人物 / 搜索**) on the Photos tab to customize their order; your layout is saved automatically (Lite excludes the **人物** card).
 
@@ -42,12 +42,13 @@ To package your own HuggingFace, OpenCLIP, or custom ONNX/TFLite weights, follow
 
 1. Save the `.zip` file to phone storage (keep it zipped; do not extract).
 2. Open **设置 → 更多功能 → AI 插件管理** (Settings → More features → AI plugin manager).
-3. Tap **本地导入模型包 (.zip)** (Import local model package) and pick the `.zip` via the system file picker.
+3. Tap **本地导入模型包 (.zip)** (Import local model package) and pick the `.zip` via the system file picker (this same button also imports PC companion `text_package.zip` files directly — no separate entry is needed).
 4. Wait for security validation and smoke inference to pass.
-5. Expand the slot under **AI 模型列表** (AI model list) to:
+5. Expand the slot under **AI 模型列表** (AI model list — including `语义搜索`, `人脸识别`, or `文本伴侣`) to:
    - **Switch** to the imported model;
    - **Fall back to default** (revert to the built-in APK model);
    - **Delete** an unused package to reclaim storage and compiled cache (deleting the active package automatically falls back to default).
+   - **Text companion packs (`文本伴侣`)**: semantic search over PC-upgraded libraries **requires the matching `text_package.zip`** to encode queries into the PC embedding space. When mounting a PC-scanned USB/NAS drive for the first time or after clearing app data, import `.localalbum/models/<spaceId>/text_package.zip` here and verify it under **文本伴侣**.
 
 ### 2.3 Important: Manually Rebuild Affected Stages After Switching
 

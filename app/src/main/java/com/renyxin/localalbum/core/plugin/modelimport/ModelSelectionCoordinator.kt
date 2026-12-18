@@ -230,11 +230,23 @@ class ModelSelectionCoordinator(
         if (!editionFeatures.showPluginManager) {
             return@withLock Result.failure(IllegalStateException("当前版本未启用本地模型包导入功能"))
         }
-        val importResult = modelPackageImporter.importFromUri(uri)
-        val record = importResult.getOrElse { return@withLock Result.failure(it) }
+        registerImportedRecordLocked(modelPackageImporter.importFromUri(uri))
+    }
+
+    suspend fun importModelPackageFromZipFile(zipFile: java.io.File): Result<ImportedModelRecord> = switchMutex.withLock {
+        if (!editionFeatures.showPluginManager) {
+            return@withLock Result.failure(IllegalStateException("当前版本未启用本地模型包导入功能"))
+        }
+        registerImportedRecordLocked(modelPackageImporter.importFromZipFile(zipFile))
+    }
+
+    private suspend fun registerImportedRecordLocked(
+        importResult: Result<ImportedModelRecord>,
+    ): Result<ImportedModelRecord> {
+        val record = importResult.getOrElse { return Result.failure(it) }
         if (!editionFeatures.allowsCapabilitySlot(record.slotId)) {
             modelPackageImporter.deleteImportedModel(record.providerId)
-            return@withLock Result.failure(IllegalArgumentException("当前版本不支持导入槽位: ${record.slotId}"))
+            return Result.failure(IllegalArgumentException("当前版本不支持导入槽位: ${record.slotId}"))
         }
         val registered = ImportedProviderRegistryHelper.registerSingleRecord(
             context = context.applicationContext,
@@ -244,9 +256,9 @@ class ModelSelectionCoordinator(
         )
         if (!registered) {
             modelPackageImporter.deleteImportedModel(record.providerId)
-            return@withLock Result.failure(IllegalStateException("无法注册导入模型 Provider: ${record.providerId}"))
+            return Result.failure(IllegalStateException("无法注册导入模型 Provider: ${record.providerId}"))
         }
-        Result.success(record)
+        return Result.success(record)
     }
 
     suspend fun clearPendingRebuildStage(stageId: String) {

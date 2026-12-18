@@ -2,10 +2,24 @@ package com.renyxin.localalbum.ui.screens
 
 import com.renyxin.localalbum.core.model.MediaItem
 
+enum class OptionalSearchMatchTier {
+    HIGH,
+    RELATED,
+    EXTENDED,
+}
+
+enum class OptionalSearchQueryStrategy {
+    HYBRID,
+    VISUAL_ONLY,
+}
+
 data class OptionalSearchResult(
     val mediaItem: MediaItem,
     val relevance: Float,
     val initialSeekMs: Long? = null,
+    val tier: OptionalSearchMatchTier = OptionalSearchMatchTier.HIGH,
+    val badgeLabel: String? = null,
+    val isTextMatched: Boolean = false,
 )
 
 enum class OptionalSearchStatus {
@@ -38,6 +52,8 @@ data class OptionalSearchCopy(
     val noResultsDescription: String,
     val fallbackNoResultsTitleTemplate: String,
     val fallbackNoResultsDescription: String,
+    val hybridStrategyLabel: String = "智能混合",
+    val visualOnlyStrategyLabel: String = "纯视觉",
 )
 
 data class OptionalSearchModeState(
@@ -50,6 +66,10 @@ data class OptionalSearchModeState(
     val onActiveChange: (Boolean) -> Unit,
     val onSearch: (String) -> Unit,
     val onClear: () -> Unit,
+    val queryStrategy: OptionalSearchQueryStrategy = OptionalSearchQueryStrategy.HYBRID,
+    val onQueryStrategyChange: ((OptionalSearchQueryStrategy) -> Unit)? = null,
+    val initialPageSize: Int = 50,
+    val showRawRelevancePercent: Boolean = true,
 ) {
     companion object {
         val DISABLED = OptionalSearchModeState(

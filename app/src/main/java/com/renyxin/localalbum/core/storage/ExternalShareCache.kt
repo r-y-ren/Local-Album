@@ -75,7 +75,7 @@ class ExternalShareCache(
         cacheDir.mkdirs()
         val tempFile = File(cacheDir, ".tmp_${key}_${UUID.randomUUID()}")
         var writtenBytes = 0L
-        val fetched = runCatching {
+        val fetched = try {
             backend.openInputStream(parts.relativePath).use { input ->
                 FileOutputStream(tempFile).use { output ->
                     val buf = ByteArray(STREAM_BUFFER_BYTES)
@@ -89,7 +89,15 @@ class ExternalShareCache(
                 }
             }
             true
-        }.getOrDefault(false)
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            tempFile.delete()
+            throw c
+        } catch (t: Throwable) {
+            runCatching {
+                android.util.Log.w("ExternalShareCache", "Failed to cache external media for sharing", t)
+            }
+            false
+        }
 
         if (!fetched || !tempFile.isFile) {
             tempFile.delete()
@@ -314,6 +322,6 @@ class ExternalShareCache(
         const val DEFAULT_MAX_BYTES: Long = 256L * 1024L * 1024L // 256 MiB
         const val CACHE_SUBDIR: String = "ext_share"
         private const val INDEX_FILE_NAME: String = ".lru_index"
-        private const val STREAM_BUFFER_BYTES: Int = 64 * 1024
+        private const val STREAM_BUFFER_BYTES: Int = 128 * 1024
     }
 }

@@ -593,6 +593,47 @@ class TokenizerAndV2ImportTest {
         }
     }
 
+    @Test
+    fun `sentencePieceTokenizer fromTokenizerJson auto-enables NFKC when Precompiled normalizer is declared`() {
+        val tokFile = tempFolder.newFile("xlmr_normalizer.json").apply {
+            writeText(
+                """
+                {
+                  "normalizer": { "type": "Precompiled", "precompiled_charsmap": "" },
+                  "added_tokens": [
+                    {"id": 0, "content": "<s>", "special": true},
+                    {"id": 1, "content": "<pad>", "special": true},
+                    {"id": 2, "content": "</s>", "special": true},
+                    {"id": 3, "content": "<unk>", "special": true}
+                  ],
+                  "model": {
+                    "type": "Unigram",
+                    "unk_id": 3,
+                    "vocab": [
+                      ["<s>", 0.0],
+                      ["<pad>", 0.0],
+                      ["</s>", 0.0],
+                      ["<unk>", 0.0],
+                      ["▁", -1.0],
+                      ["海", -2.0],
+                      ["!", -2.0]
+                    ]
+                  }
+                }
+                """.trimIndent(),
+                StandardCharsets.UTF_8,
+            )
+        }
+        // Even with nfkcNormalize = false in manifest, Precompiled/NFKC normalizer in tokenizer.json
+        // converts full-width '！' -> '!' instead of <unk> (3).
+        val tk = SentencePieceTokenizer.fromTokenizerJson(tokFile, lowercase = false, nfkcNormalize = false)
+        val encoded = tk.encode("海！", maxSeqLen = 8)
+        assertEquals(
+            listOf(0L, 4L, 5L, 6L, 2L, 1L, 1L, 1L),
+            encoded.inputIds.toList(),
+        )
+    }
+
     private fun buildSentencePieceProtoWithTypes(
         pieces: List<Triple<String, Float, Int>>,
         modelType: Int = 1,

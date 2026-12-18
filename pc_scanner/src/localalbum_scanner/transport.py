@@ -8,14 +8,80 @@ import os
 import stat as stat_mod
 import uuid
 from abc import ABC, abstractmethod
+from collections import deque
+from collections.abc import Callable, Sequence
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 from localalbum_scanner.protocol import normalize_rel_path
 from localalbum_scanner.workspace import _force_rmtree
 
 logger = logging.getLogger(__name__)
+
+
+def is_smb_uri(value: Path | str | None) -> bool:
+    """Return True if `value` is a `smb://` remote share URI."""
+    return isinstance(value, str) and value.strip().lower().startswith("smb://")
+
+
+def parse_smb_uri(uri: str) -> dict[str, Any]:
+    """Parse `smb://[user[:pass]@]host[:port]/share[/subdir]` into normalized fields."""
+    if not isinstance(uri, str) or not is_smb_uri(uri):
+        raise ValueError(f"Invalid SMB URI: {uri!r}")
+    raw = uri.strip()
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() != "smb" or not parsed.hostname:
+        raise ValueError(f"SMB URI must include a valid host: {uri!r}")
+    port = parsed.port if parsed.port is not None else 445
+    path_parts = [unquote(seg) for seg in parsed.path.split("/") if seg and seg != "."]
+    if not path_parts or any(seg == ".." for seg in path_parts):
+        raise ValueError(f"SMB URI must include share name: {uri!r}")
+    share = path_parts[0]
+    subdir = "/".join(path_parts[1:])
+    server = parsed.hostname
+    username = unquote(parsed.username) if parsed.username is not None else None
+    password = unquote(parsed.password) if parsed.password is not None else None
+    base = f"smb://{server}:{port}/{share}" if port != 445 else f"smb://{server}/{share}"
+    normalized_uri = f"{base}/{subdir}" if subdir else base
+    alias = path_parts[-1] or share
+    return {
+        "server": server,
+        "port": int(port),
+        "share": share,
+        "subdir": subdir,
+        "username": username,
+        "password": password,
+        "alias": alias,
+        "normalized_uri": normalized_uri,
+    }
+
+
+def open_library_transport(
+    library_root: Path | str,
+    *,
+    read_only: bool = False,
+) -> tuple["StorageTransport", str]:
+    """Open either an `SmbTransport` (for `smb://...`) or a `LocalFsTransport`."""
+    if is_smb_uri(library_root):
+        info = parse_smb_uri(str(library_root))
+        transport: StorageTransport = SmbTransport(
+            server=info["server"],
+            share=info["share"],
+            subdir=info["subdir"],
+            port=info["port"],
+            username=info["username"],
+            password=info["password"],
+            read_only=read_only,
+        )
+        return transport, str(info["alias"])
+
+    root = Path(library_root).expanduser().resolve(strict=False)
+    if not root.exists() or not root.is_dir():
+        raise FileNotFoundError(f"Library root does not exist: {root}")
+    return LocalFsTransport(root, read_only=read_only), (root.name or "PortableLibrary")
 
 
 class TransportError(OSError):
@@ -76,8 +142,36 @@ class StorageTransport(ABC):
         """Return file/dir stat or None if missing."""
 
     @abstractmethod
-    def list_rel_files(self, rel_dir: str = "", *, recursive: bool = True) -> list[str]:
+    def list_rel_files(
+        self,
+        rel_dir: str = "",
+        *,
+        recursive: bool = True,
+        exclude_dir_names: set[str] | frozenset[str] | None = None,
+    ) -> list[str]:
         """Return sorted POSIX paths (relative to transport root) of regular files under `rel_dir`."""
+
+    def list_rel_file_stats(
+        self,
+        rel_dir: str = "",
+        *,
+        recursive: bool = True,
+        exclude_dir_names: set[str] | frozenset[str] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> list[TransportFileStat]:
+        """Return sorted `TransportFileStat` entries for regular files under `rel_dir`."""
+        stats: list[TransportFileStat] = []
+        for rel in self.list_rel_files(
+            rel_dir,
+            recursive=recursive,
+            exclude_dir_names=exclude_dir_names,
+        ):
+            st = self.stat(rel)
+            if st is not None and not st.is_dir:
+                stats.append(st)
+        if on_progress is not None:
+            on_progress(1, len(stats))
+        return stats
 
     @abstractmethod
     def makedirs(self, rel_dir: str) -> None:
@@ -92,7 +186,7 @@ class StorageTransport(ABC):
         self,
         rel_path: str,
         dest_path: Path | str,
-        chunk_size: int = 262_144,
+        chunk_size: int = 1_048_576,
     ) -> int:
         """Stream `rel_path` in bounded chunks directly to `dest_path`; return byte count."""
 
@@ -178,38 +272,90 @@ class LocalFsTransport(StorageTransport):
             is_dir=stat_mod.S_ISDIR(st.st_mode),
         )
 
-    def list_rel_files(self, rel_dir: str = "", *, recursive: bool = True) -> list[str]:
+    def list_rel_files(
+        self,
+        rel_dir: str = "",
+        *,
+        recursive: bool = True,
+        exclude_dir_names: set[str] | frozenset[str] | None = None,
+    ) -> list[str]:
+        return [
+            st.rel_path
+            for st in self.list_rel_file_stats(
+                rel_dir,
+                recursive=recursive,
+                exclude_dir_names=exclude_dir_names,
+            )
+        ]
+
+    def list_rel_file_stats(
+        self,
+        rel_dir: str = "",
+        *,
+        recursive: bool = True,
+        exclude_dir_names: set[str] | frozenset[str] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> list[TransportFileStat]:
         norm_dir, dir_path, _ = self._resolve_confined(rel_dir, allow_root=True)
         if not dir_path.exists() or not dir_path.is_dir():
             return []
 
-        results: list[str] = []
+        excluded = {d.strip().lower() for d in (exclude_dir_names or ()) if str(d).strip()}
+        results: list[TransportFileStat] = []
+        dirs_done = 0
 
         def _walk(cur_dir: Path, cur_rel: str) -> None:
+            nonlocal dirs_done
             try:
                 entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
             except FileNotFoundError:
                 return
+            subdirs: list[tuple[Path, str]] = []
             for entry in entries:
                 entry_rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
                 entry_path = Path(entry.path)
+                st_res = None
                 if entry.is_symlink():
                     target = entry_path.resolve(strict=False)
                     if not target.is_relative_to(self._root_resolved) or not target.exists():
                         continue
                     is_dir = target.is_dir()
                     is_file = target.is_file()
+                    if is_file:
+                        try:
+                            st_res = target.stat()
+                        except FileNotFoundError:
+                            continue
                 else:
                     is_dir = entry.is_dir(follow_symlinks=False)
                     is_file = entry.is_file(follow_symlinks=False)
+                    if is_file:
+                        try:
+                            st_res = entry.stat(follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
 
-                if is_file:
-                    results.append(entry_rel)
+                if is_file and st_res is not None:
+                    results.append(
+                        TransportFileStat(
+                            rel_path=entry_rel,
+                            size=int(st_res.st_size),
+                            mtime_ms=int(st_res.st_mtime * 1000),
+                            is_dir=False,
+                        )
+                    )
                 elif is_dir and recursive:
-                    _walk(entry_path, entry_rel)
+                    if entry.name.lower() in excluded:
+                        continue
+                    subdirs.append((entry_path, entry_rel))
+            dirs_done += 1
+            if on_progress is not None:
+                on_progress(dirs_done, len(results))
+            for sd_path, sd_rel in subdirs:
+                _walk(sd_path, sd_rel)
 
         _walk(dir_path, norm_dir)
-        results.sort()
+        results.sort(key=lambda s: s.rel_path)
         return results
 
     def makedirs(self, rel_dir: str) -> None:
@@ -232,7 +378,7 @@ class LocalFsTransport(StorageTransport):
         self,
         rel_path: str,
         dest_path: Path | str,
-        chunk_size: int = 262_144,
+        chunk_size: int = 1_048_576,
     ) -> int:
         if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
             raise ValueError(f"chunk_size must be > 0, got {chunk_size!r}")
@@ -382,14 +528,45 @@ class SmbTransport(StorageTransport):
                 raise RuntimeError("smbprotocol is required for SmbTransport") from exc
             self._smb_client = smbclient
 
+        if not self._session_registered:
+            logging.getLogger("smbprotocol").setLevel(logging.WARNING)
+            logging.getLogger("smbclient").setLevel(logging.WARNING)
         if not self._session_registered and hasattr(self._smb_client, "register_session"):
+            is_guest_or_unauth = (self._username is None and self._password is None) or (not self._password)
+            if is_guest_or_unauth and hasattr(self._smb_client, "ClientConfig"):
+                try:
+                    self._smb_client.ClientConfig(require_secure_negotiate=False)
+                except Exception:
+                    pass
             if self._username is not None or self._password is not None:
-                self._smb_client.register_session(
-                    self._server,
-                    username=self._username,
-                    password=self._password,
-                    port=self._port,
-                )
+                kwargs: dict[str, Any] = {
+                    "username": self._username,
+                    "password": self._password,
+                    "port": self._port,
+                }
+                if not self._password:
+                    kwargs["require_signing"] = False
+                try:
+                    self._smb_client.register_session(self._server, **kwargs)
+                except TypeError:
+                    kwargs.pop("require_signing", None)
+                    self._smb_client.register_session(self._server, **kwargs)
+            else:
+                try:
+                    self._smb_client.register_session(
+                        self._server,
+                        username="guest",
+                        password="",
+                        port=self._port,
+                        require_signing=False,
+                    )
+                except TypeError:
+                    self._smb_client.register_session(
+                        self._server,
+                        username="guest",
+                        password="",
+                        port=self._port,
+                    )
             self._session_registered = True
         return self._smb_client
 
@@ -424,36 +601,191 @@ class SmbTransport(StorageTransport):
             is_dir=stat_mod.S_ISDIR(st.st_mode),
         )
 
-    def list_rel_files(self, rel_dir: str = "", *, recursive: bool = True) -> list[str]:
+    def list_rel_files(
+        self,
+        rel_dir: str = "",
+        *,
+        recursive: bool = True,
+        exclude_dir_names: set[str] | frozenset[str] | None = None,
+    ) -> list[str]:
+        return [
+            st.rel_path
+            for st in self.list_rel_file_stats(
+                rel_dir,
+                recursive=recursive,
+                exclude_dir_names=exclude_dir_names,
+            )
+        ]
+
+    def list_rel_file_stats(
+        self,
+        rel_dir: str = "",
+        *,
+        recursive: bool = True,
+        exclude_dir_names: set[str] | frozenset[str] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> list[TransportFileStat]:
         norm_dir, dir_unc = self._unc_path(rel_dir, allow_root=True)
         client = self._ensure_client()
         st = self.stat(norm_dir)
         if st is None or not st.is_dir:
             return []
 
-        results: list[str] = []
+        excluded = {d.strip().lower() for d in (exclude_dir_names or ()) if str(d).strip()}
 
-        def _walk(cur_unc: str, cur_rel: str) -> None:
+        def _scan_one_dir(cur_unc: str, cur_rel: str) -> tuple[list[TransportFileStat], list[tuple[str, str]]]:
             try:
                 entries = sorted(client.scandir(cur_unc), key=lambda e: e.name)
             except OSError as exc:
                 if _is_not_found_exc(exc):
-                    return
+                    return [], []
                 raise
+            dir_files: list[TransportFileStat] = []
+            subdirs: list[tuple[str, str]] = []
             for entry in entries:
                 entry_rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
                 entry_unc = f"{cur_unc}\\{entry.name}"
                 is_sym = entry.is_symlink() if hasattr(entry, "is_symlink") else False
                 if is_sym:
                     continue
-                if entry.is_file():
-                    results.append(entry_rel)
-                elif entry.is_dir() and recursive:
-                    _walk(entry_unc, entry_rel)
+                try:
+                    is_file = entry.is_file(follow_symlinks=False)
+                except TypeError:
+                    is_file = entry.is_file()
+                if is_file:
+                    smb_info = getattr(entry, "smb_info", None)
+                    if (
+                        smb_info is not None
+                        and hasattr(smb_info, "end_of_file")
+                        and hasattr(smb_info, "last_write_time")
+                    ):
+                        lwt = smb_info.last_write_time
+                        mtime_ms = int(lwt.timestamp() * 1000) if lwt is not None else 0
+                        dir_files.append(
+                            TransportFileStat(
+                                rel_path=entry_rel,
+                                size=int(smb_info.end_of_file),
+                                mtime_ms=mtime_ms,
+                                is_dir=False,
+                            )
+                        )
+                    else:
+                        try:
+                            est = entry.stat(follow_symlinks=False) if hasattr(entry, "stat") else None
+                        except TypeError:
+                            est = entry.stat()
+                        except OSError as exc:
+                            if _is_not_found_exc(exc):
+                                continue
+                            raise
+                        if est is None:
+                            fallback = self.stat(entry_rel)
+                            if fallback is not None and not fallback.is_dir:
+                                dir_files.append(fallback)
+                        else:
+                            dir_files.append(
+                                TransportFileStat(
+                                    rel_path=entry_rel,
+                                    size=int(est.st_size),
+                                    mtime_ms=int(est.st_mtime * 1000),
+                                    is_dir=False,
+                                )
+                            )
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except TypeError:
+                    is_dir = entry.is_dir()
+                if is_dir and recursive:
+                    if entry.name.lower() in excluded:
+                        continue
+                    subdirs.append((entry_unc, entry_rel))
+            return dir_files, subdirs
 
-        _walk(dir_unc, norm_dir)
-        results.sort()
+        results: list[TransportFileStat] = []
+        dirs_done = 0
+        use_parallel = recursive and getattr(client, "__name__", "") == "smbclient"
+        if not use_parallel:
+            queue: deque[tuple[str, str]] = deque([(dir_unc, norm_dir)])
+            while queue:
+                c_unc, c_rel = queue.popleft()
+                d_files, d_subs = _scan_one_dir(c_unc, c_rel)
+                results.extend(d_files)
+                queue.extend(d_subs)
+                dirs_done += 1
+                if on_progress is not None:
+                    on_progress(dirs_done, len(results))
+        else:
+            max_workers = 4
+            queue = deque([(dir_unc, norm_dir)])
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                in_flight: set[Any] = set()
+                while queue or in_flight:
+                    while queue and len(in_flight) < max_workers:
+                        c_unc, c_rel = queue.popleft()
+                        in_flight.add(pool.submit(_scan_one_dir, c_unc, c_rel))
+                    if not in_flight:
+                        break
+                    done, in_flight = wait_futures(in_flight, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        d_files, d_subs = fut.result()
+                        results.extend(d_files)
+                        queue.extend(d_subs)
+                        dirs_done += 1
+                        if on_progress is not None:
+                            on_progress(dirs_done, len(results))
+
+        results.sort(key=lambda s: s.rel_path)
         return results
+
+    def list_child_dirs(
+        self,
+        rel_dir: str = "",
+        *,
+        show_hidden: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List immediate child directories under `rel_dir` without scanning files or media."""
+        norm_dir, dir_unc = self._unc_path(rel_dir, allow_root=True)
+        client = self._ensure_client()
+        st = self.stat(norm_dir)
+        if st is None or not st.is_dir:
+            raise FileNotFoundError(f"SMB directory does not exist: {dir_unc}")
+
+        sys_hidden = {"$recycle.bin", "system volume information", ".gl_nas_sys_dir"}
+        try:
+            entries = sorted(client.scandir(dir_unc), key=lambda e: e.name.lower())
+        except OSError:
+            raise
+
+        dirs: list[tuple[str, str]] = []
+        for entry in entries:
+            name = str(getattr(entry, "name", "") or "")
+            if not name or name in (".", ".."):
+                continue
+            if not show_hidden and (name.startswith(".") or name.lower() in sys_hidden):
+                continue
+            is_sym = entry.is_symlink() if hasattr(entry, "is_symlink") else False
+            if is_sym:
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except TypeError:
+                is_dir = entry.is_dir()
+            if is_dir:
+                child_rel = f"{norm_dir}/{name}" if norm_dir else name
+                dirs.append((name, child_rel))
+
+        check_meta = len(dirs) <= 32
+        out: list[dict[str, Any]] = []
+        for name, child_rel in dirs:
+            has_lib = False
+            if check_meta:
+                try:
+                    has_lib = self.exists(f"{child_rel}/.localalbum/library.json")
+                except OSError:
+                    has_lib = False
+            out.append({"name": name, "relPath": child_rel, "hasLocalAlbum": has_lib})
+        return out
 
     def makedirs(self, rel_dir: str) -> None:
         self._require_writable()
@@ -479,7 +811,7 @@ class SmbTransport(StorageTransport):
         self,
         rel_path: str,
         dest_path: Path | str,
-        chunk_size: int = 262_144,
+        chunk_size: int = 1_048_576,
     ) -> int:
         if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
             raise ValueError(f"chunk_size must be > 0, got {chunk_size!r}")

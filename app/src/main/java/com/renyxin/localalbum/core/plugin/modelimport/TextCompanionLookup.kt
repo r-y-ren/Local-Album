@@ -14,6 +14,7 @@ data class TextCompanionSpaceInfo(
     val embeddingDim: Int,
     val skipEnglishTranslation: Boolean,
     val tokenizerType: String,
+    val storageBytes: Long = 0L,
 )
 
 /**
@@ -26,6 +27,11 @@ interface TextCompanionLookup {
     fun activeCompanionSpaces(): List<TextCompanionSpaceInfo>
     suspend fun embedQuery(spaceId: String, query: String): FloatArray?
     fun trimMemory(level: Int)
+
+    suspend fun importCompanionZip(zipFile: java.io.File): Result<TextCompanionSpaceInfo> =
+        Result.failure(UnsupportedOperationException("当前版本不支持文本伴侣导入"))
+
+    fun removeCompanionSpace(spaceId: String): Boolean = false
 }
 
 object NoOpTextCompanionLookup : TextCompanionLookup {

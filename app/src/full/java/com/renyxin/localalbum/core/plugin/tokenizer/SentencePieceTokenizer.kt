@@ -295,6 +295,7 @@ class SentencePieceTokenizer private constructor(
             val bosId = pieceMap["<s>"]?.id ?: pieceMap["<bos>"]?.id ?: -1
             val eosId = pieceMap["</s>"]?.id ?: pieceMap["<eos>"]?.id ?: -1
             val padId = pieceMap["<pad>"]?.id ?: -1
+            val effectiveNfkc = nfkcNormalize || hasNfkcNormalizer(root.optJSONObject("normalizer"))
 
             return SentencePieceTokenizer(
                 mode = mode,
@@ -306,8 +307,21 @@ class SentencePieceTokenizer private constructor(
                 eosId = eosId,
                 padId = padId,
                 lowercase = lowercase,
-                nfkcNormalize = nfkcNormalize,
+                nfkcNormalize = effectiveNfkc,
             )
+        }
+
+        private fun hasNfkcNormalizer(normalizer: JSONObject?): Boolean {
+            if (normalizer == null) return false
+            val type = normalizer.optString("type", "").trim().lowercase(Locale.ROOT)
+            if (type == "nfkc" || type == "precompiled") return true
+            if (type == "sequence") {
+                val arr = normalizer.optJSONArray("normalizers") ?: return false
+                for (i in 0 until arr.length()) {
+                    if (hasNfkcNormalizer(arr.optJSONObject(i))) return true
+                }
+            }
+            return false
         }
 
         private fun parseSentencePiece(bytes: ByteArray, start: Int, end: Int, index: Int): PieceInfo {

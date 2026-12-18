@@ -52,13 +52,13 @@ class ImportedPpOcrDbCtcProvider internal constructor(
 
     companion object {
         private const val TAG = "ImportedPpOcr"
-        private const val DET_THRESH = 0.3f
+        private const val DET_THRESH = 0.2f
         private const val MIN_BOX_AREA = 100
         private const val MIN_BOX_SIDE = 3
         private const val MIN_REC_BOX_WIDTH = 12
         private const val MIN_REC_BOX_HEIGHT = 10
-        private const val UNCLIP_RATIO = 1.6f
-        private const val BOX_SCORE_THRESH = 0.6f
+        private const val UNCLIP_RATIO = 1.4f
+        private const val BOX_SCORE_THRESH = 0.45f
         private const val DECODE_MAX_DIM = 2048
         private const val MAX_TEXT_REGIONS = 64
         private const val REC_BATCH_SIZE = 4
@@ -69,9 +69,10 @@ class ImportedPpOcrDbCtcProvider internal constructor(
         record.manifest.contract as? ImportedSlotContract.OcrPpOcrContract
             ?: error("ImportedPpOcrDbCtcProvider 需要 OcrPpOcrContract")
 
-    private val detLutR = FloatArray(256) { ((it / 255f) - contract.detMean[0]) * (1f / contract.detStd[0]) }
-    private val detLutG = FloatArray(256) { ((it / 255f) - contract.detMean[1]) * (1f / contract.detStd[1]) }
-    private val detLutB = FloatArray(256) { ((it / 255f) - contract.detMean[2]) * (1f / contract.detStd[2]) }
+    // PaddleOCR 官方 DecodeImage 使用 BGR 通道序
+    private val detLutC0 = FloatArray(256) { ((it / 255f) - contract.detMean[0]) * (1f / contract.detStd[0]) }
+    private val detLutC1 = FloatArray(256) { ((it / 255f) - contract.detMean[1]) * (1f / contract.detStd[1]) }
+    private val detLutC2 = FloatArray(256) { ((it / 255f) - contract.detMean[2]) * (1f / contract.detStd[2]) }
 
     private val modelDir = File(record.storageDirPath)
     private val detMutex = Mutex()
@@ -287,16 +288,16 @@ class ImportedPpOcrDbCtcProvider internal constructor(
         val px = IntArray(planeSize)
         bitmap.getPixels(px, 0, w, 0, 0, w, h)
         val floats = FloatArray(planeSize * 3)
-        val lutR = detLutR
-        val lutG = detLutG
-        val lutB = detLutB
-        val gOffset = planeSize
-        val bOffset = planeSize * 2
+        val lutC0 = detLutC0
+        val lutC1 = detLutC1
+        val lutC2 = detLutC2
+        val c1Offset = planeSize
+        val c2Offset = planeSize * 2
         for (i in 0 until planeSize) {
             val p = px[i]
-            floats[i] = lutR[(p shr 16) and 0xFF]
-            floats[gOffset + i] = lutG[(p shr 8) and 0xFF]
-            floats[bOffset + i] = lutB[p and 0xFF]
+            floats[i] = lutC0[p and 0xFF]
+            floats[c1Offset + i] = lutC1[(p shr 8) and 0xFF]
+            floats[c2Offset + i] = lutC2[(p shr 16) and 0xFF]
         }
         val buf = ByteBuffer.allocateDirect(planeSize * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         buf.put(floats)
@@ -362,20 +363,20 @@ class ImportedPpOcrDbCtcProvider internal constructor(
             val w = bitmap.width.coerceAtMost(maxW)
             val px = IntArray(w * h)
             bitmap.getPixels(px, 0, w, 0, 0, w, h)
-            val rBase = batchIdx * sampleSize
-            val gBase = rBase + planeSize
-            val bBase = gBase + planeSize
+            val c0Base = batchIdx * sampleSize
+            val c1Base = c0Base + planeSize
+            val c2Base = c1Base + planeSize
             for (y in 0 until h) {
                 val srcRow = y * w
                 val dstRow = y * maxW
-                val rRow = rBase + dstRow
-                val gRow = gBase + dstRow
-                val bRow = bBase + dstRow
+                val c0Row = c0Base + dstRow
+                val c1Row = c1Base + dstRow
+                val c2Row = c2Base + dstRow
                 for (x in 0 until w) {
                     val p = px[srcRow + x]
-                    arr[rRow + x] = lut[(p shr 16) and 0xFF]
-                    arr[gRow + x] = lut[(p shr 8) and 0xFF]
-                    arr[bRow + x] = lut[p and 0xFF]
+                    arr[c0Row + x] = lut[p and 0xFF]
+                    arr[c1Row + x] = lut[(p shr 8) and 0xFF]
+                    arr[c2Row + x] = lut[(p shr 16) and 0xFF]
                 }
             }
         }
@@ -393,13 +394,13 @@ class ImportedPpOcrDbCtcProvider internal constructor(
         bitmap.getPixels(px, 0, w, 0, 0, w, h)
         val floats = FloatArray(planeSize * 3)
         val lut = REC_NORM_LUT
-        val gOffset = planeSize
-        val bOffset = planeSize * 2
+        val c1Offset = planeSize
+        val c2Offset = planeSize * 2
         for (i in 0 until planeSize) {
             val p = px[i]
-            floats[i] = lut[(p shr 16) and 0xFF]
-            floats[gOffset + i] = lut[(p shr 8) and 0xFF]
-            floats[bOffset + i] = lut[p and 0xFF]
+            floats[i] = lut[p and 0xFF]
+            floats[c1Offset + i] = lut[(p shr 8) and 0xFF]
+            floats[c2Offset + i] = lut[(p shr 16) and 0xFF]
         }
         val buf = ByteBuffer.allocateDirect(planeSize * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         buf.put(floats)

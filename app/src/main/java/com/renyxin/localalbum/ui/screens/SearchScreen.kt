@@ -38,11 +38,14 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -55,7 +58,9 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -77,6 +82,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -324,6 +330,87 @@ fun SearchScreen(
     val useOptionalResults = optionalModeActive && query.isNotBlank() && validTagIds.isEmpty()
     val inResultsState = query.isNotBlank() || activeFilterCount > 0
 
+    val initialOptionalPageSize = optionalSearchMode.initialPageSize.coerceAtLeast(20)
+    val optionalLoadMoreStep = 60
+    var sortOptionalByTime by rememberSaveable { mutableStateOf(false) }
+    var visiblePrimaryLimit by rememberSaveable { mutableStateOf(initialOptionalPageSize) }
+    var showExtendedResults by rememberSaveable { mutableStateOf(false) }
+    var visibleExtendedLimit by rememberSaveable { mutableStateOf(initialOptionalPageSize) }
+    val paginationSignature = "${query.trim()}|${optionalSearchMode.queryStrategy.name}|$activeFilterCount"
+    var lastPaginationSignature by rememberSaveable { mutableStateOf(paginationSignature) }
+    LaunchedEffect(paginationSignature, initialOptionalPageSize) {
+        if (paginationSignature != lastPaginationSignature) {
+            visiblePrimaryLimit = initialOptionalPageSize
+            showExtendedResults = false
+            visibleExtendedLimit = initialOptionalPageSize
+            lastPaginationSignature = paginationSignature
+        }
+    }
+
+    val highOptionalResults = remember(filteredOptionalResults) {
+        filteredOptionalResults.filter { it.tier == OptionalSearchMatchTier.HIGH }
+    }
+    val relatedOptionalResults = remember(filteredOptionalResults) {
+        filteredOptionalResults.filter { it.tier == OptionalSearchMatchTier.RELATED }
+    }
+    val extendedOptionalResults = remember(filteredOptionalResults) {
+        filteredOptionalResults.filter { it.tier == OptionalSearchMatchTier.EXTENDED }
+    }
+    val primaryOptionalResults = remember(highOptionalResults, relatedOptionalResults) {
+        highOptionalResults + relatedOptionalResults
+    }
+    val autoShowExtendedOnly = primaryOptionalResults.isEmpty() && extendedOptionalResults.isNotEmpty()
+
+    val visibleHighOptional = remember(highOptionalResults, visiblePrimaryLimit) {
+        highOptionalResults.take(visiblePrimaryLimit)
+    }
+    val visibleRelatedOptional = remember(relatedOptionalResults, visibleHighOptional, visiblePrimaryLimit) {
+        val remaining = (visiblePrimaryLimit - visibleHighOptional.size).coerceAtLeast(0)
+        relatedOptionalResults.take(remaining)
+    }
+    val visibleExtendedOptional = remember(
+        extendedOptionalResults,
+        autoShowExtendedOnly,
+        showExtendedResults,
+        visibleExtendedLimit,
+    ) {
+        if (autoShowExtendedOnly || showExtendedResults) {
+            extendedOptionalResults.take(visibleExtendedLimit)
+        } else {
+            emptyList()
+        }
+    }
+    val timeSortedOptionalPool = remember(
+        primaryOptionalResults,
+        extendedOptionalResults,
+        autoShowExtendedOnly,
+        showExtendedResults,
+    ) {
+        val source = when {
+            autoShowExtendedOnly -> extendedOptionalResults
+            showExtendedResults -> primaryOptionalResults + extendedOptionalResults
+            else -> primaryOptionalResults
+        }
+        source.sortedByDescending { it.mediaItem.capturedAt }
+    }
+    val visibleTimeSortedOptional = remember(timeSortedOptionalPool, visiblePrimaryLimit) {
+        timeSortedOptionalPool.take(visiblePrimaryLimit)
+    }
+    val displayedOptionalResults = remember(
+        sortOptionalByTime,
+        autoShowExtendedOnly,
+        visibleHighOptional,
+        visibleRelatedOptional,
+        visibleExtendedOptional,
+        visibleTimeSortedOptional,
+    ) {
+        when {
+            sortOptionalByTime -> visibleTimeSortedOptional
+            autoShowExtendedOnly -> visibleExtendedOptional
+            else -> visibleHighOptional + visibleRelatedOptional + visibleExtendedOptional
+        }
+    }
+
     fun clearAllFiltersOnly() {
         typeFilter = SearchFilterType.ALL
         dateFrom = null
@@ -379,11 +466,11 @@ fun SearchScreen(
 
     val loadedSelectablePaths = remember(
         useOptionalResults,
-        filteredOptionalResults,
+        displayedOptionalResults,
         keywordItems.itemSnapshotList.items,
     ) {
         if (useOptionalResults) {
-            filteredOptionalResults.map { it.mediaItem.filePath }
+            displayedOptionalResults.map { it.mediaItem.filePath }
         } else {
             keywordItems.itemSnapshotList.items.map { it.filePath }
         }
@@ -1244,11 +1331,27 @@ fun SearchScreen(
         }
 
         val resultSummaryText = if (useOptionalResults) {
-            "共 ${filteredOptionalResults.size} 项结果"
+            val base = when {
+                highOptionalResults.isNotEmpty() && relatedOptionalResults.isNotEmpty() ->
+                    "高度匹配 ${highOptionalResults.size} · 相关 ${relatedOptionalResults.size}"
+                primaryOptionalResults.isNotEmpty() ->
+                    "共 ${primaryOptionalResults.size} 项相关"
+                else ->
+                    "低置信度参考 ${extendedOptionalResults.size} 项"
+            }
+            if (!autoShowExtendedOnly && extendedOptionalResults.isNotEmpty() && !showExtendedResults) {
+                "$base（+${extendedOptionalResults.size} 扩展）"
+            } else {
+                base
+            }
         } else if (keywordItems.loadState.append.endOfPaginationReached) {
             "共 ${keywordItems.itemCount} 项结果"
         } else {
             "已加载 ${keywordItems.itemCount}+ 项结果"
+        }
+
+        val displayedOptionalPaths = remember(displayedOptionalResults) {
+            displayedOptionalResults.map { it.mediaItem.filePath }
         }
 
         LazyVerticalGrid(
@@ -1267,44 +1370,399 @@ fun SearchScreen(
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            item(span = { GridItemSpan(3) }, key = "search-results-count") {
-                Text(
-                    text = resultSummaryText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = LocalAlbumSpacing.Small, vertical = 6.dp),
-                )
-            }
             if (useOptionalResults) {
-                items(filteredOptionalResults, key = { it.mediaItem.id }) { result ->
-                    val item = result.mediaItem
-                    val isSelected = item.filePath in selectedPaths
-                    val scorePercent = (result.relevance * 100).toInt()
-                    val badgeColor = resolveRelevanceBadgeColor(result.relevance)
-                    MediaGridCell(
-                        item = item,
-                        isSelected = isSelected,
-                        inSelectionMode = isSelectionMode,
-                        badgeText = if (scorePercent > 0) "$scorePercent%" else null,
-                        badgeColor = badgeColor,
-                        onClick = {
-                            if (isSelectionMode) {
-                                selectedPaths = if (isSelected) selectedPaths - item.filePath else selectedPaths + item.filePath
-                            } else {
-                                onMediaClick(
-                                    item,
-                                    null,
-                                    filteredOptionalResults.map { it.mediaItem.filePath },
-                                    result.initialSeekMs,
+                item(span = { GridItemSpan(3) }, key = "search-results-toolbar") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = LocalAlbumSpacing.Small, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = resultSummaryText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = { sortOptionalByTime = !sortOptionalByTime },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 32.dp)
+                                    .testTag("search_sort_toggle"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SwapVert,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = if (sortOptionalByTime) "时间最新" else "按相关度",
+                                    style = MaterialTheme.typography.labelMedium,
                                 )
                             }
-                        },
-                        onLongClick = {
-                            selectedPaths = if (isSelected) selectedPaths - item.filePath else selectedPaths + item.filePath
-                        },
-                    )
+                        }
+
+                        val strategyCallback = optionalSearchMode.onQueryStrategyChange
+                        val isRefreshing = optionalSearchMode.status == OptionalSearchStatus.SEARCHING
+                        if (strategyCallback != null) {
+                            val modeCopy = requireNotNull(optionalSearchMode.copy)
+                            val textMatchedCount = remember(filteredOptionalResults) {
+                                filteredOptionalResults.count { it.isTextMatched }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                FilterChip(
+                                    selected = optionalSearchMode.queryStrategy == OptionalSearchQueryStrategy.HYBRID,
+                                    onClick = { strategyCallback(OptionalSearchQueryStrategy.HYBRID) },
+                                    label = {
+                                        Text(
+                                            if (optionalSearchMode.queryStrategy == OptionalSearchQueryStrategy.HYBRID &&
+                                                textMatchedCount > 0
+                                            ) {
+                                                "${modeCopy.hybridStrategyLabel}（含文字 $textMatchedCount）"
+                                            } else {
+                                                modeCopy.hybridStrategyLabel
+                                            },
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("search_strategy_hybrid"),
+                                )
+                                FilterChip(
+                                    selected = optionalSearchMode.queryStrategy == OptionalSearchQueryStrategy.VISUAL_ONLY,
+                                    onClick = { strategyCallback(OptionalSearchQueryStrategy.VISUAL_ONLY) },
+                                    label = { Text(modeCopy.visualOnlyStrategyLabel) },
+                                    modifier = Modifier.testTag("search_strategy_visual_only"),
+                                )
+                                if (isRefreshing) {
+                                    Text(
+                                        text = "刷新中…",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                    )
+                                } else if (optionalSearchMode.queryStrategy == OptionalSearchQueryStrategy.HYBRID &&
+                                    textMatchedCount == 0
+                                ) {
+                                    Text(
+                                        text = "本次仅视觉命中",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                        if (isRefreshing) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 2.dp)
+                                    .testTag("search_refreshing_indicator"),
+                            )
+                        }
+                    }
+                }
+
+                if (sortOptionalByTime) {
+                    items(
+                        items = visibleTimeSortedOptional,
+                        key = { "opt_time_${it.mediaItem.filePath}" },
+                    ) { result ->
+                        OptionalResultGridCell(
+                            result = result,
+                            isSelected = result.mediaItem.filePath in selectedPaths,
+                            inSelectionMode = isSelectionMode,
+                            showRawRelevancePercent = optionalSearchMode.showRawRelevancePercent,
+                            onClick = {
+                                val path = result.mediaItem.filePath
+                                if (isSelectionMode) {
+                                    selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+                                } else {
+                                    onMediaClick(result.mediaItem, null, displayedOptionalPaths, result.initialSeekMs)
+                                }
+                            },
+                            onLongClick = {
+                                val path = result.mediaItem.filePath
+                                selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+                            },
+                        )
+                    }
+                    val hasMoreTime = timeSortedOptionalPool.size > visibleTimeSortedOptional.size
+                    if (hasMoreTime) {
+                        item(span = { GridItemSpan(3) }, key = "search-load-more-time") {
+                            OutlinedButton(
+                                onClick = { visiblePrimaryLimit += optionalLoadMoreStep },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Small)
+                                    .testTag("search_load_more_primary"),
+                            ) {
+                                Text("加载更多（已显示 ${visibleTimeSortedOptional.size} / ${timeSortedOptionalPool.size} 项）")
+                            }
+                        }
+                    } else if (!autoShowExtendedOnly && extendedOptionalResults.isNotEmpty()) {
+                        item(span = { GridItemSpan(3) }, key = "search-toggle-extended-time") {
+                            TextButton(
+                                onClick = { showExtendedResults = !showExtendedResults },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = LocalAlbumSpacing.Standard)
+                                    .testTag("search_toggle_extended"),
+                            ) {
+                                Icon(
+                                    imageVector = if (showExtendedResults) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    if (showExtendedResults) "收起弱相关结果"
+                                    else "查看更多弱相关结果（${extendedOptionalResults.size} 项）",
+                                )
+                            }
+                        }
+                    }
+                } else if (autoShowExtendedOnly) {
+                    item(span = { GridItemSpan(3) }, key = "section-header-extended-only") {
+                        OptionalSectionHeader(
+                            title = "低置信度参考（${extendedOptionalResults.size}）",
+                            tag = "section_header_extended",
+                        )
+                    }
+                    items(
+                        items = visibleExtendedOptional,
+                        key = { "opt_ext_only_${it.mediaItem.filePath}" },
+                    ) { result ->
+                        OptionalResultGridCell(
+                            result = result,
+                            isSelected = result.mediaItem.filePath in selectedPaths,
+                            inSelectionMode = isSelectionMode,
+                            showRawRelevancePercent = optionalSearchMode.showRawRelevancePercent,
+                            onClick = {
+                                val path = result.mediaItem.filePath
+                                if (isSelectionMode) {
+                                    selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+                                } else {
+                                    onMediaClick(result.mediaItem, null, displayedOptionalPaths, result.initialSeekMs)
+                                }
+                            },
+                            onLongClick = {
+                                val path = result.mediaItem.filePath
+                                selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+                            },
+                        )
+                    }
+                    if (extendedOptionalResults.size > visibleExtendedOptional.size) {
+                        item(span = { GridItemSpan(3) }, key = "search-load-more-extended-only") {
+                            OutlinedButton(
+                                onClick = { visibleExtendedLimit += optionalLoadMoreStep },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Small)
+                                    .testTag("search_load_more_extended"),
+                            ) {
+                                Text("加载更多（已显示 ${visibleExtendedOptional.size} / ${extendedOptionalResults.size} 项）")
+                            }
+                        }
+                    }
+                } else {
+                    val showHighHeader = highOptionalResults.isNotEmpty() &&
+                        (relatedOptionalResults.isNotEmpty() || extendedOptionalResults.isNotEmpty())
+                    if (showHighHeader) {
+                        item(span = { GridItemSpan(3) }, key = "section-header-high") {
+                            OptionalSectionHeader(
+                                title = "高度匹配（${highOptionalResults.size}）",
+                                tag = "section_header_high",
+                            )
+                        }
+                    }
+                    items(
+                        items = visibleHighOptional,
+                        key = { "opt_high_${it.mediaItem.filePath}" },
+                    ) { result ->
+                        OptionalResultGridCell(
+                            result = result,
+                            isSelected = result.mediaItem.filePath in selectedPaths,
+                            inSelectionMode = isSelectionMode,
+                            showRawRelevancePercent = optionalSearchMode.showRawRelevancePercent,
+                            onClick = {
+                                val path = result.mediaItem.filePath
+                                if (isSelectionMode) {
+                                    selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+                                } else {
+                                    onMediaClick(result.mediaItem, null, displayedOptionalPaths, result.initialSeekMs)
+                                }
+                            },
+                            onLongClick = {
+                                val path = result.mediaItem.filePath
+                                selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+                            },
+                        )
+                    }
+
+                    if (visibleRelatedOptional.isNotEmpty()) {
+                        item(span = { GridItemSpan(3) }, key = "section-header-related") {
+                            OptionalSectionHeader(
+                                title = "相关结果（${relatedOptionalResults.size}）",
+                                tag = "section_header_related",
+                            )
+                        }
+                        items(
+                            items = visibleRelatedOptional,
+                            key = { "opt_rel_${it.mediaItem.filePath}" },
+                        ) { result ->
+                            OptionalResultGridCell(
+                                result = result,
+                                isSelected = result.mediaItem.filePath in selectedPaths,
+                                inSelectionMode = isSelectionMode,
+                                showRawRelevancePercent = optionalSearchMode.showRawRelevancePercent,
+                                onClick = {
+                                    val path = result.mediaItem.filePath
+                                    if (isSelectionMode) {
+                                        selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+                                    } else {
+                                        onMediaClick(result.mediaItem, null, displayedOptionalPaths, result.initialSeekMs)
+                                    }
+                                },
+                                onLongClick = {
+                                    val path = result.mediaItem.filePath
+                                    selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+                                },
+                            )
+                        }
+                    }
+
+                    val shownPrimaryCount = visibleHighOptional.size + visibleRelatedOptional.size
+                    val hasMorePrimary = primaryOptionalResults.size > shownPrimaryCount
+                    if (hasMorePrimary) {
+                        item(span = { GridItemSpan(3) }, key = "search-load-more-primary") {
+                            OutlinedButton(
+                                onClick = { visiblePrimaryLimit += optionalLoadMoreStep },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Small)
+                                    .testTag("search_load_more_primary"),
+                            ) {
+                                Text("加载更多（已显示 $shownPrimaryCount / ${primaryOptionalResults.size} 项）")
+                            }
+                        }
+                    } else if (extendedOptionalResults.isNotEmpty()) {
+                        if (!showExtendedResults) {
+                            item(span = { GridItemSpan(3) }, key = "search-toggle-extended") {
+                                OutlinedButton(
+                                    onClick = { showExtendedResults = true },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Small)
+                                        .testTag("search_toggle_extended"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ExpandMore,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("查看更多弱相关结果（${extendedOptionalResults.size} 项）")
+                                }
+                            }
+                        } else {
+                            item(span = { GridItemSpan(3) }, key = "section-header-extended") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(
+                                            start = LocalAlbumSpacing.Small,
+                                            end = LocalAlbumSpacing.XSmall,
+                                            top = LocalAlbumSpacing.Small,
+                                            bottom = 2.dp,
+                                        ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "弱相关结果（${extendedOptionalResults.size}）",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.testTag("section_header_extended"),
+                                    )
+                                    TextButton(
+                                        onClick = { showExtendedResults = false },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = 32.dp)
+                                            .testTag("search_toggle_extended"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.ExpandLess,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(2.dp))
+                                        Text("收起", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                            }
+                            items(
+                                items = visibleExtendedOptional,
+                                key = { "opt_ext_${it.mediaItem.filePath}" },
+                            ) { result ->
+                                OptionalResultGridCell(
+                                    result = result,
+                                    isSelected = result.mediaItem.filePath in selectedPaths,
+                                    inSelectionMode = isSelectionMode,
+                                    showRawRelevancePercent = optionalSearchMode.showRawRelevancePercent,
+                                    onClick = {
+                                        val path = result.mediaItem.filePath
+                                        if (isSelectionMode) {
+                                            selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+                                        } else {
+                                            onMediaClick(result.mediaItem, null, displayedOptionalPaths, result.initialSeekMs)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        val path = result.mediaItem.filePath
+                                        selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+                                    },
+                                )
+                            }
+                            if (extendedOptionalResults.size > visibleExtendedOptional.size) {
+                                item(span = { GridItemSpan(3) }, key = "search-load-more-extended") {
+                                    OutlinedButton(
+                                        onClick = { visibleExtendedLimit += optionalLoadMoreStep },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Small)
+                                            .testTag("search_load_more_extended"),
+                                    ) {
+                                        Text("加载更多（已显示 ${visibleExtendedOptional.size} / ${extendedOptionalResults.size} 项）")
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             } else {
+                item(span = { GridItemSpan(3) }, key = "search-results-count") {
+                    Text(
+                        text = resultSummaryText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = LocalAlbumSpacing.Small, vertical = 6.dp),
+                    )
+                }
                 items(
                     count = keywordItems.itemCount,
                     key = keywordItems.itemKey { it.filePath },
@@ -1331,6 +1789,59 @@ fun SearchScreen(
             }
         }
     }
+}
+
+@Composable
+private fun OptionalResultGridCell(
+    result: OptionalSearchResult,
+    isSelected: Boolean,
+    inSelectionMode: Boolean,
+    showRawRelevancePercent: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val resolvedBadgeText = result.badgeLabel ?: if (showRawRelevancePercent) {
+        val scorePercent = (result.relevance * 100).toInt()
+        if (scorePercent > 0) "$scorePercent%" else null
+    } else {
+        null
+    }
+    val resolvedBadgeColor = if (result.badgeLabel != null) {
+        Color.Black.copy(alpha = 0.72f)
+    } else {
+        resolveRelevanceBadgeColor(result.relevance)
+    }
+    MediaGridCell(
+        item = result.mediaItem,
+        isSelected = isSelected,
+        inSelectionMode = inSelectionMode,
+        badgeText = resolvedBadgeText,
+        badgeColor = resolvedBadgeColor,
+        onClick = onClick,
+        onLongClick = onLongClick,
+    )
+}
+
+@Composable
+private fun OptionalSectionHeader(
+    title: String,
+    tag: String,
+) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(
+                start = LocalAlbumSpacing.Small,
+                end = LocalAlbumSpacing.Small,
+                top = LocalAlbumSpacing.Small,
+                bottom = 4.dp,
+            )
+            .testTag(tag),
+    )
 }
 
 @Composable

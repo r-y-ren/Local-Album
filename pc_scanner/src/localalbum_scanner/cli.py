@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import logging
 import os
@@ -27,12 +28,18 @@ from localalbum_scanner.lan_server import (
 from localalbum_scanner.lease import DEFAULT_LEASE_TTL_MS, LeaseLostError, LeaseManager
 from localalbum_scanner.logging_guard import install_privacy_log_filter
 from localalbum_scanner.pipeline import (
+    STAGE_FACE,
+    STAGE_OCR,
+    STAGE_QUALITY,
+    STAGE_SCENE,
+    STAGE_SEMANTIC,
     BatchConfig,
     ImagePipelineRunner,
     MediaWorkItem,
     PipelineBackends,
     ScanTuningConfig,
     StagePromotionPlanner,
+    build_media_fts_text,
     encode_webp_face_crop,
     write_bytes_atomic_fast,
 )
@@ -49,14 +56,28 @@ from localalbum_scanner.protocol import (
     thumb_rel_path,
     to_external_path,
 )
-from localalbum_scanner.snapshot_writer import SnapshotPayload, SnapshotWriter
-from localalbum_scanner.transport import LocalFsTransport
+from localalbum_scanner.snapshot_writer import (
+    SNAPSHOT_TABLE_NAMES,
+    SnapshotPayload,
+    SnapshotWriter,
+)
+from localalbum_scanner.transport import (
+    StorageTransport,
+    TransportFileStat,
+    is_smb_uri,
+    open_library_transport,
+)
 from localalbum_scanner.video_pipeline import (
+    TIMELINE_MARKERS_PLUGIN_ID,
     PreparedVideoInputs,
+    TimelineMarker,
     VideoAnalysisResult,
     analyze_prepared_video,
     analyze_prepared_videos_batch,
+    build_timeline_markers_feature_entry,
+    extract_audio_wav_ffmpeg,
     prepare_video_inputs,
+    probe_video_ffprobe,
 )
 from localalbum_scanner.web_app import (
     WebConsoleConfig,
@@ -69,6 +90,108 @@ from localalbum_scanner.workspace import (
 )
 
 logger = logging.getLogger(__name__)
+
+STAGE_ASR = "core:asr"
+_STAGE_ALIASES: dict[str, str] = {
+    "semantic": STAGE_SEMANTIC,
+    "core:semantic": STAGE_SEMANTIC,
+    "scene": STAGE_SCENE,
+    "core:scene": STAGE_SCENE,
+    "face": STAGE_FACE,
+    "core:face": STAGE_FACE,
+    "ocr": STAGE_OCR,
+    "core:ocr": STAGE_OCR,
+    "quality": STAGE_QUALITY,
+    "core:quality": STAGE_QUALITY,
+    "asr": STAGE_ASR,
+    "core:asr": STAGE_ASR,
+}
+
+
+def _normalize_force_stages(force_stages: Sequence[str] | set[str] | str | None) -> set[str]:
+    if not force_stages:
+        return set()
+    raw_items: list[str]
+    if isinstance(force_stages, str):
+        raw_items = [tok.strip() for tok in force_stages.split(",")]
+    else:
+        raw_items = [str(tok).strip() for tok in force_stages]
+    normalized: set[str] = set()
+    for item in raw_items:
+        if not item:
+            continue
+        low = item.lower()
+        normalized.add(_STAGE_ALIASES.get(low, low))
+    return normalized
+
+
+def _probe_image_dimensions_from_bytes(data: bytes) -> tuple[int, int] | None:
+    """Header-only image dimension probe from an initial byte prefix."""
+    if not data:
+        return None
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as im:
+            w, h = im.size
+            if w > 0 and h > 0:
+                return int(w), int(h)
+    except Exception:
+        return None
+    return None
+
+
+def _filtered_video_backends(
+    base: PipelineBackends,
+    planned_stages: Sequence[str],
+    *,
+    need_vlm: bool,
+    need_asr: bool,
+) -> PipelineBackends:
+    want = set(planned_stages)
+    return PipelineBackends(
+        semantic=base.semantic if STAGE_SEMANTIC in want else None,
+        scene=base.scene if STAGE_SCENE in want else None,
+        face=base.face if STAGE_FACE in want else None,
+        ocr=base.ocr if STAGE_OCR in want else None,
+        quality=base.quality if STAGE_QUALITY in want else None,
+        vlm=base.vlm if need_vlm else None,
+        asr=base.asr if need_asr else None,
+    )
+
+
+def _merge_timeline_markers_entry(
+    file_path: str,
+    existing_entry: Mapping[str, Any] | None,
+    new_markers: Sequence[TimelineMarker],
+    replaced_kinds: set[str],
+) -> dict[str, Any]:
+    merged: list[TimelineMarker] = []
+    if existing_entry and isinstance(existing_entry.get("dataJson"), str):
+        try:
+            raw_list = json.loads(existing_entry["dataJson"])
+            if isinstance(raw_list, list):
+                for row in raw_list:
+                    if not isinstance(row, Mapping):
+                        continue
+                    kind = str(row.get("kind") or "").strip()
+                    if not kind or kind in replaced_kinds:
+                        continue
+                    merged.append(
+                        TimelineMarker(
+                            timestamp_ms=int(row.get("timestampMs") or 0),
+                            kind=kind,
+                            label=str(row.get("label") or ""),
+                            face_key=str(row["faceKey"]) if row.get("faceKey") else None,
+                        )
+                    )
+        except Exception:
+            pass
+    merged.extend(new_markers)
+    merged.sort(key=lambda m: (m.timestamp_ms, m.kind, m.label))
+    entry = build_timeline_markers_feature_entry(merged).to_dict()
+    entry["filePath"] = file_path
+    return entry
 
 VIDEO_EXTENSIONS: frozenset[str] = frozenset(
     {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".3gp"}
@@ -176,13 +299,18 @@ def _default_owner_name() -> str:
     return socket.gethostname() or "pc-scanner"
 
 
-def _ensure_library_metadata(transport: LocalFsTransport, root_path: Path) -> LibraryMetadata:
+def _ensure_library_metadata(transport: StorageTransport, alias: Path | str) -> LibraryMetadata:
     if transport.exists(LIBRARY_JSON_REL):
         raw = transport.read_bytes(LIBRARY_JSON_REL).decode("utf-8")
         return LibraryMetadata.from_json(raw)
+    eff_alias = (
+        (alias.name or str(alias))
+        if isinstance(alias, Path)
+        else (str(alias).strip() or "PortableLibrary")
+    )
     meta = LibraryMetadata(
         libraryId=f"lib-{uuid.uuid4().hex[:16]}",
-        alias=root_path.name or "PortableLibrary",
+        alias=eff_alias,
         createdAtMs=int(time.time() * 1000),
     )
     transport.makedirs(LOCALALBUM_DIR)
@@ -215,13 +343,11 @@ def run_scan_command(
     batch_config: BatchConfig | None = None,
     tuning: ScanTuningConfig | None = None,
     cancel_event: threading.Event | None = None,
+    force_stages: Sequence[str] | set[str] | str | None = None,
 ) -> dict[str, Any]:
-    root = Path(library_root).expanduser().resolve(strict=False)
-    if not root.exists() or not root.is_dir():
-        raise FileNotFoundError(f"Library root does not exist: {root}")
-
-    transport = LocalFsTransport(root)
-    meta = _ensure_library_metadata(transport, root)
+    transport, library_alias = open_library_transport(library_root)
+    forced_stage_set = _normalize_force_stages(force_stages)
+    meta = _ensure_library_metadata(transport, library_alias)
     eff_owner_id = owner_id or f"pc-{uuid.uuid4().hex[:8]}"
     eff_owner_name = owner_name or _default_owner_name()
     lease_mgr = LeaseManager(transport, ttl_ms=ttl_ms)
@@ -400,7 +526,35 @@ def run_scan_command(
         _emit(0.02, 0, 0, "discover", "正在扫描目录并应用手机忽略规则…", event=f"开始{mode}扫描")
 
         t_disc = time.perf_counter()
-        all_rel_files = list(transport.list_rel_files("", recursive=True))
+        prune_dirs = {d.lower() for d in eff_ignore_dirs if str(d).strip()} | {".localalbum"}
+        last_disc_emit = 0.0
+
+        def _on_disc_progress(dirs_done: int, files_found: int) -> None:
+            nonlocal last_disc_emit
+            now_m = time.perf_counter()
+            if (now_m - last_disc_emit) < 0.5:
+                return
+            last_disc_emit = now_m
+            _maybe_heartbeat()
+            stage_states["discover"]["completed"] = files_found
+            _emit(
+                0.02 + min(0.05, dirs_done * 0.00015),
+                0,
+                files_found,
+                "discover",
+                f"正在扫描目录（已扫描 {dirs_done} 个目录，发现 {files_found} 个文件）…",
+            )
+
+        all_file_stats: list[TransportFileStat] = list(
+            transport.list_rel_file_stats(
+                "",
+                recursive=True,
+                exclude_dir_names=prune_dirs,
+                on_progress=_on_disc_progress,
+            )
+        )
+        stat_by_rel: dict[str, TransportFileStat] = {st.rel_path: st for st in all_file_stats}
+        all_rel_files = [st.rel_path for st in all_file_stats]
         nomedia_dirs: set[str] = set()
         if respect_nomedia:
             for rel in all_rel_files:
@@ -458,12 +612,14 @@ def run_scan_command(
         image_items: list[MediaWorkItem] = []
         video_items: list[MediaWorkItem] = []
         media_records: dict[str, dict[str, Any]] = dict(existing_media_by_path)
+        fingerprint_media_dirty = False
         t_fp = time.perf_counter()
         stage_states["fingerprint"]["status"] = "active"
         stage_states["fingerprint"]["total"] = len(rel_files)
         last_fp_emit = 0.0
+        resolve_local_path = getattr(transport, "resolve_local_read_path", None)
         for rel_idx, rel in enumerate(rel_files):
-            st = transport.stat(rel)
+            st = stat_by_rel.get(rel)
             if st is None or st.is_dir:
                 continue
             ext_path = to_external_path(meta.libraryId, rel)
@@ -475,12 +631,13 @@ def run_scan_command(
                 and bool(prev_row.get("fingerprintHead"))
                 and bool(prev_row.get("mediaKey"))
             )
+            head_bytes: bytes | None = None
             if same_stat:
                 fp_head = str(prev_row["fingerprintHead"])
                 mk = str(prev_row["mediaKey"])
             else:
-                head = transport.read_bytes(rel, offset=0, length=HEAD_FINGERPRINT_WINDOW_BYTES)
-                fp_head = compute_fingerprint_head(head)
+                head_bytes = transport.read_bytes(rel, offset=0, length=HEAD_FINGERPRINT_WINDOW_BYTES)
+                fp_head = compute_fingerprint_head(head_bytes)
                 mk = compute_media_key(meta.libraryId, rel, st.size, fp_head)
             suffix = Path(rel).suffix.lower()
             is_video = suffix in VIDEO_EXTENSIONS
@@ -502,22 +659,44 @@ def run_scan_command(
                 and prev_row.get("fileSize") == st.size
                 and prev_row.get("modifiedAtMs") == st.mtime_ms
             )
-            local_media_path = root / rel
+            local_media_path = resolve_local_path(rel) if callable(resolve_local_path) else None
             if is_video:
-                if not same_file or not int(row_meta.get("durationMs") or 0):
+                if local_media_path is not None and (
+                    not same_file or not int(row_meta.get("durationMs") or 0)
+                ):
                     row_meta.update(_probe_video_metadata(local_media_path, ffprobe_bin))
             else:
                 if not same_file or not (
                     int(row_meta.get("width") or 0) > 0 and int(row_meta.get("height") or 0) > 0
                 ):
-                    dims = _probe_image_dimensions(local_media_path)
+                    dims = (
+                        _probe_image_dimensions(local_media_path)
+                        if local_media_path is not None
+                        else (
+                            _probe_image_dimensions_from_bytes(head_bytes)
+                            if head_bytes is not None
+                            else None
+                        )
+                    )
                     if dims is not None:
                         row_meta["width"], row_meta["height"] = dims
+            if not prev_row or row_meta != prev_row:
+                fingerprint_media_dirty = True
             media_records[ext_path] = row_meta
             if mode == "full":
                 item_states: list[dict[str, Any]] = []
             else:
-                item_states = existing_states_by_path.get(ext_path, [])
+                raw_states = existing_states_by_path.get(ext_path, [])
+                item_states = (
+                    [
+                        st_obj
+                        for st_obj in raw_states
+                        if str(st_obj.get("stageId") or st_obj.get("stage_id") or "")
+                        not in forced_stage_set
+                    ]
+                    if forced_stage_set
+                    else raw_states
+                )
 
             if is_video:
                 video_items.append(
@@ -654,6 +833,18 @@ def run_scan_command(
         )
         current_prev_manifest = compacted_out.prev_manifest
         pending_patch_rels = list(compacted_out.newly_compacted_patch_rels)
+        dirty_tables: set[str] = (
+            set(SNAPSHOT_TABLE_NAMES)
+            if (
+                current_prev_manifest is None
+                or mode == "full"
+                or bool(compacted_out.newly_compacted_patch_rels)
+                or bool(compacted_out.removed_face_keys)
+                or bool(compacted_out.reassigned_faces)
+                or compacted_out.compacted_delta_offsets != current_prev_manifest.compactedDeltaOffsets
+            )
+            else ({"media"} if fingerprint_media_dirty else set())
+        )
         text_pkgs_synced = False
         checkpoints_published = 0
         items_since_checkpoint = 0
@@ -661,6 +852,11 @@ def run_scan_command(
         def _publish_current_snapshot(*, is_checkpoint: bool) -> Any:
             nonlocal current_prev_manifest, text_pkgs_synced, checkpoints_published, items_since_checkpoint
             _maybe_heartbeat(force=True)
+            reusable_tables = (
+                [t for t in SNAPSHOT_TABLE_NAMES if t not in dirty_tables]
+                if current_prev_manifest is not None
+                else None
+            )
             payload = SnapshotPayload(
                 library_id=meta.libraryId,
                 media=sorted(media_records.values(), key=lambda r: str(r.get("filePath") or "")),
@@ -707,7 +903,9 @@ def run_scan_command(
             manifest = writer.publish_atomic(
                 payload,
                 prev_manifest=current_prev_manifest,
+                reuse_unchanged_tables=reusable_tables,
             )
+            dirty_tables.clear()
             current_prev_manifest = manifest
             compactor.persist_lww_state(manifest.snapshotDir, compacted_out)
             if pending_patch_rels:
@@ -746,6 +944,8 @@ def run_scan_command(
         def _merge_image_result(res: Any) -> None:
             ext_path = to_external_path(meta.libraryId, res.rel_path)
             rec = media_records[ext_path]
+            if res.updated_states:
+                dirty_tables.add("analysis_state")
             for st_obj in res.updated_states:
                 analysis_by_key[(ext_path, st_obj.stage_id)] = {
                     "filePath": ext_path,
@@ -755,6 +955,7 @@ def run_scan_command(
                     "syncTier": st_obj.tier,
                 }
             if res.semantic is not None:
+                dirty_tables.add("embeddings")
                 sem_dict = res.semantic.to_dict(
                     codec_id=eff_tuning.embedding_codec,
                     include_vector=False,
@@ -765,10 +966,20 @@ def run_scan_command(
                 if res.semantic.space_id and res.semantic.space_id not in spaces_list:
                     spaces_list.append(res.semantic.space_id)
 
+            if res.faces:
+                dirty_tables.add("faces")
             for det in res.faces:
                 _merge_detected_face(det, res.media_key, ext_path)
 
             ai_executed = bool(res.updated_states) or (res.vlm is not None)
+            if (
+                ai_executed
+                or res.ocr is not None
+                or res.quality is not None
+                or res.scene is not None
+                or res.vlm is not None
+            ):
+                dirty_tables.add("media")
             if ai_executed:
                 rec["syncTier"] = "PC_HIGH"
             if res.ocr is not None:
@@ -780,6 +991,8 @@ def run_scan_command(
                     rec["sceneType"] = res.scene.scene_type
                 if res.scene.media_domain:
                     rec["mediaDomain"] = res.scene.media_domain
+                elif res.vlm is None:
+                    rec.pop("mediaDomain", None)
             if res.vlm is not None:
                 if res.vlm.scene_type:
                     rec["sceneType"] = res.vlm.scene_type
@@ -806,8 +1019,24 @@ def run_scan_command(
             elif res.vlm is not None and "aiLabels" not in rec:
                 rec["aiLabels"] = []
 
-            if res.fts_text:
+            if ai_executed:
+                merged_fts = build_media_fts_text(
+                    ocr_text=str(rec.get("ocrText") or ""),
+                    asr_text=str(rec.get("asrText") or ""),
+                    vlm_summary=str(rec.get("vlmSummary") or ""),
+                    ai_labels=list(rec.get("aiLabels") or ()),
+                    scene_type=rec.get("sceneType"),
+                    media_domain=rec.get("mediaDomain"),
+                )
+                if merged_fts:
+                    fts_by_path[ext_path] = {"filePath": ext_path, "ftsText": merged_fts}
+                    dirty_tables.add("fts")
+                elif res.fts_text:
+                    fts_by_path[ext_path] = {"filePath": ext_path, "ftsText": res.fts_text}
+                    dirty_tables.add("fts")
+            elif res.fts_text:
                 fts_by_path[ext_path] = {"filePath": ext_path, "ftsText": res.fts_text}
+                dirty_tables.add("fts")
 
         images_to_run_count = sum(
             1
@@ -816,6 +1045,7 @@ def run_scan_command(
         )
         video_backends: PipelineBackends | None = None
         video_stage_configs: dict[str, Any] = {}
+        video_plan_by_key: dict[str, tuple[tuple[str, ...], bool, bool]] = {}
         videos_to_run: list[MediaWorkItem] = []
         video_target_total = 0
         video_skipped_count = 0
@@ -834,6 +1064,16 @@ def run_scan_command(
                 )
             )
             video_stage_configs = video_backends.active_stage_configs()
+            asr_provider_id = (
+                str(getattr(eff_backends.asr, "provider_id", "imported:asr:sensevoice_small_vad"))
+                if eff_backends.asr is not None
+                else ""
+            )
+            asr_model_ver = (
+                int(getattr(eff_backends.asr, "model_version", 1))
+                if eff_backends.asr is not None
+                else 1
+            )
             for vit in video_items:
                 v_ext_path = to_external_path(meta.libraryId, vit.rel_path)
                 v_rec = media_records[v_ext_path]
@@ -845,9 +1085,20 @@ def run_scan_command(
                 )
                 needs_asr = bool(
                     eff_backends.asr is not None
-                    and (mode == "full" or v_rec.get("syncTier") != "PC_HIGH")
+                    and (
+                        mode == "full"
+                        or STAGE_ASR in forced_stage_set
+                        or str(v_rec.get("syncTier") or "") != "PC_HIGH"
+                        or str(v_rec.get("asrProviderId") or "") != asr_provider_id
+                        or int(v_rec.get("asrModelVersion") or 0) != asr_model_ver
+                    )
                 )
                 if planned_stages or needs_vlm or needs_asr:
+                    video_plan_by_key[vit.media_key] = (
+                        tuple(sorted(planned_stages)),
+                        needs_vlm,
+                        needs_asr,
+                    )
                     videos_to_run.append(vit)
             video_target_total = len(videos_to_run)
             video_skipped_count = max(0, len(video_items) - video_target_total)
@@ -1078,25 +1329,66 @@ def run_scan_command(
                     thumb_workers = max(1, int(eff_tuning.thumb_workers))
 
                     def _prepare_one_video(vit: MediaWorkItem) -> PreparedVideoInputs:
+                        planned_sig = video_plan_by_key.get(
+                            vit.media_key,
+                            (tuple(sorted(video_stage_configs.keys())), run_vlm, need_audio),
+                        )
+                        p_stages, p_vlm, p_asr = planned_sig
+                        audio_only = (not p_stages) and (not p_vlm) and p_asr and (video_backends.asr is not None)
+
+                        def _prep_audio_only(src_file: Path) -> PreparedVideoInputs:
+                            work_dir = ws_root / f"vp_{uuid.uuid4().hex[:12]}"
+                            work_dir.mkdir(parents=True, exist_ok=True)
+                            try:
+                                probe = probe_video_ffprobe(
+                                    src_file,
+                                    timeout_seconds=min(float(eff_tuning.video_timeout_seconds), 60.0),
+                                )
+                                asr_res = None
+                                if probe.has_audio:
+                                    wav_path = extract_audio_wav_ffmpeg(
+                                        src_file,
+                                        work_dir / "audio_16k_mono.wav",
+                                        timeout_seconds=float(eff_tuning.video_timeout_seconds),
+                                    )
+                                    if wav_path is not None and wav_path.is_file() and wav_path.stat().st_size > 0:
+                                        asr_res = video_backends.asr.transcribe(wav_path)
+                                return PreparedVideoInputs(
+                                    src_video=src_file,
+                                    work_dir=work_dir,
+                                    probe=probe,
+                                    keyframes=[],
+                                    sharpness_scores=[],
+                                    wav_path=None,
+                                    asr_result=asr_res,
+                                )
+                            except BaseException:
+                                shutil.rmtree(work_dir, ignore_errors=True)
+                                raise
+
                         local_direct = resolve_local_v(vit.rel_path) if callable(resolve_local_v) else None
                         if local_direct is not None:
+                            if audio_only:
+                                return _prep_audio_only(local_direct)
                             return prepare_video_inputs(
                                 local_direct,
                                 ws_root,
                                 tuning=eff_tuning,
-                                need_audio=need_audio,
-                                asr_backend=video_backends.asr,
+                                need_audio=p_asr,
+                                asr_backend=video_backends.asr if p_asr else None,
                             )
                         v_ext = Path(vit.rel_path).suffix.lower() or ".mp4"
                         temp_copy = ws_root / f"video_{vit.media_key[:16]}_{uuid.uuid4().hex[:6]}{v_ext}"
                         try:
                             transport.stream_to_file(vit.rel_path, temp_copy)
+                            if audio_only:
+                                return _prep_audio_only(temp_copy)
                             return prepare_video_inputs(
                                 temp_copy,
                                 ws_root,
                                 tuning=eff_tuning,
-                                need_audio=need_audio,
-                                asr_backend=video_backends.asr,
+                                need_audio=p_asr,
+                                asr_backend=video_backends.asr if p_asr else None,
                             )
                         finally:
                             temp_copy.unlink(missing_ok=True)
@@ -1142,29 +1434,60 @@ def run_scan_command(
                             face_bytes = encode_webp_face_crop(crop_bytes, None, quality=quality)
                             write_bytes_atomic_fast(transport, rel, face_bytes, fsync=fsync_flag)
 
-                        def _merge_single_video_result(vit: MediaWorkItem, vres: VideoAnalysisResult) -> None:
+                        def _merge_single_video_result(
+                            vit: MediaWorkItem,
+                            vres: VideoAnalysisResult,
+                            *,
+                            ran_stages: Sequence[str] | None = None,
+                            ran_vlm: bool = False,
+                            ran_asr: bool = False,
+                        ) -> None:
                             nonlocal processed_videos, items_since_checkpoint, thumbs_count
                             v_ext_path = to_external_path(meta.libraryId, vit.rel_path)
                             v_rec = media_records[v_ext_path]
                             processed_videos += 1
                             items_since_checkpoint += 1
+                            dirty_tables.update(("media", "analysis_state", "fts", "feature_store"))
+                            if vres.segment_embeddings:
+                                dirty_tables.add("video_segment_embeddings")
+                            if vres.faces:
+                                dirty_tables.add("faces")
                             v_rec["syncTier"] = "PC_HIGH"
-                            if vres.ocr_text or (
-                                video_backends.ocr is not None and eff_tuning.video_ocr_mode != "off"
-                            ):
+                            eff_ran = set(ran_stages if ran_stages is not None else video_stage_configs.keys())
+
+                            if (
+                                STAGE_OCR in eff_ran
+                                and video_backends.ocr is not None
+                                and eff_tuning.video_ocr_mode != "off"
+                            ) or vres.ocr_text:
                                 v_rec["ocrText"] = vres.ocr_text
-                            if video_backends.vlm is not None or vres.vlm_summary:
+                            if ran_vlm or vres.vlm_summary:
                                 v_rec["vlmSummary"] = vres.vlm_summary
-                            if vres.ai_labels:
+                            if STAGE_SCENE in eff_ran or vres.ai_labels:
                                 v_rec["aiLabels"] = list(vres.ai_labels)
-                            if vres.scene_type:
-                                v_rec["sceneType"] = vres.scene_type
-                            if vres.media_domain:
+                                if vres.scene_type:
+                                    v_rec["sceneType"] = vres.scene_type
+                                if vres.media_domain:
+                                    v_rec["mediaDomain"] = vres.media_domain
+                                elif not ran_vlm:
+                                    v_rec.pop("mediaDomain", None)
+                            elif ran_vlm and vres.media_domain:
                                 v_rec["mediaDomain"] = vres.media_domain
+                            if ran_asr:
+                                v_rec["asrText"] = vres.asr_text
+                                if video_backends.asr is not None:
+                                    v_rec["asrProviderId"] = str(
+                                        getattr(video_backends.asr, "provider_id", "imported:asr:sensevoice_small_vad")
+                                    )
+                                    v_rec["asrModelVersion"] = int(
+                                        getattr(video_backends.asr, "model_version", 1)
+                                    )
                             if vres.quality_score is not None:
                                 v_rec["qualityScore"] = float(vres.quality_score)
 
                             updated_seg_spaces = {seg.space_id for seg in vres.segment_embeddings}
+                            if updated_seg_spaces:
+                                dirty_tables.add("video_segment_embeddings")
                             if updated_seg_spaces:
                                 stale_keys = [
                                     k
@@ -1204,23 +1527,66 @@ def run_scan_command(
                                     )
                                     thumbs_count += 1
 
-                            fs_dict = vres.to_feature_store_dict(file_path=v_ext_path)
-                            feature_by_key[(v_ext_path, str(fs_dict["pluginId"]))] = fs_dict
+                            replaced_kinds: set[str] = set()
+                            if STAGE_FACE in eff_ran:
+                                replaced_kinds.add("face")
+                            if STAGE_OCR in eff_ran:
+                                replaced_kinds.add("ocr")
+                            if ran_asr:
+                                replaced_kinds.add("asr")
+                            if ran_vlm:
+                                replaced_kinds.add("vlm")
+                            existing_fs = feature_by_key.get((v_ext_path, TIMELINE_MARKERS_PLUGIN_ID))
+                            feature_by_key[(v_ext_path, TIMELINE_MARKERS_PLUGIN_ID)] = _merge_timeline_markers_entry(
+                                v_ext_path,
+                                existing_fs,
+                                vres.timeline_markers,
+                                replaced_kinds,
+                            )
 
-                            if vres.fts_text:
+                            asr_for_fts = str(v_rec.get("asrText") or vres.asr_text or "")
+                            if not asr_for_fts and not ran_asr:
+                                # Preserve historical ASR marker snippets if older snapshot omitted v_rec["asrText"]
+                                prev_fs = feature_by_key.get((v_ext_path, TIMELINE_MARKERS_PLUGIN_ID))
+                                if prev_fs and isinstance(prev_fs.get("dataJson"), str):
+                                    try:
+                                        asr_for_fts = "\n".join(
+                                            str(m.get("label") or "")
+                                            for m in json.loads(prev_fs["dataJson"])
+                                            if isinstance(m, Mapping) and m.get("kind") == "asr" and m.get("label")
+                                        )
+                                    except Exception:
+                                        pass
+
+                            merged_v_fts = build_media_fts_text(
+                                ocr_text=str(v_rec.get("ocrText") or ""),
+                                asr_text=asr_for_fts,
+                                vlm_summary=str(v_rec.get("vlmSummary") or ""),
+                                ai_labels=list(v_rec.get("aiLabels") or ()),
+                                scene_type=v_rec.get("sceneType"),
+                                media_domain=v_rec.get("mediaDomain"),
+                            )
+                            if merged_v_fts:
+                                fts_by_path[v_ext_path] = {
+                                    "filePath": v_ext_path,
+                                    "ftsText": merged_v_fts,
+                                }
+                            elif vres.fts_text:
                                 fts_by_path[v_ext_path] = {
                                     "filePath": v_ext_path,
                                     "ftsText": vres.fts_text,
                                 }
 
-                            for st_cfg in video_stage_configs.values():
-                                analysis_by_key[(v_ext_path, st_cfg.stage_id)] = {
-                                    "filePath": v_ext_path,
-                                    "stageId": st_cfg.stage_id,
-                                    "providerId": st_cfg.provider_id,
-                                    "modelVersion": st_cfg.model_version,
-                                    "syncTier": "PC_HIGH",
-                                }
+                            for sid_ran in eff_ran:
+                                st_cfg = video_stage_configs.get(sid_ran)
+                                if st_cfg is not None:
+                                    analysis_by_key[(v_ext_path, st_cfg.stage_id)] = {
+                                        "filePath": v_ext_path,
+                                        "stageId": st_cfg.stage_id,
+                                        "providerId": st_cfg.provider_id,
+                                        "modelVersion": st_cfg.model_version,
+                                        "syncTier": "PC_HIGH",
+                                    }
 
                             if eff_tuning.generate_thumbnails and vres.cover_frame_bytes_grid:
                                 pending_thumb_futs.append(
@@ -1270,6 +1636,7 @@ def run_scan_command(
                                 batch_vits: list[MediaWorkItem] = []
                                 batch_preps: list[PreparedVideoInputs] = []
                                 batch_frames = 0
+                                batch_sig: tuple[tuple[str, ...], bool, bool] | None = None
 
                                 # Await at least 1 valid prepared video
                                 while v_cursor < total_vids:
@@ -1288,23 +1655,38 @@ def run_scan_command(
                                     except Exception as exc:
                                         _record_video_prep_error(vit, exc)
                                         continue
+                                    batch_sig = video_plan_by_key.get(
+                                        vit.media_key,
+                                        (tuple(sorted(video_stage_configs.keys())), run_vlm, need_audio),
+                                    )
                                     batch_vits.append(vit)
                                     batch_preps.append(prep)
                                     batch_frames += len(prep.keyframes)
                                     break
 
-                                if not batch_preps:
+                                if not batch_preps or batch_sig is None:
                                     continue
+
+                                b_stages, b_vlm, b_asr = batch_sig
+                                is_audio_only_batch = (not b_stages) and (not b_vlm) and b_asr
 
                                 # Greedily coalesce contiguous already-ready (or nearly-ready) videos into micro-batch
                                 wait_limit = min(4, prefetch_depth)
                                 while (
-                                    v_cursor < total_vids
+                                    not is_audio_only_batch
+                                    and v_cursor < total_vids
                                     and len(batch_preps) < max_videos_per_batch
                                     and batch_frames < target_frames
                                     and v_cursor in pending_futures
                                     and (cancel_event is None or not cancel_event.is_set())
                                 ):
+                                    nxt_vit_cand = videos_to_run[v_cursor]
+                                    nxt_sig = video_plan_by_key.get(
+                                        nxt_vit_cand.media_key,
+                                        (tuple(sorted(video_stage_configs.keys())), run_vlm, need_audio),
+                                    )
+                                    if nxt_sig != batch_sig:
+                                        break
                                     nxt_fut = pending_futures[v_cursor]
                                     try:
                                         if nxt_fut.done():
@@ -1358,40 +1740,88 @@ def run_scan_command(
                                     },
                                 )
 
-                                try:
-                                    batch_results = analyze_prepared_videos_batch(
-                                        batch_preps,
-                                        video_backends,
-                                        media_keys=[it.media_key for it in batch_vits],
-                                        batch_config=batch_cfg,
-                                        tuning=eff_tuning,
-                                        embedding_codec=eff_tuning.embedding_codec,
-                                        cleanup_on_error=False,
-                                    )
-                                except Exception:
-                                    for b_vit, b_prep in zip(batch_vits, batch_preps):
+                                if is_audio_only_batch:
+                                    for a_vit, a_prep in zip(batch_vits, batch_preps):
                                         try:
-                                            b_res = analyze_prepared_video(
-                                                b_prep,
-                                                video_backends,
-                                                media_key=b_vit.media_key,
-                                                batch_config=batch_cfg,
-                                                tuning=eff_tuning,
-                                                embedding_codec=eff_tuning.embedding_codec,
+                                            asr_obj = a_prep.asr_result
+                                            asr_txt = str(asr_obj.text or "").strip() if asr_obj is not None else ""
+                                            asr_markers = [
+                                                TimelineMarker(
+                                                    timestamp_ms=max(0, int(seg.start_ms)),
+                                                    kind="asr",
+                                                    label=seg.text.strip()[:80],
+                                                )
+                                                for seg in (asr_obj.segments if asr_obj is not None else ())
+                                                if seg.text.strip()
+                                            ]
+                                            a_res = VideoAnalysisResult(
+                                                asr_text=asr_txt,
+                                                timeline_markers=asr_markers,
+                                                has_audio=a_prep.probe.has_audio,
+                                                duration_ms=a_prep.probe.duration_ms,
                                             )
-                                            _merge_single_video_result(b_vit, b_res)
-                                        except Exception as exc:
-                                            failed_videos += 1
-                                            detail = f"{type(exc).__name__}: {str(exc)[:120]}" if str(exc) else type(exc).__name__
-                                            _record_failure(b_vit.media_key, b_vit.rel_path, "video:analyze", detail)
-                                            logger.warning(
-                                                "Video processing skipped for mediaKey=%s: %s",
-                                                b_vit.media_key[:12],
-                                                detail,
+                                            _merge_single_video_result(
+                                                a_vit,
+                                                a_res,
+                                                ran_stages=(),
+                                                ran_vlm=False,
+                                                ran_asr=True,
                                             )
+                                        finally:
+                                            a_prep.cleanup()
                                 else:
-                                    for b_vit, b_res in zip(batch_vits, batch_results, strict=True):
-                                        _merge_single_video_result(b_vit, b_res)
+                                    eff_vid_backends = _filtered_video_backends(
+                                        video_backends,
+                                        b_stages,
+                                        need_vlm=b_vlm,
+                                        need_asr=b_asr,
+                                    )
+                                    try:
+                                        batch_results = analyze_prepared_videos_batch(
+                                            batch_preps,
+                                            eff_vid_backends,
+                                            media_keys=[it.media_key for it in batch_vits],
+                                            batch_config=batch_cfg,
+                                            tuning=eff_tuning,
+                                            embedding_codec=eff_tuning.embedding_codec,
+                                            cleanup_on_error=False,
+                                        )
+                                    except Exception:
+                                        for b_vit, b_prep in zip(batch_vits, batch_preps):
+                                            try:
+                                                b_res = analyze_prepared_video(
+                                                    b_prep,
+                                                    eff_vid_backends,
+                                                    media_key=b_vit.media_key,
+                                                    batch_config=batch_cfg,
+                                                    tuning=eff_tuning,
+                                                    embedding_codec=eff_tuning.embedding_codec,
+                                                )
+                                                _merge_single_video_result(
+                                                    b_vit,
+                                                    b_res,
+                                                    ran_stages=b_stages,
+                                                    ran_vlm=b_vlm,
+                                                    ran_asr=b_asr,
+                                                )
+                                            except Exception as exc:
+                                                failed_videos += 1
+                                                detail = f"{type(exc).__name__}: {str(exc)[:120]}" if str(exc) else type(exc).__name__
+                                                _record_failure(b_vit.media_key, b_vit.rel_path, "video:analyze", detail)
+                                                logger.warning(
+                                                    "Video processing skipped for mediaKey=%s: %s",
+                                                    b_vit.media_key[:12],
+                                                    detail,
+                                                )
+                                    else:
+                                        for b_vit, b_res in zip(batch_vits, batch_results, strict=True):
+                                            _merge_single_video_result(
+                                                b_vit,
+                                                b_res,
+                                                ran_stages=b_stages,
+                                                ran_vlm=b_vlm,
+                                                ran_asr=b_asr,
+                                            )
 
                                 _drain_video_thumbs(force=False)
                                 _maybe_heartbeat()
@@ -1532,12 +1962,8 @@ def run_compact_command(
     owner_name: str | None = None,
     ttl_ms: int = DEFAULT_LEASE_TTL_MS,
 ) -> dict[str, Any]:
-    root = Path(library_root).expanduser().resolve(strict=False)
-    if not root.exists() or not root.is_dir():
-        raise FileNotFoundError(f"Library root does not exist: {root}")
-
-    transport = LocalFsTransport(root)
-    meta = _ensure_library_metadata(transport, root)
+    transport, library_alias = open_library_transport(library_root)
+    meta = _ensure_library_metadata(transport, library_alias)
     eff_owner_id = owner_id or f"pc-compact-{uuid.uuid4().hex[:8]}"
     eff_owner_name = owner_name or _default_owner_name()
     lease_mgr = LeaseManager(transport, ttl_ms=ttl_ms)
@@ -1667,7 +2093,14 @@ def build_serve_server(
         target_lib_path = job_req.get("libraryPath")
         libraries = list(job_req.get("libraries") or [])
 
-        target_entries: list[tuple[Path, str]] = []
+        target_entries: list[tuple[Path | str, str]] = []
+
+        def _entry_from_raw(raw_p: str, raw_alias: str | None) -> tuple[Path | str, str]:
+            if is_smb_uri(raw_p):
+                return raw_p, (raw_alias or raw_p.rstrip("/").rsplit("/", 1)[-1] or raw_p)
+            p = Path(raw_p)
+            return p, (raw_alias or p.name or str(p))
+
         if target_lib_id:
             matched = next(
                 (lib for lib in libraries if str(lib.get("id")) == str(target_lib_id)),
@@ -1675,17 +2108,18 @@ def build_serve_server(
             )
             if matched is None or not matched.get("path"):
                 raise ValueError(f"Registered library not found: {target_lib_id!r}")
-            p = Path(str(matched["path"]))
-            target_entries.append((p, str(matched.get("alias") or p.name or p)))
+            target_entries.append(
+                _entry_from_raw(str(matched["path"]), str(matched.get("alias") or "").strip() or None)
+            )
         elif target_lib_path:
-            p = Path(str(target_lib_path))
-            target_entries.append((p, p.name or str(p)))
+            target_entries.append(_entry_from_raw(str(target_lib_path), None))
         else:
             for lib in libraries:
                 raw_p = lib.get("path")
                 if raw_p:
-                    p = Path(str(raw_p))
-                    target_entries.append((p, str(lib.get("alias") or p.name or p)))
+                    target_entries.append(
+                        _entry_from_raw(str(raw_p), str(lib.get("alias") or "").strip() or None)
+                    )
 
         if not target_entries:
             update_progress(1.0, 0, 0, mode, {"phaseLabel": "尚未添加便携库目录"})
@@ -1712,6 +2146,7 @@ def build_serve_server(
             tuning_cfg.ocr_batch_size,
         )
         cancel_ev = job_req.get("_cancelEvent")
+        force_stages_req = job_req.get("forceStages")
         eff_run_vlm = False
 
         total_libs = len(target_entries)
@@ -1802,6 +2237,7 @@ def build_serve_server(
                     ignore_patterns=ignore_pats,
                     respect_nomedia=respect_nm,
                     detail_callback=_lib_detail_progress,
+                    force_stages=force_stages_req,
                 )
                 total_media += int(summary.get("mediaCount", 0))
                 total_processed += int(summary.get("processedCount", 0))
@@ -1992,6 +2428,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["sq8-v1", "float32-le"],
         help="Semantic embedding storage codec (default sq8-v1 from preset)",
     )
+    p_scan.add_argument(
+        "--force-stages",
+        default=None,
+        help="Comma-separated stage IDs to force re-run (e.g. scene,ocr,asr)",
+    )
 
     p_compact = sub.add_parser("compact", help="Compact patches/ and deltas/ into a snapshot")
     p_compact.add_argument("--library", required=True, help="Path to portable library root")
@@ -2063,6 +2504,8 @@ def main(
         level=getattr(logging, args.log_level),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    logging.getLogger("smbprotocol").setLevel(logging.WARNING)
+    logging.getLogger("smbclient").setLevel(logging.WARNING)
     (install_filter_fn or install_privacy_log_filter)()
     swept = (sweep_fn or sweep_orphaned_session_workspaces)(base_tmp=args.tmp_dir)
     if swept:
@@ -2089,6 +2532,7 @@ def main(
             tag_translations_csv=args.tag_translations,
             auto_load_models=not args.no_models,
             tuning=cli_tuning,
+            force_stages=getattr(args, "force_stages", None),
         )
         logger.info(
             "Scan complete: mode=%s snapshot=%s media=%d processed=%d",

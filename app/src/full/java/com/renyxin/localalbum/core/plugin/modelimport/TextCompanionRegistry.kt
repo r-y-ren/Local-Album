@@ -323,6 +323,16 @@ class TextCompanionRegistry internal constructor(
         }
     }
 
+    override suspend fun importCompanionZip(zipFile: File): Result<TextCompanionSpaceInfo> =
+        registerFromZip(zipFile)
+
+    override fun removeCompanionSpace(spaceId: String): Boolean {
+        ensureDiscovered()
+        if (!hasSpace(spaceId)) return false
+        unregisterSpace(spaceId)
+        return true
+    }
+
     fun unregisterSpace(spaceId: String) {
         synchronized(cacheLock) {
             sessionCache.remove(spaceId)
@@ -331,6 +341,7 @@ class TextCompanionRegistry internal constructor(
             companionsBySpace.remove(spaceId)
         }
         runCatching { File(modelsRootDir, spaceId).deleteRecursively() }
+        pruneCompanionOrtCache(spaceId)
     }
 
     override suspend fun embedQuery(spaceId: String, query: String): FloatArray? = withContext(Dispatchers.IO) {
@@ -637,11 +648,26 @@ class TextCompanionRegistry internal constructor(
             embeddingDim = contract.embeddingDim,
             skipEnglishTranslation = contract.skipEnglishTranslation,
             tokenizerType = contract.tokenizerType,
+            storageBytes = computeDirectoryBytes(dir),
         ),
         spaceDir = dir,
         manifest = manifest,
         contract = contract,
     )
+
+    private fun computeDirectoryBytes(dir: File): Long =
+        runCatching {
+            dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }.getOrDefault(0L)
+
+    private fun pruneCompanionOrtCache(spaceId: String) {
+        val ortCacheDir = File(tempStagingRootDir.parentFile ?: return, "ort_opt")
+        if (!ortCacheDir.isDirectory) return
+        val safeKey = "companion_${spaceId}_text".replace(Regex("[^A-Za-z0-9_.-]"), "_")
+        ortCacheDir.listFiles { file ->
+            file.isFile && file.name.contains("_${safeKey}_")
+        }?.forEach { stale -> runCatching { stale.delete() } }
+    }
 
     private fun installAtomically(sourceDir: File, targetDir: File) {
         modelsRootDir.mkdirs()

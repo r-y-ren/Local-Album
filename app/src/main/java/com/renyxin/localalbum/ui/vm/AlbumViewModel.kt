@@ -580,6 +580,10 @@ class AlbumViewModel(
     private val _isSemanticMode = MutableStateFlow(false)
     val isSemanticMode: StateFlow<Boolean> = _isSemanticMode.asStateFlow()
 
+    /** 是否仅按视觉语义检索（跳过 FTS4 关键词融合，减少目录名/宽泛标签干扰） */
+    private val _semanticVisualOnly = MutableStateFlow(false)
+    val semanticVisualOnly: StateFlow<Boolean> = _semanticVisualOnly.asStateFlow()
+
     /** 当前进行中的语义搜索任务；新查询或清理时立即取消旧任务防止慢结果覆盖新查询 */
     private var semanticSearchJob: Job? = null
 
@@ -591,10 +595,21 @@ class AlbumViewModel(
         }
     }
 
+    /** 切换智能混合 / 纯视觉检索策略，若有活跃查询立即重搜 */
+    fun setSemanticVisualOnly(visualOnly: Boolean) {
+        if (_semanticVisualOnly.value == visualOnly) return
+        _semanticVisualOnly.value = visualOnly
+        val activeQuery = lastSemanticQuery.value.trim()
+        if (_isSemanticMode.value && activeQuery.isNotBlank()) {
+            semanticSearch(activeQuery)
+        }
+    }
+
     /** 执行语义搜索（自然语言查询） */
     fun semanticSearch(query: String) {
         semanticSearchJob?.cancel()
-        semanticSearchJob = viewModelScope.launch { repository.semanticSearch(query) }
+        val visualOnly = _semanticVisualOnly.value
+        semanticSearchJob = viewModelScope.launch { repository.semanticSearch(query, visualOnly = visualOnly) }
     }
 
     fun clearSemanticSearch() {

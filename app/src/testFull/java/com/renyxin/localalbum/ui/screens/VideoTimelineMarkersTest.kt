@@ -30,6 +30,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -298,5 +299,104 @@ class VideoTimelineMarkersTest {
                 .fetchSemanticsNodes()
                 .size,
         )
+    }
+
+    @Test
+    fun videoContent_autoHidePausesWhenKeepChromeOpen_andResetsOnMarkerInteraction() {
+        val listeners = mutableListOf<Player.Listener>()
+        val fakePlayer = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "addListener" -> {
+                    (args?.getOrNull(0) as? Player.Listener)?.let { listeners.add(it) }
+                    Unit
+                }
+                "removeListener" -> {
+                    (args?.getOrNull(0) as? Player.Listener)?.let { listeners.remove(it) }
+                    Unit
+                }
+                "getPlaybackState" -> Player.STATE_READY
+                "getDuration" -> 60_000L
+                "getCurrentPosition" -> 0L
+                "getApplicationLooper" -> Looper.getMainLooper()
+                "isPlaying" -> true
+                "getPlayWhenReady" -> true
+                "getVolume" -> 1f
+                "getRepeatMode" -> Player.REPEAT_MODE_OFF
+                "getMediaItemCount" -> 0
+                "isCommandAvailable" -> false
+                else -> when (method.returnType) {
+                    Boolean::class.javaPrimitiveType -> false
+                    Int::class.javaPrimitiveType -> 0
+                    Long::class.javaPrimitiveType -> 0L
+                    Float::class.javaPrimitiveType -> 0f
+                    Double::class.javaPrimitiveType -> 0.0
+                    else -> null
+                }
+            }
+        } as Player
+
+        val keepChromeOpen = androidx.compose.runtime.mutableStateOf(true)
+        val autoHideCalls = AtomicInteger(0)
+        val markers = listOf(
+            VideoTimelineMarker(timestampMs = 12_000L, kind = "scene", label = "高光"),
+        )
+
+        composeRule.mainClock.autoAdvance = false
+        composeRule.setContent {
+            LocalAlbumTheme(themeMode = ThemeMode.Dark, dynamicColor = false) {
+                VideoContent(
+                    filePath = "/dcim/clip_timer.mp4",
+                    durationMs = 60_000L,
+                    isCurrentPage = true,
+                    chromeVisible = true,
+                    onShowChrome = {},
+                    onToggleChrome = {},
+                    onChromeAutoHide = { autoHideCalls.incrementAndGet() },
+                    onPlaybackActiveChanged = {},
+                    initialSeekMs = 0L,
+                    loadVideoMarkers = { markers },
+                    playerFactory = { fakePlayer },
+                    keepChromeOpen = keepChromeOpen.value,
+                )
+            }
+        }
+        composeRule.mainClock.advanceTimeBy(500L)
+        composeRule.waitForIdle()
+
+        composeRule.runOnUiThread {
+            listeners.toList().forEach { it.onIsPlayingChanged(true) }
+        }
+        composeRule.mainClock.advanceTimeBy(5_000L)
+        composeRule.waitForIdle()
+        assertEquals("keepChromeOpen=true must suppress auto-hide", 0, autoHideCalls.get())
+
+        composeRule.runOnUiThread { keepChromeOpen.value = false }
+        composeRule.mainClock.advanceTimeBy(2_500L)
+        composeRule.waitForIdle()
+        assertEquals(0, autoHideCalls.get())
+
+        // Tapping a marker bubble resets the 4s auto-hide timer
+        composeRule.onNodeWithText("0:12 · 高光").performClick()
+        composeRule.mainClock.advanceTimeBy(2_500L)
+        composeRule.waitForIdle()
+        assertEquals("Marker interaction must reset auto-hide timer", 0, autoHideCalls.get())
+
+        // Advancing past 4s idle after the last interaction triggers auto-hide
+        composeRule.mainClock.advanceTimeBy(2_000L)
+        composeRule.waitForIdle()
+        assertEquals(1, autoHideCalls.get())
+    }
+
+    @Test
+    fun resolveShareMimeType_returnsConcreteMimeTypesAndSensibleFallbacks() {
+        assertEquals("video/mp4", resolveShareMimeType("ext://lib1/2026/clip.MP4", MediaType.VIDEO))
+        assertEquals("video/x-matroska", resolveShareMimeType("ext://lib1/2026/movie.mkv", MediaType.VIDEO))
+        assertEquals("video/quicktime", resolveShareMimeType("/dcim/clip.mov", MediaType.VIDEO))
+        assertEquals("video/*", resolveShareMimeType("/dcim/clip.unknownext", MediaType.VIDEO))
+        assertEquals("image/jpeg", resolveShareMimeType("/dcim/pic.jpeg", MediaType.IMAGE))
+        assertEquals("image/*", resolveShareMimeType("/dcim/pic.raw", MediaType.IMAGE))
     }
 }

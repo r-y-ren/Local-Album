@@ -384,7 +384,9 @@ async function refreshLibraries() {
 
     const mountPill = document.createElement("span");
     mountPill.className = `pill ${lib.exists === false ? "pill-warn" : "pill-ok"}`;
-    mountPill.textContent = lib.exists === false ? "未挂载" : "已挂载";
+    mountPill.textContent = lib.isRemote
+      ? "SMB 远程"
+      : (lib.exists === false ? "未挂载" : "已挂载");
     titleRow.appendChild(mountPill);
 
     if (lib.hasLocalAlbum) {
@@ -396,8 +398,9 @@ async function refreshLibraries() {
 
     const pathEl = document.createElement("span");
     pathEl.className = "lib-path";
-    pathEl.textContent = lib.path;
-    pathEl.title = lib.path;
+    const shownPath = lib.displayPath || lib.path;
+    pathEl.textContent = shownPath;
+    pathEl.title = shownPath;
     main.appendChild(titleRow);
     main.appendChild(pathEl);
 
@@ -1748,18 +1751,45 @@ async function loadFsDir(path) {
   }
 }
 
-async function openFsModal(targetId, mode = "dir") {
+async function openFsModal(targetId, mode = "dir", initialOverride = "") {
   state.fsModal.targetId = targetId;
   state.fsModal.mode = mode;
-  el("fs-modal-title").textContent = mode === "csv" ? "选择本地标签中英对照 CSV" : "选择本地文件夹";
+  el("fs-modal-title").textContent = mode === "csv" ? "选择本地标签中英对照 CSV" : "选择本地或 SMB 共享目录";
   el("fs-modal").hidden = false;
   const home = await loadFsRoots().catch(() => "");
-  const initialVal = (el(targetId)?.value || "").trim();
+  const initialVal = (initialOverride || el(targetId)?.value || "").trim();
   try {
     await loadFsDir(initialVal || home);
   } catch (_) {
+    if (initialVal && initialVal.toLowerCase().startsWith("smb://")) {
+      showError(el("fs-error"), `无法打开 ${initialVal}，请检查 IP / 共享名 / 账号密码。`);
+      return;
+    }
     await loadFsDir(home);
   }
+}
+
+function buildSmbUriFromPanel() {
+  const host = (el("smb-host")?.value || "").trim();
+  const share = (el("smb-share")?.value || "").trim().replace(/^[/\\]+|[/\\]+$/g, "");
+  if (!host || !share) {
+    throw new Error("请填写 SMB 服务器 IP（例如 192.168.8.1）和共享名（例如 Renyxin7）。");
+  }
+  const port = Number(el("smb-port")?.value || 445);
+  const user = (el("smb-user")?.value || "").trim();
+  const pass = el("smb-pass")?.value || "";
+  const subdirRaw = (el("smb-subdir")?.value || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+
+  let auth = "";
+  if (user) {
+    auth = pass ? `${encodeURIComponent(user)}:${encodeURIComponent(pass)}@` : `${encodeURIComponent(user)}@`;
+  }
+  const hostPort = port && port !== 445 ? `${host}:${port}` : host;
+  const encShare = encodeURIComponent(share);
+  const encSub = subdirRaw
+    ? subdirRaw.split("/").filter(Boolean).map((s) => encodeURIComponent(s)).join("/")
+    : "";
+  return encSub ? `smb://${auth}${hostPort}/${encShare}/${encSub}` : `smb://${auth}${hostPort}/${encShare}`;
 }
 
 function closeFsModal() {
@@ -1877,6 +1907,39 @@ function initActions() {
     } catch (err) {
       showError(errEl, err.message);
       showToast(err.message, true);
+    }
+  });
+
+  el("smb-toggle-btn")?.addEventListener("click", () => {
+    const panel = el("smb-connect-panel");
+    if (!panel) return;
+    panel.hidden = !panel.hidden;
+  });
+
+  el("smb-fill-btn")?.addEventListener("click", () => {
+    const errEl = el("lib-error");
+    showError(errEl, "");
+    try {
+      const uri = buildSmbUriFromPanel();
+      el("lib-path").value = uri;
+      if (!el("lib-alias").value.trim()) {
+        const parts = uri.split("/").filter(Boolean);
+        el("lib-alias").value = decodeURIComponent(parts[parts.length - 1] || "");
+      }
+      showToast("已填入 SMB 共享路径");
+    } catch (err) {
+      showError(errEl, err.message);
+    }
+  });
+
+  el("smb-browse-btn")?.addEventListener("click", () => {
+    const errEl = el("lib-error");
+    showError(errEl, "");
+    try {
+      const uri = buildSmbUriFromPanel();
+      openFsModal("lib-path", "dir", uri);
+    } catch (err) {
+      showError(errEl, err.message);
     }
   });
 

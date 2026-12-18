@@ -3,12 +3,19 @@ package com.renyxin.localalbum.edition
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.renyxin.localalbum.core.analysis.AiAnalysisPreferencesRuntime
+import com.renyxin.localalbum.core.search.SearchMatchSource
+import com.renyxin.localalbum.core.search.SearchMatchTier
+import com.renyxin.localalbum.data.repo.SemanticSearchResult
 import com.renyxin.localalbum.data.repo.SemanticSearchState
 import com.renyxin.localalbum.ui.screens.OptionalSearchCopy
+import com.renyxin.localalbum.ui.screens.OptionalSearchMatchTier
 import com.renyxin.localalbum.ui.screens.OptionalSearchModeState
+import com.renyxin.localalbum.ui.screens.OptionalSearchQueryStrategy
 import com.renyxin.localalbum.ui.screens.OptionalSearchResult
 import com.renyxin.localalbum.ui.screens.OptionalSearchStatus
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
+import java.util.Locale
 
 /** Full-only adapter from semantic search state to the edition-neutral search UI contract. */
 object EditionSearchContribution {
@@ -18,8 +25,10 @@ object EditionSearchContribution {
     fun state(albumViewModel: AlbumViewModel): OptionalSearchModeState {
         val results by albumViewModel.semanticSearchResults.collectAsStateWithLifecycle()
         val active by albumViewModel.isSemanticMode.collectAsStateWithLifecycle()
+        val visualOnly by albumViewModel.semanticVisualOnly.collectAsStateWithLifecycle()
         val status by albumViewModel.semanticSearchState.collectAsStateWithLifecycle()
         val lastQuery by albumViewModel.lastSemanticQuery.collectAsStateWithLifecycle()
+        val pageSize = AiAnalysisPreferencesRuntime.current.semanticSearchResultCount.coerceIn(20, 100)
         return OptionalSearchModeState(
             enabled = true,
             active = active,
@@ -29,6 +38,9 @@ object EditionSearchContribution {
                     mediaItem = result.mediaItem,
                     relevance = result.similarity,
                     initialSeekMs = result.initialSeekMs,
+                    tier = result.tier.toOptionalTier(),
+                    badgeLabel = result.toBadgeLabel(),
+                    isTextMatched = result.matchSource != SearchMatchSource.VISUAL_ONLY,
                 )
             },
             copy = copy,
@@ -36,7 +48,47 @@ object EditionSearchContribution {
             onActiveChange = albumViewModel::setSemanticMode,
             onSearch = albumViewModel::semanticSearch,
             onClear = albumViewModel::clearSemanticSearch,
+            queryStrategy = if (visualOnly) {
+                OptionalSearchQueryStrategy.VISUAL_ONLY
+            } else {
+                OptionalSearchQueryStrategy.HYBRID
+            },
+            onQueryStrategyChange = { strategy ->
+                albumViewModel.setSemanticVisualOnly(strategy == OptionalSearchQueryStrategy.VISUAL_ONLY)
+            },
+            initialPageSize = pageSize,
+            showRawRelevancePercent = false,
         )
+    }
+
+    private fun SearchMatchTier.toOptionalTier(): OptionalSearchMatchTier = when (this) {
+        SearchMatchTier.HIGH -> OptionalSearchMatchTier.HIGH
+        SearchMatchTier.RELATED -> OptionalSearchMatchTier.RELATED
+        SearchMatchTier.EXTENDED -> OptionalSearchMatchTier.EXTENDED
+    }
+
+    private fun SemanticSearchResult.toBadgeLabel(): String? {
+        val seekMs = initialSeekMs
+        if (seekMs != null && seekMs > 0L) {
+            return "@${formatSeekTime(seekMs)}"
+        }
+        return when (matchSource) {
+            SearchMatchSource.VISUAL_AND_TEXT -> "精匹配"
+            SearchMatchSource.TEXT_ONLY -> "文字"
+            SearchMatchSource.VISUAL_ONLY -> null
+        }
+    }
+
+    private fun formatSeekTime(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val hours = totalSec / 3600L
+        val minutes = (totalSec % 3600L) / 60L
+        val seconds = totalSec % 60L
+        return if (hours > 0L) {
+            String.format(Locale.ROOT, "%d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format(Locale.ROOT, "%d:%02d", minutes, seconds)
+        }
     }
 
     private fun SemanticSearchState.toOptionalStatus(): OptionalSearchStatus = when (this) {

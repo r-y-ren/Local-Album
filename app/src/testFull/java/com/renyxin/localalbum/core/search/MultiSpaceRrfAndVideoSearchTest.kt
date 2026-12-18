@@ -26,10 +26,12 @@ import com.renyxin.localalbum.data.db.entity.MediaEntity
 import com.renyxin.localalbum.data.db.entity.VideoSegmentEmbeddingEntity
 import com.renyxin.localalbum.data.prefs.SettingsStore
 import com.renyxin.localalbum.data.repo.AlbumRepository
+import com.renyxin.localalbum.data.repo.SemanticSearchState
 import com.renyxin.localalbum.data.repo.SettingsRepository
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -799,6 +801,177 @@ class MultiSpaceRrfAndVideoSearchTest {
         val excludedRes = streamingCompactIndex.search(spaceId, query, topK = 5, minSimilarity = 0.2f, excludedPath = videos[0])
         assertTrue(excludedRes.results.none { it.filePath == videos[0] })
         assertEquals(photos[0], excludedRes.results.first().filePath)
+    }
+
+    @Test
+    fun `findSimilar searches companion space when active provider differs and fuses multi-space hits`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val builtInProvider = object : SemanticEmbedProvider {
+            override val providerId = "model:eva02_clip"
+            override val modelId = "eva02_clip_b16"
+            override val modelVersion = 1
+            override val displayName = "EVA02"
+            override val embeddingDim = 2
+            override suspend fun embedImage(file: File, context: SemanticEmbedProvider.ImageContext?) = unitVec(1f, 0f)
+            override suspend fun embedText(query: String) = unitVec(1f, 0f)
+            override suspend fun release() {}
+        }
+        val builtInSpaceId = SemanticVectorSpace.from(builtInProvider).spaceId
+        val companionSpaceId = "pc:xlmr_vith14:v1:d2"
+
+        val anchor = "/storage/emulated/0/DCIM/anchor.jpg"
+        val matchComp = "/storage/emulated/0/DCIM/match_comp.jpg"
+        val matchBoth = "/storage/emulated/0/DCIM/match_both.jpg"
+        val farImg = "/storage/emulated/0/DCIM/far.jpg"
+        db.mediaDao().insertAll(
+            listOf(anchor, matchComp, matchBoth, farImg).mapIndexed { idx, path ->
+                MediaEntity(
+                    filePath = path,
+                    fileName = File(path).name,
+                    parentPath = "/storage/emulated/0/DCIM",
+                    mediaType = MediaType.IMAGE,
+                    fileSize = 2048L,
+                    capturedAtMs = 1_000L + idx,
+                    modifiedAtMs = 1_000L + idx,
+                    isOnline = true,
+                )
+            },
+        )
+        // anchor + matchComp exist ONLY in PC Companion space (built-in space has 0 anchor embeddings)
+        db.embeddingDao().insertEmbeddings(
+            listOf(
+                MediaEmbedding(anchor, "", 1, 100L, "pc", EmbeddingCodec.encodeQuantized(unitVec(1f, 0f)), "pc", "xlmr", 2, companionSpaceId),
+                MediaEmbedding(matchComp, "", 1, 100L, "pc", EmbeddingCodec.encodeQuantized(unitVec(0.95f, 0.312f)), "pc", "xlmr", 2, companionSpaceId),
+                MediaEmbedding(matchBoth, "", 1, 100L, "pc", EmbeddingCodec.encodeQuantized(unitVec(0.80f, 0.600f)), "pc", "xlmr", 2, companionSpaceId),
+                MediaEmbedding(farImg, "", 1, 100L, "pc", EmbeddingCodec.encodeQuantized(unitVec(0f, 1f)), "pc", "xlmr", 2, companionSpaceId),
+            ),
+        )
+        CompactQuantizedVectorIndex.invalidate()
+
+        val settingsRepo = SettingsRepository(SettingsStore(context)) { _ -> }
+        val repo = AlbumRepository(
+            settingsRepository = settingsRepo,
+            mediaDao = db.mediaDao(),
+            database = db,
+            embeddingDao = db.embeddingDao(),
+            semanticSearchEnabled = true,
+            semanticProviderFactory = { builtInProvider },
+            context = context,
+        )
+
+        val compOnlySimilar = repo.findSimilarMedia(anchor, topK = 10)
+        assertEquals(listOf(matchComp, matchBoth), compOnlySimilar.map { it.filePath })
+
+        // Now also add anchor + matchBoth in builtInSpace -> multi-space RRF fusion ranks matchBoth (present in both spaces)
+        db.embeddingDao().insertEmbeddings(
+            listOf(
+                MediaEmbedding(anchor, "", 1, 100L, "builtin", EmbeddingCodec.encodeQuantized(unitVec(1f, 0f)), "builtin", "eva", 2, builtInSpaceId),
+                MediaEmbedding(matchBoth, "", 1, 100L, "builtin", EmbeddingCodec.encodeQuantized(unitVec(0.99f, 0.141f)), "builtin", "eva", 2, builtInSpaceId),
+            ),
+        )
+        CompactQuantizedVectorIndex.invalidate()
+
+        val fusedSimilar = repo.findSimilarMedia(anchor, topK = 10)
+        assertEquals(matchBoth, fusedSimilar.first().filePath)
+        assertTrue(matchComp in fusedSimilar.map { it.filePath })
+    }
+
+    @Test
+    fun `semanticSearch skips built-in embedText for companion-only index and avoids false SPACE_MISMATCH`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        var builtInTextCalls = 0
+        val builtInProvider = object : SemanticEmbedProvider {
+            override val providerId = "model:eva02_clip"
+            override val modelId = "eva02_clip_b16"
+            override val modelVersion = 1
+            override val displayName = "EVA02"
+            override val embeddingDim = 2
+            override suspend fun embedImage(file: File, context: SemanticEmbedProvider.ImageContext?) = unitVec(1f, 0f)
+            override suspend fun embedText(query: String): FloatArray {
+                builtInTextCalls++
+                return unitVec(1f, 0f)
+            }
+            override suspend fun release() {}
+        }
+        val companionSpaceId = "pc:xlmr_vith14:v1:d2"
+        val photoPath = "/storage/emulated/0/DCIM/comp_sunset.jpg"
+        db.mediaDao().insertAll(
+            listOf(
+                MediaEntity(
+                    filePath = photoPath,
+                    fileName = "comp_sunset.jpg",
+                    parentPath = "/storage/emulated/0/DCIM",
+                    mediaType = MediaType.IMAGE,
+                    fileSize = 2048L,
+                    capturedAtMs = 1_000L,
+                    modifiedAtMs = 1_000L,
+                    isOnline = true,
+                ),
+            ),
+        )
+        db.embeddingDao().insertEmbeddings(
+            listOf(
+                MediaEmbedding(photoPath, "", 1, 100L, "pc", EmbeddingCodec.encodeQuantized(unitVec(1f, 0f)), "pc", "xlmr", 2, companionSpaceId),
+            ),
+        )
+        CompactQuantizedVectorIndex.invalidate()
+
+        var returnNullForCompanion = false
+        val companionLookup = object : TextCompanionLookup {
+            override fun activeCompanionSpaces(): List<TextCompanionSpaceInfo> = listOf(
+                TextCompanionSpaceInfo(
+                    spaceId = companionSpaceId,
+                    providerId = "pc",
+                    modelId = "xlmr_vith14",
+                    modelVersion = 1,
+                    displayName = "XLM-R Companion",
+                    embeddingDim = 2,
+                    skipEnglishTranslation = true,
+                    tokenizerType = "sentencepiece",
+                ),
+            )
+            override suspend fun embedQuery(spaceId: String, query: String): FloatArray? =
+                if (returnNullForCompanion) null else unitVec(1f, 0f)
+            override fun trimMemory(level: Int) = Unit
+        }
+
+        val settingsRepo = SettingsRepository(SettingsStore(context)) { _ -> }
+        val repo = AlbumRepository(
+            settingsRepository = settingsRepo,
+            mediaDao = db.mediaDao(),
+            database = db,
+            embeddingDao = db.embeddingDao(),
+            semanticSearchEnabled = true,
+            semanticProviderFactory = { builtInProvider },
+            textCompanionLookup = companionLookup,
+            context = context,
+        )
+
+        // 1. Companion-only DB skips built-in embedText completely and succeeds
+        repo.semanticSearch("日落")
+        assertEquals(SemanticSearchState.SUCCESS, repo.semanticSearchState.value)
+        assertEquals(listOf(photoPath), repo.semanticSearchResults.value.map { it.mediaItem.filePath })
+        assertEquals(0, builtInTextCalls)
+
+        // 2. Transient companion encode failure reports MODEL_NOT_READY, never SPACE_MISMATCH
+        returnNullForCompanion = true
+        repo.semanticSearch("海边")
+        assertEquals(SemanticSearchState.MODEL_NOT_READY, repo.semanticSearchState.value)
+        assertFalse(repo.semanticSearchState.value == SemanticSearchState.SPACE_MISMATCH)
+
+        // 3. Genuine unregistered space mismatch (no companion covers dbSpaces) still reports SPACE_MISMATCH
+        val repoNoCompanion = AlbumRepository(
+            settingsRepository = settingsRepo,
+            mediaDao = db.mediaDao(),
+            database = db,
+            embeddingDao = db.embeddingDao(),
+            semanticSearchEnabled = true,
+            semanticProviderFactory = { builtInProvider },
+            textCompanionLookup = com.renyxin.localalbum.core.plugin.modelimport.NoOpTextCompanionLookup,
+            context = context,
+        )
+        repoNoCompanion.semanticSearch("海边")
+        assertEquals(SemanticSearchState.SPACE_MISMATCH, repoNoCompanion.semanticSearchState.value)
     }
 
     private fun unitVec(x: Float, y: Float): FloatArray {

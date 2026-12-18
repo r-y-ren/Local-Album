@@ -612,6 +612,59 @@ def parse_tag_translations_csv(csv_text: str) -> dict[str, list[str]]:
     return mapping
 
 
+_WD_PHOTO_TAGS = frozenset(
+    {
+        "photo_(medium)",
+        "photorealistic",
+        "realistic",
+        "cellphone_photo",
+    }
+)
+_WD_COMIC_TAGS = frozenset(
+    {
+        "comic",
+        "4koma",
+        "silent_comic",
+        "multiple_4koma",
+        "left-to-right_manga",
+        "square_4koma",
+        "manga_cover",
+        "western_comics_(style)",
+        "segmented_comic",
+    }
+)
+_WD_ILLUSTRATION_STYLE_TAGS = frozenset(
+    {
+        "anime_coloring",
+        "2d",
+        "lineart",
+        "sketch",
+        "chibi",
+        "flat_color",
+        "traditional_media",
+        "watercolor_(medium)",
+        "colored_pencil_(medium)",
+        "marker_(medium)",
+        "graphite_(medium)",
+        "ink_(medium)",
+        "acrylic_paint_(medium)",
+        "pastel_(medium)",
+        "painting_(medium)",
+        "millipen_(medium)",
+        "nib_pen_(medium)",
+        "ballpoint_pen_(medium)",
+        "watercolor_pencil_(medium)",
+        "calligraphy_brush_(medium)",
+    }
+)
+
+
+def _default_wd_tag_translations_path() -> Path | None:
+    """Return built-in Danbooru EN->ZH translation CSV packaged with `localalbum_scanner`, if present."""
+    candidate = Path(__file__).resolve().parent / "data" / "wd_tag_translations_zh.csv"
+    return candidate if candidate.is_file() else None
+
+
 def decode_wd_tagger_probs(
     raw_scores: np.ndarray,
     tags: Sequence[tuple[str, int]],
@@ -643,6 +696,7 @@ def decode_wd_tagger_probs(
     ratings: list[tuple[str, float]] = []
     characters: list[tuple[str, float]] = []
     generals: list[tuple[str, float]] = []
+    prob_by_name: dict[str, float] = {}
 
     for idx in range(n):
         name, cat = tags[idx]
@@ -653,6 +707,10 @@ def decode_wd_tagger_probs(
             if p >= character_threshold:
                 characters.append((name, p))
         else:
+            key = name.lower().replace(" ", "_")
+            prev_p = prob_by_name.get(key)
+            if prev_p is None or p > prev_p:
+                prob_by_name[key] = p
             if p >= general_threshold:
                 generals.append((name, p))
 
@@ -706,11 +764,25 @@ def decode_wd_tagger_probs(
         or (characters[0][0].replace("_", " ") if characters else None)
         or (f"rating:{top_rating[0]}" if top_rating else None)
     )
-    # Heuristic media domain hint using Danbooru's `photo_(medium)` / `realistic` / `3d` vs anime
-    gen_keys = {g[0].lower() for g in generals}
-    if "photo_(medium)" in gen_keys or "photorealistic" in gen_keys:
+    # Classify domain explicitly from style/realism signals (never treat generic tag count as illustration)
+    gen_keys = {g[0].lower().replace(" ", "_") for g in generals}
+    has_style_illustration = bool(gen_keys & _WD_ILLUSTRATION_STYLE_TAGS)
+    has_comic = bool(gen_keys & _WD_COMIC_TAGS)
+    if "cosplay" in gen_keys or prob_by_name.get("cosplay", 0.0) >= 0.35:
+        media_domain = "cosplay"
+    elif (gen_keys & _WD_PHOTO_TAGS) or (
+        (
+            prob_by_name.get("photorealistic", 0.0) >= 0.20
+            or prob_by_name.get("realistic", 0.0) >= 0.28
+        )
+        and not characters
+        and not has_style_illustration
+        and not has_comic
+    ):
         media_domain = "photo"
-    elif characters or "anime_coloring" in gen_keys or "2d" in gen_keys or len(generals) >= 4:
+    elif has_comic:
+        media_domain = "comic"
+    elif characters or has_style_illustration:
         media_domain = "illustration"
     else:
         media_domain = None
@@ -957,9 +1029,9 @@ def _extract_db_boxes(
     orig_w: int,
     orig_h: int,
     *,
-    thresh: float = 0.3,
+    thresh: float = 0.2,
     box_thresh: float = 0.45,
-    unclip_ratio: float = 1.5,
+    unclip_ratio: float = 1.4,
     max_regions: int = 64,
 ) -> list[tuple[int, int, int, int]]:
     """Extract sorted `(x1, y1, x2, y2)` text boxes from a DBNet `[H, W]` probability map."""
@@ -1016,6 +1088,132 @@ def _extract_db_boxes(
 
     boxes.sort(key=lambda b: (b[1] // 16, b[0]))
     return boxes[:max_regions]
+
+
+def _order_quad_clockwise(pts: np.ndarray) -> np.ndarray:
+    """Order 4 quad points `(4, 2)` clockwise as `[tl, tr, br, bl]`."""
+    rect = np.zeros((4, 2), dtype=np.float32)
+    sums = pts.sum(axis=1)
+    diffs = np.diff(pts, axis=1).reshape(-1)
+    rect[0] = pts[int(np.argmin(sums))]   # top-left
+    rect[2] = pts[int(np.argmax(sums))]   # bottom-right
+    rect[1] = pts[int(np.argmin(diffs))]  # top-right
+    rect[3] = pts[int(np.argmax(diffs))]  # bottom-left
+    return rect
+
+
+def _crop_db_regions(
+    prob_map: np.ndarray,
+    img: Image.Image,
+    *,
+    thresh: float = 0.2,
+    box_thresh: float = 0.45,
+    unclip_ratio: float = 1.4,
+    max_regions: int = 64,
+) -> list[Image.Image]:
+    """Extract sorted text crops from `prob_map`, rectifying tilted text lines with `minAreaRect`."""
+    orig_w, orig_h = img.size
+    if orig_w <= 0 or orig_h <= 0:
+        return []
+    map_h, map_w = prob_map.shape
+    mask = (prob_map > thresh).astype(np.uint8)
+    if not np.any(mask):
+        return []
+
+    try:
+        import cv2  # type: ignore
+    except ImportError:
+        crops: list[Image.Image] = []
+        for x1, y1, x2, y2 in _extract_db_boxes(
+            prob_map,
+            orig_w,
+            orig_h,
+            thresh=thresh,
+            box_thresh=box_thresh,
+            unclip_ratio=unclip_ratio,
+            max_regions=max_regions,
+        ):
+            crop = img.crop((x1, y1, x2, y2))
+            if crop.size[0] > 0 and crop.size[1] > 0:
+                crops.append(crop)
+        return crops
+
+    scale_x = orig_w / float(map_w)
+    scale_y = orig_h / float(map_h)
+    contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    candidates: list[tuple[int, float, tuple[int, int, int, int], np.ndarray | None]] = []
+    img_np: np.ndarray | None = None
+
+    for cnt in contours:
+        if len(cnt) < 3:
+            continue
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        if bw < 3 or bh < 3:
+            continue
+        region_probs = prob_map[by : by + bh, bx : bx + bw]
+        region_mask = mask[by : by + bh, bx : bx + bw] > 0
+        score = float(region_probs[region_mask].mean()) if np.any(region_mask) else 0.0
+        if score < box_thresh:
+            continue
+
+        (cx, cy), (rw, rh), rect_angle = cv2.minAreaRect(cnt)
+        if rw < 2.0 or rh < 2.0:
+            continue
+        perim = 2.0 * (rw + rh)
+        offset = ((rw * rh) * unclip_ratio / perim) if perim > 1e-6 else 0.0
+        rw_u = rw + 2.0 * offset
+        rh_u = rh + 2.0 * offset
+        quad = cv2.boxPoints(((cx, cy), (rw_u, rh_u), rect_angle)).astype(np.float32)
+        quad[:, 0] *= scale_x
+        quad[:, 1] *= scale_y
+
+        ordered = _order_quad_clockwise(quad)
+        dx = float(ordered[1][0] - ordered[0][0])
+        dy = float(ordered[1][1] - ordered[0][1])
+        # Near-horizontal (< ~5 deg) uses fast lossless axis-aligned crop; tilted uses perspective warp.
+        is_tilted = abs(dx) > 1e-3 and (abs(dy) / max(abs(dx), 1e-6)) >= 0.0875
+        if is_tilted:
+            w_out = int(round(max(math.hypot(*(ordered[1] - ordered[0])), math.hypot(*(ordered[2] - ordered[3])))))
+            h_out = int(round(max(math.hypot(*(ordered[2] - ordered[1])), math.hypot(*(ordered[3] - ordered[0])))))
+            if w_out < 6 or h_out < 6:
+                continue
+            sort_x = float(np.min(ordered[:, 0]))
+            sort_y = float(np.min(ordered[:, 1]))
+            candidates.append((int(sort_y // 16), sort_x, (w_out, h_out, 0, 0), ordered))
+        else:
+            x1 = max(0, int(math.floor(float(np.min(quad[:, 0])))))
+            y1 = max(0, int(math.floor(float(np.min(quad[:, 1])))))
+            x2 = min(orig_w, int(math.ceil(float(np.max(quad[:, 0])))))
+            y2 = min(orig_h, int(math.ceil(float(np.max(quad[:, 1])))))
+            if (x2 - x1) < 6 or (y2 - y1) < 6:
+                continue
+            candidates.append((y1 // 16, float(x1), (x1, y1, x2, y2), None))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    crops = []
+    for _row_bin, _sx, coords, ordered_quad in candidates[:max_regions]:
+        if ordered_quad is None:
+            crop = img.crop(coords)
+        else:
+            if img_np is None:
+                img_np = np.asarray(img)
+            w_out, h_out, _, _ = coords
+            dst = np.array(
+                [[0.0, 0.0], [float(w_out - 1), 0.0], [float(w_out - 1), float(h_out - 1)], [0.0, float(h_out - 1)]],
+                dtype=np.float32,
+            )
+            mat = cv2.getPerspectiveTransform(ordered_quad, dst)
+            warped = cv2.warpPerspective(
+                img_np,
+                mat,
+                (w_out, h_out),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            crop = Image.fromarray(warped)
+        if crop.size[0] > 0 and crop.size[1] > 0:
+            crops.append(crop)
+    return crops
 
 
 # --- Pure-NumPy Audio FBANK / LFR / Silero VAD / SenseVoice CTC helpers ---
@@ -1133,9 +1331,29 @@ def compute_sensevoice_fbank_lfr(
             pad_cnt = lfr_m - tail.shape[0]
             rows.append(np.vstack([tail, np.repeat(padded[-1:], pad_cnt, axis=0)]).reshape(-1))
     lfr = np.stack(rows, axis=0).astype(np.float32)
-    if cmvn_means is not None and cmvn_vars is not None:
+    if (
+        cmvn_means is not None
+        and cmvn_vars is not None
+        and cmvn_means.size == lfr.shape[1]
+        and cmvn_vars.size == lfr.shape[1]
+    ):
         lfr = (lfr + cmvn_means) * cmvn_vars
     return lfr
+
+
+def parse_onnx_metadata_cmvn(meta: Mapping[str, str] | None) -> tuple[np.ndarray, np.ndarray] | None:
+    """Parse 560-dim `neg_mean` and `inv_stddev` vectors embedded in `sherpa-onnx` SenseVoice metadata."""
+    if not meta:
+        return None
+    neg_raw = meta.get("neg_mean")
+    inv_raw = meta.get("inv_stddev")
+    if not neg_raw or not inv_raw:
+        return None
+    means = np.fromstring(str(neg_raw).replace(",", " "), sep=" ", dtype=np.float32)
+    scales = np.fromstring(str(inv_raw).replace(",", " "), sep=" ", dtype=np.float32)
+    if means.size == 0 or means.size != scales.size:
+        return None
+    return means, scales
 
 
 def parse_kaldi_am_mvn(mvn_text: str) -> tuple[np.ndarray, np.ndarray] | None:
@@ -1403,12 +1621,15 @@ class ClipOnnxSemanticBackend:
         skip_en_trans = bool(
             contract.get("skipEnglishTranslation", is_multilingual)
         )
-        lowercase = bool(contract.get("lowercase", tok_type == "byte_bpe"))
-        nfkc = bool(contract.get("nfkcNormalize", False))
-
         def _opt_member(key: str) -> bytes | None:
             rel = files.get(key)
             return self.pkg.read_member(str(rel)) if rel else None
+
+        lowercase = bool(contract.get("lowercase", tok_type == "byte_bpe"))
+        tok_json_bytes = _opt_member("tokenizerJson")
+        has_nfkc = self._tokenizer_json_has_nfkc(tok_json_bytes)
+        default_nfkc = (tok_type in ("sentencepiece", "xlm_roberta")) or has_nfkc
+        nfkc = bool(contract.get("nfkcNormalize", default_nfkc)) or has_nfkc
 
         text_bytes = self.pkg.read_member(str(companion_rel))
 
@@ -1445,12 +1666,35 @@ class ClipOnnxSemanticBackend:
             vocab_bytes=_opt_member("vocab"),
             merges_bytes=_opt_member("merges"),
             vocab_txt_bytes=_opt_member("vocabTxt"),
-            tokenizer_json_bytes=_opt_member("tokenizerJson"),
+            tokenizer_json_bytes=tok_json_bytes,
             sp_model_bytes=_opt_member("spModel"),
             tokenizer_config_bytes=_opt_member("tokenizerConfig"),
             description=str(self.pkg.manifest.get("description") or ""),
         )
         return export_text_companion_package(cfg, out_path, compress_level=1)
+
+    @staticmethod
+    def _tokenizer_json_has_nfkc(tok_json_bytes: bytes | None) -> bool:
+        if not tok_json_bytes:
+            return False
+        try:
+            root = json.loads(tok_json_bytes.decode("utf-8", errors="replace"))
+        except Exception:
+            return False
+
+        def _has(node: Any) -> bool:
+            if not isinstance(node, Mapping):
+                return False
+            ntype = str(node.get("type") or "").strip().lower()
+            if ntype in ("nfkc", "precompiled"):
+                return True
+            if ntype == "sequence":
+                subs = node.get("normalizers")
+                if isinstance(subs, Sequence):
+                    return any(_has(sub) for sub in subs)
+            return False
+
+        return _has(root.get("normalizer"))
 
     @staticmethod
     def _infer_text_input_bindings(text_bytes: bytes) -> dict[str, str | None]:
@@ -1515,20 +1759,42 @@ class WdTaggerOnnxSceneBackend:
         tags_rel = str(files.get("tags") or files.get("labels"))
         self.tags = parse_wd_tags_csv(pkg.read_member(tags_rel).decode("utf-8", errors="replace"))
         self.translations: dict[str, list[str]] = {}
+        builtin_zh = _default_wd_tag_translations_path()
+        if builtin_zh is not None:
+            for en_k, zh_list in parse_tag_translations_csv(
+                builtin_zh.read_text(encoding="utf-8", errors="replace")
+            ).items():
+                target = self.translations.setdefault(en_k, [])
+                for zh in zh_list:
+                    if zh not in target:
+                        target.append(zh)
         if files.get("tagTranslations") and pkg.has_member(str(files["tagTranslations"])):
-            self.translations.update(
-                parse_tag_translations_csv(
-                    pkg.read_member(str(files["tagTranslations"])).decode("utf-8", errors="replace")
-                )
-            )
+            for en_k, zh_list in parse_tag_translations_csv(
+                pkg.read_member(str(files["tagTranslations"])).decode("utf-8", errors="replace")
+            ).items():
+                target = self.translations.setdefault(en_k, [])
+                for zh in zh_list:
+                    if zh not in target:
+                        target.append(zh)
         if external_translations_path:
             ext_p = Path(external_translations_path).expanduser()
             if ext_p.is_file():
-                self.translations.update(
-                    parse_tag_translations_csv(ext_p.read_text(encoding="utf-8", errors="replace"))
-                )
+                for en_k, zh_list in parse_tag_translations_csv(
+                    ext_p.read_text(encoding="utf-8", errors="replace")
+                ).items():
+                    target = self.translations.setdefault(en_k, [])
+                    for zh in zh_list:
+                        if zh not in target:
+                            target.append(zh)
 
         self._session = _make_ort_session(ort, pkg.read_member(str(files["model"])), providers)
+        active_eps = (
+            set(self._session.get_providers())
+            if hasattr(self._session, "get_providers")
+            else set()
+        )
+        self._has_gpu = bool(active_eps & {"CUDAExecutionProvider", "DmlExecutionProvider"})
+        self._max_sub_batch: int | None = None
         inp = self._session.get_inputs()[0]
         self._input_name = inp.name
         self._output_name = self._session.get_outputs()[0].name
@@ -1601,17 +1867,33 @@ class WdTaggerOnnxSceneBackend:
             image_paths,
         )
         if not self._fixed_batch_one and len(tensors) > 1:
-            sub_batch = 2 if int(getattr(self, "image_size", 448)) >= 448 else 8
-            try:
-                results: list[SceneResult] = []
-                for start in range(0, len(tensors), sub_batch):
-                    batch = np.stack(tensors[start : start + sub_batch], axis=0).astype(np.float32, copy=False)
-                    with self._lock:
-                        out = self._session.run([self._output_name], {self._input_name: batch})[0]
-                    results.extend(self._decode_scene_row(np.asarray(row)) for row in out)
-                return results
-            except Exception:
-                logger.debug("Scene model rejected a stacked batch; running one image at a time", exc_info=True)
+            has_gpu = bool(getattr(self, "_has_gpu", False))
+            cached_limit = getattr(self, "_max_sub_batch", None)
+            default_sub = (
+                8
+                if has_gpu
+                else (2 if int(getattr(self, "image_size", 448)) >= 448 else 8)
+            )
+            sub_batch = min(default_sub, int(cached_limit)) if cached_limit else default_sub
+            while sub_batch >= 2:
+                try:
+                    results: list[SceneResult] = []
+                    for start in range(0, len(tensors), sub_batch):
+                        batch = np.stack(tensors[start : start + sub_batch], axis=0).astype(
+                            np.float32, copy=False
+                        )
+                        with self._lock:
+                            out = self._session.run([self._output_name], {self._input_name: batch})[0]
+                        results.extend(self._decode_scene_row(np.asarray(row)) for row in out)
+                    self._max_sub_batch = sub_batch
+                    return results
+                except Exception:
+                    logger.debug(
+                        "Scene model rejected stacked sub_batch=%d; halving batch size",
+                        sub_batch,
+                        exc_info=True,
+                    )
+                    sub_batch //= 2
         results: list[SceneResult] = []
         for tensor in tensors:
             blob = np.expand_dims(tensor, axis=0)
@@ -1645,6 +1927,13 @@ class ImageClassifierOnnxSceneBackend:
             if ln.strip()
         ]
         self._session = _make_ort_session(ort, pkg.read_member(str(files["model"])), providers)
+        active_eps = (
+            set(self._session.get_providers())
+            if hasattr(self._session, "get_providers")
+            else set()
+        )
+        self._has_gpu = bool(active_eps & {"CUDAExecutionProvider", "DmlExecutionProvider"})
+        self._max_sub_batch: int | None = None
         inp = self._session.get_inputs()[0]
         self._input_name = inp.name
         self._output_name = self._session.get_outputs()[0].name
@@ -1730,6 +2019,12 @@ class ScrfdArcFaceOnnxBackend:
         self.max_faces = int(contract.get("maxFaces", 8))
         self._det_session = _make_ort_session(ort, pkg.read_member(str(files["detectorModel"])), providers)
         self._rec_session = _make_ort_session(ort, pkg.read_member(str(files["recognizerModel"])), providers)
+        det_eps = (
+            set(self._det_session.get_providers())
+            if hasattr(self._det_session, "get_providers")
+            else set()
+        )
+        self._det_has_gpu = bool(det_eps & {"CUDAExecutionProvider", "DmlExecutionProvider"})
         self._det_input_name = self._det_session.get_inputs()[0].name
         self._det_output_names = [o.name for o in self._det_session.get_outputs()]
         rec_inp = self._rec_session.get_inputs()[0]
@@ -1870,6 +2165,10 @@ class PpOcrDbCtcOnnxBackend:
         self.model_id = pkg.model_id
         self.model_version = pkg.model_version
         self.det_max_side = int(contract.get("detMaxSide") or 960)
+        self.color_order = str(contract.get("colorOrder") or "bgr").strip().lower()
+        self.det_thresh = float(contract.get("detThresh", 0.2))
+        self.box_thresh = float(contract.get("boxThresh", 0.45))
+        self.unclip_ratio = float(contract.get("unclipRatio", 1.4))
         self.min_confidence = float(contract.get("minConfidence", 0.35))
         self.max_regions = int(contract.get("maxRegions", 64))
         self.det_mean = np.asarray(
@@ -1885,6 +2184,12 @@ class PpOcrDbCtcOnnxBackend:
         self.char_dict = [line.rstrip("\r\n") for line in dict_raw.splitlines()]
         self._det_session = _make_ort_session(ort, pkg.read_member(str(files["detectorModel"])), providers)
         self._rec_session = _make_ort_session(ort, pkg.read_member(str(files["recognizerModel"])), providers)
+        det_eps = (
+            set(self._det_session.get_providers())
+            if hasattr(self._det_session, "get_providers")
+            else set()
+        )
+        self._det_has_gpu = bool(det_eps & {"CUDAExecutionProvider", "DmlExecutionProvider"})
         det_inp = self._det_session.get_inputs()[0]
         self._det_input_name = det_inp.name
         self._det_fixed_batch_one = bool(det_inp.shape and det_inp.shape[0] == 1)
@@ -1919,10 +2224,13 @@ class PpOcrDbCtcOnnxBackend:
             return None, 0, 0, None, None
         max_side = max(orig_w, orig_h)
         ratio = self.det_max_side / float(max_side) if max_side > self.det_max_side else 1.0
-        rw = max(64, int(round(orig_w * ratio / 64.0)) * 64)
-        rh = max(64, int(round(orig_h * ratio / 64.0)) * 64)
+        rw = max(32, int(round(orig_w * ratio / 32.0)) * 32)
+        rh = max(32, int(round(orig_h * ratio / 32.0)) * 32)
         det_img = img.resize((rw, rh), Image.Resampling.BILINEAR)
-        det_arr = np.transpose(np.asarray(det_img, dtype=np.float32) / 255.0, (2, 0, 1))
+        arr_hwc = np.asarray(det_img, dtype=np.float32)
+        if self.color_order == "bgr":
+            arr_hwc = arr_hwc[:, :, ::-1]
+        det_arr = np.transpose(arr_hwc / 255.0, (2, 0, 1))
         det_chw = (det_arr - self.det_mean) / self.det_std
         return img, orig_w, orig_h, (rw, rh), det_chw.astype(np.float32, copy=False)
 
@@ -2000,11 +2308,12 @@ class PpOcrDbCtcOnnxBackend:
             if shape_hw is not None and det_chw is not None:
                 by_shape.setdefault(shape_hw, []).append(idx)
 
+        det_sub_batch = 8 if bool(getattr(self, "_det_has_gpu", False)) else 4
         for shape_hw, idxs in by_shape.items():
             if not self._det_fixed_batch_one and len(idxs) > 1:
                 try:
-                    for start in range(0, len(idxs), 4):
-                        sub_idxs = idxs[start : start + 4]
+                    for start in range(0, len(idxs), det_sub_batch):
+                        sub_idxs = idxs[start : start + det_sub_batch]
                         batch = np.stack([prepped[i][4] for i in sub_idxs], axis=0)  # type: ignore[arg-type]
                         with self._lock:
                             det_out = self._det_session.run(
@@ -2036,9 +2345,15 @@ class PpOcrDbCtcOnnxBackend:
             prob_map = det_prob_maps[img_idx]
             if img is None or prob_map is None:
                 continue
-            boxes = _extract_db_boxes(prob_map, orig_w, orig_h, max_regions=max_regions)
-            for x1, y1, x2, y2 in boxes:
-                crop = img.crop((x1, y1, x2, y2))
+            crops = _crop_db_regions(
+                prob_map,
+                img,
+                thresh=self.det_thresh,
+                box_thresh=self.box_thresh,
+                unclip_ratio=self.unclip_ratio,
+                max_regions=max_regions,
+            )
+            for crop in crops:
                 cw, ch = crop.size
                 if cw <= 0 or ch <= 0:
                     continue
@@ -2047,7 +2362,10 @@ class PpOcrDbCtcOnnxBackend:
                     cw, ch = crop.size
                 target_w = max(8, min(self.rec_max_width, int(round(cw * (self.rec_height / float(ch))))))
                 rec_img = crop.resize((target_w, self.rec_height), Image.Resampling.BILINEAR)
-                rec_arr = np.asarray(rec_img, dtype=np.float32) / 127.5 - 1.0
+                rec_hwc = np.asarray(rec_img, dtype=np.float32)
+                if self.color_order == "bgr":
+                    rec_hwc = rec_hwc[:, :, ::-1]
+                rec_arr = rec_hwc / 127.5 - 1.0
                 rec_chw = np.transpose(rec_arr, (2, 0, 1))
                 bucket_w = min(self.rec_max_width, max(32, ((target_w + 31) // 32) * 32))
                 pending_crops.append((img_idx, rec_chw, bucket_w))
@@ -2138,6 +2456,20 @@ class SenseVoiceVadOnnxAsrBackend:
             self.active_providers = list(providers)
         self._asr_inputs = {i.name: i for i in self._asr_session.get_inputs()}
         self._asr_output_name = self._asr_session.get_outputs()[0].name
+        if self.cmvn_means is None or self.cmvn_vars is None:
+            try:
+                model_meta = self._asr_session.get_modelmeta()
+                meta_map = getattr(model_meta, "custom_metadata_map", None)
+                parsed_meta = parse_onnx_metadata_cmvn(meta_map)
+                expected_dim = self.num_mels * self.lfr_m
+                if parsed_meta is not None and parsed_meta[0].size == expected_dim:
+                    self.cmvn_means, self.cmvn_vars = parsed_meta
+                    logger.info(
+                        "Loaded SenseVoice CMVN (%d dims) from ONNX custom_metadata_map",
+                        expected_dim,
+                    )
+            except Exception:
+                logger.debug("Unable to inspect SenseVoice ONNX metadata for CMVN", exc_info=True)
 
         self._vad_session: Any | None = None
         self._vad_mode = "energy"

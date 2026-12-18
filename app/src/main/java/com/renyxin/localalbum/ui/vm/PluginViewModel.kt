@@ -18,9 +18,13 @@ import com.renyxin.localalbum.core.plugin.model.ModelCatalog
 import com.renyxin.localalbum.core.plugin.model.ModelDownloadManagerV2
 import com.renyxin.localalbum.core.plugin.model.ModelStorageManager
 import com.renyxin.localalbum.core.plugin.modelimport.ImportedModelRecord
+import com.renyxin.localalbum.core.plugin.modelimport.ModelImportException
 import com.renyxin.localalbum.core.plugin.modelimport.ModelImportSpec
 import com.renyxin.localalbum.core.plugin.modelimport.ModelPackageImporter
 import com.renyxin.localalbum.core.plugin.modelimport.ModelSelectionCoordinator
+import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionLookup
+import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionSpaceInfo
+import com.renyxin.localalbum.core.plugin.modelimport.ZipModelSecurityValidator
 import com.renyxin.localalbum.data.db.AppDatabase
 import com.renyxin.localalbum.edition.EditionConfiguration
 import com.renyxin.localalbum.edition.EditionFeatures
@@ -39,7 +43,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.UUID
+import java.util.zip.ZipFile
 
 /**
  * AI 模型管理与 SAF 本地导入中心 ViewModel（`full` 版专用）。
@@ -63,6 +73,7 @@ class PluginViewModel(
     private val modelPackageImporter: ModelPackageImporter? = null,
     editionFeatures: EditionFeatures? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val textCompanionLookup: TextCompanionLookup? = null,
 ) : ViewModel() {
 
     private val resolvedEditionFeatures: EditionFeatures =
@@ -71,6 +82,8 @@ class PluginViewModel(
     private val operationMutex = Mutex()
 
     private val _importedRecords = MutableStateFlow<Map<String, ImportedModelRecord>>(emptyMap())
+    private val _textCompanions = MutableStateFlow<List<TextCompanionSpaceInfo>>(emptyList())
+    val textCompanions: StateFlow<List<TextCompanionSpaceInfo>> = _textCompanions.asStateFlow()
 
     private val _selectedSlotId = MutableStateFlow(ModelImportSpec.SLOT_SEMANTIC)
     val selectedSlotId: StateFlow<String> = _selectedSlotId.asStateFlow()
@@ -98,9 +111,9 @@ class PluginViewModel(
         (modelSelectionCoordinator?.pendingRebuildStages ?: flowOf(emptySet()))
             .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
 
-    val totalImportedBytes: StateFlow<Long> = _importedRecords
-        .map { records -> records.values.sumOf { it.totalBytes } }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, 0L)
+    val totalImportedBytes: StateFlow<Long> = combine(_importedRecords, _textCompanions) { records, companions ->
+        records.values.sumOf { it.totalBytes } + companions.sumOf { it.storageBytes }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, 0L)
 
     val managedSlots: StateFlow<List<ManagedSlotUiState>> =
         combine(slotMetadataList, _importedRecords) { slots, importedById ->
@@ -112,10 +125,11 @@ class PluginViewModel(
         )
 
     init {
-        if (resolvedEditionFeatures.showPluginManager && modelPackageImporter != null) {
+        if (resolvedEditionFeatures.showPluginManager && (modelPackageImporter != null || textCompanionLookup != null)) {
             viewModelScope.launch {
                 operationMutex.withLock {
                     refreshImportedModelsLocked()
+                    refreshTextCompanionsLocked()
                 }
             }
         }
@@ -304,6 +318,7 @@ class PluginViewModel(
         data object Idle : ModelImportUiState
         data object Importing : ModelImportUiState
         data class Success(val record: ImportedModelRecord) : ModelImportUiState
+        data class CompanionSuccess(val info: TextCompanionSpaceInfo) : ModelImportUiState
         data class Error(val message: String) : ModelImportUiState
     }
 
@@ -391,9 +406,18 @@ class PluginViewModel(
         }
     }
 
+    fun refreshTextCompanions() {
+        if (!resolvedEditionFeatures.showPluginManager || textCompanionLookup == null) return
+        viewModelScope.launch {
+            operationMutex.withLock {
+                refreshTextCompanionsLocked()
+            }
+        }
+    }
+
     private suspend fun refreshImportedModelsLocked() {
-        val importer = modelPackageImporter ?: return
-        if (!resolvedEditionFeatures.showPluginManager) {
+        val importer = modelPackageImporter
+        if (!resolvedEditionFeatures.showPluginManager || importer == null) {
             _importedRecords.value = emptyMap()
             return
         }
@@ -401,6 +425,18 @@ class PluginViewModel(
             importer.listImportedModels()
         }
         _importedRecords.value = records.associateBy { it.providerId }
+    }
+
+    private suspend fun refreshTextCompanionsLocked() {
+        val lookup = textCompanionLookup
+        if (!resolvedEditionFeatures.showPluginManager || lookup == null) {
+            _textCompanions.value = emptyList()
+            return
+        }
+        val spaces = withContext(ioDispatcher) {
+            lookup.activeCompanionSpaces().sortedBy { it.displayName.lowercase(Locale.ROOT) }
+        }
+        _textCompanions.value = spaces
     }
 
     fun importModelPackage(uri: Uri) {
@@ -411,33 +447,55 @@ class PluginViewModel(
             return
         }
         val coordinator = modelSelectionCoordinator
-        if (coordinator == null) {
+        val companionLookup = textCompanionLookup
+        if (coordinator == null && companionLookup == null) {
             val err = "模型管理协调器未初始化，无法导入模型包"
             _importState.value = ModelImportUiState.Error(err)
             _message.value = err
             return
         }
+        if (companionLookup == null) {
+            val activeCoord = checkNotNull(coordinator)
+            if (!_busyOperation.compareAndSet(expect = false, update = true)) return
+            _importState.value = ModelImportUiState.Importing
+            viewModelScope.launch {
+                try {
+                    operationMutex.withLock {
+                        val result = activeCoord.importModelPackage(uri)
+                        handleStandardImportResultLocked(result)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    val errMsg = e.message?.takeIf { it.isNotBlank() } ?: "模型包导入异常"
+                    _importState.value = ModelImportUiState.Error(errMsg)
+                    _message.value = "导入失败: $errMsg"
+                } finally {
+                    _busyOperation.value = false
+                }
+            }
+            return
+        }
         if (!_busyOperation.compareAndSet(expect = false, update = true)) return
         _importState.value = ModelImportUiState.Importing
         viewModelScope.launch {
+            var tempZip: File? = null
             try {
                 operationMutex.withLock {
-                    val result = coordinator.importModelPackage(uri)
-                    result.fold(
-                        onSuccess = { record ->
-                            refreshImportedModelsLocked()
-                            _selectedSlotId.value = record.slotId
-                            _importState.value = ModelImportUiState.Success(record)
-                            _message.value =
-                                "已导入「${record.displayName}」至${slotDisplayTitle(record.slotId, record.slotId)}（可按需手动切换启用）"
-                        },
-                        onFailure = { error ->
-                            refreshImportedModelsLocked()
-                            val errMsg = error.message?.takeIf { it.isNotBlank() } ?: "模型包导入校验失败"
-                            _importState.value = ModelImportUiState.Error(errMsg)
-                            _message.value = "导入失败: $errMsg"
-                        },
-                    )
+                    tempZip = withContext(ioDispatcher) { copyUriToTempZip(uri) }
+                    val archiveFile = checkNotNull(tempZip)
+                    val isCompanion = withContext(ioDispatcher) { isTextCompanionArchive(archiveFile) }
+                    if (isCompanion) {
+                        val result = companionLookup.importCompanionZip(archiveFile)
+                        handleCompanionImportResultLocked(result)
+                    } else if (coordinator != null) {
+                        val result = coordinator.importModelPackageFromZipFile(archiveFile)
+                        handleStandardImportResultLocked(result)
+                    } else {
+                        val err = "模型管理协调器未初始化，无法导入该模型包"
+                        _importState.value = ModelImportUiState.Error(err)
+                        _message.value = err
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -446,10 +504,132 @@ class PluginViewModel(
                 _importState.value = ModelImportUiState.Error(errMsg)
                 _message.value = "导入失败: $errMsg"
             } finally {
+                runCatching { tempZip?.delete() }
                 _busyOperation.value = false
             }
         }
     }
+
+    fun deleteTextCompanion(spaceId: String) {
+        if (!resolvedEditionFeatures.showPluginManager) {
+            _message.value = "当前版本未启用模型管理功能"
+            return
+        }
+        val companionLookup = textCompanionLookup
+        if (companionLookup == null) {
+            _message.value = "文本伴侣管理未就绪，无法删除"
+            return
+        }
+        val target = _textCompanions.value.firstOrNull { it.spaceId == spaceId }
+        val displayName = target?.displayName ?: spaceId
+        val freedText = target?.storageBytes?.takeIf { it > 0L }
+            ?.let { "（释放 ${formatStorageBytes(it)}）" }
+            .orEmpty()
+
+        launchGuardedOperation {
+            val removed = withContext(ioDispatcher) {
+                companionLookup.removeCompanionSpace(spaceId)
+            }
+            refreshTextCompanionsLocked()
+            _message.value = if (removed) {
+                "已删除文本伴侣「$displayName」$freedText"
+            } else {
+                "未找到文本伴侣「$displayName」"
+            }
+        }
+    }
+
+    private suspend fun handleStandardImportResultLocked(result: Result<ImportedModelRecord>) {
+        result.fold(
+            onSuccess = { record ->
+                refreshImportedModelsLocked()
+                _selectedSlotId.value = record.slotId
+                _importState.value = ModelImportUiState.Success(record)
+                _message.value =
+                    "已导入「${record.displayName}」至${slotDisplayTitle(record.slotId, record.slotId)}（可按需手动切换启用）"
+            },
+            onFailure = { error ->
+                refreshImportedModelsLocked()
+                val errMsg = error.message?.takeIf { it.isNotBlank() } ?: "模型包导入校验失败"
+                _importState.value = ModelImportUiState.Error(errMsg)
+                _message.value = "导入失败: $errMsg"
+            },
+        )
+    }
+
+    private suspend fun handleCompanionImportResultLocked(result: Result<TextCompanionSpaceInfo>) {
+        result.fold(
+            onSuccess = { info ->
+                refreshTextCompanionsLocked()
+                _importState.value = ModelImportUiState.CompanionSuccess(info)
+                _message.value = "已导入文本伴侣「${info.displayName}」（可用于电脑伴侣库语义搜索）"
+            },
+            onFailure = { error ->
+                refreshTextCompanionsLocked()
+                val errMsg = error.message?.takeIf { it.isNotBlank() } ?: "文本伴侣包校验失败"
+                _importState.value = ModelImportUiState.Error(errMsg)
+                _message.value = "导入失败: $errMsg"
+            },
+        )
+    }
+
+    private fun copyUriToTempZip(uri: Uri): File {
+        val stream = try {
+            appContext.contentResolver.openInputStream(uri)
+                ?: throw ModelImportException("无法通过 SAF 打开文件流: $uri")
+        } catch (e: ModelImportException) {
+            throw e
+        } catch (e: Exception) {
+            throw ModelImportException("无法读取所选模型文件: ${e.message}", e)
+        }
+        val tmpDir = File(appContext.codeCacheDir, "plugin_import_tmp").apply { mkdirs() }
+        val tmpFile = File(tmpDir, "import_${UUID.randomUUID()}.zip")
+        try {
+            stream.use { input ->
+                FileOutputStream(tmpFile).use { output ->
+                    val buf = ByteArray(32 * 1024)
+                    var copied = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        copied += n
+                        if (copied > ZipModelSecurityValidator.DEFAULT_MAX_ARCHIVE_BYTES) {
+                            throw ModelImportException("模型压缩包超出最大体积限制 (${ZipModelSecurityValidator.DEFAULT_MAX_ARCHIVE_BYTES} B)")
+                        }
+                        output.write(buf, 0, n)
+                    }
+                    output.flush()
+                }
+            }
+            if (!tmpFile.isFile || tmpFile.length() <= 0L) {
+                throw ModelImportException("模型压缩包为空")
+            }
+            return tmpFile
+        } catch (t: Throwable) {
+            runCatching { tmpFile.delete() }
+            throw t
+        }
+    }
+
+    private fun isTextCompanionArchive(zipFile: File): Boolean =
+        runCatching {
+            ZipFile(zipFile).use { zip ->
+                val manifestEntry = zip.getEntry("manifest.json") ?: return false
+                val bytes = zip.getInputStream(manifestEntry).use { input ->
+                    val buf = ByteArray(minOf(256 * 1024, ZipModelSecurityValidator.DEFAULT_MAX_MANIFEST_BYTES.toInt()))
+                    var total = 0
+                    while (total < buf.size) {
+                        val n = input.read(buf, total, buf.size - total)
+                        if (n <= 0) break
+                        total += n
+                    }
+                    buf.copyOf(total)
+                }
+                val json = JSONObject(String(bytes, StandardCharsets.UTF_8))
+                json.optString("slotId").trim() == ModelImportSpec.SLOT_SEMANTIC &&
+                    json.optString("mode").trim() == ModelImportSpec.MODE_TEXT_ONLY_COMPANION
+            }
+        }.getOrDefault(false)
 
     fun activateProvider(slotId: String, providerId: String) {
         switchProvider(slotId, providerId)
@@ -711,6 +891,7 @@ class PluginViewModel(
         private val modelPackageImporter: ModelPackageImporter? = null,
         private val editionFeatures: EditionFeatures? = null,
         private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        private val textCompanionLookup: TextCompanionLookup? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -728,6 +909,7 @@ class PluginViewModel(
                     modelPackageImporter = modelPackageImporter,
                     editionFeatures = editionFeatures,
                     ioDispatcher = ioDispatcher,
+                    textCompanionLookup = textCompanionLookup,
                 ) as T
             }
             throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")

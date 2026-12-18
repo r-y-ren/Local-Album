@@ -29,7 +29,12 @@ import java.util.Arrays
 import java.util.EnumSet
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
 
 data class SmbShareKey(
@@ -105,6 +110,10 @@ interface SmbShareSession : Closeable {
     fun deleteFile(shareRelPosix: String): Boolean
 
     fun probeWritable(probeShareRelPosix: String): Boolean
+
+    fun closeImmediate() {
+        close()
+    }
 }
 
 interface SmbSessionFactory {
@@ -213,14 +222,17 @@ class SmbConnectionPool(
             val now = clockMs()
             var candidate: SmbShareSession? = null
             var epochAtAcquire: Long
+            val deadToForceClose = ArrayList<SmbShareSession>()
+            val expiredToClose = ArrayList<SmbShareSession>()
             synchronized(sharePool.lock) {
                 epochAtAcquire = sharePool.epoch
                 if (allowIdleReuse) {
                     while (sharePool.idle.isNotEmpty()) {
                         val entry = sharePool.idle.removeLast()
-                        val expired = (now - entry.lastUsedAtMs) >= config.idleTtlMs
-                        if (expired || !entry.session.isConnected) {
-                            runCatching { entry.session.close() }
+                        if (!entry.session.isConnected) {
+                            deadToForceClose.add(entry.session)
+                        } else if ((now - entry.lastUsedAtMs) >= config.idleTtlMs) {
+                            expiredToClose.add(entry.session)
                         } else {
                             candidate = entry.session
                             break
@@ -228,6 +240,8 @@ class SmbConnectionPool(
                     }
                 }
             }
+            deadToForceClose.forEach { runCatching { it.closeImmediate() } }
+            expiredToClose.forEach { runCatching { it.close() } }
             val reusedFromIdle = candidate != null
             val session = candidate ?: openSessionWithRetry(normKey, transientPassword)
             LeasedSession(
@@ -281,9 +295,12 @@ class SmbConnectionPool(
         session: SmbShareSession,
         invalidate: Boolean,
     ) {
+        var shouldClose = false
+        var forceImmediate = false
         try {
             val now = clockMs()
-            var shouldClose = closed || invalidate || !session.isConnected
+            shouldClose = closed || invalidate || !session.isConnected
+            forceImmediate = shouldClose
             if (!shouldClose) {
                 synchronized(sharePool.lock) {
                     if (sharePool.epoch != acquiredEpoch ||
@@ -295,11 +312,13 @@ class SmbConnectionPool(
                     }
                 }
             }
-            if (shouldClose) {
-                runCatching { session.close() }
-            }
         } finally {
             sharePool.semaphore.release()
+        }
+        if (shouldClose) {
+            runCatching {
+                if (forceImmediate) session.closeImmediate() else session.close()
+            }
         }
     }
 
@@ -313,19 +332,24 @@ class SmbConnectionPool(
 
     private fun evictExpiredInPool(sharePool: SharePool): Int {
         val now = clockMs()
-        val toClose = ArrayList<SmbShareSession>()
+        val deadToForceClose = ArrayList<SmbShareSession>()
+        val expiredToClose = ArrayList<SmbShareSession>()
         synchronized(sharePool.lock) {
             val iterator = sharePool.idle.iterator()
             while (iterator.hasNext()) {
                 val entry = iterator.next()
-                if ((now - entry.lastUsedAtMs) >= config.idleTtlMs || !entry.session.isConnected) {
+                if (!entry.session.isConnected) {
                     iterator.remove()
-                    toClose.add(entry.session)
+                    deadToForceClose.add(entry.session)
+                } else if ((now - entry.lastUsedAtMs) >= config.idleTtlMs) {
+                    iterator.remove()
+                    expiredToClose.add(entry.session)
                 }
             }
         }
-        toClose.forEach { runCatching { it.close() } }
-        return toClose.size
+        deadToForceClose.forEach { runCatching { it.closeImmediate() } }
+        expiredToClose.forEach { runCatching { it.close() } }
+        return deadToForceClose.size + expiredToClose.size
     }
 
     fun evictShare(endpoint: SmbShareKey) {
@@ -338,7 +362,7 @@ class SmbConnectionPool(
                 toClose.add(sharePool.idle.removeFirst().session)
             }
         }
-        toClose.forEach { runCatching { it.close() } }
+        toClose.forEach { runCatching { it.closeImmediate() } }
     }
 
     fun idleSessionCount(endpoint: SmbShareKey): Int {
@@ -363,7 +387,7 @@ class SmbConnectionPool(
             }
         }
         pools.clear()
-        toClose.forEach { runCatching { it.close() } }
+        toClose.forEach { runCatching { it.closeImmediate() } }
         val closeableFactory = sessionFactory as? Closeable
         if (closeableFactory != null) {
             runCatching { closeableFactory.close() }
@@ -433,50 +457,70 @@ class SmbConnectionPool(
 }
 
 class SmbjSessionFactory : SmbSessionFactory, Closeable {
-    private val clientsByConfig = ConcurrentHashMap<Pair<Long, Long>, SMBClient>()
+    private val configsByTimeout = ConcurrentHashMap<Pair<Long, Long>, SmbConfig>()
+    private val closeThreadSeq = AtomicInteger(0)
+    private val gracefulCloseExecutor: ExecutorService = ThreadPoolExecutor(
+        0,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(16),
+    ) { runnable ->
+        Thread(runnable, "smb-session-close-${closeThreadSeq.incrementAndGet()}").apply {
+            isDaemon = true
+        }
+    }
 
     override fun openSession(
         endpoint: SmbShareKey,
         password: CharArray?,
         config: SmbPoolConfig,
     ): SmbShareSession {
-        val client = clientsByConfig.computeIfAbsent(config.connectTimeoutMs to config.readTimeoutMs) {
-            val smbConfig = SmbConfig.builder()
-                .withMultiProtocolNegotiate(true)
-                .withReadBufferSize(128 * 1024)
-                .withWriteBufferSize(128 * 1024)
-                .withDfsEnabled(false)
-                .withTimeout(config.readTimeoutMs, TimeUnit.MILLISECONDS)
-                .withSoTimeout(config.readTimeoutMs, TimeUnit.MILLISECONDS)
-                .withSocketFactory(ConnectTimeoutSocketFactory(config.connectTimeoutMs.toInt()))
-                .build()
-            SMBClient(smbConfig)
+        val smbConfig = configsByTimeout.computeIfAbsent(config.connectTimeoutMs to config.readTimeoutMs) {
+            buildSmbConfig(config)
         }
-        val connection = client.connect(endpoint.host, endpoint.port)
-        var session: Session? = null
-        var share: DiskShare? = null
+        // Dedicated client+Connection per pooled session keeps Pooled.leases == 1 so PacketReader errors
+        // tear down the dead TCP socket immediately and avoids multi-session quirks on router servers.
+        val client = SMBClient(smbConfig)
+        val connection = try {
+            client.connect(endpoint.host, endpoint.port)
+        } catch (t: Throwable) {
+            runCatching { client.close() }
+            throw t
+        }
         return try {
-            session = authenticateEndpoint(endpoint, password) { auth ->
+            val session = authenticateEndpoint(endpoint, password) { auth ->
                 connection.authenticate(auth)
             }
             val connectedShare = session.connectShare(endpoint.share)
-            share = connectedShare as? DiskShare
+            val share = connectedShare as? DiskShare
                 ?: throw IOException("SMB share '${endpoint.share}' is not a DiskShare")
-            SmbjShareSession(connection, session, share)
+            SmbjShareSession(client, connection, session, share, gracefulCloseExecutor)
         } catch (t: Throwable) {
-            runCatching { share?.close() }
-            runCatching { session?.close() }
-            runCatching { connection.close() }
+            runCatching { connection.close(true) }
+            runCatching { client.close() }
             throw t
         }
     }
 
     override fun close() {
-        clientsByConfig.values.forEach { runCatching { it.close() } }
-        clientsByConfig.clear()
+        gracefulCloseExecutor.shutdownNow()
+        configsByTimeout.clear()
     }
 
     companion object {
+        internal fun buildSmbConfig(config: SmbPoolConfig): SmbConfig =
+            SmbConfig.builder()
+                .withMultiProtocolNegotiate(true)
+                .withReadBufferSize(128 * 1024)
+                .withWriteBufferSize(128 * 1024)
+                .withDfsEnabled(false)
+                .withTimeout(config.readTimeoutMs, TimeUnit.MILLISECONDS)
+                // Keep socket read timeout infinite (smbj default) so idle PacketReader threads do not abort.
+                .withSoTimeout(0L, TimeUnit.MILLISECONDS)
+                .withSocketFactory(ConnectTimeoutSocketFactory(config.connectTimeoutMs.toInt()))
+                .build()
+
         internal fun <S> authenticateEndpoint(
             endpoint: SmbShareKey,
             password: CharArray?,
@@ -506,17 +550,22 @@ class SmbjSessionFactory : SmbSessionFactory, Closeable {
     private class ConnectTimeoutSocketFactory(
         private val connectTimeoutMs: Int,
     ) : SocketFactory() {
-        override fun createSocket(): Socket = Socket().apply { tcpNoDelay = true }
+        override fun createSocket(): Socket = Socket().apply {
+            tcpNoDelay = true
+            keepAlive = true
+        }
 
         override fun createSocket(host: String, port: Int): Socket =
             Socket().apply {
                 tcpNoDelay = true
+                keepAlive = true
                 connect(InetSocketAddress(host, port), connectTimeoutMs)
             }
 
         override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
             Socket().apply {
                 tcpNoDelay = true
+                keepAlive = true
                 bind(InetSocketAddress(localHost, localPort))
                 connect(InetSocketAddress(host, port), connectTimeoutMs)
             }
@@ -524,6 +573,7 @@ class SmbjSessionFactory : SmbSessionFactory, Closeable {
         override fun createSocket(host: InetAddress, port: Int): Socket =
             Socket().apply {
                 tcpNoDelay = true
+                keepAlive = true
                 connect(InetSocketAddress(host, port), connectTimeoutMs)
             }
 
@@ -534,6 +584,7 @@ class SmbjSessionFactory : SmbSessionFactory, Closeable {
             localPort: Int,
         ): Socket = Socket().apply {
             tcpNoDelay = true
+            keepAlive = true
             bind(InetSocketAddress(localAddress, localPort))
             connect(InetSocketAddress(address, port), connectTimeoutMs)
         }
@@ -541,12 +592,16 @@ class SmbjSessionFactory : SmbSessionFactory, Closeable {
 }
 
 private class SmbjShareSession(
+    private val client: SMBClient,
     private val connection: Connection,
     private val session: Session,
     private val share: DiskShare,
+    private val closeExecutor: ExecutorService,
 ) : SmbShareSession {
+    private val closedFlag = AtomicBoolean(false)
+
     override val isConnected: Boolean
-        get() = connection.isConnected && share.isConnected
+        get() = !closedFlag.get() && connection.isConnected && share.isConnected
 
     override fun fileExists(shareRelPosix: String): Boolean {
         val smbPath = toSmbPath(shareRelPosix)
@@ -801,10 +856,27 @@ private class SmbjShareSession(
         }
     }
 
+    override fun closeImmediate() {
+        if (!closedFlag.compareAndSet(false, true)) return
+        runCatching { connection.close(true) }
+        runCatching { client.close() }
+    }
+
     override fun close() {
-        runCatching { share.close() }
-        runCatching { session.close() }
-        runCatching { connection.close() }
+        if (!closedFlag.compareAndSet(false, true)) return
+        try {
+            closeExecutor.execute {
+                if (connection.isConnected) {
+                    runCatching { share.close() }
+                    runCatching { session.close() }
+                }
+                runCatching { connection.close(true) }
+                runCatching { client.close() }
+            }
+        } catch (_: Throwable) {
+            runCatching { connection.close(true) }
+            runCatching { client.close() }
+        }
     }
 
     private fun toSmbPath(shareRelPosix: String): String =

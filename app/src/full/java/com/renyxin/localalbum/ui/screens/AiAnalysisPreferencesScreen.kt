@@ -98,7 +98,7 @@ fun AiAnalysisPreferencesScreen(
                             SemanticSearchStrictness.PRECISE -> "精确匹配"
                         }
                     }) { draft = draft.copy(semanticSearchStrictness = it) }
-                    ChoiceRow("默认结果数量", listOf(20, 50, 100), draft.semanticSearchResultCount, { "$it 条" }) {
+                    ChoiceRow("首批显示数量", listOf(20, 50, 100), draft.semanticSearchResultCount, { "$it 条" }) {
                         draft = draft.copy(semanticSearchResultCount = it)
                     }
                 }

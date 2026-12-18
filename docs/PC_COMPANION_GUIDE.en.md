@@ -4,9 +4,9 @@
 
 The companion runs photo and video AI on a computer you control, using local ONNX Runtime (CPU, NVIDIA CUDA, Windows DirectML, or Apple CoreML). It does not call a cloud inference API, and it does not keep your media files.
 
-**Recommended phone client: Full `0.4.0` (versionCode 9); minimum compatible: Full `0.4.0-rc.1` (versionCode 8).** Older Full builds (`0.3.x` and earlier) and every Lite build have no **局域网电脑全量 AI 升级** (LAN full AI upgrade) screen and cannot connect to this companion. The Android UI is Chinese; the labels below are the words on screen.
+**Recommended phone client: Full `0.4.1` (versionCode 10); minimum compatible: Full `0.4.0-rc.1` (versionCode 8).** Older Full builds (`0.3.x` and earlier) and every Lite build have no **局域网电脑全量 AI 升级** (LAN full AI upgrade) screen and cannot connect to this companion. The Android UI is Chinese; the labels below are the words on screen.
 
-> The latest stable release is **[v0.4.0](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0)**. That Release carries the Full APK, Lite APK, and the web companion archive. Download those files without cloning the source tree.
+> The latest stable release is **[v0.4.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.1)**. That Release carries the Full APK, Lite APK, and the web companion archive. Download those files without cloning the source tree.
 >
 > Keep the phone APK and the companion archive from the same major Release. Source-tree steps are under [Local testing](#local-testing).
 
@@ -30,10 +30,19 @@ On **this version’s** Release page, not an older one, download:
 
 | File | Where it goes |
 | --- | --- |
-| The APK whose name contains `fullRelease` (version `0.4.0` recommended; min `0.4.0-rc.1`) | The phone |
-| The web companion archive (`LocalAlbum-companion-v0.4.0.zip`) | The computer. After unpacking it, `LocalAlbum.py` is in that folder, and bundled offline models are in `dist/model_packages/` |
+| The APK whose name contains `fullRelease` (version `0.4.1` recommended; min `0.4.0-rc.1`) | The phone |
+| The web companion archive (`LocalAlbum-companion-v0.4.1.zip`) | The computer. After unpacking it, `LocalAlbum.py` is in that folder, and bundled offline models are in `dist/model_packages/` |
 
 Both files come from the same Release. The `lite` APK cannot connect to the computer.
+
+### Where to get model packages
+
+| Package type | Source | Notes |
+| --- | --- | --- |
+| **Starter companion models** | Bundled inside `LocalAlbum-companion-v0.4.1.zip` | Ready under `dist/model_packages/` after extraction |
+| **Full high-tier PC model suite** | Place [ppocr-v6det-v5rec.zip from v0.3.0 Release](https://github.com/r-y-ren/Local-Album/releases/download/v0.3.0/ppocr-v6det-v5rec.zip) into `dist/model_packages/`, then run `scripts/export_pc_model_suite.py` | See [Local testing](#local-testing) below (add `--hf-endpoint https://hf-mirror.com` if Hugging Face is slow) |
+| **Optional phone `.zip` model packs** | Download from **[v0.3.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.3.0)** | For swapping on-device Android models; see [Android & models guide](ANDROID_GUIDE.en.md) |
+| **Text companion package** (`text_package.zip`) | Auto-synced during LAN/USB upgrade, or copied from `.localalbum/models/<spaceId>/text_package.zip` | **Required on the phone for semantic search against PC-upgraded libraries** (see Step 4 below) |
 
 The computer also needs Python 3.10 or newer to run the unpacked companion. Git is not required. `ffmpeg` is only for video transcripts. `adb` is only for USB. Wi-Fi photo recognition needs neither. The phone and the computer use the same Wi-Fi, or a USB cable. A guest network that isolates clients will not connect.
 
@@ -41,7 +50,7 @@ The computer also needs Python 3.10 or newer to run the unpacked companion. Git 
 
 ## Step 1. Install the phone app
 
-1. Download the Full APK (`0.4.0` recommended; minimum `0.4.0-rc.1`) from this Release and install it on the phone. If Android asks about an unknown source, allow it once. After install, confirm the app version.
+1. Download the Full APK (`0.4.1` recommended; minimum `0.4.0-rc.1`) from this Release and install it on the phone. If Android asks about an unknown source, allow it once. After install, confirm the app version.
 2. Open LocalAlbum and allow Photos and videos (Android 13+) or all-files access (Android 10–12).
 3. Open **设置 → 扫描文件夹根目录** (Settings → scan-folder roots), tap `+ DCIM` or `+ Pictures`, and wait for thumbnails.
 4. Turn on **仅由电脑执行 AI 识别** (PC-only AI) on that screen if the phone should only ingest files and build thumbnails.
@@ -62,6 +71,8 @@ Do not start an upgrade before the computer is running.
    py -3 -m venv .venv
    .\.venv\Scripts\Activate.ps1
    python -m pip install -e "./pc_scanner[server,imaging]"
+   # Optional for direct remote SMB share scanning (router / NAS):
+   # python -m pip install -e "./pc_scanner[server,imaging,smb]"
    ```
 
    If activation is blocked, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` and activate again.
@@ -72,6 +83,8 @@ Do not start an upgrade before the computer is running.
    python3 -m venv .venv
    source .venv/bin/activate
    python -m pip install -e "./pc_scanner[server,imaging]"
+   # Optional for direct remote SMB share scanning (router / NAS):
+   # python -m pip install -e "./pc_scanner[server,imaging,smb]"
    ```
 
 4. With `(.venv)` showing, install **one** ONNX Runtime:
@@ -134,7 +147,15 @@ The first run downloads `text_package.zip` (about 780 MB or larger) onto the pho
 
 Progress appears on the phone card and on the computer **概览与进度** (Dashboard). Switch the corner control to **手机远程** (Phone upgrade). **自动** (Auto) shows the same run when nothing local is scanning.
 
-After it finishes, the phone can search by text, scene, or a natural-language query. Semantic search keeps working with the computer off once the text package is stored. New photos, people, and video transcripts need another upgrade while the computer is running.
+### Important: PC-upgraded semantic search requires a Text Companion Package (`text_package.zip`)
+
+- **Why it is required**: PC semantic models (such as `xlm-roberta-large-vit-h-14`) produce embeddings in a vector space separate from the phone’s built-in model, and vectors across different spaces cannot be mixed. **The phone must have the matching text companion package (`text_package.zip`) installed** to encode search queries into the PC model’s vector space; without it, PC-upgraded semantic vectors cannot be queried on the phone.
+- **Two ways to install it**:
+  1. **Automatic download over LAN / USB**: tapping **LAN 全量升级** automatically downloads and caches `text_package.zip` (~780 MB or larger; USB or 5 GHz Wi-Fi recommended the first time) and skips re-downloading for subsequent runs of the same model.
+  2. **Manual offline import** (needed when only mounting a PC-scanned USB drive / NAS, switching phones, or after clearing app data): copy `.localalbum/models/<spaceId>/text_package.zip` from the portable drive (with `:` replaced by `_` in the directory name on filesystems that disallow colons) or the PC companion’s generated `text_package.zip` onto the phone, then open **设置 → 更多功能 → AI 插件管理 → 本地导入模型包 (.zip)** and pick the `.zip` file directly without extracting it.
+- **Management & offline availability**: installed packages appear under **AI 插件管理 → AI 模型列表 → 文本伴侣** showing embedding dimensions, size, and a delete control. Once the matching text package is stored on the phone, natural-language semantic search over PC-upgraded photos and videos works even with the computer turned off; clearing app data or reinstalling requires syncing or importing it again.
+
+After it finishes, the phone can search by text, scene, or a natural-language query. New photos, people, and video transcripts need another upgrade while the computer is running.
 
 **家庭 Wi-Fi 且充电时自动升级** (auto-upgrade on home Wi-Fi while charging) starts later runs on its own.
 
@@ -166,11 +187,13 @@ Tap **LAN 全量升级** again, or wait for the charging auto-upgrade.
 
 Leave **便携库目录** (Portable library folders) empty when the computer is only recognizing photos that already live on the phone.
 
-1. Plug the drive into the computer, or mount the NAS folder there.
-2. Open **便携库目录**, click **浏览…** (Browse), choose the folder, and click **添加库** (Add library).
-3. On **概览与进度**, run **全量扫描** (Full scan). Later additions use **增量扫描** (Incremental scan).
-4. The folder then contains a read-only `.localalbum/`.
+1. Plug the drive into the computer, mount the NAS folder, or connect directly over SMB (`smb://...`).
+2. Open **便携库目录**: click **浏览…** (Browse) to choose a local/mounted folder and click **添加库**, or click **连接 SMB 共享…** to enter your router/NAS share URL (for example `smb://192.168.8.1/Renyxin7`), browse subfolders, and register it directly (requires `pc_scanner[smb]`).
+3. On **概览与进度**, run **全量扫描** (Full scan). Later additions use **增量扫描** (Incremental scan); after updating models or rules (such as ASR/scene/OCR upgrades), run **阶段升级** (Stage upgrade) to re-run only affected stages while reusing unchanged snapshot shards.
+4. The folder then contains a read-only `.localalbum/` (including `.localalbum/models/<spaceId>/text_package.zip` for the active semantic vector space).
 5. On the phone, open **设置 → 外置存储与共享卷** and tap **探测并挂载外置库 / NAS** (discover and mount).
+
+> **Portable library semantic search note**: Mounting a USB or SMB portable volume **does not auto-import** `.localalbum/models/<spaceId>/text_package.zip`. To run semantic search over a PC-scanned external library on the phone, verify that the matching package is present under **设置 → 更多功能 → AI 插件管理 → AI 模型列表 → 文本伴侣**; if missing, import that `text_package.zip` manually via **本地导入模型包 (.zip)** or run one **LAN 全量升级** against the same PC model.
 6. Photos can filter **全部来源 / 仅本机 / 仅外置** (all sources / this phone / portable only). Unplugging hides that library; reconnecting restores it.
 7. **迁移本机照片到外置卷（冷归档）** (cold archive), or a long-press and **归档** (Archive), moves originals onto the external volume and keeps tags, faces, and semantic vectors.
 
@@ -216,7 +239,7 @@ During long scans, checkpoints publish automatically every `500` processed items
 
 | What you see | What to do |
 | --- | --- |
-| The Release has no companion archive | Open the latest stable Release [v0.4.0](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.0), not older `0.3.x` releases |
+| The Release has no companion archive | Open the latest stable Release [v0.4.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.1), not older `0.3.x` releases |
 | The phone has no LAN-upgrade card | The client is older than Full `0.4.0-rc.1`, or Lite is installed. Install the `fullRelease` APK from the same Release as the companion |
 | **离线 AI 模型** is empty | Check that `dist/model_packages/` contains model files. If it does not, download the companion archive from the same Release again |
 | The banner says onnxruntime is missing | Install one ONNX Runtime in the unpacked folder’s `.venv`, then start again |
@@ -227,6 +250,7 @@ During long scans, checkpoints publish automatically every `500` processed items
 | Slow video scanning on an 8 GB GPU | Set `imageBatchSize=16`, `ocrBatchSize=8`, `videoFrameMode="keyframes"`, and `sq8-v1` under **识别参数** to avoid WDDM VRAM spill-over |
 | A few videos are skipped with errors | Non-standard color spaces (`ycgco`) and damaged audio tracks (`-max_error_rate 1.0`) are handled automatically; only truncated/corrupt files (`moov atom not found`) are recorded in the failure drawer and skipped |
 | The first upgrade is slow | The text package is about 780 MB or larger. Use USB or 5 GHz Wi-Fi once; the phone keeps the file |
+| Semantic search finds nothing after PC upgrade or portable drive mount | PC embeddings require the matching **text companion package (`text_package.zip`)** on the phone. Check **设置 → 更多功能 → AI 插件管理 → 文本伴侣**; if missing (e.g., mounting a PC-scanned USB/NAS drive for the first time or after clearing app data), import `.localalbum/models/<spaceId>/text_package.zip` via **本地导入模型包 (.zip)** or run one **LAN 全量升级** |
 
 ---
 
@@ -253,6 +277,6 @@ curl -fL -o dist/model_packages/ppocr-v6det-v5rec.zip \
 python scripts/export_pc_model_suite.py --out-dir dist/model_packages all
 ```
 
-Add `--hf-endpoint https://hf-mirror.com` when Hugging Face is hard to reach. In Windows PowerShell, download with `curl.exe`. Start `python LocalAlbum.py` after all four exports print `[OK] Wrote model package`. The semantic model can exceed 2 GB and is then written as a directory with `manifest.json`, which the console loads. Leave about 20 GB free. Do not start the phone upgrade if the export failed.
+Add `--hf-endpoint https://hf-mirror.com` when Hugging Face is hard to reach, or run `python scripts/export_pc_model_suite.py --out-dir dist/model_packages xlmr-clip --companion-only` if you only need to regenerate the standalone Android `text_package.zip`. In Windows PowerShell, download with `curl.exe`. Start `python LocalAlbum.py` after all four exports print `[OK] Wrote model package`. The semantic model can exceed 2 GB and is then written as a directory with `manifest.json`, which the console loads. Leave about 20 GB free. Do not start the phone upgrade if the export failed.
 
 Until the Release exists, install a Full build from this source tree on the phone. Do not pair an older published APK with this local companion. Connecting and upgrading then follow steps 3 and 4 above.

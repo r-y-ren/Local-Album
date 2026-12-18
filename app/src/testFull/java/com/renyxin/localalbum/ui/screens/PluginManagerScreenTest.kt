@@ -77,10 +77,13 @@ import com.renyxin.localalbum.core.plugin.modelimport.ModelPackageImporter
 import com.renyxin.localalbum.core.plugin.modelimport.ModelRuntimeVerifier
 import com.renyxin.localalbum.core.plugin.modelimport.ModelSelectionCoordinator
 import com.renyxin.localalbum.core.plugin.modelimport.OnnxGraphInspector
+import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionRegistry
+import com.renyxin.localalbum.core.plugin.modelimport.ZipModelSecurityValidator
 import com.renyxin.localalbum.core.search.KeywordSearchProfile
 import com.renyxin.localalbum.data.db.AppDatabase
 import com.renyxin.localalbum.data.prefs.SettingsStore
 import com.renyxin.localalbum.edition.EditionFeatures
+import com.renyxin.localalbum.e2e.harness.ModelImportTestFixtures
 import com.renyxin.localalbum.ui.vm.PluginViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -793,5 +796,115 @@ class PluginManagerScreenTest {
         assertSingleLineNotTruncated("换脸功能")
         assertSingleLineNotTruncated("需兼容人脸模型")
         assertSingleLineNotTruncated("进入换脸")
+    }
+
+    @Test
+    fun textCompanionSection_rendersInModelList_importsViaDedicatedOrUnifiedSaf_andDeletesCleanly() {
+        val modelsRoot = tempFolder.newFolder("companion_models")
+        val companionRegistry = TextCompanionRegistry(
+            modelsRootDir = modelsRoot,
+            sessionFactory = object : TextCompanionRegistry.CompanionSessionFactory {
+                override fun openSession(spaceId: String, textModelFile: File) =
+                    object : TextCompanionRegistry.CompanionSessionHandle {
+                        override val inputNames = setOf("input_ids", "attention_mask")
+                        override fun inputDataType(inputName: String) = PluginManifest.TensorDataType.INT64
+                        override fun run(inputs: Map<String, TextCompanionRegistry.CompanionTensorInput>) =
+                            Array(1) { FloatArray(768) { 0.1f } }
+                        override fun close() = Unit
+                    }
+            },
+            zipValidator = ZipModelSecurityValidator(),
+            contractValidator = ModelContractAndSmokeValidator(runtimeVerifier = passthroughVerifier),
+            tempStagingRootDir = tempFolder.newFolder("companion_staging"),
+        )
+        val extensionRegistry = ExtensionPluginRegistry(Mockito.mock(PluginLoader::class.java), testContext)
+        val companionVm = PluginViewModel(
+            appContext = testContext,
+            database = db,
+            capabilityRegistry = registry,
+            extensionRegistry = extensionRegistry,
+            modelSelectionCoordinator = coordinator,
+            modelPackageImporter = importer,
+            editionFeatures = fullFeatures,
+            ioDispatcher = Dispatchers.IO,
+            textCompanionLookup = companionRegistry,
+        )
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides activityResultRegistryOwner) {
+                MaterialTheme {
+                    PluginManagerScreen(
+                        viewModel = companionVm,
+                        onNavigateToFaceSwap = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+
+        scrollToTag("slot_card_text_companion")
+        composeRule.onNodeWithTag("slot_card_text_companion").assertIsDisplayed()
+        composeRule.onNodeWithText("文本伴侣").assertIsDisplayed()
+
+        // Expand empty companion card and verify unified SAF guide (no redundant inner import button)
+        scrollToClickableTag("slot_card_text_companion")
+        composeRule.onNodeWithTag("slot_card_text_companion").performClick()
+        pump()
+        waitForText("点击上方「本地导入模型包 (.zip)」导入", substring = true)
+        assertTrue(
+            "Redundant inner companion import button must not exist in empty state",
+            composeRule.onAllNodes(hasTestTag("import_text_companion_button")).fetchSemanticsNodes(false).isEmpty(),
+        )
+
+        // Import companion via top unified SAF button (auto-routes mode=text_only_companion to TextCompanionRegistry)
+        val companionZip = ModelImportTestFixtures.createValidV2CompanionZip(
+            targetFile = tempFolder.newFile("xlmr_companion.zip"),
+            providerId = "imported:semantic:xlmr_large",
+            modelId = "xlmr-large-vith14",
+            displayName = "XLM-R Large Companion",
+        )
+        val cr = Shadows.shadowOf(baseContext.contentResolver)
+        val companionUri = Uri.parse("content://saf/xlmr_companion.zip")
+        cr.registerInputStream(companionUri, ByteArrayInputStream(companionZip.readBytes()))
+        activityResultRegistryOwner.openDocumentQueue.addLast(companionUri)
+
+        scrollToClickableTag("saf_import_button")
+        composeRule.onNodeWithTag("saf_import_button").assertIsEnabled().performClick()
+        waitUntil {
+            !companionVm.busyOperation.value &&
+                companionVm.importState.value !is PluginViewModel.ModelImportUiState.Idle &&
+                companionVm.importState.value !is PluginViewModel.ModelImportUiState.Importing
+        }
+        val stateAfterImport = companionVm.importState.value
+        assertTrue(
+            "Expected CompanionSuccess, got $stateAfterImport (msg=${companionVm.message.value})",
+            stateAfterImport is PluginViewModel.ModelImportUiState.CompanionSuccess,
+        )
+
+        val installed = companionVm.textCompanions.value.single()
+        assertEquals("XLM-R Large Companion", installed.displayName)
+        assertTrue(installed.storageBytes > 0L)
+        assertTrue(companionVm.totalImportedBytes.value >= installed.storageBytes)
+        assertEquals(listOf("semantic", "scene", "face", "ocr"), companionVm.managedSlots.value.map { it.slotId })
+        assertEquals("builtin:eva02_clip", registry.getActiveProviderId("semantic"))
+        assertTrue(companionVm.pendingRebuildStages.value.isEmpty())
+
+        waitForTag("companion_row_${installed.spaceId}")
+        composeRule.onNodeWithTag("companion_row_${installed.spaceId}").assertIsDisplayed()
+        assertTrue(
+            "Redundant inner companion import button must not exist when companions are installed",
+            composeRule.onAllNodes(hasTestTag("import_text_companion_button")).fetchSemanticsNodes(false).isEmpty(),
+        )
+
+        // Delete companion via confirmation dialog
+        scrollToClickableTag("delete_companion_${installed.spaceId}")
+        composeRule.onNodeWithTag("delete_companion_${installed.spaceId}").performClick()
+        pump()
+        waitForText("删除文本伴侣？")
+        composeRule.onNodeWithText("确认删除").performClick()
+        waitUntil {
+            !companionVm.busyOperation.value && companionVm.textCompanions.value.isEmpty()
+        }
+        assertTrue(companionRegistry.activeCompanionSpaces().isEmpty())
     }
 }

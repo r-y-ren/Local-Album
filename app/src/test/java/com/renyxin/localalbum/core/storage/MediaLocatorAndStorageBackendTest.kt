@@ -31,6 +31,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MediaLocatorAndStorageBackendTest {
@@ -702,6 +703,146 @@ class MediaLocatorAndStorageBackendTest {
         assertEquals("alice", tried4[0].username)
         assertEquals("WORKGROUP", tried4[0].domain)
         assertArrayEquals("secret".toCharArray(), tried4[0].password)
+    }
+
+    @Test
+    fun smbjSessionFactory_configuresZeroSoTimeoutAndPreservesTransactTimeout() {
+        val mobileConfig = SmbPoolConfig.forMobileRuntime()
+        val smbConfig = SmbjSessionFactory.buildSmbConfig(mobileConfig)
+
+        assertEquals(0, smbConfig.soTimeout)
+        assertEquals(mobileConfig.readTimeoutMs, smbConfig.transactTimeout)
+        assertEquals(128 * 1024, smbConfig.readBufferSize)
+        assertEquals(128 * 1024, smbConfig.writeBufferSize)
+    }
+
+    @Test
+    fun smbConnectionPool_releasesSemaphoreBeforeCloseAndUsesCloseImmediateOnInvalidationAndEvict() = runBlocking {
+        val events = mutableListOf<String>()
+        val endpoint = SmbShareKey(host = "192.168.8.1", port = 445, share = "Renyxin7")
+        lateinit var pool: SmbConnectionPool
+        val factory = object : SmbSessionFactory {
+            override fun openSession(
+                endpoint: SmbShareKey,
+                password: CharArray?,
+                config: SmbPoolConfig,
+            ): SmbShareSession = object : SmbShareSession {
+                private val closedFlag = AtomicBoolean(false)
+                override val isConnected: Boolean get() = !closedFlag.get()
+                override fun fileExists(shareRelPosix: String): Boolean = true
+                override fun folderExists(shareRelPosix: String): Boolean = true
+                override fun stat(shareRelPosix: String, reportedRelPath: String): StorageFileStat? = null
+                override fun list(shareRelDirPosix: String, baseReportedDir: String): List<StorageEntry> = emptyList()
+                override fun mkdirs(shareRelDirPosix: String) = Unit
+                override fun openInputStream(shareRelPosix: String): InputStream = ByteArrayInputStream(ByteArray(0))
+                override fun openRandomAccess(shareRelPosix: String): SeekableMediaReader {
+                    throw UnsupportedOperationException()
+                }
+                override fun writeFile(shareRelPosix: String, writer: (OutputStream) -> Unit) = Unit
+                override fun renameReplacing(fromShareRelPosix: String, toShareRelPosix: String) = Unit
+                override fun appendLine(shareRelPosix: String, line: String) = Unit
+                override fun deleteFile(shareRelPosix: String): Boolean = false
+                override fun probeWritable(probeShareRelPosix: String): Boolean = true
+                override fun close() {
+                    closedFlag.set(true)
+                    events.add("close:permits=${pool.availablePermits(endpoint)}")
+                }
+                override fun closeImmediate() {
+                    closedFlag.set(true)
+                    events.add("closeImmediate:permits=${pool.availablePermits(endpoint)}")
+                }
+            }
+        }
+        pool = SmbConnectionPool(
+            config = SmbPoolConfig(maxSessionsPerShare = 1, retryBackoffMs = listOf(1L)),
+            sessionFactory = factory,
+            sleeper = {},
+        )
+
+        val lease1 = pool.acquireLease(endpoint)
+        assertEquals(0, pool.availablePermits(endpoint))
+        lease1.release(invalidate = true)
+        assertEquals(1, pool.availablePermits(endpoint))
+        assertEquals(listOf("closeImmediate:permits=1"), events)
+
+        events.clear()
+        val lease2 = pool.acquireLease(endpoint)
+        lease2.release(invalidate = false)
+        assertEquals(1, pool.idleSessionCount(endpoint))
+        pool.evictShare(endpoint)
+        assertEquals(0, pool.idleSessionCount(endpoint))
+        assertEquals(listOf("closeImmediate:permits=1"), events)
+        pool.close()
+    }
+
+    @Test
+    fun smbStorageBackend_leaseBoundInputStream_releasesInvalidatedLeaseBeforeDelegateClose() = runBlocking {
+        val events = mutableListOf<String>()
+        val endpoint = SmbShareKey(host = "192.168.8.1", port = 445, share = "Renyxin7")
+        val pool = SmbConnectionPool(
+            config = SmbPoolConfig(maxSessionsPerShare = 1, retryBackoffMs = listOf(1L)),
+            sessionFactory = object : SmbSessionFactory {
+                override fun openSession(
+                    endpoint: SmbShareKey,
+                    password: CharArray?,
+                    config: SmbPoolConfig,
+                ): SmbShareSession = object : SmbShareSession {
+                    private val closedFlag = AtomicBoolean(false)
+                    override val isConnected: Boolean get() = !closedFlag.get()
+                    override fun fileExists(shareRelPosix: String): Boolean = true
+                    override fun folderExists(shareRelPosix: String): Boolean = true
+                    override fun stat(shareRelPosix: String, reportedRelPath: String): StorageFileStat? = null
+                    override fun list(shareRelDirPosix: String, baseReportedDir: String): List<StorageEntry> = emptyList()
+                    override fun mkdirs(shareRelDirPosix: String) = Unit
+                    override fun openInputStream(shareRelPosix: String): InputStream = object : InputStream() {
+                        override fun read(): Int = throw IOException("mid-stream timeout")
+                        override fun close() {
+                            events.add("delegateClose")
+                        }
+                    }
+                    override fun openRandomAccess(shareRelPosix: String): SeekableMediaReader {
+                        throw UnsupportedOperationException()
+                    }
+                    override fun writeFile(shareRelPosix: String, writer: (OutputStream) -> Unit) = Unit
+                    override fun renameReplacing(fromShareRelPosix: String, toShareRelPosix: String) = Unit
+                    override fun appendLine(shareRelPosix: String, line: String) = Unit
+                    override fun deleteFile(shareRelPosix: String): Boolean = false
+                    override fun probeWritable(probeShareRelPosix: String): Boolean = true
+                    override fun close() {
+                        closedFlag.set(true)
+                        events.add("sessionClose")
+                    }
+                    override fun closeImmediate() {
+                        closedFlag.set(true)
+                        events.add("sessionCloseImmediate")
+                    }
+                }
+            },
+            sleeper = {},
+        )
+        val backend = SmbStorageBackend(
+            volume = LibraryVolumeEntity(
+                libraryId = "lib-order",
+                alias = "NAS",
+                transportKind = LibraryVolumeEntity.TRANSPORT_SMB,
+                smbHost = endpoint.host,
+                smbPort = endpoint.port,
+                smbShare = endpoint.share,
+            ),
+            pool = pool,
+        )
+
+        val stream = backend.openInputStream("2026/a.jpg")
+        try {
+            stream.read()
+        } catch (_: IOException) {
+        } finally {
+            stream.close()
+        }
+
+        assertEquals(listOf("sessionCloseImmediate", "delegateClose"), events)
+        assertEquals(1, pool.availablePermits(endpoint))
+        pool.close()
     }
 
     private class FakeSmbShareSession(

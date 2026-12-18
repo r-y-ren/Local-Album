@@ -93,6 +93,7 @@ class MainActivity : ComponentActivity() {
             modelSelectionCoordinator = container.modelSelectionCoordinator,
             modelPackageImporter = container.modelPackageImporter,
             editionFeatures = container.editionFeatures,
+            textCompanionLookup = container.textCompanionLookup,
         )
     }
 

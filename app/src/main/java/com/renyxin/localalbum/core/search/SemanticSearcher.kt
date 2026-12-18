@@ -80,6 +80,7 @@ class SemanticSearcher(
         val resultsBySpace: Map<String, List<SearchResult>>,
         val primaryDiagnostics: SearchDiagnostics,
         val anySpaceSucceeded: Boolean,
+        val anyCompanionEncodeFailed: Boolean = false,
     )
 
     /**
@@ -224,26 +225,33 @@ class SemanticSearcher(
             .orEmpty()
             .associateBy { it.spaceId }
 
+        val dbSpaces = (embeddingDao.getDistinctSpaces() +
+            videoSegmentEmbeddingDao?.getDistinctSpaces().orEmpty())
+            .filter { it.isNotBlank() && it != SemanticVectorSpace.LEGACY_SPACE_ID }
+            .toSet()
+
         val targetSpaces = if (activeSpaces != null) {
             activeSpaces.distinct().filter {
                 it.isNotBlank() && it != SemanticVectorSpace.LEGACY_SPACE_ID
             }
         } else {
-            val dbSpaces = (embeddingDao.getDistinctSpaces() +
-                videoSegmentEmbeddingDao?.getDistinctSpaces().orEmpty()).toSet()
+            val matchingCompanionSpaces = companionBySpace.keys.filter {
+                it != requestedSpace.spaceId && it in dbSpaces
+            }
             buildList {
-                add(requestedSpace.spaceId)
-                for (companionSpaceId in companionBySpace.keys) {
-                    if (companionSpaceId != requestedSpace.spaceId && companionSpaceId in dbSpaces) {
-                        add(companionSpaceId)
-                    }
+                if (requestedSpace.spaceId in dbSpaces || matchingCompanionSpaces.isEmpty()) {
+                    add(requestedSpace.spaceId)
                 }
+                addAll(matchingCompanionSpaces)
             }
         }
 
         val resultsBySpace = LinkedHashMap<String, List<SearchResult>>(targetSpaces.size)
         var primaryDiag: SearchDiagnostics? = null
         var anySpaceSucceeded = false
+        var anyCompanionEncodeFailed = false
+        var totalCompanionScanned = 0
+        var firstSucceededSpaceId: String? = null
 
         if (requestedSpace.spaceId in targetSpaces) {
             val diag = searchDetailed(query, topK, minSimilarity)
@@ -262,22 +270,75 @@ class SemanticSearcher(
             } else {
                 BilingualQueryBridge.toClipPrompt(query)
             }
-            val queryVec = textCompanionLookup?.embedQuery(spaceId, effectiveQuery) ?: continue
-            if (queryVec.all { it == 0f }) continue
+            var queryVec = textCompanionLookup?.embedQuery(spaceId, effectiveQuery)
+            if (queryVec == null || queryVec.all { it == 0f }) {
+                queryVec = textCompanionLookup?.embedQuery(spaceId, effectiveQuery)
+            }
+            if (queryVec == null || queryVec.all { it == 0f }) {
+                anyCompanionEncodeFailed = true
+                continue
+            }
             val scan = vectorIndex.search(spaceId, queryVec, topK, minSimilarity)
             if (scan.scannedCount > 0) {
                 anySpaceSucceeded = true
+                totalCompanionScanned += scan.scannedCount
+                if (firstSucceededSpaceId == null) {
+                    firstSucceededSpaceId = spaceId
+                }
             }
             resultsBySpace[spaceId] = scan.results.map {
                 SearchResult(it.filePath, it.similarity, it.bestSegmentStartMs)
             }
         }
 
-        val finalPrimaryDiag = primaryDiag ?: searchDetailed(query, topK, minSimilarity)
+        val resolvedPrimaryDiag = primaryDiag?.let { diag ->
+            if (diag.indexState == IndexState.SPACE_MISMATCH && dbSpaces.isEmpty()) {
+                val active = semanticDao?.getActiveIndexMeta()
+                if (active != null && active.spaceId in companionBySpace) {
+                    diag.copy(indexState = IndexState.NOT_BUILT)
+                } else {
+                    diag
+                }
+            } else {
+                diag
+            }
+        }
+
+        val finalPrimaryDiag = when {
+            resolvedPrimaryDiag != null -> resolvedPrimaryDiag
+            anySpaceSucceeded -> SearchDiagnostics(
+                results = emptyList(),
+                queryEncoded = true,
+                indexSize = totalCompanionScanned,
+                indexState = IndexState.READY,
+                spaceId = firstSucceededSpaceId ?: requestedSpace.spaceId,
+            )
+            anyCompanionEncodeFailed -> SearchDiagnostics(
+                results = emptyList(),
+                queryEncoded = false,
+                indexSize = embeddingDao.getCount(),
+                indexState = IndexState.READY,
+                spaceId = requestedSpace.spaceId,
+            )
+            else -> {
+                val diag = searchDetailed(query, topK, minSimilarity)
+                if (diag.indexState == IndexState.SPACE_MISMATCH && dbSpaces.isEmpty()) {
+                    val active = semanticDao?.getActiveIndexMeta()
+                    if (active != null && active.spaceId in companionBySpace) {
+                        diag.copy(indexState = IndexState.NOT_BUILT)
+                    } else {
+                        diag
+                    }
+                } else {
+                    diag
+                }
+            }
+        }
         MultiSpaceSearchResult(
             resultsBySpace = resultsBySpace,
             primaryDiagnostics = finalPrimaryDiag,
             anySpaceSucceeded = anySpaceSucceeded,
+            anyCompanionEncodeFailed = anyCompanionEncodeFailed,
         )
     }
 
@@ -294,15 +355,61 @@ class SemanticSearcher(
         topK: Int = DEFAULT_TOP_K,
         excludeSelf: Boolean = true,
     ): List<SearchResult> = withContext(Dispatchers.IO) {
-        val refEmbedding = embeddingDao.getByFilePathInSpace(filePath, requestedSpace.spaceId) ?: return@withContext emptyList()
-        val refVec = deserialize(refEmbedding)
-        vectorIndex.search(
-            spaceId = requestedSpace.spaceId,
-            queryVector = refVec,
-            topK = topK,
-            minSimilarity = MIN_SIMILARITY,
-            excludedPath = if (excludeSelf) filePath else null,
-        ).results.map { SearchResult(it.filePath, it.similarity, it.bestSegmentStartMs) }
+        val candidateSpaces = buildList {
+            if (requestedSpace.spaceId.isNotBlank() &&
+                requestedSpace.spaceId != SemanticVectorSpace.LEGACY_SPACE_ID
+            ) {
+                add(requestedSpace.spaceId)
+            }
+            for (spaceId in embeddingDao.getDistinctSpaces()) {
+                if (spaceId.isNotBlank() &&
+                    spaceId != SemanticVectorSpace.LEGACY_SPACE_ID &&
+                    spaceId !in this
+                ) {
+                    add(spaceId)
+                }
+            }
+        }
+        val refEmbeddings = candidateSpaces.mapNotNull { spaceId ->
+            embeddingDao.getByFilePathInSpace(filePath, spaceId)
+                ?.takeIf { it.embeddingBlob != null }
+        }
+        if (refEmbeddings.isEmpty()) return@withContext emptyList()
+
+        val excludedPath = if (excludeSelf) filePath else null
+        if (refEmbeddings.size == 1) {
+            val single = refEmbeddings[0]
+            val refVec = deserialize(single)
+            return@withContext vectorIndex.search(
+                spaceId = single.spaceId,
+                queryVector = refVec,
+                topK = topK,
+                minSimilarity = MIN_SIMILARITY,
+                excludedPath = excludedPath,
+            ).results.map { SearchResult(it.filePath, it.similarity, it.bestSegmentStartMs) }
+        }
+
+        val perSpaceLists = refEmbeddings.map { ref ->
+            val refVec = deserialize(ref)
+            vectorIndex.search(
+                spaceId = ref.spaceId,
+                queryVector = refVec,
+                topK = topK,
+                minSimilarity = MIN_SIMILARITY,
+                excludedPath = excludedPath,
+            ).results.map { SearchResult(it.filePath, it.similarity, it.bestSegmentStartMs) }
+        }
+        HybridSearchRanker.fuseMultiSpaceResults(
+            semanticLists = perSpaceLists,
+            keywordPaths = emptyList(),
+            limit = topK.coerceAtLeast(1),
+        ).map { hit ->
+            SearchResult(
+                filePath = hit.filePath,
+                similarity = hit.displayScore,
+                matchedTimestampMs = hit.bestTimestampMs,
+            )
+        }
     }
 
     /**

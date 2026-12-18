@@ -11,6 +11,11 @@ import numpy as np
 
 from localalbum_scanner.onnx_backends import (
     ARCFACE_DST_112,
+    ClipOnnxSemanticBackend,
+    PpOcrDbCtcOnnxBackend,
+    SenseVoiceVadOnnxAsrBackend,
+    _crop_db_regions,
+    _default_wd_tag_translations_path,
     compute_sensevoice_fbank_lfr,
     ctc_decode,
     decode_scrfd_outputs,
@@ -22,6 +27,7 @@ from localalbum_scanner.onnx_backends import (
     load_local_onnx_backends,
     merge_vad_frame_probs,
     parse_kaldi_am_mvn,
+    parse_onnx_metadata_cmvn,
     parse_sensevoice_tokens,
     parse_tag_translations_csv,
     parse_wd_tags_csv,
@@ -1190,6 +1196,371 @@ def test_vision_backends_chunk_subbatches_for_vram_safety(tmp_path: Path) -> Non
     scene_res = scene.classify_scenes([img_p] * 5)
     assert len(scene_res) == 5
     assert scene_batch_sizes == [2, 2, 1]
+
+
+def test_convert_onnx_weights_to_fp16_storage_preserves_gather_and_fp32_fidelity(tmp_path: Path) -> None:
+    import importlib.util
+    import pytest
+
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper, numpy_helper
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "export_pc_model_suite.py"
+    spec = importlib.util.spec_from_file_location("export_pc_model_suite", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    rng = np.random.default_rng(123)
+    emb = rng.standard_normal((256, 64), dtype=np.float32) * 0.25
+    proj_w = rng.standard_normal((64, 64), dtype=np.float32) * 0.2
+    bias = rng.standard_normal((64,), dtype=np.float32) * 0.05
+
+    inp = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 4])
+    out = helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 4, 64])
+    nodes = [
+        helper.make_node("Gather", ["word_embeddings", "input_ids"], ["gathered"], axis=0, name="g0"),
+        helper.make_node("MatMul", ["gathered", "proj_w"], ["mm"], name="m0"),
+        helper.make_node("Add", ["mm", "bias"], ["added"], name="a0"),
+        helper.make_node("Erf", ["added"], ["out"], name="e0"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "fp16_weights_test",
+        [inp],
+        [out],
+        initializer=[
+            numpy_helper.from_array(emb, name="word_embeddings"),
+            numpy_helper.from_array(proj_w, name="proj_w"),
+            numpy_helper.from_array(bias, name="bias"),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    src = tmp_path / "src.onnx"
+    dst = tmp_path / "dst_fp16w.onnx"
+    onnx.save(model, str(src))
+
+    stats = mod.convert_onnx_weights_to_fp16_storage(src, dst, min_elements=4096)
+    assert stats["convertedGatherTables"] == 1
+    assert stats["convertedWeightTensors"] == 1
+    assert stats["skippedOverflow"] == 0
+    assert dst.stat().st_size < src.stat().st_size * 0.65
+
+    loaded = onnx.load(str(dst))
+    onnx.checker.check_model(loaded)
+    inits = {i.name: i for i in loaded.graph.initializer}
+    assert inits["word_embeddings"].data_type == TensorProto.FLOAT16
+    assert inits["proj_w__fp16"].data_type == TensorProto.FLOAT16
+    assert inits["bias"].data_type == TensorProto.FLOAT
+
+    node_types = [n.op_type for n in loaded.graph.node]
+    assert node_types.count("Cast") == 2
+    gather_node = next(n for n in loaded.graph.node if n.op_type == "Gather")
+    assert gather_node.input[0] == "word_embeddings"
+    assert gather_node.output[0].endswith("__fp16")
+
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        # Verify numerical equivalence in NumPy when onnxruntime isn't in the active test venv
+        ids = np.array([[0, 5, 42, 200]], dtype=np.int64)
+        emb_f16 = emb.astype(np.float16).astype(np.float32)
+        proj_f16 = proj_w.astype(np.float16).astype(np.float32)
+        ref_lin = emb[ids[0]] @ proj_w + bias
+        new_lin = emb_f16[ids[0]] @ proj_f16 + bias
+        from math import erf
+
+        v_ref = np.vectorize(erf, otypes=[np.float32])(ref_lin).reshape(-1)
+        v_new = np.vectorize(erf, otypes=[np.float32])(new_lin).reshape(-1)
+        cos_np = float(np.dot(v_ref, v_new) / (np.linalg.norm(v_ref) * np.linalg.norm(v_new) + 1e-12))
+        assert cos_np > 0.9999
+        return
+
+    sess_ref = ort.InferenceSession(str(src), providers=["CPUExecutionProvider"])
+    sess_new = ort.InferenceSession(str(dst), providers=["CPUExecutionProvider"])
+    ids = np.array([[0, 5, 42, 200]], dtype=np.int64)
+    y_ref = sess_ref.run(None, {"input_ids": ids})[0].reshape(-1)
+    y_new = sess_new.run(None, {"input_ids": ids})[0].reshape(-1)
+    cos = float(np.dot(y_ref, y_new) / (np.linalg.norm(y_ref) * np.linalg.norm(y_new) + 1e-12))
+    max_diff = float(np.max(np.abs(y_ref - y_new)))
+    assert cos > 0.9999
+    assert max_diff < 2e-3
+
+
+def test_parse_onnx_metadata_cmvn_and_sensevoice_loading(tmp_path: Path) -> None:
+    means_vals = [f"{-8.5 - 0.001 * i:.6f}" for i in range(560)]
+    inv_vals = [f"{0.15 + 0.0001 * i:.6f}" for i in range(560)]
+    parsed = parse_onnx_metadata_cmvn(
+        {"neg_mean": ",".join(means_vals), "inv_stddev": ",".join(inv_vals)}
+    )
+    assert parsed is not None
+    means, scales = parsed
+    assert means.shape == (560,) and scales.shape == (560,)
+    assert np.isclose(means[0], -8.5, atol=1e-5)
+    assert np.isclose(scales[0], 0.15, atol=1e-5)
+    assert parse_onnx_metadata_cmvn({"neg_mean": "1,2", "inv_stddev": "1"}) is None
+
+    # End-to-end check loading metadata CMVN inside SenseVoiceVadOnnxAsrBackend when onnx+ort exist
+    try:
+        import onnx
+        import onnxruntime as ort
+        from onnx import TensorProto, helper
+    except ImportError:
+        return
+
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, None, 560])
+    x_len = helper.make_tensor_value_info("x_length", TensorProto.INT32, [1])
+    lang = helper.make_tensor_value_info("language", TensorProto.INT32, [1])
+    norm = helper.make_tensor_value_info("text_norm", TensorProto.INT32, [1])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1, 2])
+    add_node = helper.make_node("Identity", ["x"], ["logits"])
+    graph = helper.make_graph([add_node], "sv_dummy", [x, x_len, lang, norm], [logits])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    meta_entry_mean = model.metadata_props.add()
+    meta_entry_mean.key = "neg_mean"
+    meta_entry_mean.value = ",".join(means_vals)
+    meta_entry_inv = model.metadata_props.add()
+    meta_entry_inv.key = "inv_stddev"
+    meta_entry_inv.value = ",".join(inv_vals)
+    onnx_bytes = model.SerializeToString()
+
+    sv_zip = tmp_path / "sv.zip"
+    _write_pkg_zip(
+        sv_zip,
+        {
+            "schemaVersion": 1,
+            "slotId": "asr",
+            "architectureFamily": "sensevoice_vad_onnx",
+            "providerId": "imported:asr:sensevoice_small_vad",
+            "modelId": "sensevoice-small-vad",
+            "files": {"asrModel": "model.int8.onnx", "tokens": "tokens.txt"},
+            "contract": {"numMels": 80, "lfrM": 7, "lfrN": 6},
+        },
+    )
+    with zipfile.ZipFile(sv_zip, "a") as zf:
+        zf.writestr("model.int8.onnx", onnx_bytes)
+        zf.writestr("tokens.txt", "<blk> 0\n你 1\n")
+
+    selected, _ = discover_model_packages(tmp_path)
+    backend = SenseVoiceVadOnnxAsrBackend(selected["asr"], ort, ["CPUExecutionProvider"])
+    assert backend.cmvn_means is not None and backend.cmvn_means.shape == (560,)
+    assert backend.cmvn_vars is not None and backend.cmvn_vars.shape == (560,)
+    assert np.isclose(backend.cmvn_means[10], float(means_vals[10]), atol=1e-5)
+
+
+def test_wd_tagger_media_domain_and_builtin_zh_translations() -> None:
+    zh_path = _default_wd_tag_translations_path()
+    assert zh_path is not None and zh_path.is_file()
+    zh_map = parse_tag_translations_csv(zh_path.read_text(encoding="utf-8"))
+    assert len(zh_map) >= 300
+    assert "猫" in "".join(zh_map.get("cat", []))
+
+    tags = [
+        ("general", 9),
+        ("1girl", 0),
+        ("solo", 0),
+        ("smile", 0),
+        ("outdoors", 0),
+        ("blue_sky", 0),
+        ("realistic", 0),
+        ("photorealistic", 0),
+        ("cosplay", 0),
+        ("comic", 0),
+        ("anime_coloring", 0),
+        ("hatsune_miku", 4),
+    ]
+    # 1) Real photo with 5+ generic tags + low realistic signal (0.30) must NOT be mislabeled as illustration
+    probs_photo = np.array([0.99, 0.90, 0.85, 0.80, 0.70, 0.65, 0.30, 0.10, 0.05, 0.01, 0.02, 0.01], dtype=np.float32)
+    res_photo = decode_wd_tagger_probs(probs_photo, tags, translations=zh_map)
+    assert res_photo.media_domain == "photo"
+    assert "单人女性" in res_photo.labels
+
+    # 2) Generic photo without explicit realistic or anime signal stays neutral (None), never forced to illustration
+    probs_neutral = np.array([0.99, 0.90, 0.85, 0.80, 0.70, 0.65, 0.05, 0.05, 0.05, 0.01, 0.02, 0.01], dtype=np.float32)
+    assert decode_wd_tagger_probs(probs_neutral, tags).media_domain is None
+
+    # 3) Cosplay takes precedence over character/photo
+    probs_cos = np.array([0.99, 0.90, 0.85, 0.80, 0.10, 0.10, 0.30, 0.10, 0.70, 0.01, 0.02, 0.90], dtype=np.float32)
+    assert decode_wd_tagger_probs(probs_cos, tags).media_domain == "cosplay"
+
+    # 4) Comic tag -> comic
+    probs_comic = np.array([0.99, 0.80, 0.80, 0.10, 0.10, 0.10, 0.01, 0.01, 0.01, 0.75, 0.10, 0.01], dtype=np.float32)
+    assert decode_wd_tagger_probs(probs_comic, tags).media_domain == "comic"
+
+    # 5) Character / anime_coloring -> illustration
+    probs_anime = np.array([0.99, 0.90, 0.85, 0.70, 0.10, 0.10, 0.01, 0.01, 0.01, 0.01, 0.60, 0.90], dtype=np.float32)
+    assert decode_wd_tagger_probs(probs_anime, tags).media_domain == "illustration"
+
+
+def test_ppocr_bgr_channel_order_alignment_and_crop_regions(tmp_path: Path) -> None:
+    from PIL import Image
+
+    # Pure red RGB(220, 40, 10) image should produce BGR channel order (B=10, G=40, R=220)
+    img_path = tmp_path / "red.png"
+    Image.new("RGB", (96, 64), (220, 40, 10)).save(img_path)
+
+    class _FakeInput:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.shape = [1, 3, -1, -1]
+
+    class _FakeRecSession:
+        def __init__(self) -> None:
+            self.last_batch: np.ndarray | None = None
+
+        def get_inputs(self):
+            return [_FakeInput("x")]
+
+        def get_outputs(self):
+            return [_FakeInput("out")]
+
+        def run(self, _outs, feeds):
+            self.last_batch = feeds["x"].copy()
+            b = self.last_batch.shape[0]
+            # 1 timestep, 3 classes (blank=0, 'A'=1)
+            out = np.full((b, 2, 3), -5.0, dtype=np.float32)
+            out[:, 0, 1] = 5.0
+            out[:, 1, 0] = 5.0
+            return [out]
+
+    class _FakeDetSession:
+        def get_inputs(self):
+            return [_FakeInput("x")]
+
+        def get_outputs(self):
+            return [_FakeInput("out")]
+
+        def run(self, _outs, feeds):
+            b, _c, h, w = feeds["x"].shape
+            prob = np.zeros((b, 1, h, w), dtype=np.float32)
+            prob[:, :, 8:40, 12:84] = 0.9
+            return [prob]
+
+    backend = PpOcrDbCtcOnnxBackend.__new__(PpOcrDbCtcOnnxBackend)
+    backend.provider_id = "test:ocr"
+    backend.model_id = "ppocr"
+    backend.model_version = 1
+    backend.det_max_side = 960
+    backend.color_order = "bgr"
+    backend.det_thresh = 0.2
+    backend.box_thresh = 0.45
+    backend.unclip_ratio = 1.4
+    backend.min_confidence = 0.35
+    backend.max_regions = 16
+    backend.det_mean = np.asarray([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
+    backend.det_std = np.asarray([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
+    backend.rec_height = 48
+    backend.rec_max_width = 320
+    backend.blank_index = 0
+    backend.char_dict = ["A", "B"]
+    backend._det_session = _FakeDetSession()
+    fake_rec = _FakeRecSession()
+    backend._rec_session = fake_rec
+    backend._det_input_name = "x"
+    backend._det_output_name = "out"
+    backend._det_fixed_batch_one = False
+    backend._rec_input_name = "x"
+    backend._rec_output_name = "out"
+    backend._rec_fixed_batch_one = False
+    import threading
+    backend._lock = threading.Lock()
+
+    _, _, _, shape_wh, det_chw = backend._prepare_det_item(img_path)
+    assert shape_wh == (96, 64)  # multiple of 32 preserved
+    assert det_chw is not None
+    # Channel 0 = B (10/255), Channel 2 = R (220/255)
+    assert np.isclose(det_chw[0, 0, 0], (10.0 / 255.0 - 0.485) / 0.229, atol=1e-4)
+    assert np.isclose(det_chw[2, 0, 0], (220.0 / 255.0 - 0.406) / 0.225, atol=1e-4)
+
+    ocr_res = backend.recognize_text([img_path])[0]
+    assert ocr_res.text == "A"
+    assert fake_rec.last_batch is not None
+    # Rec input also BGR: channel 0 = 10/127.5 - 1, channel 2 = 220/127.5 - 1
+    assert np.isclose(fake_rec.last_batch[0, 0, 10, 10], 10.0 / 127.5 - 1.0, atol=1e-3)
+    assert np.isclose(fake_rec.last_batch[0, 2, 10, 10], 220.0 / 127.5 - 1.0, atol=1e-3)
+
+    # Tilted box crop helper produces valid horizontal crop
+    prob = np.zeros((100, 120), dtype=np.float32)
+    for k in range(20, 90):
+        y = int(round(30 + (k - 20) * 0.35))
+        prob[y : y + 8, k : k + 3] = 0.9
+    crops = _crop_db_regions(prob, Image.new("RGB", (120, 100), (255, 255, 255)))
+    assert len(crops) == 1 and crops[0].size[0] > crops[0].size[1]
+
+
+def test_tokenizer_json_has_nfkc_detection() -> None:
+    assert ClipOnnxSemanticBackend._tokenizer_json_has_nfkc(
+        json.dumps({"normalizer": {"type": "Precompiled", "precompiled_charsmap": ""}}).encode("utf-8")
+    )
+    assert ClipOnnxSemanticBackend._tokenizer_json_has_nfkc(
+        json.dumps({"normalizer": {"type": "Sequence", "normalizers": [{"type": "NFKC"}]}}).encode("utf-8")
+    )
+    assert not ClipOnnxSemanticBackend._tokenizer_json_has_nfkc(
+        json.dumps({"normalizer": {"type": "Lowercase"}}).encode("utf-8")
+    )
+
+
+def test_wd_tagger_gpu_sub_batch_8_and_halving_fallback(tmp_path: Path) -> None:
+    import threading
+    from PIL import Image
+    from localalbum_scanner.onnx_backends import WdTaggerOnnxSceneBackend
+
+    img_p = tmp_path / "wd.png"
+    Image.new("RGB", (64, 64), (20, 40, 60)).save(img_p)
+
+    def _make_backend(fail_above: int | None):
+        seen_sizes: list[int] = []
+
+        class _Sess:
+            def get_providers(self):
+                return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+            def run(self, _outs, feed):
+                bs = int(feed["in"].shape[0])
+                seen_sizes.append(bs)
+                if fail_above is not None and bs > fail_above:
+                    raise RuntimeError("CUDA out of memory")
+                logits = np.zeros((bs, 2), dtype=np.float32)
+                logits[:, 1] = 2.0
+                return [logits]
+
+        be = WdTaggerOnnxSceneBackend.__new__(WdTaggerOnnxSceneBackend)
+        be.provider_id = "local:scene"
+        be.model_id = "wd-eva02"
+        be.model_version = 4
+        be.image_size = 448
+        be.color_order = "bgr"
+        be.scale = 1.0
+        be._is_nhwc = False
+        be.mean = None
+        be.std = None
+        be.general_threshold = 0.35
+        be.character_threshold = 0.85
+        be.max_tags = 16
+        be.include_rating = True
+        be.apply_sigmoid = True
+        be.tags = [("rating:general", 9), ("outdoor", 0)]
+        be.translations = {}
+        be._session = _Sess()
+        be._has_gpu = True
+        be._max_sub_batch = None
+        be._input_name = "in"
+        be._output_name = "out"
+        be._fixed_batch_one = False
+        be._lock = threading.Lock()
+        return be, seen_sizes
+
+    be_ok, sizes_ok = _make_backend(fail_above=None)
+    out_ok = be_ok.classify_scenes([img_p] * 10)
+    assert len(out_ok) == 10
+    assert sizes_ok == [8, 2]
+
+    be_half, sizes_half = _make_backend(fail_above=4)
+    out_half = be_half.classify_scenes([img_p] * 10)
+    assert len(out_half) == 10
+    assert sizes_half[0] == 8
+    assert sizes_half[1:] == [4, 4, 2]
+    assert be_half._max_sub_batch == 4
 
 
 

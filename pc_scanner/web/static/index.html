@@ -346,18 +346,55 @@
             <div class="card-head">
               <div>
                 <h2>添加便携库目录</h2>
-                <p class="card-desc">选择 USB 移动硬盘或 SMB 挂载的媒体库根目录（自动拒绝父子嵌套与重叠路径，绝不在电脑保存图库副本）。</p>
+                <p class="card-desc">选择 USB 移动硬盘、本地路径或路由器 / NAS 远程 SMB 共享根目录（支持直接浏览共享内任意子文件夹，绝不在电脑保存图库副本）。</p>
               </div>
               <span id="library-count" class="pill pill-accent mono-num">0 个库</span>
             </div>
             <form id="library-form" class="add-lib-form">
               <div class="path-input-group grow-2">
-                <input id="lib-path" type="text" placeholder="点击右侧「浏览」选择目录，例如 /mnt/t7/Media 或 E:\Media" required />
+                <input id="lib-path" type="text" placeholder="本地路径或 smb://IP/共享名/子路径，例如 smb://192.168.8.1/Renyxin7/Media/Gallery" required />
                 <button type="button" class="btn btn-tonal browse-trigger" data-browse-target="lib-path" data-browse-mode="dir">浏览…</button>
+                <button id="smb-toggle-btn" type="button" class="btn btn-outline">连接 SMB 共享…</button>
               </div>
               <input id="lib-alias" class="grow-1" type="text" placeholder="显示别名（可选，如 Samsung T7）" />
               <button type="submit" class="btn btn-primary">添加库</button>
             </form>
+            <div id="smb-connect-panel" class="smb-panel" hidden>
+              <div class="smb-panel-head">
+                <strong>连接路由器 / NAS SMB 共享（自动组装 smb:// 地址）</strong>
+                <span class="pill pill-accent">SMB2/3</span>
+              </div>
+              <div class="smb-grid">
+                <label class="smb-field">
+                  <span>服务器 IP / 主机 *</span>
+                  <input id="smb-host" type="text" placeholder="例如 192.168.8.1" />
+                </label>
+                <label class="smb-field">
+                  <span>共享名 *</span>
+                  <input id="smb-share" type="text" placeholder="例如 Renyxin7（路由器全盘共享名）" />
+                </label>
+                <label class="smb-field">
+                  <span>子路径（可选，可点击下方浏览）</span>
+                  <input id="smb-subdir" type="text" placeholder="例如 Media/Gallery" />
+                </label>
+                <label class="smb-field smb-field-port">
+                  <span>端口</span>
+                  <input id="smb-port" type="number" min="1" max="65535" value="445" />
+                </label>
+                <label class="smb-field">
+                  <span>用户名（留空即 Guest 访客）</span>
+                  <input id="smb-user" type="text" placeholder="留空为 Guest" autocomplete="username" />
+                </label>
+                <label class="smb-field">
+                  <span>密码（可选）</span>
+                  <input id="smb-pass" type="password" placeholder="可选" autocomplete="current-password" />
+                </label>
+              </div>
+              <div class="smb-actions">
+                <button id="smb-browse-btn" type="button" class="btn btn-tonal btn-sm">浏览共享目录…</button>
+                <button id="smb-fill-btn" type="button" class="btn btn-primary btn-sm">填入上方路径</button>
+              </div>
+            </div>
             <div id="lib-error" class="alert alert-danger" hidden></div>
             <div id="library-empty" class="empty-state">
               <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -985,7 +1022,7 @@
       </div>
       <div class="modal-toolbar">
         <button id="fs-up-btn" type="button" class="btn btn-outline btn-sm">上级目录</button>
-        <input id="fs-path-input" class="mono-num" type="text" placeholder="输入路径后按回车跳转" />
+        <input id="fs-path-input" class="mono-num" type="text" placeholder="输入本地路径或 smb://IP/共享名/子路径 后按回车跳转" />
         <button id="fs-go-btn" type="button" class="btn btn-tonal btn-sm">跳转</button>
         <label class="checkbox-inline">
           <input id="fs-show-hidden" type="checkbox" />

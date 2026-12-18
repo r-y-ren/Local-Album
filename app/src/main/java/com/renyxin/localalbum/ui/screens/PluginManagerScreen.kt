@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
@@ -75,6 +76,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.renyxin.localalbum.core.pipeline.AnalysisStage
 import com.renyxin.localalbum.core.plugin.modelimport.ModelImportSpec
+import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionSpaceInfo
 import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
 import com.renyxin.localalbum.ui.SectionCard
 import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
@@ -95,6 +97,7 @@ fun PluginManagerScreen(
     onNavigateToAnalysisMaintenance: () -> Unit = {},
 ) {
     val managedSlots by viewModel.managedSlots.collectAsState()
+    val textCompanions by viewModel.textCompanions.collectAsState()
     val pendingRebuildStages by viewModel.pendingRebuildStages.collectAsState()
     val rebuildBannerPulse by viewModel.rebuildBannerPulse.collectAsState()
     val faceSwapState by viewModel.faceSwapExtensionState.collectAsState()
@@ -108,11 +111,16 @@ fun PluginManagerScreen(
     var pendingDeleteTarget by remember {
         mutableStateOf<PluginViewModel.ManagedProviderUiState?>(null)
     }
+    var pendingDeleteCompanion by remember {
+        mutableStateOf<TextCompanionSpaceInfo?>(null)
+    }
 
     // 每项展开覆盖态：未手动覆盖时，仅当存在已导入/可切换选项（>1 项）才自动展开；
     // 未导入外部包时保持紧凑单行列表，不展示多余空壳或内部兜底选项。
     var expandedOverrides by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var previousImportedCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var companionExpandedOverride by remember { mutableStateOf<Boolean?>(null) }
+    var previousCompanionCount by remember { mutableStateOf(0) }
 
     var wasPendingEmpty by remember { mutableStateOf(pendingRebuildStages.isEmpty()) }
     var previousStages by remember { mutableStateOf(pendingRebuildStages) }
@@ -124,6 +132,19 @@ fun PluginManagerScreen(
         if (uri != null) {
             viewModel.importModelPackage(uri)
         }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshTextCompanions()
+    }
+
+    LaunchedEffect(textCompanions.size) {
+        if (textCompanions.size > previousCompanionCount) {
+            companionExpandedOverride = true
+        } else if (textCompanions.isEmpty() && previousCompanionCount > 0) {
+            companionExpandedOverride = null
+        }
+        previousCompanionCount = textCompanions.size
     }
 
     LaunchedEffect(managedSlots) {
@@ -188,6 +209,34 @@ fun PluginManagerScreen(
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteTarget = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    pendingDeleteCompanion?.let { target ->
+        val sizeText = target.storageBytes.takeIf { it > 0L }
+            ?.let { PluginViewModel.formatStorageBytes(it) } ?: "未知大小"
+        AlertDialog(
+            onDismissRequest = { pendingDeleteCompanion = null },
+            title = { Text("删除文本伴侣？") },
+            text = {
+                Text("确认删除文本伴侣「${target.displayName}」（$sizeText）？删除后手机将无法把文字查询编码至空间「${target.spaceId}」，需重新由电脑伴侣下发或手动导入。")
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !busyOperation,
+                    onClick = {
+                        pendingDeleteCompanion = null
+                        viewModel.deleteTextCompanion(target.spaceId)
+                    },
+                ) {
+                    Text("确认删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteCompanion = null }) {
                     Text("取消")
                 }
             },
@@ -285,6 +334,21 @@ fun PluginManagerScreen(
                             },
                             onRequestDelete = { provider ->
                                 pendingDeleteTarget = provider
+                            },
+                        )
+                    }
+
+                    item(key = "slot_text_companion") {
+                        val isCompanionExpanded = companionExpandedOverride ?: textCompanions.isNotEmpty()
+                        TextCompanionListItem(
+                            companions = textCompanions,
+                            isExpanded = isCompanionExpanded,
+                            busyOperation = busyOperation,
+                            onToggleExpand = {
+                                companionExpandedOverride = !isCompanionExpanded
+                            },
+                            onRequestDelete = { companion ->
+                                pendingDeleteCompanion = companion
                             },
                         )
                     }
@@ -422,7 +486,7 @@ private fun SafModelImportCard(
         }
 
         Text(
-            text = "导入标准 .zip 模型包（支持语义检索、场景识别、人脸与文字识别），导入前自动执行安全与兼容性校验；仅支持本地离线导入，不支持应用内远程下载。",
+            text = "导入标准 .zip 模型包（支持语义检索、文本伴侣、场景识别、人脸与文字识别），导入前自动执行安全与兼容性校验；仅支持本地离线导入，不支持应用内远程下载。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -485,6 +549,52 @@ private fun SafModelImportCard(
                         )
                         Text(
                             text = "${PluginViewModel.slotDisplayTitle(rec.slotId)} · v${rec.modelVersion} · ${PluginViewModel.formatStorageBytes(rec.totalBytes)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismissImportState,
+                        modifier = Modifier.size(LocalAlbumTouchTarget.MinSize),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "关闭导入提示",
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+            is PluginViewModel.ModelImportUiState.CompanionSuccess -> {
+                val info = importState.info
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(LocalAlbumRadius.Button))
+                        .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f))
+                        .padding(
+                            start = LocalAlbumSpacing.Medium,
+                            top = LocalAlbumSpacing.XSmall,
+                            bottom = LocalAlbumSpacing.XSmall,
+                            end = LocalAlbumSpacing.XSmall,
+                        )
+                        .testTag("saf_import_success"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "导入成功：${info.displayName}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "文本伴侣 · ${info.embeddingDim} 维 · ${PluginViewModel.formatStorageBytes(info.storageBytes)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                             maxLines = 1,
@@ -857,6 +967,248 @@ private fun ManagedModelOptionRow(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TextCompanionListItem(
+    companions: List<TextCompanionSpaceInfo>,
+    isExpanded: Boolean,
+    busyOperation: Boolean,
+    onToggleExpand: () -> Unit,
+    onRequestDelete: (TextCompanionSpaceInfo) -> Unit,
+) {
+    val hasInstalled = companions.isNotEmpty()
+    val subtitleText = if (hasInstalled) {
+        if (companions.size == 1) {
+            "已安装：${companions.first().displayName}"
+        } else {
+            "已安装 ${companions.size} 个伴侣空间"
+        }
+    } else {
+        "未安装（配合电脑端语义模型搜图）"
+    }
+
+    OutlinedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("slot_card_text_companion"),
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
+        colors = CardDefaults.outlinedCardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+        border = if (hasInstalled) {
+            BorderStroke(1.25.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
+        } else {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+        },
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpand)
+                    .heightIn(min = 64.dp)
+                    .padding(horizontal = LocalAlbumSpacing.Standard, vertical = LocalAlbumSpacing.Medium),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(LocalAlbumRadius.Button))
+                        .background(
+                            if (hasInstalled) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "文本伴侣",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = subtitleText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (hasInstalled) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.XSmall),
+                ) {
+                    StatusPill(
+                        text = if (hasInstalled) "${companions.size} 个已安装" else "未安装",
+                        containerColor = if (hasInstalled) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest
+                        },
+                        contentColor = if (hasInstalled) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                    Icon(
+                        imageVector = if (isExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        contentDescription = if (isExpanded) "收起选项" else "展开选项",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = isExpanded) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    )
+
+                    if (!hasInstalled) {
+                        Text(
+                            text = "文本伴侣用于将文字查询编码到电脑端语义模型对应的向量空间（例如 XLM-R）。可通过电脑伴侣局域网下发，或点击上方「本地导入模型包 (.zip)」导入。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(
+                                horizontal = LocalAlbumSpacing.Standard,
+                                vertical = LocalAlbumSpacing.Medium,
+                            ),
+                        )
+                    } else {
+                        Text(
+                            text = "已安装伴侣空间（${companions.size}）",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(
+                                start = LocalAlbumSpacing.Standard,
+                                end = LocalAlbumSpacing.Standard,
+                                top = LocalAlbumSpacing.Small,
+                            ),
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    start = LocalAlbumSpacing.Standard,
+                                    end = LocalAlbumSpacing.Medium,
+                                    top = LocalAlbumSpacing.XSmall,
+                                    bottom = LocalAlbumSpacing.Small,
+                                ),
+                        ) {
+                            companions.forEachIndexed { index, info ->
+                                if (index > 0) {
+                                    HorizontalDivider(
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                                    )
+                                }
+                                TextCompanionOptionRow(
+                                    info = info,
+                                    busyOperation = busyOperation,
+                                    onDelete = { onRequestDelete(info) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TextCompanionOptionRow(
+    info: TextCompanionSpaceInfo,
+    busyOperation: Boolean,
+    onDelete: () -> Unit,
+) {
+    val sizeText = PluginViewModel.formatStorageBytes(info.storageBytes)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .padding(vertical = LocalAlbumSpacing.Small)
+            .testTag("companion_row_${info.spaceId}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+    ) {
+        Icon(
+            imageVector = Icons.Filled.CheckCircle,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(20.dp),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = info.displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "v${info.modelVersion} · ${info.embeddingDim} 维 · ${info.tokenizerType} · $sizeText",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "空间：${info.spaceId}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        StatusPill(
+            text = "已就绪",
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        )
+        IconButton(
+            onClick = onDelete,
+            enabled = !busyOperation,
+            modifier = Modifier
+                .size(LocalAlbumTouchTarget.MinSize)
+                .testTag("delete_companion_${info.spaceId}"),
+        ) {
+            Icon(
+                imageVector = Icons.Filled.DeleteOutline,
+                contentDescription = "删除文本伴侣",
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }

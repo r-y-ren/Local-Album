@@ -356,7 +356,7 @@ class UiUpgradeAcceptanceE2eTest {
         ComposeE2eUtils.waitUntilText(composeRule, "OCR 文字识别").assertIsDisplayed()
         ComposeE2eUtils.waitUntilExists(composeRule, resilientBackMatcher()).performClick()
 
-        // 4. Semantic Search + "%" relevance badge
+        // 4. Semantic Search + adaptive toolbar
         ComposeE2eUtils.selectMainTab(composeRule, "搜索")
         val semanticSwitchMatcher = isToggleable() and
             SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch)
@@ -364,7 +364,7 @@ class UiUpgradeAcceptanceE2eTest {
         ComposeE2eUtils.waitUntilExists(composeRule, hasSetTextAction()).performTextInput("人像微笑")
         ComposeE2eUtils.pumpAndSettle(composeRule, advanceMs = 500L, cycles = 3)
         ComposeE2eUtils.waitUntilContentDescription(composeRule, photoA.fileName).assertIsDisplayed()
-        ComposeE2eUtils.waitUntilText(composeRule, "%", substring = true).assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "按相关度").assertIsDisplayed()
 
         // 5. MediaViewer OCR + Find Similar
         composeRule.onNodeWithContentDescription(photoA.fileName).performClick()
@@ -598,7 +598,7 @@ class UiUpgradeAcceptanceE2eTest {
     fun deltaM3_searchResults_videoBadgeBottomStart_separatedFromScoreBottomEnd() {
         val h = createHarness()
         val video = runBlocking {
-            val v = h.seeder.seedVideo("DCIM/Trips/semantic_clip.mp4", durationMs = 24_000L)
+            val v = h.seeder.seedVideo("DCIM/Trips/海浪视频_clip.mp4", durationMs = 24_000L)
             val vec = h.fakeSemanticProvider.basisVector(0)
             h.seedDeterministicSemanticCorpus(
                 mediaToVector = mapOf(v to vec),
@@ -617,7 +617,7 @@ class UiUpgradeAcceptanceE2eTest {
 
         val thumbBounds = ComposeE2eUtils.waitUntilContentDescription(composeRule, video.fileName)
             .fetchSemanticsNode().boundsInRoot
-        val scoreBounds = ComposeE2eUtils.waitUntilText(composeRule, "%", substring = true, useUnmergedTree = true)
+        val scoreBounds = ComposeE2eUtils.waitUntilText(composeRule, "精匹配", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
         // Score badge stays strictly at BottomEnd (right half of thumbnail)
         assertTrue(
