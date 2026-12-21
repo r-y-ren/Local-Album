@@ -141,6 +141,7 @@ class SmbConnectionPool(
         val semaphore = Semaphore(maxPermits)
         val lock = Any()
         val idle = ArrayDeque<IdleEntry>()
+        val active = LinkedHashSet<SmbShareSession>()
         var epoch: Long = 0L
     }
 
@@ -244,6 +245,18 @@ class SmbConnectionPool(
             expiredToClose.forEach { runCatching { it.close() } }
             val reusedFromIdle = candidate != null
             val session = candidate ?: openSessionWithRetry(normKey, transientPassword)
+            val evictedDuringOpen = synchronized(sharePool.lock) {
+                if (closed || sharePool.epoch != epochAtAcquire) {
+                    true
+                } else {
+                    sharePool.active.add(session)
+                    false
+                }
+            }
+            if (evictedDuringOpen) {
+                runCatching { session.closeImmediate() }
+                throw IOException("SMB share '${normKey.host}/${normKey.share}' was evicted during session open")
+            }
             LeasedSession(
                 pool = this,
                 key = normKey,
@@ -301,8 +314,9 @@ class SmbConnectionPool(
             val now = clockMs()
             shouldClose = closed || invalidate || !session.isConnected
             forceImmediate = shouldClose
-            if (!shouldClose) {
-                synchronized(sharePool.lock) {
+            synchronized(sharePool.lock) {
+                sharePool.active.remove(session)
+                if (!shouldClose) {
                     if (sharePool.epoch != acquiredEpoch ||
                         sharePool.idle.size >= config.maxSessionsPerShare
                     ) {
@@ -352,7 +366,7 @@ class SmbConnectionPool(
         return deadToForceClose.size + expiredToClose.size
     }
 
-    fun evictShare(endpoint: SmbShareKey) {
+    fun evictShare(endpoint: SmbShareKey, closeActive: Boolean = false) {
         val normKey = endpoint.normalized()
         val sharePool = pools[normKey] ?: return
         val toClose = ArrayList<SmbShareSession>()
@@ -360,6 +374,10 @@ class SmbConnectionPool(
             sharePool.epoch++
             while (sharePool.idle.isNotEmpty()) {
                 toClose.add(sharePool.idle.removeFirst().session)
+            }
+            if (closeActive) {
+                toClose.addAll(sharePool.active)
+                sharePool.active.clear()
             }
         }
         toClose.forEach { runCatching { it.closeImmediate() } }
@@ -384,6 +402,8 @@ class SmbConnectionPool(
                 while (sharePool.idle.isNotEmpty()) {
                     toClose.add(sharePool.idle.removeFirst().session)
                 }
+                toClose.addAll(sharePool.active)
+                sharePool.active.clear()
             }
         }
         pools.clear()
@@ -509,11 +529,16 @@ class SmbjSessionFactory : SmbSessionFactory, Closeable {
     }
 
     companion object {
+        internal const val SMB_READ_BUFFER_BYTES = 2 * 1024 * 1024
+        internal const val SMB_WRITE_BUFFER_BYTES = 1024 * 1024
+        private const val SOCKET_RCVBUF_BYTES = 2 * 1024 * 1024
+        private const val SOCKET_SNDBUF_BYTES = 1024 * 1024
+
         internal fun buildSmbConfig(config: SmbPoolConfig): SmbConfig =
             SmbConfig.builder()
                 .withMultiProtocolNegotiate(true)
-                .withReadBufferSize(128 * 1024)
-                .withWriteBufferSize(128 * 1024)
+                .withReadBufferSize(SMB_READ_BUFFER_BYTES)
+                .withWriteBufferSize(SMB_WRITE_BUFFER_BYTES)
                 .withDfsEnabled(false)
                 .withTimeout(config.readTimeoutMs, TimeUnit.MILLISECONDS)
                 // Keep socket read timeout infinite (smbj default) so idle PacketReader threads do not abort.
@@ -550,30 +575,28 @@ class SmbjSessionFactory : SmbSessionFactory, Closeable {
     private class ConnectTimeoutSocketFactory(
         private val connectTimeoutMs: Int,
     ) : SocketFactory() {
-        override fun createSocket(): Socket = Socket().apply {
+        private fun configureSocket(socket: Socket): Socket = socket.apply {
             tcpNoDelay = true
             keepAlive = true
+            runCatching { receiveBufferSize = SOCKET_RCVBUF_BYTES }
+            runCatching { sendBufferSize = SOCKET_SNDBUF_BYTES }
         }
 
+        override fun createSocket(): Socket = configureSocket(Socket())
+
         override fun createSocket(host: String, port: Int): Socket =
-            Socket().apply {
-                tcpNoDelay = true
-                keepAlive = true
+            configureSocket(Socket()).apply {
                 connect(InetSocketAddress(host, port), connectTimeoutMs)
             }
 
         override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
-            Socket().apply {
-                tcpNoDelay = true
-                keepAlive = true
+            configureSocket(Socket()).apply {
                 bind(InetSocketAddress(localHost, localPort))
                 connect(InetSocketAddress(host, port), connectTimeoutMs)
             }
 
         override fun createSocket(host: InetAddress, port: Int): Socket =
-            Socket().apply {
-                tcpNoDelay = true
-                keepAlive = true
+            configureSocket(Socket()).apply {
                 connect(InetSocketAddress(host, port), connectTimeoutMs)
             }
 
@@ -582,9 +605,7 @@ class SmbjSessionFactory : SmbSessionFactory, Closeable {
             port: Int,
             localAddress: InetAddress,
             localPort: Int,
-        ): Socket = Socket().apply {
-            tcpNoDelay = true
-            keepAlive = true
+        ): Socket = configureSocket(Socket()).apply {
             bind(InetSocketAddress(localAddress, localPort))
             connect(InetSocketAddress(address, port), connectTimeoutMs)
         }

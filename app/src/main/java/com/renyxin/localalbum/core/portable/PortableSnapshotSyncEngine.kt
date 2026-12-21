@@ -28,15 +28,30 @@ import com.renyxin.localalbum.data.db.entity.VideoSegmentEmbeddingEntity
 import com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesStore
 import com.renyxin.localalbum.data.repo.MediaDeletionCoordinator
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -44,14 +59,42 @@ import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
-import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipInputStream
+import kotlin.coroutines.coroutineContext
+
+data class PortableSyncProgress(
+    val libraryId: String,
+    val alias: String,
+    val phase: SyncPhase,
+    val stageLabel: String,
+    val completedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val completedShards: Int = 0,
+    val totalShards: Int = 0,
+    val mediaReady: Boolean = false,
+    val bytesPerSec: Long = 0L,
+) {
+    enum class SyncPhase {
+        CONNECTING,
+        SYNCING_MEDIA,
+        SYNCING_AI,
+        FINALIZING,
+    }
+
+    val fraction: Float
+        get() = when {
+            totalBytes > 0L -> (completedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+            totalShards > 0 -> (completedShards.toFloat() / totalShards.toFloat()).coerceIn(0f, 1f)
+            else -> 0f
+        }
+}
 
 /**
  * Bidirectional portable library sync engine bridging `.localalbum/` (`snapshots/`, `patches/`,
@@ -77,14 +120,138 @@ class PortableSnapshotSyncEngine(
     private val isLite: Boolean = false,
     private val onVolumeUiRefresh: suspend (String) -> Unit = {},
     private val onLeaseObserved: suspend (String, PortableLeaseStatus?) -> Unit = { _, _ -> },
+    private val onPreliminaryMediaReady: suspend (String) -> Unit = {},
+    private val onSyncProgress: (String, PortableSyncProgress?) -> Unit = { _, _ -> },
+    private val stagingDirProvider: () -> File? = { null },
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     fallbackDeviceId: String = "and-${UUID.randomUUID().toString().replace("-", "").take(16)}",
 ) : VolumeSyncExecutor, ExternalTrashPurgePort {
 
     private val defaultDeviceId = fallbackDeviceId
     private val volumeMutexes = ConcurrentHashMap<String, Mutex>()
+    private val activeSyncJobs = ConcurrentHashMap<String, MutableSet<Job>>()
+    private val activeStreams = ConcurrentHashMap<String, MutableSet<Closeable>>()
     private val inMemoryAppliedPatches = ConcurrentHashMap<String, MutableSet<String>>()
     private val monotonicClock = AtomicLong(0L)
+
+    private class SnapshotIntegrityException(message: String) : IOException(message)
+
+    private class ShardTask(
+        val tableName: String,
+        val shard: SnapshotShardSpec,
+        val parseJson: Boolean,
+        val isLastShardOfTable: Boolean,
+    )
+
+    private class VerifiedShardData(
+        val memoryBytes: ByteArray?,
+        val stagingFile: File?,
+    ) : Closeable {
+        override fun close() {
+            stagingFile?.let { file ->
+                if (file.exists()) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+    }
+
+    private class ShardProgressTracker(
+        private val libraryId: String,
+        private val alias: String,
+        val totalBytes: Long,
+        val totalShards: Int,
+        private val onProgress: (String, PortableSyncProgress?) -> Unit,
+    ) {
+        private val completedBytes = AtomicLong(0L)
+        private val completedShards = AtomicInteger(0)
+        private val lastEmitNanos = AtomicLong(0L)
+        private val currentBytesPerSec = AtomicLong(0L)
+        private val speedLock = Any()
+        private var speedWindowStartNanos: Long = System.nanoTime()
+        private var speedWindowStartBytes: Long = 0L
+
+        @Volatile
+        var phase: PortableSyncProgress.SyncPhase = PortableSyncProgress.SyncPhase.SYNCING_MEDIA
+
+        @Volatile
+        var stageLabel: String = "正在同步媒体目录…"
+
+        @Volatile
+        var mediaReady: Boolean = false
+
+        fun addBytes(delta: Long) {
+            if (delta <= 0L) return
+            val totalNow = completedBytes.addAndGet(delta)
+            updateSpeedWindow(totalNow)
+            emit(force = false)
+        }
+
+        fun incrementShards() {
+            completedShards.incrementAndGet()
+            updateSpeedWindow(completedBytes.get())
+            emit(force = true)
+        }
+
+        private fun updateSpeedWindow(totalNow: Long) {
+            val now = System.nanoTime()
+            synchronized(speedLock) {
+                val elapsed = now - speedWindowStartNanos
+                if (elapsed >= SPEED_WINDOW_NANOS) {
+                    val deltaBytes = (totalNow - speedWindowStartBytes).coerceAtLeast(0L)
+                    val instantRate = if (elapsed > 0L) {
+                        (deltaBytes * 1_000_000_000L) / elapsed
+                    } else {
+                        0L
+                    }
+                    val prev = currentBytesPerSec.get()
+                    val blended = if (prev > 0L) (prev + instantRate) / 2L else instantRate
+                    currentBytesPerSec.set(blended)
+                    speedWindowStartNanos = now
+                    speedWindowStartBytes = totalNow
+                }
+            }
+        }
+
+        fun emit(force: Boolean = false) {
+            val now = System.nanoTime()
+            if (!force) {
+                val prev = lastEmitNanos.get()
+                if (prev != 0L && (now - prev) < PROGRESS_EMIT_INTERVAL_NANOS) {
+                    return
+                }
+                if (!lastEmitNanos.compareAndSet(prev, now)) {
+                    return
+                }
+            } else {
+                lastEmitNanos.set(now)
+            }
+            onProgress(
+                libraryId,
+                PortableSyncProgress(
+                    libraryId = libraryId,
+                    alias = alias,
+                    phase = phase,
+                    stageLabel = stageLabel,
+                    completedBytes = completedBytes.get(),
+                    totalBytes = totalBytes,
+                    completedShards = completedShards.get(),
+                    totalShards = totalShards,
+                    mediaReady = mediaReady,
+                    bytesPerSec = currentBytesPerSec.get(),
+                ),
+            )
+        }
+    }
+
+    fun cancelActiveSync(libraryId: String) {
+        activeSyncJobs[libraryId]?.toList()?.forEach { job ->
+            job.cancel(CancellationException("Sync cancelled for volume $libraryId"))
+        }
+        activeStreams[libraryId]?.toList()?.forEach { stream ->
+            runCatching { stream.close() }
+        }
+    }
 
     private data class SnapshotShardSpec(
         val name: String,
@@ -143,14 +310,27 @@ class PortableSnapshotSyncEngine(
         volume: LibraryVolumeEntity,
         backend: StorageBackend,
     ): VolumeSyncOutcome = withContext(Dispatchers.IO) {
+        val currentJob = coroutineContext[Job]
+        val jobSet = if (currentJob != null) {
+            activeSyncJobs.computeIfAbsent(volume.libraryId) { ConcurrentHashMap.newKeySet() }.also {
+                it.add(currentJob)
+            }
+        } else {
+            null
+        }
         val mutex = volumeMutexes.computeIfAbsent(volume.libraryId) { Mutex() }
-        mutex.withLock {
-            try {
+        try {
+            mutex.withLock {
                 mountAndSyncLocked(volume, backend)
-            } catch (c: CancellationException) {
-                throw c
-            } catch (t: Throwable) {
-                VolumeSyncOutcome.Failed(t)
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
+            VolumeSyncOutcome.Failed(t)
+        } finally {
+            if (currentJob != null) {
+                jobSet?.remove(currentJob)
             }
         }
     }
@@ -186,131 +366,151 @@ class PortableSnapshotSyncEngine(
     ): VolumeSyncOutcome {
         val libraryId = initialVolume.libraryId
         val volume = database.libraryVolumeDao().getById(libraryId) ?: initialVolume
-
-        // 1. Flush-before-pull: persist offline local edits to deltas/<deviceId>.ndjson first
-        if (backend.isWritable) {
-            flushPendingDeltasLocked(libraryId, backend)
-        }
-
-        // 2. Inspect manifest, locks/scan.lease.json, patches/, and deltas/
-        val leaseStatus = runCatching {
-            val probe = PortableLibraryProbe(database, storageBackendRegistry, clockMs = clockMs)
-            probe.readActiveLeaseStatus(volume, backend)
-        }.getOrNull()
-        onLeaseObserved(libraryId, leaseStatus)
-
-        val manifest = readSnapshotManifestIfPresent(backend)
-        val patchesEntries = listNonDirEntries(backend, VolumeMountMonitor.PATCHES_DIR_REL)
-            .filter { it.name.lowercase(Locale.ROOT).endsWith(".zip") }
-        val deltasEntries = listNonDirEntries(backend, VolumeMountMonitor.DELTAS_DIR_REL)
-            .filter { it.name.lowercase(Locale.ROOT).endsWith(".ndjson") }
-
-        val patchesDigest = VolumeMountMonitor.computeEntriesDigest(patchesEntries)
-        val deltasDigest = VolumeMountMonitor.computeEntriesDigest(deltasEntries)
-        val pendingCount = database.pendingPortableDeltaDao().countForLibrary(libraryId)
-
-        val patchesMatch = (volume.lastPatchesDigest == null && patchesEntries.isEmpty()) ||
-            volume.lastPatchesDigest == patchesDigest
-        val deltasMatch = (volume.lastDeltasDigest == null && deltasEntries.isEmpty()) ||
-            volume.lastDeltasDigest == deltasDigest
-
-        val canFastReconnect = manifest != null &&
-            volume.lastSnapshotVersion == manifest.snapshotVersion &&
-            patchesMatch &&
-            deltasMatch &&
-            pendingCount == 0
-
-        if (canFastReconnect) {
-            val mountedAt = clockMs()
-            database.withTransaction {
-                database.libraryVolumeDao().setOnlineState(libraryId, true, mountedAt)
-                database.mediaDao().setVolumeOnlineState(libraryId, true)
-                database.homeMediaSnapshotDao().backfillExternalLibrary(libraryId)
-            }
-            CompactQuantizedVectorIndex.invalidate()
-            onVolumeUiRefresh(libraryId)
-            return VolumeSyncOutcome.FastReconnected
-        }
-
-        // 3. Snapshot baseline changed flag (streamed shard-by-shard inside the transaction below)
-        val snapshotChanged = manifest != null && volume.lastSnapshotVersion != manifest.snapshotVersion
-        val hadPriorSnapshot = !volume.lastSnapshotVersion.isNullOrBlank()
-
-        // 4. Load uncompacted patches/*.zip
-        val prevAppliedPatches = if (snapshotChanged) {
-            emptySet()
-        } else {
-            loadAppliedPatchIds(libraryId)
-        }
-        val compactedSet = manifest?.compactedPatches.orEmpty()
-        val uncompactedPatches = loadUncompactedPatches(
-            backend = backend,
-            patchesEntries = patchesEntries.map { it.relPath },
-            compactedPatches = compactedSet,
-            alreadyAppliedPatches = prevAppliedPatches,
-        )
-
-        // 5. Tail-read incremental deltas/*.ndjson
-        val existingCursors = database.syncDeviceCursorDao().getForLibrary(libraryId)
-            .associateBy { it.deviceId }
-        val seenOpIds = LinkedHashSet<String>()
-        val deltaOps = ArrayList<PortableDeltaCodec.DeltaOp>()
-        val updatedCursors = ArrayList<SyncDeviceCursorEntity>()
-        val now = clockMs()
-
-        for (entry in deltasEntries) {
-            val deviceId = entry.name.removeSuffix(".ndjson").removeSuffix(".NDJSON")
-            if (deviceId.isBlank()) continue
-            val rawBytes = backend.openInputStream(entry.relPath).use { it.readBytes() }
-            val compactedOffset = manifest?.compactedDeltaOffsets?.get(deviceId) ?: 0L
-            val prevOffset = existingCursors[deviceId]?.lastByteOffset ?: 0L
-            var startOffset = maxOf(prevOffset, compactedOffset)
-            if (startOffset < 0L || startOffset > rawBytes.size.toLong()) {
-                startOffset = 0L
-            }
-            val parsed = PortableDeltaCodec.parseNdjsonTail(
-                bytes = rawBytes,
-                startOffset = startOffset,
-                seenOpIds = seenOpIds,
+        try {
+            onSyncProgress(
+                libraryId,
+                PortableSyncProgress(
+                    libraryId = libraryId,
+                    alias = volume.alias,
+                    phase = PortableSyncProgress.SyncPhase.CONNECTING,
+                    stageLabel = "正在检查外置库快照…",
+                ),
             )
-            deltaOps += parsed.ops
-            val newOffset = startOffset + parsed.consumedBytes
-            val lastOpId = parsed.ops.lastOrNull()?.opId ?: existingCursors[deviceId]?.lastOpId
-            updatedCursors += SyncDeviceCursorEntity(
+            currentCoroutineContext().ensureActive()
+
+            // 1. Flush-before-pull: persist offline local edits to deltas/<deviceId>.ndjson first
+            if (backend.isWritable) {
+                flushPendingDeltasLocked(libraryId, backend)
+            }
+            currentCoroutineContext().ensureActive()
+
+            // 2. Inspect manifest, locks/scan.lease.json, patches/, and deltas/
+            val leaseStatus = runCatching {
+                val probe = PortableLibraryProbe(database, storageBackendRegistry, clockMs = clockMs)
+                probe.readActiveLeaseStatus(volume, backend)
+            }.getOrNull()
+            onLeaseObserved(libraryId, leaseStatus)
+            currentCoroutineContext().ensureActive()
+
+            val manifest = readSnapshotManifestIfPresent(backend)
+            val patchesEntries = listNonDirEntries(backend, VolumeMountMonitor.PATCHES_DIR_REL)
+                .filter { it.name.lowercase(Locale.ROOT).endsWith(".zip") }
+            val deltasEntries = listNonDirEntries(backend, VolumeMountMonitor.DELTAS_DIR_REL)
+                .filter { it.name.lowercase(Locale.ROOT).endsWith(".ndjson") }
+
+            val patchesDigest = VolumeMountMonitor.computeEntriesDigest(patchesEntries)
+            val deltasDigest = VolumeMountMonitor.computeEntriesDigest(deltasEntries)
+            val pendingCount = database.pendingPortableDeltaDao().countForLibrary(libraryId)
+
+            val patchesMatch = (volume.lastPatchesDigest == null && patchesEntries.isEmpty()) ||
+                volume.lastPatchesDigest == patchesDigest
+            val deltasMatch = (volume.lastDeltasDigest == null && deltasEntries.isEmpty()) ||
+                volume.lastDeltasDigest == deltasDigest
+
+            val canFastReconnect = manifest != null &&
+                volume.lastSnapshotVersion == manifest.snapshotVersion &&
+                patchesMatch &&
+                deltasMatch &&
+                pendingCount == 0
+
+            if (canFastReconnect) {
+                val mountedAt = clockMs()
+                database.withTransaction {
+                    database.libraryVolumeDao().setOnlineState(libraryId, true, mountedAt)
+                    database.mediaDao().setVolumeOnlineState(libraryId, true)
+                    database.homeMediaSnapshotDao().backfillExternalLibrary(libraryId)
+                }
+                CompactQuantizedVectorIndex.invalidate()
+                onVolumeUiRefresh(libraryId)
+                return VolumeSyncOutcome.FastReconnected
+            }
+
+            // 3. Snapshot baseline changed flag (streamed shard-by-shard outside any long DB transaction)
+            val snapshotChanged = manifest != null && volume.lastSnapshotVersion != manifest.snapshotVersion
+            val hadPriorSnapshot = !volume.lastSnapshotVersion.isNullOrBlank()
+
+            // 4. Load uncompacted patches/*.zip
+            val prevAppliedPatches = if (snapshotChanged) {
+                emptySet()
+            } else {
+                loadAppliedPatchIds(libraryId)
+            }
+            val compactedSet = manifest?.compactedPatches.orEmpty()
+            val uncompactedPatches = loadUncompactedPatches(
                 libraryId = libraryId,
-                deviceId = deviceId,
-                lastByteOffset = newOffset,
-                lastOpId = lastOpId,
-                updatedAtMs = now,
+                backend = backend,
+                patchesEntries = patchesEntries.map { it.relPath },
+                compactedPatches = compactedSet,
+                alreadyAppliedPatches = prevAppliedPatches,
             )
-        }
-        val sortedDeltaOps = PortableDeltaCodec.sortDeterministic(deltaOps)
+            currentCoroutineContext().ensureActive()
 
-        // 6. If !backend.isWritable and offline edits remain in pending_portable_deltas,
-        // collect them to re-apply after remote state so offline edits are never clobbered.
-        val remainingPending = if (!backend.isWritable && pendingCount > 0) {
-            collectPendingOpsForReplay(libraryId, deviceIdForSync())
-        } else {
-            emptyList()
-        }
+            // 5. Tail-read incremental deltas/*.ndjson
+            val existingCursors = database.syncDeviceCursorDao().getForLibrary(libraryId)
+                .associateBy { it.deviceId }
+            val seenOpIds = LinkedHashSet<String>()
+            val deltaOps = ArrayList<PortableDeltaCodec.DeltaOp>()
+            val updatedCursors = ArrayList<SyncDeviceCursorEntity>()
+            val now = clockMs()
 
-        val pathsToPurge = LinkedHashSet<String>()
-        val touchedPaths = LinkedHashSet<String>()
-        val syncedOnlinePaths = LinkedHashSet<String>()
+            for (entry in deltasEntries) {
+                currentCoroutineContext().ensureActive()
+                val deviceId = entry.name.removeSuffix(".ndjson").removeSuffix(".NDJSON")
+                if (deviceId.isBlank()) continue
+                val rawBytes = readAllBytesCancellable(libraryId, backend, entry.relPath)
+                val compactedOffset = manifest?.compactedDeltaOffsets?.get(deviceId) ?: 0L
+                val prevOffset = existingCursors[deviceId]?.lastByteOffset ?: 0L
+                var startOffset = maxOf(prevOffset, compactedOffset)
+                if (startOffset < 0L || startOffset > rawBytes.size.toLong()) {
+                    startOffset = 0L
+                }
+                val parsed = PortableDeltaCodec.parseNdjsonTail(
+                    bytes = rawBytes,
+                    startOffset = startOffset,
+                    seenOpIds = seenOpIds,
+                )
+                deltaOps += parsed.ops
+                val newOffset = startOffset + parsed.consumedBytes
+                val lastOpId = parsed.ops.lastOrNull()?.opId ?: existingCursors[deviceId]?.lastOpId
+                updatedCursors += SyncDeviceCursorEntity(
+                    libraryId = libraryId,
+                    deviceId = deviceId,
+                    lastByteOffset = newOffset,
+                    lastOpId = lastOpId,
+                    updatedAtMs = now,
+                )
+            }
+            val sortedDeltaOps = PortableDeltaCodec.sortDeterministic(deltaOps)
 
-        database.withTransaction {
+            // 6. If !backend.isWritable and offline edits remain in pending_portable_deltas,
+            // collect them to re-apply after remote state so offline edits are never clobbered.
+            val remainingPending = if (!backend.isWritable && pendingCount > 0) {
+                collectPendingOpsForReplay(libraryId, deviceIdForSync())
+            } else {
+                emptyList()
+            }
+
+            val pathsToPurge = LinkedHashSet<String>()
+            val touchedPaths = LinkedHashSet<String>()
+            val syncedOnlinePaths = LinkedHashSet<String>()
+
             val lwwClocks = HashMap<String, Pair<Long, String>>()
             val pathByMediaKey = loadExistingMediaKeyMap(libraryId)
             val tombstones = HashSet<String>()
 
             val albumsByUuid = LinkedHashMap<String, AlbumState>()
             val albumUuidById = HashMap<Long, String>()
-            for (alb in database.customAlbumDao().getAllAlbumsIncludingDeleted()) {
-                val uuid = alb.albumUuid.ifBlank {
-                    val gen = "alb-${alb.albumId}"
-                    database.customAlbumDao().updateAlbumUuid(alb.albumId, gen, alb.updatedAtMs)
-                    gen
+            val existingAlbums = database.customAlbumDao().getAllAlbumsIncludingDeleted()
+            val blankAlbumUuids = existingAlbums.filter { it.albumUuid.isBlank() }
+            if (blankAlbumUuids.isNotEmpty()) {
+                database.withTransaction {
+                    for (alb in blankAlbumUuids) {
+                        database.customAlbumDao().updateAlbumUuid(alb.albumId, "alb-${alb.albumId}", alb.updatedAtMs)
+                    }
                 }
+            }
+            for (alb in existingAlbums) {
+                val uuid = alb.albumUuid.ifBlank { "alb-${alb.albumId}" }
                 albumUuidById[alb.albumId] = uuid
                 albumsByUuid[uuid] = AlbumState(
                     albumId = alb.albumId,
@@ -336,12 +536,17 @@ class PortableSnapshotSyncEngine(
             val tagsByNorm = HashMap<String, TagState>()
             val tagUuidById = HashMap<Long, String>()
             val tagUuidAliasForRefs = HashMap<String, String>()
-            for (tag in database.userTagDao().getAllTagsIncludingDeleted()) {
-                val uuid = tag.tagUuid.ifBlank {
-                    val gen = "tag-${tag.tagId}"
-                    database.userTagDao().updateTagUuid(tag.tagId, gen, tag.updatedAtMs)
-                    gen
+            val existingTags = database.userTagDao().getAllTagsIncludingDeleted()
+            val blankTagUuids = existingTags.filter { it.tagUuid.isBlank() }
+            if (blankTagUuids.isNotEmpty()) {
+                database.withTransaction {
+                    for (tag in blankTagUuids) {
+                        database.userTagDao().updateTagUuid(tag.tagId, "tag-${tag.tagId}", tag.updatedAtMs)
+                    }
                 }
+            }
+            for (tag in existingTags) {
+                val uuid = tag.tagUuid.ifBlank { "tag-${tag.tagId}" }
                 tagUuidById[tag.tagId] = uuid
                 val st = TagState(
                     tagId = tag.tagId,
@@ -360,152 +565,273 @@ class PortableSnapshotSyncEngine(
                 seedLwwClock(lwwClocks, "tag:$uuid:isDeleted", tag.updatedAtMs)
             }
 
-            // 6a. Apply snapshot baseline incrementally per verified shard (no whole-snapshot RAM buffering)
+            // 6a. Stream & verify snapshot shards outside DB transactions; commit in short batches
             if (snapshotChanged) {
-                val snapshotMediaPaths = applyVerifiedSnapshotStreaming(
-                    manifest = manifest!!,
-                    backend = backend,
-                    libraryId = libraryId,
-                    hadPriorSnapshot = hadPriorSnapshot,
-                    now = now,
-                    lwwClocks = lwwClocks,
-                    pathByMediaKey = pathByMediaKey,
-                    tombstones = tombstones,
-                    albumsByUuid = albumsByUuid,
-                    albumUuidById = albumUuidById,
-                    tagsByUuid = tagsByUuid,
-                    tagsByNorm = tagsByNorm,
-                    tagUuidById = tagUuidById,
-                    tagUuidAliasForRefs = tagUuidAliasForRefs,
-                    pathsToPurge = pathsToPurge,
-                    touchedPaths = touchedPaths,
-                    syncedOnlinePaths = syncedOnlinePaths,
-                )
+                cleanupStaleStagingFiles(libraryId)
+                val preExistingLibPaths = collectAllMediaPathsForLibrary(libraryId)
+                val seenMediaPaths = LinkedHashSet<String>()
+                try {
+                    applyVerifiedSnapshotStreaming(
+                        manifest = manifest!!,
+                        backend = backend,
+                        libraryId = libraryId,
+                        alias = volume.alias,
+                        hadPriorSnapshot = hadPriorSnapshot,
+                        now = now,
+                        lwwClocks = lwwClocks,
+                        pathByMediaKey = pathByMediaKey,
+                        tombstones = tombstones,
+                        albumsByUuid = albumsByUuid,
+                        albumUuidById = albumUuidById,
+                        tagsByUuid = tagsByUuid,
+                        tagsByNorm = tagsByNorm,
+                        tagUuidById = tagUuidById,
+                        tagUuidAliasForRefs = tagUuidAliasForRefs,
+                        pathsToPurge = pathsToPurge,
+                        touchedPaths = touchedPaths,
+                        syncedOnlinePaths = syncedOnlinePaths,
+                        seenMediaPaths = seenMediaPaths,
+                    )
+                } catch (e: SnapshotIntegrityException) {
+                    val newlyInserted = seenMediaPaths - preExistingLibPaths
+                    if (newlyInserted.isNotEmpty()) {
+                        runCatching {
+                            mediaDeletionCoordinator.purge(newlyInserted, removeFromHomeSnapshot = true)
+                            database.withTransaction {
+                                val summaries = database.mediaDao().getDirectorySummaries()
+                                database.albumSnapshotDao().rebuildFromDirectorySummaries(
+                                    summaries = summaries,
+                                    version = clockMs(),
+                                    updatedAtMs = clockMs(),
+                                )
+                            }
+                        }
+                    }
+                    throw e
+                }
                 // Remove external items of this library no longer present in the new snapshot
-                val existingLibPaths = collectAllMediaPathsForLibrary(libraryId)
-                for (existingPath in existingLibPaths) {
-                    if (existingPath !in snapshotMediaPaths) {
+                for (existingPath in preExistingLibPaths) {
+                    if (existingPath !in seenMediaPaths) {
                         pathsToPurge += existingPath
                     }
                 }
             }
 
-            // 6b. Apply uncompacted patches in (createdAtMs, filename) order
-            val patchMediaPaths = LinkedHashSet<String>()
-            for (patch in uncompactedPatches) {
-                patchMediaPaths += applyTableSet(
+            ensureVolumeActive(libraryId)
+            onSyncProgress(
+                libraryId,
+                PortableSyncProgress(
                     libraryId = libraryId,
-                    tables = patch.tables,
-                    isPatch = true,
-                    now = now,
-                    lwwClocks = lwwClocks,
-                    pathByMediaKey = pathByMediaKey,
-                    tombstones = tombstones,
-                    albumsByUuid = albumsByUuid,
-                    albumUuidById = albumUuidById,
-                    tagsByUuid = tagsByUuid,
-                    tagsByNorm = tagsByNorm,
-                    tagUuidById = tagUuidById,
-                    tagUuidAliasForRefs = tagUuidAliasForRefs,
-                    pathsToPurge = pathsToPurge,
-                    touchedPaths = touchedPaths,
-                    syncedOnlinePaths = syncedOnlinePaths,
-                )
-            }
-            if (patchMediaPaths.isNotEmpty()) {
-                // Preserve active media introduced/updated by uncompacted patches across snapshot advances
-                // unless explicitly tombstoned in a snapshot/patch or purged by a later delta.
-                pathsToPurge.removeAll(patchMediaPaths - tombstones)
-            }
-
-            // Ensure volume media is marked online before deltas / FTS sync
-            database.mediaDao().setVolumeOnlineState(libraryId, true)
-
-            // 6c. Apply incremental deltas + any un-flushed local pending ops on read-only mounts
-            val allReplayOps = if (remainingPending.isEmpty()) {
-                sortedDeltaOps
-            } else {
-                PortableDeltaCodec.sortDeterministic(sortedDeltaOps + remainingPending)
-            }
-
-            for (op in allReplayOps) {
-                applyDeltaOp(
-                    op = op,
-                    libraryId = libraryId,
-                    lwwClocks = lwwClocks,
-                    pathByMediaKey = pathByMediaKey,
-                    albumsByUuid = albumsByUuid,
-                    albumUuidById = albumUuidById,
-                    tagsByUuid = tagsByUuid,
-                    tagsByNorm = tagsByNorm,
-                    tagUuidById = tagUuidById,
-                    tagUuidAliasForRefs = tagUuidAliasForRefs,
-                    pathsToPurge = pathsToPurge,
-                    touchedPaths = touchedPaths,
-                )
-            }
-
-            // 6d. Update cursors and volume sync state
-            for (cursor in updatedCursors) {
-                database.syncDeviceCursorDao().upsert(cursor)
-            }
-            database.libraryVolumeDao().setOnlineState(libraryId, true, now)
-            database.libraryVolumeDao().updateSyncState(
-                libraryId = libraryId,
-                snapshotVersion = manifest?.snapshotVersion ?: volume.lastSnapshotVersion,
-                patchesDigest = patchesDigest,
-                deltasDigest = deltasDigest,
-                flushedAtMs = now,
+                    alias = volume.alias,
+                    phase = PortableSyncProgress.SyncPhase.FINALIZING,
+                    stageLabel = "正在完成索引更新…",
+                    mediaReady = snapshotChanged,
+                ),
             )
 
-            // 6e. Rebuild FTS & home timeline projection in SQLite-safe chunks (lite indexes only non-AI columns via MediaEntity nulls)
+            // 6b–6d. Apply patches, deltas, cursors, and syncState atomically in a short DB-only transaction
+            database.withTransaction {
+                if (database.libraryVolumeDao().getById(libraryId) == null) {
+                    throw CancellationException("Volume $libraryId was removed during sync")
+                }
+
+                val patchMediaPaths = LinkedHashSet<String>()
+                for (patch in uncompactedPatches) {
+                    patchMediaPaths += applyTableSet(
+                        libraryId = libraryId,
+                        tables = patch.tables,
+                        isPatch = true,
+                        now = now,
+                        lwwClocks = lwwClocks,
+                        pathByMediaKey = pathByMediaKey,
+                        tombstones = tombstones,
+                        albumsByUuid = albumsByUuid,
+                        albumUuidById = albumUuidById,
+                        tagsByUuid = tagsByUuid,
+                        tagsByNorm = tagsByNorm,
+                        tagUuidById = tagUuidById,
+                        tagUuidAliasForRefs = tagUuidAliasForRefs,
+                        pathsToPurge = pathsToPurge,
+                        touchedPaths = touchedPaths,
+                        syncedOnlinePaths = syncedOnlinePaths,
+                    )
+                }
+                if (patchMediaPaths.isNotEmpty()) {
+                    // Preserve active media introduced/updated by uncompacted patches across snapshot advances
+                    // unless explicitly tombstoned in a snapshot/patch or purged by a later delta.
+                    pathsToPurge.removeAll(patchMediaPaths - tombstones)
+                }
+
+                // Ensure volume media is marked online before deltas / FTS sync
+                database.mediaDao().setVolumeOnlineState(libraryId, true)
+
+                // 6c. Apply incremental deltas + any un-flushed local pending ops on read-only mounts
+                val allReplayOps = if (remainingPending.isEmpty()) {
+                    sortedDeltaOps
+                } else {
+                    PortableDeltaCodec.sortDeterministic(sortedDeltaOps + remainingPending)
+                }
+
+                for (op in allReplayOps) {
+                    applyDeltaOp(
+                        op = op,
+                        libraryId = libraryId,
+                        lwwClocks = lwwClocks,
+                        pathByMediaKey = pathByMediaKey,
+                        albumsByUuid = albumsByUuid,
+                        albumUuidById = albumUuidById,
+                        tagsByUuid = tagsByUuid,
+                        tagsByNorm = tagsByNorm,
+                        tagUuidById = tagUuidById,
+                        tagUuidAliasForRefs = tagUuidAliasForRefs,
+                        pathsToPurge = pathsToPurge,
+                        touchedPaths = touchedPaths,
+                    )
+                }
+
+                // 6d. Update cursors and volume sync state
+                for (cursor in updatedCursors) {
+                    database.syncDeviceCursorDao().upsert(cursor)
+                }
+                database.libraryVolumeDao().setOnlineState(libraryId, true, now)
+                database.libraryVolumeDao().updateSyncState(
+                    libraryId = libraryId,
+                    snapshotVersion = manifest?.snapshotVersion ?: volume.lastSnapshotVersion,
+                    patchesDigest = patchesDigest,
+                    deltasDigest = deltasDigest,
+                    flushedAtMs = now,
+                )
+            }
+
+            // 6e. Rebuild FTS & home timeline projection in short chunked transactions
             val activeTouched = (touchedPaths - pathsToPurge).toList()
             if (activeTouched.isNotEmpty()) {
                 activeTouched.chunked(500).forEach { chunk ->
-                    database.mediaDao().syncFtsRowsFromMainTable(chunk)
-                    database.homeMediaSnapshotDao().upsertExternalFromCanonical(chunk)
+                    ensureVolumeActive(libraryId)
+                    database.withTransaction {
+                        database.mediaDao().syncFtsRowsFromMainTable(chunk)
+                        database.homeMediaSnapshotDao().upsertExternalFromCanonical(chunk)
+                    }
                 }
             }
             if (syncedOnlinePaths.isNotEmpty()) {
                 val activeSynced = (syncedOnlinePaths - pathsToPurge).toList()
                 if (activeSynced.isNotEmpty()) {
                     activeSynced.chunked(500).forEach { chunk ->
-                        database.homeMediaSnapshotDao().upsertExternalFromCanonical(chunk)
+                        ensureVolumeActive(libraryId)
+                        database.withTransaction {
+                            database.homeMediaSnapshotDao().upsertExternalFromCanonical(chunk)
+                        }
                     }
                 }
             }
 
             // Refresh directory snapshot for AlbumRepository tree
-            val summaries = database.mediaDao().getDirectorySummaries()
-            database.albumSnapshotDao().rebuildFromDirectorySummaries(
-                summaries = summaries,
-                version = now,
-                updatedAtMs = now,
-            )
-        }
+            ensureVolumeActive(libraryId)
+            database.withTransaction {
+                val summaries = database.mediaDao().getDirectorySummaries()
+                database.albumSnapshotDao().rebuildFromDirectorySummaries(
+                    summaries = summaries,
+                    version = now,
+                    updatedAtMs = now,
+                )
+            }
 
-        // 7. Route all purged paths through MediaDeletionCoordinator.purge (never mediaDao.deleteByPaths directly!)
-        if (pathsToPurge.isNotEmpty()) {
-            mediaDeletionCoordinator.purge(pathsToPurge, removeFromHomeSnapshot = true)
-            val summaries = database.mediaDao().getDirectorySummaries()
-            database.albumSnapshotDao().rebuildFromDirectorySummaries(
-                summaries = summaries,
-                version = clockMs(),
-                updatedAtMs = clockMs(),
-            )
-        }
+            // 7. Route all purged paths through MediaDeletionCoordinator.purge (never mediaDao.deleteByPaths directly!)
+            if (pathsToPurge.isNotEmpty()) {
+                ensureVolumeActive(libraryId)
+                mediaDeletionCoordinator.purge(pathsToPurge, removeFromHomeSnapshot = true)
+                database.withTransaction {
+                    val summaries = database.mediaDao().getDirectorySummaries()
+                    database.albumSnapshotDao().rebuildFromDirectorySummaries(
+                        summaries = summaries,
+                        version = clockMs(),
+                        updatedAtMs = clockMs(),
+                    )
+                }
+            }
 
-        // 8. Persist applied patch filenames
-        if (uncompactedPatches.isNotEmpty() || snapshotChanged) {
-            val nextApplied = (prevAppliedPatches + uncompactedPatches.map { it.filename })
-                .filterNot { it in compactedSet }
-                .toSet()
-            saveAppliedPatchIds(libraryId, nextApplied)
-        }
+            // 8. Persist applied patch filenames
+            if (uncompactedPatches.isNotEmpty() || snapshotChanged) {
+                val nextApplied = (prevAppliedPatches + uncompactedPatches.map { it.filename })
+                    .filterNot { it in compactedSet }
+                    .toSet()
+                saveAppliedPatchIds(libraryId, nextApplied)
+            }
 
-        CompactQuantizedVectorIndex.invalidate()
-        onVolumeUiRefresh(libraryId)
-        return VolumeSyncOutcome.Synced
+            CompactQuantizedVectorIndex.invalidate()
+            onVolumeUiRefresh(libraryId)
+            return VolumeSyncOutcome.Synced
+        } finally {
+            onSyncProgress(libraryId, null)
+        }
+    }
+
+    private suspend fun ensureVolumeActive(libraryId: String) {
+        currentCoroutineContext().ensureActive()
+        if (database.libraryVolumeDao().getById(libraryId) == null) {
+            throw CancellationException("Volume $libraryId was removed during sync")
+        }
+    }
+
+    private fun resolveStagingDir(): File {
+        val provided = stagingDirProvider()
+        val dir = provided ?: File(System.getProperty("java.io.tmpdir") ?: ".", "localalbum_portable_sync_staging")
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
+    private fun cleanupStaleStagingFiles(libraryId: String) {
+        runCatching {
+            val dir = stagingDirProvider() ?: return@runCatching
+            if (!dir.exists()) return@runCatching
+            val prefix = "shard_${libraryId}_"
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile && file.name.startsWith(prefix) && file.name.endsWith(".tmp")) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+    }
+
+    private suspend fun <T> withCancellableStream(
+        libraryId: String,
+        backend: StorageBackend,
+        relPath: String,
+        block: suspend (InputStream) -> T,
+    ): T {
+        val rawStream = backend.openInputStream(relPath)
+        val streamSet = activeStreams.computeIfAbsent(libraryId) { ConcurrentHashMap.newKeySet() }
+        streamSet.add(rawStream)
+        return try {
+            currentCoroutineContext().ensureActive()
+            rawStream.use { stream ->
+                block(stream)
+            }
+        } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
+            throw t
+        } finally {
+            streamSet.remove(rawStream)
+        }
+    }
+
+    private suspend fun readAllBytesCancellable(
+        libraryId: String,
+        backend: StorageBackend,
+        relPath: String,
+    ): ByteArray = withCancellableStream(libraryId, backend, relPath) { stream ->
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(STREAM_IO_BUFFER_BYTES)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val read = stream.read(buf)
+            if (read <= 0) break
+            out.write(buf, 0, read)
+        }
+        out.toByteArray()
     }
 
     override suspend fun purgeExternalTrashItems(
@@ -747,72 +1073,212 @@ class PortableSnapshotSyncEngine(
         )
     }
 
-    private suspend fun streamVerifiedShardBatches(
+    private suspend fun downloadAndVerifyShard(
+        libraryId: String,
         shard: SnapshotShardSpec,
         backend: StorageBackend,
-        batchSize: Int = STREAM_ROW_BATCH_SIZE,
-        parseJson: Boolean = true,
-        onBatch: suspend (List<JSONObject>) -> Unit,
-    ) {
+        parseJson: Boolean,
+        progressTracker: ShardProgressTracker?,
+        trackedFiles: MutableSet<File>,
+    ): VerifiedShardData {
         val digest = MessageDigest.getInstance("SHA-256")
         var actualBytes = 0L
         val buffer = ByteArray(STREAM_IO_BUFFER_BYTES)
-        val lineBuf = if (parseJson) ByteArrayOutputStream(512) else null
-        val batch = if (parseJson) ArrayList<JSONObject>(batchSize) else null
-        backend.openInputStream(shard.relPath).use { rawStream ->
-            val dis = DigestInputStream(BufferedInputStream(rawStream, STREAM_IO_BUFFER_BYTES), digest)
-            while (true) {
-                val read = dis.read(buffer)
-                if (read <= 0) break
-                actualBytes += read.toLong()
-                if (parseJson && lineBuf != null && batch != null) {
-                    var lineStart = 0
-                    for (i in 0 until read) {
-                        if (buffer[i] == '\n'.code.toByte()) {
-                            if (i > lineStart) {
-                                lineBuf.write(buffer, lineStart, i - lineStart)
-                            }
-                            val line = lineBuf.toByteArray().toString(StandardCharsets.UTF_8).trim()
-                            lineBuf.reset()
-                            if (line.isNotEmpty()) {
-                                batch += JSONObject(line)
-                                if (batch.size >= batchSize) {
-                                    onBatch(batch)
-                                    batch.clear()
-                                }
-                            }
-                            lineStart = i + 1
+
+        val stageToMemory = parseJson && shard.byteSize in 0L..IN_MEMORY_SHARD_STAGE_THRESHOLD_BYTES
+        val memoryOut = if (stageToMemory) {
+            ByteArrayOutputStream(shard.byteSize.toInt().coerceAtLeast(1024))
+        } else {
+            null
+        }
+        val stagingFile = if (parseJson && !stageToMemory) {
+            File(resolveStagingDir(), "shard_${libraryId}_${UUID.randomUUID()}.tmp").also {
+                trackedFiles.add(it)
+            }
+        } else {
+            null
+        }
+
+        try {
+            withCancellableStream(libraryId, backend, shard.relPath) { stream ->
+                if (stagingFile != null) {
+                    BufferedOutputStream(FileOutputStream(stagingFile), STREAM_IO_BUFFER_BYTES).use { fileOut ->
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = stream.read(buffer)
+                            if (read <= 0) break
+                            digest.update(buffer, 0, read)
+                            actualBytes += read.toLong()
+                            fileOut.write(buffer, 0, read)
+                            progressTracker?.addBytes(read.toLong())
                         }
                     }
-                    if (lineStart < read) {
-                        lineBuf.write(buffer, lineStart, read - lineStart)
+                } else {
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = stream.read(buffer)
+                        if (read <= 0) break
+                        digest.update(buffer, 0, read)
+                        actualBytes += read.toLong()
+                        if (memoryOut != null) {
+                            if (actualBytes > shard.byteSize) {
+                                throw SnapshotIntegrityException(
+                                    "Snapshot shard byteSize exceeded for ${shard.relPath}: expected=${shard.byteSize}, actual>$actualBytes",
+                                )
+                            }
+                            memoryOut.write(buffer, 0, read)
+                        }
+                        progressTracker?.addBytes(read.toLong())
+                    }
+                }
+            }
+
+            if (actualBytes != shard.byteSize) {
+                throw SnapshotIntegrityException(
+                    "Snapshot shard byteSize mismatch for ${shard.relPath}: expected=${shard.byteSize}, actual=$actualBytes",
+                )
+            }
+            val actualSha = digest.digest().toHexLower()
+            if (actualSha != shard.sha256) {
+                throw SnapshotIntegrityException(
+                    "Snapshot shard sha256 mismatch for ${shard.relPath}: expected=${shard.sha256}, actual=$actualSha",
+                )
+            }
+
+            progressTracker?.incrementShards()
+            return VerifiedShardData(
+                memoryBytes = memoryOut?.toByteArray(),
+                stagingFile = stagingFile,
+            )
+        } catch (t: Throwable) {
+            stagingFile?.let { file ->
+                trackedFiles.remove(file)
+                if (file.exists()) {
+                    runCatching { file.delete() }
+                }
+            }
+            throw t
+        }
+    }
+
+    private suspend fun parseVerifiedShardBatches(
+        verified: VerifiedShardData,
+        batchSize: Int = STREAM_ROW_BATCH_SIZE,
+        onBatch: suspend (List<JSONObject>) -> Unit,
+    ) {
+        val input: InputStream = when {
+            verified.memoryBytes != null -> ByteArrayInputStream(verified.memoryBytes)
+            verified.stagingFile != null -> BufferedInputStream(FileInputStream(verified.stagingFile), STREAM_IO_BUFFER_BYTES)
+            else -> return
+        }
+        val batch = ArrayList<JSONObject>(batchSize)
+        input.use { verifiedStream ->
+            BufferedReader(InputStreamReader(verifiedStream, StandardCharsets.UTF_8), STREAM_IO_BUFFER_BYTES).use { reader ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val rawLine = reader.readLine() ?: break
+                    val line = rawLine.trim()
+                    if (line.isNotEmpty()) {
+                        batch += JSONObject(line)
+                        if (batch.size >= batchSize) {
+                            onBatch(batch)
+                            batch.clear()
+                        }
                     }
                 }
             }
         }
-        if (parseJson && lineBuf != null && batch != null) {
-            if (lineBuf.size() > 0) {
-                val line = lineBuf.toByteArray().toString(StandardCharsets.UTF_8).trim()
-                lineBuf.reset()
-                if (line.isNotEmpty()) {
-                    batch += JSONObject(line)
+        if (batch.isNotEmpty()) {
+            onBatch(batch)
+            batch.clear()
+        }
+    }
+
+    private suspend fun streamPhaseShardsWithPrefetch(
+        libraryId: String,
+        phaseTasks: List<ShardTask>,
+        backend: StorageBackend,
+        progressTracker: ShardProgressTracker,
+        onVerifiedShard: suspend (ShardTask, VerifiedShardData) -> Unit,
+    ) {
+        if (phaseTasks.isEmpty()) return
+        val trackedFiles = ConcurrentHashMap.newKeySet<File>()
+        try {
+            if (phaseTasks.size == 1) {
+                val task = phaseTasks[0]
+                val verified = downloadAndVerifyShard(
+                    libraryId = libraryId,
+                    shard = task.shard,
+                    backend = backend,
+                    parseJson = task.parseJson,
+                    progressTracker = progressTracker,
+                    trackedFiles = trackedFiles,
+                )
+                try {
+                    verified.use { onVerifiedShard(task, it) }
+                } finally {
+                    verified.stagingFile?.let { trackedFiles.remove(it) }
+                }
+                return
+            }
+
+            coroutineScope {
+                val downloadPermits = Semaphore(SHARD_PREFETCH_CONCURRENCY)
+                val channel = Channel<Pair<ShardTask, Deferred<VerifiedShardData>>>(capacity = SHARD_PREFETCH_BUFFER)
+                val producer = launch(Dispatchers.IO) {
+                    try {
+                        for (task in phaseTasks) {
+                            currentCoroutineContext().ensureActive()
+                            downloadPermits.acquire()
+                            val deferred = async(Dispatchers.IO) {
+                                try {
+                                    downloadAndVerifyShard(
+                                        libraryId = libraryId,
+                                        shard = task.shard,
+                                        backend = backend,
+                                        parseJson = task.parseJson,
+                                        progressTracker = progressTracker,
+                                        trackedFiles = trackedFiles,
+                                    )
+                                } finally {
+                                    downloadPermits.release()
+                                }
+                            }
+                            channel.send(task to deferred)
+                        }
+                    } finally {
+                        channel.close()
+                    }
+                }
+
+                try {
+                    for ((task, deferred) in channel) {
+                        currentCoroutineContext().ensureActive()
+                        val verified = deferred.await()
+                        try {
+                            verified.use { onVerifiedShard(task, it) }
+                        } finally {
+                            verified.stagingFile?.let { trackedFiles.remove(it) }
+                        }
+                    }
+                    producer.join()
+                } catch (t: Throwable) {
+                    producer.cancel()
+                    throw t
                 }
             }
-            if (batch.isNotEmpty()) {
-                onBatch(batch)
-                batch.clear()
+        } finally {
+            trackedFiles.forEach { file ->
+                if (file.exists()) {
+                    runCatching { file.delete() }
+                }
             }
-        }
-        if (actualBytes != shard.byteSize) {
-            throw IOException("Snapshot shard byteSize mismatch for ${shard.relPath}: expected=${shard.byteSize}, actual=$actualBytes")
-        }
-        val actualSha = digest.digest().toHexLower()
-        if (actualSha != shard.sha256) {
-            throw IOException("Snapshot shard sha256 mismatch for ${shard.relPath}: expected=${shard.sha256}, actual=$actualSha")
+            trackedFiles.clear()
         }
     }
 
     private suspend fun loadUncompactedPatches(
+        libraryId: String,
         backend: StorageBackend,
         patchesEntries: List<String>,
         compactedPatches: Set<String>,
@@ -827,14 +1293,15 @@ class PortableSnapshotSyncEngine(
             val stat = backend.stat(relPath)
             var createdAtMs = stat?.modifiedAtMs ?: 0L
             val tables = LinkedHashMap<String, MutableList<JSONObject>>()
-            backend.openInputStream(relPath).use { rawStream ->
-                val streamMonitor = PatchZipStreamMonitor(BufferedInputStream(rawStream))
+            withCancellableStream(libraryId, backend, relPath) { stream ->
+                val streamMonitor = PatchZipStreamMonitor(BufferedInputStream(stream))
                 ZipInputStream(streamMonitor).use { zis ->
                     val seenEntryNames = HashSet<String>()
                     var entryCount = 0
                     var totalUncompressedBytes = 0L
 
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val entry = zis.nextEntry ?: break
                         entryCount++
                         if (entryCount > MAX_PATCH_ENTRIES) {
@@ -886,6 +1353,7 @@ class PortableSnapshotSyncEngine(
                                 val rows = tables.getOrPut(tableName) { mutableListOf() }
                                 val reader = BufferedReader(InputStreamReader(boundedEntryStream, StandardCharsets.UTF_8))
                                 while (true) {
+                                    currentCoroutineContext().ensureActive()
                                     val rawLine = reader.readLine() ?: break
                                     val cleaned = rawLine.trim()
                                     if (cleaned.isNotEmpty()) {
@@ -895,6 +1363,7 @@ class PortableSnapshotSyncEngine(
                             } else {
                                 val skipBuf = ByteArray(PATCH_SKIP_BUFFER_SIZE)
                                 while (boundedEntryStream.read(skipBuf) >= 0) {
+                                    currentCoroutineContext().ensureActive()
                                     // Drain boundedly so skipped non-table entries cannot hide a zip bomb
                                 }
                             }
@@ -920,6 +1389,7 @@ class PortableSnapshotSyncEngine(
         manifest: SnapshotManifestInfo,
         backend: StorageBackend,
         libraryId: String,
+        alias: String,
         hadPriorSnapshot: Boolean,
         now: Long,
         lwwClocks: MutableMap<String, Pair<Long, String>>,
@@ -934,89 +1404,136 @@ class PortableSnapshotSyncEngine(
         pathsToPurge: MutableSet<String>,
         touchedPaths: MutableSet<String>,
         syncedOnlinePaths: MutableSet<String>,
-    ): Set<String> {
-        val seenMediaPaths = LinkedHashSet<String>()
+        seenMediaPaths: MutableSet<String>,
+    ) {
         val shardsByTable = LinkedHashMap<String, MutableList<SnapshotShardSpec>>()
         for (shard in manifest.shards) {
             shardsByTable.getOrPut(shard.name) { mutableListOf() }.add(shard)
         }
+
+        val activeShards = manifest.shards.filterNot { isLite && it.name in AI_ONLY_TABLES }
+        val totalBytes = activeShards.sumOf { it.byteSize.coerceAtLeast(0L) }
+        val totalShards = activeShards.size
+
+        val phaseATasks = ArrayList<ShardTask>()
+        val phaseBTasks = ArrayList<ShardTask>()
+        for (tableName in CANONICAL_STREAM_TABLE_ORDER) {
+            if (isLite && tableName in AI_ONLY_TABLES) continue
+            val tableShards = shardsByTable[tableName].orEmpty()
+            if (tableShards.isEmpty()) continue
+            val targetList = if (tableName in CORE_BROWSE_TABLES) phaseATasks else phaseBTasks
+            val parseJson = tableName != "fts"
+            tableShards.forEachIndexed { idx, shard ->
+                targetList += ShardTask(
+                    tableName = tableName,
+                    shard = shard,
+                    parseJson = parseJson,
+                    isLastShardOfTable = idx == tableShards.lastIndex,
+                )
+            }
+        }
+        // Verify any trailing unknown shards declared in manifest so tampering still fails closed.
+        for (shard in manifest.shards) {
+            if (shard.name in CANONICAL_STREAM_TABLE_ORDER) continue
+            if (isLite && shard.name in AI_ONLY_TABLES) continue
+            phaseBTasks += ShardTask(
+                tableName = shard.name,
+                shard = shard,
+                parseJson = false,
+                isLastShardOfTable = true,
+            )
+        }
+
+        val progressTracker = ShardProgressTracker(
+            libraryId = libraryId,
+            alias = alias,
+            totalBytes = totalBytes,
+            totalShards = totalShards,
+            onProgress = onSyncProgress,
+        )
+        progressTracker.phase = PortableSyncProgress.SyncPhase.SYNCING_MEDIA
+        progressTracker.stageLabel = "正在同步媒体目录…"
+        progressTracker.emit(force = true)
 
         val incomingAlbumIdToUuid = HashMap<Long, String>()
         val incomingTagIdToUuid = HashMap<Long, String>()
         val supersededTagUuids = HashMap<String, Long>()
         val deletedFacePaths = HashSet<String>()
         val clearedVideoSpaceKeys = HashSet<Pair<String, String>>()
+        val albumRows = ArrayList<JSONObject>()
+        val tagRows = ArrayList<JSONObject>()
 
-        for (tableName in CANONICAL_STREAM_TABLE_ORDER) {
-            val tableShards = shardsByTable[tableName].orEmpty()
-            if (tableShards.isEmpty()) continue
-            if (isLite && tableName in AI_ONLY_TABLES) {
-                continue
-            }
-            when (tableName) {
+        streamPhaseShardsWithPrefetch(
+            libraryId = libraryId,
+            phaseTasks = phaseATasks,
+            backend = backend,
+            progressTracker = progressTracker,
+        ) { task, verified ->
+            when (task.tableName) {
                 "custom_albums" -> {
-                    val albumRows = ArrayList<JSONObject>()
-                    for (shard in tableShards) {
-                        streamVerifiedShardBatches(shard, backend, parseJson = true) { batch ->
-                            albumRows.addAll(batch)
-                        }
+                    parseVerifiedShardBatches(verified) { batch ->
+                        albumRows.addAll(batch)
                     }
-                    if (albumRows.isNotEmpty()) {
-                        applyCustomAlbumsTable(
-                            albumRows = albumRows,
-                            isPatch = false,
-                            now = now,
-                            lwwClocks = lwwClocks,
-                            albumsByUuid = albumsByUuid,
-                            albumUuidById = albumUuidById,
-                            incomingAlbumIdToUuid = incomingAlbumIdToUuid,
-                        )
+                    if (task.isLastShardOfTable && albumRows.isNotEmpty()) {
+                        ensureVolumeActive(libraryId)
+                        database.withTransaction {
+                            applyCustomAlbumsTable(
+                                albumRows = albumRows,
+                                isPatch = false,
+                                now = now,
+                                lwwClocks = lwwClocks,
+                                albumsByUuid = albumsByUuid,
+                                albumUuidById = albumUuidById,
+                                incomingAlbumIdToUuid = incomingAlbumIdToUuid,
+                            )
+                        }
+                        albumRows.clear()
                     }
                 }
 
                 "user_tags" -> {
-                    val tagRows = ArrayList<JSONObject>()
-                    for (shard in tableShards) {
-                        streamVerifiedShardBatches(shard, backend, parseJson = true) { batch ->
-                            tagRows.addAll(batch)
-                        }
+                    parseVerifiedShardBatches(verified) { batch ->
+                        tagRows.addAll(batch)
                     }
-                    if (tagRows.isNotEmpty()) {
-                        applyUserTagsTable(
-                            tagRows = tagRows,
-                            isPatch = false,
-                            now = now,
-                            lwwClocks = lwwClocks,
-                            tagsByUuid = tagsByUuid,
-                            tagsByNorm = tagsByNorm,
-                            tagUuidById = tagUuidById,
-                            tagUuidAliasForRefs = tagUuidAliasForRefs,
-                            touchedPaths = touchedPaths,
-                            incomingTagIdToUuid = incomingTagIdToUuid,
-                            supersededTagUuids = supersededTagUuids,
+                    if (task.isLastShardOfTable && tagRows.isNotEmpty()) {
+                        ensureVolumeActive(libraryId)
+                        database.withTransaction {
+                            applyUserTagsTable(
+                                tagRows = tagRows,
+                                isPatch = false,
+                                now = now,
+                                lwwClocks = lwwClocks,
+                                tagsByUuid = tagsByUuid,
+                                tagsByNorm = tagsByNorm,
+                                tagUuidById = tagUuidById,
+                                tagUuidAliasForRefs = tagUuidAliasForRefs,
+                                touchedPaths = touchedPaths,
+                                incomingTagIdToUuid = incomingTagIdToUuid,
+                                supersededTagUuids = supersededTagUuids,
+                            )
+                        }
+                        tagRows.clear()
+                    }
+                }
+
+                "deletion_tombstones" -> {
+                    parseVerifiedShardBatches(verified) { batch ->
+                        ensureVolumeActive(libraryId)
+                        applyDeletionTombstonesBatch(
+                            rows = batch,
+                            libraryId = libraryId,
+                            pathByMediaKey = pathByMediaKey,
+                            tombstones = tombstones,
+                            pathsToPurge = pathsToPurge,
                         )
                     }
                 }
 
-                "fts" -> {
-                    // Verify sha256 + byteSize without JSON allocations; FTS is rebuilt from media_items at Step 6e.
-                    for (shard in tableShards) {
-                        streamVerifiedShardBatches(shard, backend, parseJson = false) {}
-                    }
-                }
-
                 else -> {
-                    for (shard in tableShards) {
-                        streamVerifiedShardBatches(shard, backend, parseJson = true) { batch ->
-                            when (tableName) {
-                                "deletion_tombstones" -> applyDeletionTombstonesBatch(
-                                    rows = batch,
-                                    libraryId = libraryId,
-                                    pathByMediaKey = pathByMediaKey,
-                                    tombstones = tombstones,
-                                    pathsToPurge = pathsToPurge,
-                                )
-
+                    parseVerifiedShardBatches(verified) { batch ->
+                        ensureVolumeActive(libraryId)
+                        database.withTransaction {
+                            when (task.tableName) {
                                 "media" -> applyMediaBatch(
                                     mediaRows = batch,
                                     libraryId = libraryId,
@@ -1050,55 +1567,6 @@ class PortableSnapshotSyncEngine(
                                     incomingTagIdToUuid = incomingTagIdToUuid,
                                     touchedPaths = touchedPaths,
                                 )
-
-                                "face_cluster_meta" -> applyFaceClusterMetaBatch(batch, now)
-                                "face_cluster_prototypes" -> applyFaceClusterPrototypesBatch(batch, now)
-                                "face_cluster_tags" -> applyFaceClusterTagsBatch(batch, now)
-                                "faces" -> applyFacesBatch(
-                                    faceRows = batch,
-                                    libraryId = libraryId,
-                                    isPatch = false,
-                                    now = now,
-                                    pathByMediaKey = pathByMediaKey,
-                                    tombstones = tombstones,
-                                    touchedPaths = touchedPaths,
-                                    deletedFacePaths = deletedFacePaths,
-                                )
-
-                                "embeddings" -> applyEmbeddingsBatch(
-                                    embeddingRows = batch,
-                                    libraryId = libraryId,
-                                    isPatch = false,
-                                    now = now,
-                                    pathByMediaKey = pathByMediaKey,
-                                    tombstones = tombstones,
-                                )
-
-                                "video_segment_embeddings" -> applyVideoSegmentEmbeddingsBatch(
-                                    segRows = batch,
-                                    libraryId = libraryId,
-                                    isPatch = false,
-                                    hadPriorSnapshot = hadPriorSnapshot,
-                                    pathByMediaKey = pathByMediaKey,
-                                    tombstones = tombstones,
-                                    clearedVideoSpaceKeys = clearedVideoSpaceKeys,
-                                )
-
-                                "analysis_state" -> applyAnalysisStateBatch(
-                                    stateRows = batch,
-                                    libraryId = libraryId,
-                                    now = now,
-                                    pathByMediaKey = pathByMediaKey,
-                                    tombstones = tombstones,
-                                )
-
-                                "feature_store" -> applyFeatureStoreBatch(
-                                    featureRows = batch,
-                                    libraryId = libraryId,
-                                    now = now,
-                                    pathByMediaKey = pathByMediaKey,
-                                    tombstones = tombstones,
-                                )
                             }
                         }
                     }
@@ -1106,14 +1574,128 @@ class PortableSnapshotSyncEngine(
             }
         }
 
-        // Verify any trailing unknown shards declared in manifest so tampering still fails closed.
-        for (shard in manifest.shards) {
-            if (shard.name in CANONICAL_STREAM_TABLE_ORDER) continue
-            if (isLite && shard.name in AI_ONLY_TABLES) continue
-            streamVerifiedShardBatches(shard, backend, parseJson = false) {}
-        }
+        val preliminaryPublished = maybePublishPreliminaryMedia(
+            libraryId = libraryId,
+            now = now,
+            hasRemainingShards = phaseBTasks.isNotEmpty(),
+            syncedOnlinePaths = syncedOnlinePaths,
+            pathsToPurge = pathsToPurge,
+            progressTracker = progressTracker,
+        )
 
-        return seenMediaPaths
+        if (phaseBTasks.isNotEmpty()) {
+            progressTracker.phase = PortableSyncProgress.SyncPhase.SYNCING_AI
+            progressTracker.stageLabel = if (preliminaryPublished) {
+                "照片已可浏览 · 正在同步 AI 索引"
+            } else {
+                "正在同步 AI 索引…"
+            }
+            progressTracker.mediaReady = preliminaryPublished
+            progressTracker.emit(force = true)
+
+            streamPhaseShardsWithPrefetch(
+                libraryId = libraryId,
+                phaseTasks = phaseBTasks,
+                backend = backend,
+                progressTracker = progressTracker,
+            ) { task, verified ->
+                if (!task.parseJson) return@streamPhaseShardsWithPrefetch
+                parseVerifiedShardBatches(verified) { batch ->
+                    ensureVolumeActive(libraryId)
+                    database.withTransaction {
+                        when (task.tableName) {
+                            "face_cluster_meta" -> applyFaceClusterMetaBatch(batch, now)
+                            "face_cluster_prototypes" -> applyFaceClusterPrototypesBatch(batch, now)
+                            "face_cluster_tags" -> applyFaceClusterTagsBatch(batch, now)
+                            "faces" -> applyFacesBatch(
+                                faceRows = batch,
+                                libraryId = libraryId,
+                                isPatch = false,
+                                now = now,
+                                pathByMediaKey = pathByMediaKey,
+                                tombstones = tombstones,
+                                touchedPaths = touchedPaths,
+                                deletedFacePaths = deletedFacePaths,
+                            )
+
+                            "embeddings" -> applyEmbeddingsBatch(
+                                embeddingRows = batch,
+                                libraryId = libraryId,
+                                isPatch = false,
+                                now = now,
+                                pathByMediaKey = pathByMediaKey,
+                                tombstones = tombstones,
+                            )
+
+                            "video_segment_embeddings" -> applyVideoSegmentEmbeddingsBatch(
+                                segRows = batch,
+                                libraryId = libraryId,
+                                isPatch = false,
+                                hadPriorSnapshot = hadPriorSnapshot,
+                                pathByMediaKey = pathByMediaKey,
+                                tombstones = tombstones,
+                                clearedVideoSpaceKeys = clearedVideoSpaceKeys,
+                            )
+
+                            "analysis_state" -> applyAnalysisStateBatch(
+                                stateRows = batch,
+                                libraryId = libraryId,
+                                now = now,
+                                pathByMediaKey = pathByMediaKey,
+                                tombstones = tombstones,
+                            )
+
+                            "feature_store" -> applyFeatureStoreBatch(
+                                featureRows = batch,
+                                libraryId = libraryId,
+                                now = now,
+                                pathByMediaKey = pathByMediaKey,
+                                tombstones = tombstones,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun maybePublishPreliminaryMedia(
+        libraryId: String,
+        now: Long,
+        hasRemainingShards: Boolean,
+        syncedOnlinePaths: Set<String>,
+        pathsToPurge: Set<String>,
+        progressTracker: ShardProgressTracker,
+    ): Boolean {
+        if (!hasRemainingShards) return false
+        val activeSynced = (syncedOnlinePaths - pathsToPurge).toList()
+        if (activeSynced.isEmpty()) return false
+        ensureVolumeActive(libraryId)
+        database.withTransaction {
+            database.libraryVolumeDao().setOnlineState(libraryId, true, now)
+            database.mediaDao().setVolumeOnlineState(libraryId, true)
+        }
+        activeSynced.chunked(500).forEach { chunk ->
+            ensureVolumeActive(libraryId)
+            database.withTransaction {
+                database.homeMediaSnapshotDao().upsertExternalFromCanonical(chunk)
+            }
+        }
+        ensureVolumeActive(libraryId)
+        database.withTransaction {
+            val summaries = database.mediaDao().getDirectorySummaries()
+            database.albumSnapshotDao().rebuildFromDirectorySummaries(
+                summaries = summaries,
+                version = now,
+                updatedAtMs = now,
+            )
+        }
+        onPreliminaryMediaReady(libraryId)
+        progressTracker.phase = PortableSyncProgress.SyncPhase.SYNCING_AI
+        progressTracker.stageLabel = "照片已可浏览 · 正在同步 AI 索引"
+        progressTracker.mediaReady = true
+        progressTracker.emit(force = true)
+        return true
     }
 
     private suspend fun applyTableSet(
@@ -3667,9 +4249,22 @@ class PortableSnapshotSyncEngine(
 
     companion object {
         private const val SQL_CHUNK = 400
-        private const val STREAM_ROW_BATCH_SIZE = 400
-        private const val STREAM_IO_BUFFER_BYTES = 64 * 1024
+        private const val STREAM_ROW_BATCH_SIZE = 2000
+        private const val STREAM_IO_BUFFER_BYTES = 256 * 1024
+        private const val IN_MEMORY_SHARD_STAGE_THRESHOLD_BYTES = 256L * 1024L
+        private const val SHARD_PREFETCH_CONCURRENCY = 3
+        private const val SHARD_PREFETCH_BUFFER = 2
+        private const val PROGRESS_EMIT_INTERVAL_NANOS = 150_000_000L
+        private const val SPEED_WINDOW_NANOS = 500_000_000L
         private const val PENDING_FLUSH_BATCH = 500
+        private val CORE_BROWSE_TABLES = setOf(
+            "deletion_tombstones",
+            "media",
+            "custom_albums",
+            "custom_album_media",
+            "user_tags",
+            "media_tag_refs",
+        )
         private val CANONICAL_STREAM_TABLE_ORDER = listOf(
             "deletion_tombstones",
             "media",

@@ -55,6 +55,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -108,9 +109,11 @@ import com.renyxin.localalbum.ui.components.AddToCustomAlbumDialog
 import com.renyxin.localalbum.ui.components.DisplayMenuOption
 import com.renyxin.localalbum.ui.components.DisplayMenuSection
 import com.renyxin.localalbum.ui.components.DisplayOptionsButton
+import com.renyxin.localalbum.ui.components.PortableSyncStatusCard
 import com.renyxin.localalbum.ui.components.TagColorDot
 import com.renyxin.localalbum.ui.components.TagCreateEditDialog
 import com.renyxin.localalbum.ui.components.TagPickerDialog
+import com.renyxin.localalbum.ui.components.formatSyncProgressDetail
 import com.renyxin.localalbum.ui.shareMultipleMediaFiles
 import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
 import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
@@ -142,6 +145,7 @@ internal fun PhotosTab(
     val smartTagAvailability by viewModel.smartTagAvailability.collectAsStateWithLifecycle()
     val customAlbumTree by viewModel.customAlbumTree.collectAsStateWithLifecycle()
     val libraryVolumes by viewModel.libraryVolumes.collectAsStateWithLifecycle()
+    val activePortableSyncs by viewModel.activePortableSyncs.collectAsStateWithLifecycle()
     val hasOnlineExternalMedia by viewModel.hasOnlineExternalMedia.collectAsStateWithLifecycle()
     val dualBackedUpPaths by viewModel.dualBackedUpPaths.collectAsStateWithLifecycle()
 
@@ -303,6 +307,7 @@ internal fun PhotosTab(
             pipelineState = pipelineState,
             itemCount = pagedItems.itemCount,
             refresh = pagedItems.loadState.refresh.toHomeRefreshState(),
+            hasActiveExternalSync = activePortableSyncs.isNotEmpty(),
         )
     } else {
         HomeContentMode.GRID
@@ -310,6 +315,14 @@ internal fun PhotosTab(
 
     when (contentMode) {
         HomeContentMode.GRID -> Unit
+        HomeContentMode.SYNCING_EXTERNAL -> {
+            ExternalSyncingState(
+                activeSyncs = activePortableSyncs,
+                onNavigateToSettings = onNavigateToSettings,
+                modifier = modifier,
+            )
+            return
+        }
         HomeContentMode.BUILDING -> {
             HomeBuildingState(pipelineState = pipelineState, modifier = modifier)
             return
@@ -356,6 +369,15 @@ internal fun PhotosTab(
                 onNavigateToEditionDestination = onNavigateToEditionDestination,
                 onNavigateToRecommendations = onNavigateToRecommendations,
             )
+            activePortableSyncs.forEach { sync ->
+                PortableSyncStatusCard(
+                    progress = sync,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = LocalAlbumSpacing.Medium, vertical = 4.dp)
+                        .testTag("home_portable_sync_banner_${sync.libraryId}"),
+                )
+            }
             UnifiedHomeTagAndDensityBar(
                 userTags = userTags,
                 smartTagAvailability = smartTagAvailability,
@@ -736,15 +758,17 @@ private fun UnifiedHomeTagAndDensityBar(
 
 internal enum class HomeRefreshState { LOADING, ERROR, NOT_LOADING }
 
-internal enum class HomeContentMode { GRID, BUILDING, LOADING, ERROR, EMPTY }
+internal enum class HomeContentMode { GRID, SYNCING_EXTERNAL, BUILDING, LOADING, ERROR, EMPTY }
 
-/** 已加载项目最高优先；首次门禁仅在真实已启动/请求的流水线构建时覆盖空态。 */
+/** 已加载项目最高优先；外置库首次同步中优先展示同步进度而非空态。 */
 internal fun resolveHomeContentMode(
     pipelineState: LibraryPipelineState,
     itemCount: Int,
     refresh: HomeRefreshState,
+    hasActiveExternalSync: Boolean = false,
 ): HomeContentMode = when {
     itemCount > 0 -> HomeContentMode.GRID
+    hasActiveExternalSync -> HomeContentMode.SYNCING_EXTERNAL
     !pipelineState.hasPublishedBaseline && (
         pipelineState.hasStartedOrRequestedScan ||
             pipelineState.activeRunId != null && (
@@ -755,6 +779,72 @@ internal fun resolveHomeContentMode(
     refresh == HomeRefreshState.LOADING -> HomeContentMode.LOADING
     refresh == HomeRefreshState.ERROR -> HomeContentMode.ERROR
     else -> HomeContentMode.EMPTY
+}
+
+@Composable
+private fun ExternalSyncingState(
+    activeSyncs: List<com.renyxin.localalbum.core.portable.PortableSyncProgress>,
+    onNavigateToSettings: () -> Unit,
+    modifier: Modifier,
+) {
+    val primary = activeSyncs.firstOrNull()
+    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = LocalAlbumSpacing.Large),
+            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+        ) {
+            CircularProgressIndicator()
+            Spacer(Modifier.height(LocalAlbumSpacing.XSmall))
+            Text(
+                text = if (primary != null) "正在同步「${primary.alias}」" else "正在同步外置库索引",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+            )
+            if (primary != null) {
+                Text(
+                    text = primary.stageLabel,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    textAlign = TextAlign.Center,
+                )
+                val detail = formatSyncProgressDetail(primary)
+                if (detail.isNotEmpty()) {
+                    Text(
+                        text = detail,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (primary.totalBytes > 0L || primary.totalShards > 0) {
+                    LinearProgressIndicator(
+                        progress = { primary.fraction },
+                        modifier = Modifier
+                            .fillMaxWidth(0.75f)
+                            .padding(top = 4.dp),
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth(0.75f)
+                            .padding(top = 4.dp),
+                    )
+                }
+            }
+            Text(
+                text = "照片目录同步完成后会立刻显示，随后在后台补齐人脸与语义搜索索引。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            TextButton(onClick = onNavigateToSettings) {
+                Text("管理外置卷")
+            }
+        }
+    }
 }
 
 private fun LoadState.toHomeRefreshState(): HomeRefreshState = when (this) {

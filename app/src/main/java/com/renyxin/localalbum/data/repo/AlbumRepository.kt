@@ -2853,6 +2853,26 @@ class AlbumRepository(
             .map { it.values.sortedBy { lease -> lease.alias } }
             .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
+    private val _activePortableSyncs =
+        MutableStateFlow<Map<String, com.renyxin.localalbum.core.portable.PortableSyncProgress>>(emptyMap())
+    val activePortableSyncs: StateFlow<List<com.renyxin.localalbum.core.portable.PortableSyncProgress>> =
+        _activePortableSyncs
+            .map { it.values.sortedBy { sync -> sync.alias } }
+            .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    fun updatePortableSyncProgress(
+        libraryId: String,
+        progress: com.renyxin.localalbum.core.portable.PortableSyncProgress?,
+    ) {
+        val current = _activePortableSyncs.value.toMutableMap()
+        if (progress == null) {
+            current.remove(libraryId)
+        } else {
+            current[libraryId] = progress
+        }
+        _activePortableSyncs.value = current
+    }
+
     fun updatePortableLease(
         libraryId: String,
         lease: com.renyxin.localalbum.core.portable.PortableLeaseStatus?,
@@ -2948,6 +2968,7 @@ class AlbumRepository(
         metadata: com.renyxin.localalbum.core.portable.PortableLibraryProbe.LibraryMetadata? = null,
         initializeIfMissing: Boolean = false,
         aliasOverride: String? = null,
+        syncInBackground: Boolean = false,
     ): com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity = withContext(Dispatchers.IO) {
         val probe = requireNotNull(portableLibraryProbe) { "PortableLibraryProbe 未初始化" }
         var credKey: String? = null
@@ -3024,7 +3045,30 @@ class AlbumRepository(
                     storageBackendRegistry?.register(realBackend)
                 }
             }
-            onSyncVolumeNow?.invoke(volume.libraryId)
+            if (syncInBackground) {
+                updatePortableSyncProgress(
+                    volume.libraryId,
+                    com.renyxin.localalbum.core.portable.PortableSyncProgress(
+                        libraryId = volume.libraryId,
+                        alias = volume.alias,
+                        phase = com.renyxin.localalbum.core.portable.PortableSyncProgress.SyncPhase.CONNECTING,
+                        stageLabel = "准备同步外置库索引…",
+                    ),
+                )
+                scope.launch {
+                    try {
+                        onSyncVolumeNow?.invoke(volume.libraryId)
+                    } finally {
+                        if (_activePortableSyncs.value[volume.libraryId]?.phase ==
+                            com.renyxin.localalbum.core.portable.PortableSyncProgress.SyncPhase.CONNECTING
+                        ) {
+                            updatePortableSyncProgress(volume.libraryId, null)
+                        }
+                    }
+                }
+            } else {
+                onSyncVolumeNow?.invoke(volume.libraryId)
+            }
             volume
         } finally {
             if (!persisted && credKey != null) {
@@ -3265,6 +3309,12 @@ class AlbumRepository(
             database?.libraryVolumeDao()?.setClearThumbsOnDisconnect(libraryId, enabled)
         }
 
+    suspend fun onExternalVolumeMediaReady(libraryId: String) = withContext(Dispatchers.IO) {
+        reloadAlbumTreeFromSnapshot()
+        refreshStats()
+        resetRecommendationPoolForVolumeChange()
+    }
+
     suspend fun onExternalVolumeMounted(libraryId: String) = withContext(Dispatchers.IO) {
         com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
         reloadAlbumTreeFromSnapshot()
@@ -3322,6 +3372,7 @@ class AlbumRepository(
         libraryId: String,
         clearExternalThumbs: Boolean,
     ) = withContext(Dispatchers.IO) {
+        updatePortableSyncProgress(libraryId, null)
         val db = database
         if (db != null) {
             db.withTransaction {
@@ -3357,6 +3408,20 @@ class AlbumRepository(
     suspend fun removeVolumeCompletely(libraryId: String) = withContext(Dispatchers.IO) {
         val db = database
         val volume = db?.libraryVolumeDao()?.getById(libraryId)
+
+        // Cancel in-flight syncs and tear down active SMB sockets first so DB writes never block.
+        onVolumeRemoved?.invoke(libraryId)
+        updatePortableSyncProgress(libraryId, null)
+        updatePortableLease(libraryId, null)
+
+        if (db != null) {
+            db.withTransaction {
+                db.libraryVolumeDao().deleteById(libraryId)
+                db.syncDeviceCursorDao().deleteByLibrary(libraryId)
+                db.pendingPortableDeltaDao().deleteByLibrary(libraryId)
+            }
+        }
+
         clearExternalThumbCache(libraryId)
 
         var afterPath = ""
@@ -3372,13 +3437,14 @@ class AlbumRepository(
             if (chunk.size < MediaDeletionCoordinator.CHUNK_SIZE) break
         }
 
-        onVolumeRemoved?.invoke(libraryId)
-
         if (db != null) {
             db.withTransaction {
-                db.libraryVolumeDao().deleteById(libraryId)
-                db.syncDeviceCursorDao().deleteByLibrary(libraryId)
-                db.pendingPortableDeltaDao().deleteByLibrary(libraryId)
+                val summaries = db.mediaDao().getDirectorySummaries()
+                db.albumSnapshotDao().rebuildFromDirectorySummaries(
+                    summaries = summaries,
+                    version = System.currentTimeMillis(),
+                    updatedAtMs = System.currentTimeMillis(),
+                )
             }
         }
 

@@ -39,8 +39,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.renyxin.localalbum.core.portable.PortableLeaseStatus
+import com.renyxin.localalbum.core.portable.PortableSyncProgress
 import com.renyxin.localalbum.data.repo.AlbumSyncState
 import kotlinx.coroutines.delay
+import java.util.Locale
 
 @Composable
 fun AlbumSyncStatusBanner(
@@ -48,6 +50,7 @@ fun AlbumSyncStatusBanner(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
     activeLeases: List<PortableLeaseStatus> = emptyList(),
+    activeSyncs: List<PortableSyncProgress> = emptyList(),
 ) {
     // "相册已更新"每个应用会话只展示一次（首次进入相册页）；软件内来回切换 Tab
     // 不再重复弹出。其余状态（检查中/更新中/失败）始终如实展示。
@@ -67,6 +70,15 @@ fun AlbumSyncStatusBanner(
         else -> true
     }
     Column(modifier = modifier.fillMaxWidth()) {
+        activeSyncs.forEach { sync ->
+            PortableSyncStatusCard(
+                progress = sync,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("portable_sync_banner_${sync.libraryId}"),
+            )
+        }
         activeLeases.forEach { lease ->
             Surface(
                 modifier = Modifier
@@ -181,6 +193,94 @@ fun AlbumSyncStatusBanner(
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun PortableSyncStatusCard(
+    progress: PortableSyncProgress,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (progress.mediaReady) {
+                            "「${progress.alias}」已可浏览"
+                        } else {
+                            "正在同步「${progress.alias}」"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                    Text(
+                        text = progress.stageLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                    )
+                }
+                val detail = formatSyncProgressDetail(progress)
+                if (detail.isNotEmpty()) {
+                    Text(
+                        text = detail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            if (progress.totalBytes > 0L || progress.totalShards > 0) {
+                LinearProgressIndicator(
+                    progress = { progress.fraction },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+        }
+    }
+}
+
+internal fun formatSyncProgressDetail(progress: PortableSyncProgress): String {
+    val base = when {
+        progress.totalBytes > 0L -> {
+            val doneMb = progress.completedBytes / (1024.0 * 1024.0)
+            val totalMb = progress.totalBytes / (1024.0 * 1024.0)
+            val pct = (progress.fraction * 100f).toInt().coerceIn(0, 100)
+            if (totalMb >= 1.0) {
+                String.format(Locale.US, "%.1f / %.1f MB · %d%%", doneMb, totalMb, pct)
+            } else {
+                val doneKb = progress.completedBytes / 1024.0
+                val totalKb = progress.totalBytes / 1024.0
+                String.format(Locale.US, "%.0f / %.0f KB · %d%%", doneKb, totalKb, pct)
+            }
+        }
+        progress.totalShards > 0 -> {
+            val pct = (progress.fraction * 100f).toInt().coerceIn(0, 100)
+            "${progress.completedShards}/${progress.totalShards} · $pct%"
+        }
+        else -> ""
+    }
+    val speed = when {
+        progress.bytesPerSec >= 1024L * 1024L ->
+            String.format(Locale.US, "%.1f MB/s", progress.bytesPerSec / (1024.0 * 1024.0))
+        progress.bytesPerSec >= 1024L ->
+            String.format(Locale.US, "%.0f KB/s", progress.bytesPerSec / 1024.0)
+        else -> ""
+    }
+    return when {
+        base.isNotEmpty() && speed.isNotEmpty() -> "$base · $speed"
+        speed.isNotEmpty() -> speed
+        else -> base
     }
 }
 

@@ -3,6 +3,7 @@ package com.renyxin.localalbum.core.portable
 import android.app.Application
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.Room
+import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex
@@ -35,12 +36,17 @@ import com.renyxin.localalbum.data.repo.AlbumRepository
 import com.renyxin.localalbum.data.repo.MediaDeletionCoordinator
 import com.renyxin.localalbum.data.repo.SettingsRepository
 import com.renyxin.localalbum.edition.EditionConfiguration
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -60,11 +66,15 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -1928,6 +1938,327 @@ class PortableDeltaSyncTest {
         assertTrue("Tampered trailing shard must fail closed, got=$outcome", outcome is VolumeSyncOutcome.Failed)
         assertNull("Transaction rollback must leave zero committed media rows", db.mediaDao().getByFilePathLight(photoPath))
         assertNull(db.libraryVolumeDao().getById(libId)?.lastSnapshotVersion)
+    }
+
+    @Test
+    fun `progressive media commit is visible and DB writes are unblocked while AI shard is blocked on network`() = runBlocking {
+        val libId = "lib-progressive"
+        val baseBackend = InMemoryStorageBackend(libId, writableState = false)
+        db.libraryVolumeDao().upsert(
+            LibraryVolumeEntity(libraryId = libId, alias = "ProgressiveDisk", transportKind = LibraryVolumeEntity.TRANSPORT_SMB),
+        )
+        val snapshotDir = ".localalbum/snapshots/v_800_0001"
+        val spaceId = "sem:prog_space"
+        val photoPath = MediaLocator.toExternalPath(libId, "DCIM/visible_early.jpg")
+
+        val mediaBytes = JSONObject().apply {
+            put("filePath", photoPath)
+            put("fileName", "visible_early.jpg")
+            put("relativePath", "DCIM/visible_early.jpg")
+            put("mediaType", "IMAGE")
+            put("mediaKey", "mk-prog-1")
+            put("syncTier", "PC_HIGH")
+        }.toString().plus("\n").toByteArray(StandardCharsets.UTF_8)
+
+        val embB64 = Base64.getEncoder().encodeToString(EmbeddingCodec.encode(floatArrayOf(0.8f, 0.6f, 0f, 0f)))
+        val embBytes = JSONObject().apply {
+            put("filePath", photoPath)
+            put("mediaKey", "mk-prog-1")
+            put("spaceId", spaceId)
+            put("providerId", "pc")
+            put("modelId", "xlmr")
+            put("modelVersion", 1)
+            put("dimension", 4)
+            put("codecId", EmbeddingCodec.CODEC_ID)
+            put("embeddingB64", embB64)
+            put("syncTier", "PC_HIGH")
+        }.toString().plus("\n").toByteArray(StandardCharsets.UTF_8)
+
+        baseBackend.putBytes("$snapshotDir/media_001.ndjson", mediaBytes)
+        baseBackend.putBytes("$snapshotDir/embeddings_001.ndjson", embBytes)
+        baseBackend.putText(
+            VolumeMountMonitor.MANIFEST_CURRENT_JSON_REL,
+            JSONObject().apply {
+                put("libraryId", libId)
+                put("snapshotVersion", "v_800_0001")
+                put("snapshotDir", snapshotDir)
+                put("createdAtMs", 800L)
+                put(
+                    "shards",
+                    JSONArray()
+                        .put(
+                            JSONObject().apply {
+                                put("name", "media")
+                                put("relPath", "$snapshotDir/media_001.ndjson")
+                                put("sha256", sha256Hex(mediaBytes))
+                                put("byteSize", mediaBytes.size.toLong())
+                                put("recordCount", 1)
+                            },
+                        )
+                        .put(
+                            JSONObject().apply {
+                                put("name", "embeddings")
+                                put("relPath", "$snapshotDir/embeddings_001.ndjson")
+                                put("sha256", sha256Hex(embBytes))
+                                put("byteSize", embBytes.size.toLong())
+                                put("recordCount", 1)
+                            },
+                        ),
+                )
+            }.toString(),
+        )
+
+        val aiShardEntered = CompletableDeferred<Unit>()
+        val releaseAiShard = CompletableDeferred<Unit>()
+        val gatingBackend = object : StorageBackend by baseBackend {
+            override suspend fun openInputStream(relPath: String): InputStream {
+                if (relPath.endsWith("embeddings_001.ndjson")) {
+                    aiShardEntered.complete(Unit)
+                    releaseAiShard.await()
+                }
+                return baseBackend.openInputStream(relPath)
+            }
+        }
+
+        val preliminaryReadyCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val progressEvents = CopyOnWriteArrayList<PortableSyncProgress?>()
+        val engine = PortableSnapshotSyncEngine(
+            database = db,
+            storageBackendRegistry = registry,
+            mediaDeletionCoordinator = coordinator,
+            prefsStore = prefsStore,
+            isLite = false,
+            onPreliminaryMediaReady = { preliminaryReadyCount.incrementAndGet() },
+            onSyncProgress = { _, p -> progressEvents.add(p) },
+            stagingDirProvider = { tempFolder.newFolder("prog_stage_${System.nanoTime()}") },
+        )
+
+        val syncDeferred = async(Dispatchers.IO) {
+            engine.mountAndSync(db.libraryVolumeDao().getById(libId)!!, gatingBackend)
+        }
+
+        withTimeout(3_000L) { aiShardEntered.await() }
+
+        // While embeddings shard is blocked on network, Phase A media is already committed and visible!
+        assertNotNull("Media row must be committed before AI shards finish", db.mediaDao().getByFilePathLight(photoPath))
+        assertNotNull("Home snapshot row must be visible before AI shards finish", db.homeMediaSnapshotDao().getByPath(photoPath))
+        assertEquals(1, preliminaryReadyCount.get())
+        assertTrue(
+            "Expected SYNCING_AI progress with mediaReady=true",
+            progressEvents.any { it != null && it.phase == PortableSyncProgress.SyncPhase.SYNCING_AI && it.mediaReady },
+        )
+
+        // Independent Room write transaction must complete immediately without blocking on SMB download.
+        withTimeout(2_000L) {
+            db.withTransaction {
+                db.userTagDao().insertTag(
+                    UserTagEntity(
+                        name = "UnblockedTag",
+                        normalizedName = "unblockedtag",
+                        tagUuid = "tag-unblocked",
+                        createdAtMs = 10L,
+                        updatedAtMs = 10L,
+                    ),
+                )
+            }
+        }
+        assertNotNull(db.userTagDao().getByUuid("tag-unblocked"))
+
+        releaseAiShard.complete(Unit)
+        val outcome = withTimeout(5_000L) { syncDeferred.await() }
+        assertEquals(VolumeSyncOutcome.Synced, outcome)
+        assertNotNull(db.embeddingDao().getByFilePathInSpace(photoPath, spaceId))
+        assertEquals("v_800_0001", db.libraryVolumeDao().getById(libId)?.lastSnapshotVersion)
+        assertNull("Sync progress must be cleared on completion", progressEvents.lastOrNull())
+    }
+
+    @Test
+    fun `cancelActiveSync aborts blocked shard download promptly and clears sync progress`() = runBlocking {
+        val libId = "lib-cancel-shard"
+        val baseBackend = InMemoryStorageBackend(libId, writableState = false)
+        db.libraryVolumeDao().upsert(
+            LibraryVolumeEntity(libraryId = libId, alias = "SlowDisk", transportKind = LibraryVolumeEntity.TRANSPORT_SMB),
+        )
+        val snapshotDir = ".localalbum/snapshots/v_801_0001"
+        val dummyBytes = """{"filePath":"ext://$libId/a.jpg"}"""
+            .plus("\n")
+            .toByteArray(StandardCharsets.UTF_8)
+        baseBackend.putText(
+            VolumeMountMonitor.MANIFEST_CURRENT_JSON_REL,
+            JSONObject().apply {
+                put("libraryId", libId)
+                put("snapshotVersion", "v_801_0001")
+                put("snapshotDir", snapshotDir)
+                put("createdAtMs", 801L)
+                put(
+                    "shards",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("name", "media")
+                            put("relPath", "$snapshotDir/media.ndjson")
+                            put("sha256", sha256Hex(dummyBytes))
+                            put("byteSize", dummyBytes.size.toLong())
+                            put("recordCount", 1)
+                        },
+                    ),
+                )
+            }.toString(),
+        )
+
+        val readStarted = CompletableDeferred<Unit>()
+        val closedLatch = CountDownLatch(1)
+        val blockingBackend = object : StorageBackend by baseBackend {
+            override suspend fun openInputStream(relPath: String): InputStream {
+                if (relPath.endsWith("media.ndjson")) {
+                    return object : InputStream() {
+                        override fun read(): Int {
+                            readStarted.complete(Unit)
+                            closedLatch.await(10, TimeUnit.SECONDS)
+                            throw IOException("stream closed on cancel")
+                        }
+                        override fun read(b: ByteArray, off: Int, len: Int): Int = read()
+                        override fun close() {
+                            closedLatch.countDown()
+                        }
+                    }
+                }
+                return baseBackend.openInputStream(relPath)
+            }
+        }
+
+        val progressEvents = CopyOnWriteArrayList<PortableSyncProgress?>()
+        val engine = PortableSnapshotSyncEngine(
+            database = db,
+            storageBackendRegistry = registry,
+            mediaDeletionCoordinator = coordinator,
+            prefsStore = prefsStore,
+            onSyncProgress = { _, p -> progressEvents.add(p) },
+        )
+
+        val syncJob = launch(Dispatchers.IO) {
+            engine.mountAndSync(db.libraryVolumeDao().getById(libId)!!, blockingBackend)
+        }
+
+        withTimeout(3_000L) { readStarted.await() }
+        engine.cancelActiveSync(libId)
+
+        withTimeout(2_000L) { syncJob.join() }
+        assertTrue("Sync job must be cancelled", syncJob.isCancelled)
+        assertNull("Sync progress must be cleared after cancel", progressEvents.lastOrNull())
+        assertNull(db.libraryVolumeDao().getById(libId)?.lastSnapshotVersion)
+    }
+
+    @Test
+    fun `phase B prefetches multiple shards concurrently while applying them in canonical order and cleaning staging files`() = runBlocking {
+        val libId = "lib-parallel-prefetch"
+        val baseBackend = InMemoryStorageBackend(libId, writableState = false)
+        db.libraryVolumeDao().upsert(
+            LibraryVolumeEntity(libraryId = libId, alias = "FastNAS", transportKind = LibraryVolumeEntity.TRANSPORT_SMB),
+        )
+        val snapshotDir = ".localalbum/snapshots/v_900_0001"
+        val spaceId = "sem:parallel_space"
+        val photo1 = MediaLocator.toExternalPath(libId, "DCIM/p1.jpg")
+        val photo2 = MediaLocator.toExternalPath(libId, "DCIM/p2.jpg")
+
+        val mediaBytes = listOf(
+            JSONObject().apply {
+                put("filePath", photo1); put("fileName", "p1.jpg"); put("relativePath", "DCIM/p1.jpg")
+                put("mediaType", "IMAGE"); put("mediaKey", "mk-par-1"); put("syncTier", "PC_HIGH")
+            },
+            JSONObject().apply {
+                put("filePath", photo2); put("fileName", "p2.jpg"); put("relativePath", "DCIM/p2.jpg")
+                put("mediaType", "IMAGE"); put("mediaKey", "mk-par-2"); put("syncTier", "PC_HIGH")
+            },
+        ).joinToString("") { it.toString() + "\n" }.toByteArray(StandardCharsets.UTF_8)
+
+        // Pad both Phase B shards past 256 KB so they exercise disk staging + parallel cleanup.
+        val facePadding = "x".repeat(300 * 1024)
+        val facesBytes = JSONObject().apply {
+            put("filePath", photo1); put("mediaKey", "mk-par-1"); put("faceKey", "fk-par-1")
+            put("clusterUuid", "clu-par"); put("personName", "Carol")
+            put("boxLeft", 0.1); put("boxTop", 0.1); put("boxRight", 0.3); put("boxBottom", 0.3)
+            put("embedding", "0.1,0.2"); put("syncTier", "PC_HIGH"); put("_pad", facePadding)
+        }.toString().plus("\n").toByteArray(StandardCharsets.UTF_8)
+
+        val embB64 = Base64.getEncoder().encodeToString(EmbeddingCodec.encode(floatArrayOf(0.6f, 0.8f, 0f, 0f)))
+        val embPadding = "y".repeat(300 * 1024)
+        val embBytes = JSONObject().apply {
+            put("filePath", photo2); put("mediaKey", "mk-par-2"); put("spaceId", spaceId)
+            put("providerId", "pc"); put("modelId", "xlmr"); put("modelVersion", 1); put("dimension", 4)
+            put("codecId", EmbeddingCodec.CODEC_ID); put("embeddingB64", embB64)
+            put("syncTier", "PC_HIGH"); put("_pad", embPadding)
+        }.toString().plus("\n").toByteArray(StandardCharsets.UTF_8)
+
+        baseBackend.putBytes("$snapshotDir/media_001.ndjson", mediaBytes)
+        baseBackend.putBytes("$snapshotDir/faces_001.ndjson", facesBytes)
+        baseBackend.putBytes("$snapshotDir/embeddings_001.ndjson", embBytes)
+        baseBackend.putText(
+            VolumeMountMonitor.MANIFEST_CURRENT_JSON_REL,
+            JSONObject().apply {
+                put("libraryId", libId)
+                put("snapshotVersion", "v_900_0001")
+                put("snapshotDir", snapshotDir)
+                put("createdAtMs", 900L)
+                put(
+                    "shards",
+                    JSONArray()
+                        .put(
+                            JSONObject().apply {
+                                put("name", "media"); put("relPath", "$snapshotDir/media_001.ndjson")
+                                put("sha256", sha256Hex(mediaBytes)); put("byteSize", mediaBytes.size.toLong()); put("recordCount", 2)
+                            },
+                        )
+                        .put(
+                            JSONObject().apply {
+                                put("name", "faces"); put("relPath", "$snapshotDir/faces_001.ndjson")
+                                put("sha256", sha256Hex(facesBytes)); put("byteSize", facesBytes.size.toLong()); put("recordCount", 1)
+                            },
+                        )
+                        .put(
+                            JSONObject().apply {
+                                put("name", "embeddings"); put("relPath", "$snapshotDir/embeddings_001.ndjson")
+                                put("sha256", sha256Hex(embBytes)); put("byteSize", embBytes.size.toLong()); put("recordCount", 1)
+                            },
+                        ),
+                )
+            }.toString(),
+        )
+
+        // Barrier proves BOTH Phase B shards enter openInputStream concurrently (serial would deadlock & timeout).
+        val bothPhaseBEntered = CountDownLatch(2)
+        val parallelBackend = object : StorageBackend by baseBackend {
+            override suspend fun openInputStream(relPath: String): InputStream {
+                if (relPath.endsWith("faces_001.ndjson") || relPath.endsWith("embeddings_001.ndjson")) {
+                    bothPhaseBEntered.countDown()
+                    assertTrue(
+                        "Expected Phase B shards to prefetch concurrently",
+                        bothPhaseBEntered.await(5, TimeUnit.SECONDS),
+                    )
+                }
+                return baseBackend.openInputStream(relPath)
+            }
+        }
+
+        val stagingDir = tempFolder.newFolder("parallel_stage_${System.nanoTime()}")
+        val engine = PortableSnapshotSyncEngine(
+            database = db,
+            storageBackendRegistry = registry,
+            mediaDeletionCoordinator = coordinator,
+            prefsStore = prefsStore,
+            isLite = false,
+            stagingDirProvider = { stagingDir },
+        )
+
+        val outcome = withTimeout(10_000L) {
+            engine.mountAndSync(db.libraryVolumeDao().getById(libId)!!, parallelBackend)
+        }
+        assertEquals(VolumeSyncOutcome.Synced, outcome)
+        assertEquals(listOf("fk-par-1"), db.faceDao().getByFilePath(photo1).mapNotNull { it.faceKey })
+        assertNotNull(db.embeddingDao().getByFilePathInSpace(photo2, spaceId))
+        assertEquals("v_900_0001", db.libraryVolumeDao().getById(libId)?.lastSnapshotVersion)
+
+        val leftovers = stagingDir.listFiles().orEmpty().filter { it.name.endsWith(".tmp") }
+        assertTrue("Expected zero leftover staging .tmp files, found=$leftovers", leftovers.isEmpty())
     }
 
     private fun buildZipBytes(entries: Map<String, ByteArray>): ByteArray {

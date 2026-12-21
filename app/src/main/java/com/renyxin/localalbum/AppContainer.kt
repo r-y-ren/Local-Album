@@ -925,6 +925,15 @@ class AppContainer(context: Context) {
             onLeaseObserved = { libraryId, lease ->
                 albumRepository.updatePortableLease(libraryId, lease)
             },
+            onPreliminaryMediaReady = { libraryId ->
+                albumRepository.onExternalVolumeMediaReady(libraryId)
+            },
+            onSyncProgress = { libraryId, progress ->
+                albumRepository.updatePortableSyncProgress(libraryId, progress)
+            },
+            stagingDirProvider = {
+                java.io.File(appContext.cacheDir, "portable_sync_staging")
+            },
         )
 
     val modelSelectionCoordinator: ModelSelectionCoordinator by lazy {
@@ -957,6 +966,9 @@ class AppContainer(context: Context) {
         },
     ).apply {
         setFullSyncDelegate(portableSnapshotSyncEngine)
+        setCancelSyncDelegate { libraryId ->
+            portableSnapshotSyncEngine.cancelActiveSync(libraryId)
+        }
     }
 
     fun startVolumeMountMonitoring() {

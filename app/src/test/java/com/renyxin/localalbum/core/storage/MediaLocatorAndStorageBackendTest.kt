@@ -712,8 +712,8 @@ class MediaLocatorAndStorageBackendTest {
 
         assertEquals(0, smbConfig.soTimeout)
         assertEquals(mobileConfig.readTimeoutMs, smbConfig.transactTimeout)
-        assertEquals(128 * 1024, smbConfig.readBufferSize)
-        assertEquals(128 * 1024, smbConfig.writeBufferSize)
+        assertEquals(SmbjSessionFactory.SMB_READ_BUFFER_BYTES, smbConfig.readBufferSize)
+        assertEquals(SmbjSessionFactory.SMB_WRITE_BUFFER_BYTES, smbConfig.writeBufferSize)
     }
 
     @Test
@@ -772,6 +772,68 @@ class MediaLocatorAndStorageBackendTest {
         pool.evictShare(endpoint)
         assertEquals(0, pool.idleSessionCount(endpoint))
         assertEquals(listOf("closeImmediate:permits=1"), events)
+        pool.close()
+    }
+
+    @Test
+    fun smbConnectionPool_evictShareCloseActive_closesLeasedSessionAndRestoresPermits() = runBlocking {
+        val events = mutableListOf<String>()
+        val endpoint = SmbShareKey(host = "192.168.8.1", port = 445, share = "ActiveEvict")
+        lateinit var pool: SmbConnectionPool
+        pool = SmbConnectionPool(
+            config = SmbPoolConfig(maxSessionsPerShare = 1, retryBackoffMs = listOf(1L)),
+            sessionFactory = object : SmbSessionFactory {
+                override fun openSession(
+                    endpoint: SmbShareKey,
+                    password: CharArray?,
+                    config: SmbPoolConfig,
+                ): SmbShareSession = object : SmbShareSession {
+                    private val closedFlag = AtomicBoolean(false)
+                    override val isConnected: Boolean get() = !closedFlag.get()
+                    override fun fileExists(shareRelPosix: String): Boolean = false
+                    override fun folderExists(shareRelPosix: String): Boolean = true
+                    override fun stat(shareRelPosix: String, reportedRelPath: String): StorageFileStat? = null
+                    override fun list(shareRelDirPosix: String, baseReportedDir: String): List<StorageEntry> = emptyList()
+                    override fun mkdirs(shareRelDirPosix: String) = Unit
+                    override fun openInputStream(shareRelPosix: String): InputStream = ByteArrayInputStream(ByteArray(0))
+                    override fun openRandomAccess(shareRelPosix: String): SeekableMediaReader {
+                        throw UnsupportedOperationException()
+                    }
+                    override fun writeFile(shareRelPosix: String, writer: (OutputStream) -> Unit) = Unit
+                    override fun renameReplacing(fromShareRelPosix: String, toShareRelPosix: String) = Unit
+                    override fun appendLine(shareRelPosix: String, line: String) = Unit
+                    override fun deleteFile(shareRelPosix: String): Boolean = false
+                    override fun probeWritable(probeShareRelPosix: String): Boolean = true
+                    override fun close() {
+                        closedFlag.set(true)
+                        events.add("close")
+                    }
+                    override fun closeImmediate() {
+                        closedFlag.set(true)
+                        events.add("closeImmediate")
+                    }
+                }
+            },
+            sleeper = {},
+        )
+
+        val lease = pool.acquireLease(endpoint)
+        assertEquals(0, pool.availablePermits(endpoint))
+
+        // Default evictShare does not kill active leased session
+        pool.evictShare(endpoint)
+        assertTrue(events.isEmpty())
+        assertTrue(lease.session.isConnected)
+
+        // closeActive = true force-closes the active leased session immediately
+        pool.evictShare(endpoint, closeActive = true)
+        assertEquals(listOf("closeImmediate"), events)
+        assertFalse(lease.session.isConnected)
+
+        // Releasing the invalidated lease restores permits without returning dead session to idle
+        lease.release(invalidate = false)
+        assertEquals(1, pool.availablePermits(endpoint))
+        assertEquals(0, pool.idleSessionCount(endpoint))
         pool.close()
     }
 

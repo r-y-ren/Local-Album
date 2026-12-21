@@ -80,12 +80,16 @@ class AlbumViewModel(
     val activePortableLeases: StateFlow<List<com.renyxin.localalbum.core.portable.PortableLeaseStatus>> =
         repository.activePortableLeases
 
+    val activePortableSyncs: StateFlow<List<com.renyxin.localalbum.core.portable.PortableSyncProgress>> =
+        repository.activePortableSyncs
+
     private val _dualBackedUpPaths = MutableStateFlow<Set<String>>(emptySet())
     val dualBackedUpPaths: StateFlow<Set<String>> = _dualBackedUpPaths.asStateFlow()
 
     sealed interface ProbeUiState {
         data object Idle : ProbeUiState
         data object Probing : ProbeUiState
+        data class Claiming(val alias: String) : ProbeUiState
         data class Result(
             val candidate: com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeCandidate,
             val probeResult: com.renyxin.localalbum.core.portable.PortableLibraryProbe.ProbeResult,
@@ -1260,6 +1264,10 @@ class AlbumViewModel(
         aliasOverride: String? = null,
     ) {
         viewModelScope.launch {
+            val pendingAlias = aliasOverride?.trim()?.takeIf { it.isNotEmpty() }
+                ?: metadata?.alias?.takeIf { it.isNotBlank() }
+                ?: "外置库"
+            _probeUiState.value = ProbeUiState.Claiming(pendingAlias)
             try {
                 val volume = repository.claimOrMergePortableCandidate(
                     candidate = candidate,
@@ -1267,6 +1275,7 @@ class AlbumViewModel(
                     metadata = metadata,
                     initializeIfMissing = initializeIfMissing,
                     aliasOverride = aliasOverride,
+                    syncInBackground = true,
                 )
                 _probeUiState.value = ProbeUiState.Claimed(volume)
             } catch (t: Throwable) {

@@ -35,6 +35,7 @@ import com.renyxin.localalbum.data.prefs.SettingsStore
 import com.renyxin.localalbum.data.repo.AlbumRepository
 import com.renyxin.localalbum.data.repo.MediaDeletionCoordinator
 import com.renyxin.localalbum.data.repo.SettingsRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,7 +46,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -798,6 +801,125 @@ class VolumeMountMonitorTest {
         assertEquals(0, pool.idleSessionCount(endpoint))
         assertTrue("Expected idle SMB session to be closed", sessionClosed.get() >= 1)
         assertNull(registry.getBackend(libId))
+
+        monitor.close()
+        monitorScope.cancel()
+        pool.close()
+        repo.dispose()
+    }
+
+    @Test
+    fun removeVolumeCompletely_whileSmbSyncBlockedInFlight_cancelsSyncForceClosesActiveSmbSessionAndDeletesPromptly() = runBlocking {
+        val libId = "lib-smb-blocked-remove"
+        val host = "192.168.1.91"
+        val share = "huge_library"
+        val extPath = "ext://$libId/Trip/img.jpg"
+        val sessionClosedImmediately = CompletableDeferred<Unit>()
+        val syncEntered = CompletableDeferred<Unit>()
+        val syncCancelled = CompletableDeferred<Unit>()
+
+        val pool = SmbConnectionPool(
+            config = SmbPoolConfig(maxSessionsPerShare = 1, retryBackoffMs = listOf(1L)),
+            sessionFactory = object : SmbSessionFactory {
+                override fun openSession(
+                    endpoint: SmbShareKey,
+                    password: CharArray?,
+                    config: SmbPoolConfig,
+                ): SmbShareSession = object : SmbShareSession {
+                    @Volatile
+                    private var closedFlag = false
+                    override val isConnected: Boolean get() = !closedFlag
+                    override fun fileExists(shareRelPosix: String): Boolean = false
+                    override fun folderExists(shareRelPosix: String): Boolean = true
+                    override fun stat(shareRelPosix: String, reportedRelPath: String): StorageFileStat? = null
+                    override fun list(shareRelDirPosix: String, baseReportedDir: String): List<StorageEntry> = emptyList()
+                    override fun mkdirs(shareRelDirPosix: String) = Unit
+                    override fun openInputStream(shareRelPosix: String): InputStream = ByteArrayInputStream(ByteArray(0))
+                    override fun openRandomAccess(shareRelPosix: String): SeekableMediaReader {
+                        throw UnsupportedOperationException()
+                    }
+                    override fun writeFile(shareRelPosix: String, writer: (OutputStream) -> Unit) = Unit
+                    override fun renameReplacing(fromShareRelPosix: String, toShareRelPosix: String) = Unit
+                    override fun appendLine(shareRelPosix: String, line: String) = Unit
+                    override fun deleteFile(shareRelPosix: String): Boolean = false
+                    override fun probeWritable(probeShareRelPosix: String): Boolean = true
+                    override fun closeImmediate() {
+                        closedFlag = true
+                        sessionClosedImmediately.complete(Unit)
+                    }
+                    override fun close() {
+                        closedFlag = true
+                    }
+                }
+            },
+            sleeper = {},
+        )
+
+        val endpoint = SmbShareKey(host = host, port = 445, share = share)
+        val volume = LibraryVolumeEntity(
+            libraryId = libId,
+            alias = "Blocked NAS",
+            transportKind = LibraryVolumeEntity.TRANSPORT_SMB,
+            smbHost = host,
+            smbPort = 445,
+            smbShare = share,
+            isOnline = true,
+        )
+        db.libraryVolumeDao().upsert(volume)
+        insertExternalMedia(libId, extPath, "ext://$libId/Trip", isOnline = true)
+        registry.register(SmbStorageBackend(volume = volume, pool = pool))
+
+        val monitorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val monitor = VolumeMountMonitor(
+            context = context,
+            database = db,
+            prefsStore = prefsStore,
+            storageBackendRegistry = registry,
+            smbConnectionPool = pool,
+            monitorScope = monitorScope,
+            tcpProbe = TcpProbe { _, _, _ -> true },
+            syncExecutor = VolumeSyncExecutor { _, _ ->
+                val lease = pool.acquireLease(endpoint)
+                try {
+                    syncEntered.complete(Unit)
+                    CompletableDeferred<Unit>().await()
+                    VolumeSyncOutcome.Synced
+                } catch (c: CancellationException) {
+                    syncCancelled.complete(Unit)
+                    throw c
+                } finally {
+                    lease.release(invalidate = true)
+                }
+            },
+        )
+        val repo = AlbumRepository(
+            settingsRepository = settingsRepo,
+            mediaDao = db.mediaDao(),
+            database = db,
+            mediaDeletionCoordinator = MediaDeletionCoordinator(db, "full"),
+            onVolumeRemoved = { removedId -> monitor.onVolumeRemoved(removedId) },
+        )
+
+        val syncLaunch = monitorScope.launch {
+            monitor.triggerProbeNow(libId, StorageChannel.SMB)
+        }
+        withTimeout(3_000L) { syncEntered.await() }
+        assertEquals(0, pool.availablePermits(endpoint))
+
+        withTimeout(3_000L) {
+            repo.removeVolumeCompletely(libId)
+        }
+
+        withTimeout(2_000L) {
+            sessionClosedImmediately.await()
+            syncCancelled.await()
+            syncLaunch.join()
+        }
+
+        assertNull(db.libraryVolumeDao().getById(libId))
+        assertNull(db.mediaDao().getByFilePathLight(extPath))
+        assertNull(registry.getBackend(libId))
+        assertEquals(1, pool.availablePermits(endpoint))
 
         monitor.close()
         monitorScope.cancel()

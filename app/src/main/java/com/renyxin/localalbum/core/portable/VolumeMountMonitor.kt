@@ -53,6 +53,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.coroutineContext
 
 sealed interface VolumeSyncOutcome {
     data object FastReconnected : VolumeSyncOutcome
@@ -142,12 +143,16 @@ class VolumeMountMonitor(
 
     private val debounceLock = Any()
     private val debounceJobs = ConcurrentHashMap<Pair<String, StorageChannel?>, Job>()
+    private val activeVolumeJobs = ConcurrentHashMap<String, MutableSet<Job>>()
     private val volumeMutexes = ConcurrentHashMap<String, Mutex>()
     private val lastProbeAtMs = ConcurrentHashMap<String, Long>()
     private val lastTransportFailureProbeAtMs = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var fullSyncDelegate: VolumeSyncExecutor? = fullSyncDelegate
+
+    @Volatile
+    private var cancelSyncDelegate: ((String) -> Unit)? = null
 
     @Volatile
     private var customSyncExecutor: VolumeSyncExecutor? = syncExecutor
@@ -171,6 +176,10 @@ class VolumeMountMonitor(
 
     fun setFullSyncDelegate(delegate: VolumeSyncExecutor) {
         fullSyncDelegate = delegate
+    }
+
+    fun setCancelSyncDelegate(delegate: (String) -> Unit) {
+        cancelSyncDelegate = delegate
     }
 
     fun start() {
@@ -311,12 +320,30 @@ class VolumeMountMonitor(
     suspend fun onVolumeRemoved(libraryId: String) {
         cancelDebounceJobsForLibrary(libraryId)
         lastProbeAtMs.remove(libraryId)
+        lastTransportFailureProbeAtMs.remove(libraryId)
+
+        val volumeBeforeCancel = runCatching { database.libraryVolumeDao().getById(libraryId) }.getOrNull()
+        // Tear down active SMB sockets and cancel running/queued sync jobs BEFORE acquiring mutex
+        // so any blocked SMB network read exits immediately.
+        evictSmbShare(volumeBeforeCancel, closeActive = true)
+        storageBackendRegistry.unregister(libraryId, null)
+        cancelSyncDelegate?.invoke(libraryId)
+        val selfJob = coroutineContext[Job]
+        activeVolumeJobs[libraryId]?.toList().orEmpty().forEach { job ->
+            if (job !== selfJob) {
+                job.cancel(CancellationException("Volume $libraryId removed"))
+            }
+        }
+
         val mutex = mutexFor(libraryId)
         mutex.withLock {
+            cancelDebounceJobsForLibrary(libraryId)
             val volume = runCatching { database.libraryVolumeDao().getById(libraryId) }.getOrNull()
-            evictSmbShare(volume)
+                ?: volumeBeforeCancel
+            evictSmbShare(volume, closeActive = true)
             storageBackendRegistry.unregister(libraryId, null)
         }
+        activeVolumeJobs.remove(libraryId)
     }
 
     private fun cancelDebounceJobsForLibrary(libraryId: String) {
@@ -346,12 +373,26 @@ class VolumeMountMonitor(
 
     private suspend fun processSignalSerialized(signal: MountSignal) {
         if (closed.get()) return
+        val currentJob = coroutineContext[Job]
+        val jobSet = if (currentJob != null) {
+            activeVolumeJobs.computeIfAbsent(signal.libraryId) { ConcurrentHashMap.newKeySet() }.also {
+                it.add(currentJob)
+            }
+        } else {
+            null
+        }
         val mutex = mutexFor(signal.libraryId)
-        mutex.withLock {
-            if (closed.get()) return@withLock
-            when (signal) {
-                is MountSignal.ProbeAndMount -> handleMountProbe(signal.libraryId, signal.channelHint)
-                is MountSignal.Disconnect -> handleDisconnect(signal.libraryId, signal.channel)
+        try {
+            mutex.withLock {
+                if (closed.get()) return@withLock
+                when (signal) {
+                    is MountSignal.ProbeAndMount -> handleMountProbe(signal.libraryId, signal.channelHint)
+                    is MountSignal.Disconnect -> handleDisconnect(signal.libraryId, signal.channel)
+                }
+            }
+        } finally {
+            if (currentJob != null) {
+                jobSet?.remove(currentJob)
             }
         }
     }
@@ -516,7 +557,7 @@ class VolumeMountMonitor(
         val volume = database.libraryVolumeDao().getById(libraryId)
         if (channel != null) {
             if (channel == StorageChannel.SMB) {
-                evictSmbShare(volume)
+                evictSmbShare(volume, closeActive = true)
             }
             storageBackendRegistry.unregister(libraryId, channel)
             if (storageBackendRegistry.getBackend(libraryId) != null) {
@@ -524,7 +565,7 @@ class VolumeMountMonitor(
                 return
             }
         } else {
-            evictSmbShare(volume)
+            evictSmbShare(volume, closeActive = true)
             storageBackendRegistry.unregister(libraryId, null)
         }
 
@@ -541,7 +582,7 @@ class VolumeMountMonitor(
         onVolumeDisconnected(libraryId, clearThumbs)
     }
 
-    private fun evictSmbShare(volume: LibraryVolumeEntity?) {
+    private fun evictSmbShare(volume: LibraryVolumeEntity?, closeActive: Boolean = false) {
         val pool = smbConnectionPool ?: return
         val host = volume?.smbHost?.trim()?.takeIf { it.isNotEmpty() } ?: return
         val share = volume.smbShare?.trim()?.takeIf { it.isNotEmpty() } ?: return
@@ -552,7 +593,7 @@ class VolumeMountMonitor(
             username = volume.smbUsername,
             credentialKey = volume.smbCredentialKey,
         )
-        pool.evictShare(key)
+        pool.evictShare(key, closeActive = closeActive)
     }
 
     private fun createDefaultBackend(
@@ -598,6 +639,9 @@ class VolumeMountMonitor(
                         persistReadOnlyFlag(volume.libraryId, StorageChannel.SMB, readOnly)
                     },
                     onTransportFailure = { failedLibId, _ ->
+                        if (storageBackendRegistry.getBackend(failedLibId, StorageChannel.SMB) == null) {
+                            return@SmbStorageBackend
+                        }
                         val now = clockMs()
                         val prev = lastTransportFailureProbeAtMs[failedLibId]
                         if (prev == null || (now - prev) >= TRANSPORT_FAILURE_THROTTLE_MS) {
@@ -708,6 +752,10 @@ class VolumeMountMonitor(
             debounceJobs.values.forEach { it.cancel() }
             debounceJobs.clear()
         }
+        activeVolumeJobs.values.forEach { jobs ->
+            jobs.toList().forEach { it.cancel() }
+        }
+        activeVolumeJobs.clear()
         if (started.getAndSet(false)) {
             networkCallback?.let { cb ->
                 val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

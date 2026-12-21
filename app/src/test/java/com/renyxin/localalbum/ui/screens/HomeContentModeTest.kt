@@ -148,6 +148,38 @@ class HomeContentModeTest {
         )
     }
 
+    @Test
+    fun `active external sync without items shows syncing state instead of empty`() {
+        assertEquals(
+            HomeContentMode.SYNCING_EXTERNAL,
+            resolveHomeContentMode(
+                pipelineState = pipeline(
+                    stage = LibraryPipelineStage.READY,
+                    hasBaseline = true,
+                ),
+                itemCount = 0,
+                refresh = HomeRefreshState.NOT_LOADING,
+                hasActiveExternalSync = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `active external sync with loaded items preserves grid`() {
+        assertEquals(
+            HomeContentMode.GRID,
+            resolveHomeContentMode(
+                pipelineState = pipeline(
+                    stage = LibraryPipelineStage.READY,
+                    hasBaseline = true,
+                ),
+                itemCount = 12,
+                refresh = HomeRefreshState.NOT_LOADING,
+                hasActiveExternalSync = true,
+            ),
+        )
+    }
+
     private fun pipeline(
         stage: LibraryPipelineStage,
         hasBaseline: Boolean,

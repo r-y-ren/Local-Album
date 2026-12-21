@@ -692,6 +692,12 @@ open class SimulatedUserAppHarness(
             onLeaseObserved = { libraryId, lease ->
                 albumRepository.updatePortableLease(libraryId, lease)
             },
+            onPreliminaryMediaReady = { libraryId ->
+                albumRepository.onExternalVolumeMediaReady(libraryId)
+            },
+            onSyncProgress = { libraryId, progress ->
+                albumRepository.updatePortableSyncProgress(libraryId, progress)
+            },
         )
         portableSnapshotSyncEngine = lateSyncEngine
 
@@ -724,6 +730,9 @@ open class SimulatedUserAppHarness(
             debounceMs = config.volumeMountMonitorDebounceMs,
         ).apply {
             setFullSyncDelegate(portableSnapshotSyncEngine)
+            setCancelSyncDelegate { libraryId ->
+                portableSnapshotSyncEngine.cancelActiveSync(libraryId)
+            }
             if (config.registerVolumeMountMonitorReceivers) {
                 start()
             }

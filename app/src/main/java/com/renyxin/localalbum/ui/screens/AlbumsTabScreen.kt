@@ -136,6 +136,7 @@ internal fun AlbumsTab(
     val smartTagAvailability by viewModel.smartTagAvailability.collectAsStateWithLifecycle()
     val settingsState by settingsViewModel.state.collectAsStateWithLifecycle()
     val activePortableLeases by viewModel.activePortableLeases.collectAsStateWithLifecycle()
+    val activePortableSyncs by viewModel.activePortableSyncs.collectAsStateWithLifecycle()
     val scanState by viewModel.scanState.collectAsStateWithLifecycle()
     val syncState by viewModel.albumSyncState.collectAsStateWithLifecycle()
 
@@ -345,6 +346,7 @@ internal fun AlbumsTab(
             state = syncState,
             onRetry = viewModel::rescan,
             activeLeases = activePortableLeases,
+            activeSyncs = activePortableSyncs,
         )
         // 顶部单行控制栏：左侧 3 段切换（文件夹 | 分类 | 标签）+ 右侧统一「显示」按钮 + 上下文新建按钮
         if (!(sourceTab == AlbumSourceTab.TAGS && isTagsSelecting)) {

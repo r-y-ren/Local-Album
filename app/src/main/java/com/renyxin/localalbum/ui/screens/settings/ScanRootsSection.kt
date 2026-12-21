@@ -50,6 +50,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -81,6 +82,7 @@ import com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesSnapshot
 import com.renyxin.localalbum.edition.EditionUiContribution
 import com.renyxin.localalbum.ui.SectionCard
 import com.renyxin.localalbum.ui.components.DirectoryPickerDialog
+import com.renyxin.localalbum.ui.components.formatSyncProgressDetail
 import com.renyxin.localalbum.ui.presetDirectories
 import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
 import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
@@ -225,6 +227,7 @@ internal fun ExternalVolumesSection(
     var showProbeDialog by remember { mutableStateOf(false) }
     var showColdArchiveDialog by remember { mutableStateOf(false) }
     val activeLeases by albumViewModel.activePortableLeases.collectAsStateWithLifecycle()
+    val activeSyncs by albumViewModel.activePortableSyncs.collectAsStateWithLifecycle()
     val probeState by albumViewModel.probeUiState.collectAsStateWithLifecycle()
     val backupState by albumViewModel.backupState.collectAsStateWithLifecycle()
     val fallbackRunning by albumViewModel.mobileFallbackRunning.collectAsStateWithLifecycle()
@@ -412,6 +415,7 @@ internal fun ExternalVolumesSection(
         } else {
             volumes.forEach { volume ->
                 val lease = activeLeases.firstOrNull { it.libraryId == volume.libraryId }
+                val syncProgress = activeSyncs.firstOrNull { it.libraryId == volume.libraryId }
                 val writable = albumViewModel.isVolumeChannelWritable(volume.libraryId)
                 val channels = buildList {
                     if (!volume.localRootPath.isNullOrBlank()) add("本地")
@@ -484,14 +488,32 @@ internal fun ExternalVolumesSection(
                                             ),
                                     )
                                     Text(
-                                        text = "$channels · ${if (volume.isOnline) "在线" else "离线"}" +
-                                            if (volume.lastSnapshotVersion.isNullOrBlank()) " · 待电脑识别" else "",
+                                        text = when {
+                                            syncProgress != null && !syncProgress.mediaReady -> "$channels · 正在同步索引"
+                                            syncProgress != null && syncProgress.mediaReady -> "$channels · 在线 · 补齐 AI 索引中"
+                                            else -> "$channels · ${if (volume.isOnline) "在线" else "离线"}" +
+                                                if (volume.lastSnapshotVersion.isNullOrBlank()) " · 待电脑识别" else ""
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = if (volume.isOnline) {
+                                        color = if (volume.isOnline || syncProgress != null) {
                                             MaterialTheme.colorScheme.primary
                                         } else {
                                             MaterialTheme.colorScheme.onSurfaceVariant
                                         },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (syncProgress != null) {
+                                    val detail = formatSyncProgressDetail(syncProgress)
+                                    Text(
+                                        text = if (detail.isNotEmpty()) {
+                                            "${syncProgress.stageLabel} ($detail)"
+                                        } else {
+                                            syncProgress.stageLabel
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -505,13 +527,21 @@ internal fun ExternalVolumesSection(
                                 }
                             }
                             IconButton(
+                                enabled = syncProgress == null,
                                 onClick = { albumViewModel.triggerVolumeSyncNow(volume.libraryId) },
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "立即同步",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                if (syncProgress != null) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "立即同步",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                             IconButton(
                                 onClick = { pendingRemovalVolume = volume },
@@ -521,6 +551,17 @@ internal fun ExternalVolumesSection(
                                     contentDescription = "彻底移除该库",
                                     tint = MaterialTheme.colorScheme.error,
                                 )
+                            }
+                        }
+
+                        if (syncProgress != null) {
+                            if (syncProgress.totalBytes > 0L || syncProgress.totalShards > 0) {
+                                LinearProgressIndicator(
+                                    progress = { syncProgress.fraction },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                             }
                         }
 
@@ -704,6 +745,7 @@ private fun PortableLibraryProbeDialog(
         ?.takeIf { it.probeResult is PortableLibraryProbe.ProbeResult.ExistingLibrary && it.backend != null }
     val existingLibrary = existingResult?.probeResult as? PortableLibraryProbe.ProbeResult.ExistingLibrary
     val isClaimed = probeState is AlbumViewModel.ProbeUiState.Claimed
+    val isClaiming = probeState is AlbumViewModel.ProbeUiState.Claiming
     val isProbing = probeState is AlbumViewModel.ProbeUiState.Probing
 
     AlertDialog(
@@ -872,6 +914,22 @@ private fun PortableLibraryProbeDialog(
                             }
                         }
                     }
+                    is AlbumViewModel.ProbeUiState.Claiming -> {
+                        Surface(
+                            shape = RoundedCornerShape(LocalAlbumRadius.Button),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(LocalAlbumSpacing.Small))
+                                Text("正在挂载「${probeState.alias}」…", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
                     is AlbumViewModel.ProbeUiState.Error -> {
                         ProbeStatusCard(
                             isError = true,
@@ -896,7 +954,7 @@ private fun PortableLibraryProbeDialog(
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Text(
-                                    text = "已挂载「${probeState.volume.alias}」，现在可在照片与相册中浏览。",
+                                    text = "已挂载「${probeState.volume.alias}」，正在后台同步索引，片刻后即可在照片与相册中浏览。",
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Medium,
@@ -1046,6 +1104,7 @@ private fun PortableLibraryProbeDialog(
                 }
                 existingResult != null && existingLibrary != null -> {
                     Button(
+                        enabled = !isClaiming,
                         onClick = {
                             onClaim(
                                 existingResult.candidate,
@@ -1061,10 +1120,16 @@ private fun PortableLibraryProbeDialog(
                 }
                 else -> {
                     Button(
-                        enabled = !isProbing,
+                        enabled = !isProbing && !isClaiming,
                         onClick = ::dispatchProbe,
                     ) {
-                        Text(if (isProbing) "探测中…" else "开始探测")
+                        Text(
+                            when {
+                                isClaiming -> "挂载中…"
+                                isProbing -> "探测中…"
+                                else -> "开始探测"
+                            },
+                        )
                     }
                 }
             }
@@ -1072,7 +1137,7 @@ private fun PortableLibraryProbeDialog(
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (existingResult != null) {
-                    TextButton(enabled = !isProbing, onClick = ::dispatchProbe) {
+                    TextButton(enabled = !isProbing && !isClaiming, onClick = ::dispatchProbe) {
                         Text("重新探测")
                     }
                 }
