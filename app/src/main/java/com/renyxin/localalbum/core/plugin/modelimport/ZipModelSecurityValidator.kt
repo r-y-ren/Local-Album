@@ -36,9 +36,9 @@ class ZipModelSecurityValidator(
     private val extractTimeoutMs: Long = DEFAULT_EXTRACT_TIMEOUT_MS,
 ) {
     companion object {
-        const val DEFAULT_MAX_ARCHIVE_BYTES: Long = 1024L * 1024L * 1024L // 1 GiB
+        const val DEFAULT_MAX_ARCHIVE_BYTES: Long = 2L * 1024L * 1024L * 1024L // 2 GiB
         const val DEFAULT_MAX_ENTRIES: Int = 64
-        const val DEFAULT_MAX_ENTRY_BYTES: Long = 1024L * 1024L * 1024L // 1 GiB
+        const val DEFAULT_MAX_ENTRY_BYTES: Long = 2L * 1024L * 1024L * 1024L // 2 GiB
         const val DEFAULT_MAX_TOTAL_BYTES: Long = 2L * 1024L * 1024L * 1024L // 2 GiB
         const val DEFAULT_MAX_MANIFEST_BYTES: Long = 1L * 1024L * 1024L // 1 MiB
         const val DEFAULT_MAX_TEXT_ASSET_BYTES: Long = 32L * 1024L * 1024L // 32 MiB
@@ -59,6 +59,8 @@ class ZipModelSecurityValidator(
             "spModel",
             "tokenizerConfig",
             "labels",
+            "tags",
+            "tagTranslations",
             "dictionary",
             "detectorConfig",
             "recognizerConfig",

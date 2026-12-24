@@ -200,7 +200,7 @@ class FullAiUserJourneysE2eTest {
 
         // 3. H1: Find Similar -> click photoB -> opens nested MediaViewer_2 -> Back returns to MediaViewer_1!
         composeRule.onNodeWithContentDescription("找相似").performClick()
-        ComposeE2eUtils.waitUntilText(composeRule, "相似照片").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "相似内容").assertIsDisplayed()
         ComposeE2eUtils.waitUntilExists(
             composeRule,
             hasContentDescription(photoB.fileName) and hasAnyAncestor(isDialog()),
@@ -215,12 +215,12 @@ class FullAiUserJourneysE2eTest {
         composeRule.onNodeWithContentDescription("返回").performClick()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, videoItem.fileName).assertIsDisplayed()
 
-        // 4. H21: Open Video in MediaViewer -> Find Similar icon must NOT be shown on video
+        // 4. Project 2: Video viewer now supports Find Similar using video segment embeddings
         composeRule.onNodeWithContentDescription(videoItem.fileName).performClick()
         ComposeE2eUtils.waitUntilText(composeRule, videoItem.fileName).assertIsDisplayed()
         assertEquals(
-            "H21: Video viewer must hide Find Similar button",
-            0,
+            "Video viewer must expose Find Similar button when semantic search is enabled",
+            1,
             composeRule.onAllNodes(hasContentDescription("找相似"))
                 .fetchSemanticsNodes(atLeastOneRootRequired = false)
                 .size,

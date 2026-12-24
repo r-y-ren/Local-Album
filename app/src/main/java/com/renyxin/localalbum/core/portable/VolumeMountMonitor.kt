@@ -126,6 +126,9 @@ class VolumeMountMonitor(
         defaultSafAvailable(context, vol)
     },
     private val wifiConnectedChecker: () -> Boolean = { defaultIsWifiConnected(context) },
+    private val anyNetworkConnectedChecker: () -> Boolean = {
+        defaultHasOtherSmbNetwork(context)
+    },
     backendFactory: StorageBackendFactory? = null,
     syncExecutor: VolumeSyncExecutor? = null,
     fullSyncDelegate: VolumeSyncExecutor? = null,
@@ -135,6 +138,8 @@ class VolumeMountMonitor(
     private val debounceMs: Long = DEFAULT_DEBOUNCE_MS,
     private val foregroundCooldownMs: Long = DEFAULT_FOREGROUND_COOLDOWN_MS,
     private val tcpProbeTimeoutMs: Int = DEFAULT_TCP_PROBE_TIMEOUT_MS,
+    private val smbDisconnectGraceAttempts: Int = DEFAULT_SMB_DISCONNECT_GRACE_ATTEMPTS,
+    private val smbDisconnectGraceIntervalMs: Long = DEFAULT_SMB_DISCONNECT_GRACE_INTERVAL_MS,
 ) : DefaultLifecycleObserver, Closeable {
 
     private val appContext = context.applicationContext
@@ -248,12 +253,17 @@ class VolumeMountMonitor(
 
     fun onWifiLost(hasActiveWifi: Boolean = false): Job = monitorScope.launch {
         if (closed.get() || hasActiveWifi) return@launch
+        val hasOtherNetwork = anyNetworkConnectedChecker()
         val volumes = runCatching { database.libraryVolumeDao().getAll() }.getOrDefault(emptyList())
         volumes.filter {
             it.isOnline && (it.transportKind.equals(LibraryVolumeEntity.TRANSPORT_SMB, ignoreCase = true) ||
                 storageBackendRegistry.getBackend(it.libraryId, StorageChannel.SMB) != null)
         }.forEach { volume ->
-            submitSignal(MountSignal.Disconnect(volume.libraryId, StorageChannel.SMB))
+            if (hasOtherNetwork) {
+                submitSignal(MountSignal.ProbeAndMount(volume.libraryId, StorageChannel.SMB))
+            } else {
+                submitSignal(MountSignal.Disconnect(volume.libraryId, StorageChannel.SMB))
+            }
         }
     }
 
@@ -450,7 +460,13 @@ class VolumeMountMonitor(
         if (probeChannelOnce(volume, channel)) return true
         if (!retryOnceOnOnline) return false
         if (channel == StorageChannel.SMB) {
-            evictSmbShare(volume)
+            val totalAttempts = smbDisconnectGraceAttempts.coerceAtLeast(1)
+            for (attempt in 2..totalAttempts) {
+                evictSmbShare(volume, closeActive = false)
+                delay(smbDisconnectGraceIntervalMs)
+                if (probeChannelOnce(volume, channel)) return true
+            }
+            return false
         }
         delay(RETRY_PROBE_DELAY_MS)
         return probeChannelOnce(volume, channel)
@@ -576,9 +592,7 @@ class VolumeMountMonitor(
         }
         CompactQuantizedVectorIndex.invalidate()
 
-        val prefs = runCatching { prefsStore.currentSnapshot() }.getOrNull()
-        val clearThumbs = (volume?.clearThumbsOnDisconnect == true) ||
-            (prefs?.clearThumbsOnDisconnectDefault == true)
+        val clearThumbs = (volume?.clearThumbsOnDisconnect == true)
         onVolumeDisconnected(libraryId, clearThumbs)
     }
 
@@ -646,7 +660,7 @@ class VolumeMountMonitor(
                         val prev = lastTransportFailureProbeAtMs[failedLibId]
                         if (prev == null || (now - prev) >= TRANSPORT_FAILURE_THROTTLE_MS) {
                             lastTransportFailureProbeAtMs[failedLibId] = now
-                            evictSmbShare(volume)
+                            evictSmbShare(volume, closeActive = false)
                             submitSignal(MountSignal.ProbeAndMount(failedLibId, StorageChannel.SMB))
                         }
                     },
@@ -787,6 +801,8 @@ class VolumeMountMonitor(
         const val DEFAULT_DEBOUNCE_MS = 500L
         const val DEFAULT_FOREGROUND_COOLDOWN_MS = 30_000L
         const val DEFAULT_TCP_PROBE_TIMEOUT_MS = 3_000
+        const val DEFAULT_SMB_DISCONNECT_GRACE_ATTEMPTS = 3
+        const val DEFAULT_SMB_DISCONNECT_GRACE_INTERVAL_MS = 3_000L
         private const val RETRY_PROBE_DELAY_MS = 300L
         private const val TRANSPORT_FAILURE_THROTTLE_MS = 3_000L
 
@@ -817,6 +833,16 @@ class VolumeMountMonitor(
             if (caps == null) return false
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+
+        private fun defaultHasOtherSmbNetwork(context: Context): Boolean {
+            val cm = runCatching {
+                context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            }.getOrNull() ?: return false
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            return caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         }
 

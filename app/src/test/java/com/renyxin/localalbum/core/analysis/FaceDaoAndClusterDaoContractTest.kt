@@ -190,8 +190,8 @@ class FaceDaoAndClusterDaoContractTest {
                 .findAll(sql)
                 .count()
             assertEquals(
-                "$methodName must filter trashed media in BOTH representativeThumb and representativeFilePath subqueries: $sql",
-                2,
+                "$methodName must filter trashed media in ALL representative subqueries (thumb, faceKey, filePath): $sql",
+                3,
                 subqueryJoinCount,
             )
             assertTrue(

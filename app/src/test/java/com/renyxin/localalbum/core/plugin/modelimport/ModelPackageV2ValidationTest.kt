@@ -414,6 +414,232 @@ class ModelPackageV2ValidationTest {
         assertTrue("tokenizerJson" in ZipModelSecurityValidator.TEXT_ASSET_KEYS)
         assertTrue("vocabTxt" in ZipModelSecurityValidator.TEXT_ASSET_KEYS)
         assertTrue("spModel" in ZipModelSecurityValidator.TEXT_ASSET_KEYS)
+        assertTrue("tags" in ZipModelSecurityValidator.TEXT_ASSET_KEYS)
+        assertTrue("tagTranslations" in ZipModelSecurityValidator.TEXT_ASSET_KEYS)
+    }
+
+    @Test
+    fun `v2 semantic parses resizeMode addBos padTokenId and rejects them in v1`() {
+        val v2Json = """
+            {
+              "schemaVersion": 2,
+              "slotId": "semantic",
+              "mode": "full_dual_encoder",
+              "architectureFamily": "clip_dual_encoder_onnx",
+              "providerId": "imported:semantic:siglip2_base",
+              "modelId": "siglip2-base",
+              "displayName": "SigLIP 2 Base",
+              "modelVersion": 1,
+              "runtime": "onnx",
+              "files": {
+                "visualModel": "visual.onnx",
+                "textModel": "text.onnx",
+                "tokenizerJson": "tokenizer.json"
+              },
+              "contract": {
+                "imageSize": 224,
+                "contextLength": 64,
+                "maxSeqLen": 64,
+                "embeddingDim": 768,
+                "tokenizerType": "sentencepiece",
+                "pooling": "eos",
+                "resizeMode": "squash",
+                "addBos": false,
+                "padTokenId": 1,
+                "mean": [0.5, 0.5, 0.5],
+                "std": [0.5, 0.5, 0.5]
+              }
+            }
+        """.trimIndent()
+        val parsed = ImportedModelManifestParser.parse(v2Json)
+        val c = parsed.contract as ImportedSlotContract.SemanticClipContract
+        assertEquals("squash", c.resizeMode)
+        assertEquals(false, c.addBos)
+        assertEquals(1, c.padTokenId)
+
+        val roundTrip = ImportedModelManifestParser.parse(ImportedModelManifestParser.toJson(parsed))
+        assertEquals(c, roundTrip.contract)
+
+        // Reject invalid resizeMode
+        assertThrowsModelImportException {
+            ImportedModelManifestParser.parse(v2Json.replace("\"squash\"", "\"pad_letterbox\""))
+        }
+        // Reject negative padTokenId
+        assertThrowsModelImportException {
+            ImportedModelManifestParser.parse(v2Json.replace("\"padTokenId\": 1", "\"padTokenId\": -1"))
+        }
+        // Reject v2-only fields in schemaVersion=1
+        val v1WithResize = """
+            {
+              "schemaVersion": 1,
+              "slotId": "semantic",
+              "architectureFamily": "clip_dual_encoder_onnx",
+              "providerId": "imported:semantic:clip_v1",
+              "modelId": "clip-v1",
+              "displayName": "CLIP v1",
+              "modelVersion": 1,
+              "runtime": "onnx",
+              "files": {
+                "visualModel": "visual.onnx",
+                "textModel": "text.onnx",
+                "vocab": "vocab.json",
+                "merges": "merges.txt"
+              },
+              "contract": {
+                "imageSize": 224,
+                "embeddingDim": 512,
+                "resizeMode": "squash"
+              }
+            }
+        """.trimIndent()
+        assertThrowsModelImportException { ImportedModelManifestParser.parse(v1WithResize) }
+    }
+
+    @Test
+    fun `face contract parses recColorOrder and rejects invalid values`() {
+        val base = """
+            {
+              "schemaVersion": 1,
+              "slotId": "face",
+              "architectureFamily": "scrfd_arcface_onnx",
+              "providerId": "imported:face:adaface_ir101",
+              "modelId": "adaface-ir101",
+              "displayName": "AdaFace IR-101",
+              "modelVersion": 1,
+              "runtime": "onnx",
+              "files": {
+                "detectorModel": "det.onnx",
+                "recognizerModel": "rec.onnx"
+              },
+              "contract": {
+                "detInputSize": 640,
+                "recInputSize": 112,
+                "embeddingDim": 512,
+                "recColorOrder": "BGR"
+              }
+            }
+        """.trimIndent()
+        val parsed = ImportedModelManifestParser.parse(base)
+        val c = parsed.contract as ImportedSlotContract.FaceScrfdArcFaceContract
+        assertEquals("bgr", c.recColorOrder)
+
+        val roundTrip = ImportedModelManifestParser.parse(ImportedModelManifestParser.toJson(parsed))
+        assertEquals(c, roundTrip.contract)
+
+        assertThrowsModelImportException {
+            ImportedModelManifestParser.parse(base.replace("\"BGR\"", "\"hsv\""))
+        }
+    }
+
+    @Test
+    fun `multilabel_tagger_onnx manifest parses and passes contract validation`() = kotlinx.coroutines.runBlocking {
+        val manifestJson = """
+            {
+              "schemaVersion": 1,
+              "slotId": "scene",
+              "architectureFamily": "multilabel_tagger_onnx",
+              "providerId": "imported:scene:wd_vit_v3",
+              "modelId": "wd-vit-v3-int8",
+              "displayName": "WD ViT v3 INT8",
+              "modelVersion": 1,
+              "runtime": "onnx",
+              "files": {
+                "model": "model.onnx",
+                "tags": "selected_tags.csv",
+                "tagTranslations": "tags_zh.csv"
+              },
+              "contract": {
+                "imageSize": 448,
+                "colorOrder": "bgr",
+                "scale": 1.0,
+                "layout": "nhwc",
+                "generalThreshold": 0.35,
+                "characterThreshold": 0.85,
+                "maxTags": 24,
+                "includeRating": true
+              }
+            }
+        """.trimIndent()
+        val parsed = ImportedModelManifestParser.parse(manifestJson)
+        val c = parsed.contract as ImportedSlotContract.SceneMultilabelTaggerContract
+        assertEquals(448, c.imageSize)
+        assertEquals("bgr", c.colorOrder)
+        assertEquals("nhwc", c.layout)
+        assertEquals(24, c.maxTags)
+
+        val roundTrip = ImportedModelManifestParser.parse(ImportedModelManifestParser.toJson(parsed))
+        assertEquals(c, roundTrip.contract)
+
+        // Build minimal valid NHWC ONNX [1, 448, 448, 3] -> [1, 3]
+        val contentDir = tempFolder.newFolder("tagger_content")
+        File(contentDir, "selected_tags.csv").writeText(
+            "tag_id,name,category,count\n9999,general,9,1000\n1,blue_sky,0,500\n2,miku,4,300\n",
+            StandardCharsets.UTF_8,
+        )
+        File(contentDir, "tags_zh.csv").writeText("blue_sky,蓝天\n", StandardCharsets.UTF_8)
+        File(contentDir, "model.onnx").writeBytes(
+            ModelImportTestFixtures.buildMinimalOnnxProtoBytes(
+                inputs = listOf(
+                    ModelImportTestFixtures.OnnxTensorDef(
+                        name = "input_1",
+                        elemType = ModelImportTestFixtures.OnnxElemType.FLOAT,
+                        dims = listOf(
+                            ModelImportTestFixtures.OnnxDim.Fixed(1),
+                            ModelImportTestFixtures.OnnxDim.Fixed(448),
+                            ModelImportTestFixtures.OnnxDim.Fixed(448),
+                            ModelImportTestFixtures.OnnxDim.Fixed(3),
+                        ),
+                    ),
+                ),
+                outputs = listOf(
+                    ModelImportTestFixtures.OnnxTensorDef(
+                        name = "predictions_sigmoid",
+                        elemType = ModelImportTestFixtures.OnnxElemType.FLOAT,
+                        dims = listOf(
+                            ModelImportTestFixtures.OnnxDim.Fixed(1),
+                            ModelImportTestFixtures.OnnxDim.Fixed(3),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val dummyShapes = mutableListOf<LongArray>()
+        val validator = ModelContractAndSmokeValidator(
+            runtimeVerifier = object : ModelRuntimeVerifier {
+                override suspend fun verifyOnnx(
+                    modelFile: File,
+                    timeoutMs: Long,
+                    planInputs: (List<ModelRuntimeVerifier.ProbedTensor>, List<ModelRuntimeVerifier.ProbedTensor>) -> Map<String, ModelRuntimeVerifier.DummyInputSpec>,
+                    validateOutputs: (List<ModelRuntimeVerifier.ProbedOutput>) -> Unit,
+                ) {
+                    val feed = planInputs(
+                        listOf(ModelRuntimeVerifier.ProbedTensor("input_1", TensorDataType.FLOAT32, longArrayOf(1L, 448L, 448L, 3L))),
+                        listOf(ModelRuntimeVerifier.ProbedTensor("predictions_sigmoid", TensorDataType.FLOAT32, longArrayOf(1L, 3L))),
+                    )
+                    val spec = feed.getValue("input_1") as ModelRuntimeVerifier.DummyInputSpec.Float4d
+                    dummyShapes.add(spec.shape)
+                    validateOutputs(
+                        listOf(
+                            ModelRuntimeVerifier.ProbedOutput(
+                                name = "predictions_sigmoid",
+                                dataType = TensorDataType.FLOAT32,
+                                shape = longArrayOf(1L, 3L),
+                                floatValues = floatArrayOf(0.8f, 0.5f, 0.1f),
+                            ),
+                        ),
+                    )
+                }
+
+                override suspend fun verifyTflite(
+                    modelFile: File,
+                    timeoutMs: Long,
+                    planInput: (List<ModelRuntimeVerifier.ProbedTensor>, List<ModelRuntimeVerifier.ProbedTensor>) -> ModelRuntimeVerifier.DummyInputSpec,
+                    validateOutputs: (List<ModelRuntimeVerifier.ProbedOutput>) -> Unit,
+                ) = error("Unused")
+            },
+        )
+        validator.validateAndSmokeTest(contentDir, parsed)
+        assertEquals(listOf(1L, 448L, 448L, 3L), dummyShapes.single().toList())
     }
 
     private inline fun assertThrowsModelImportException(block: () -> Unit) {

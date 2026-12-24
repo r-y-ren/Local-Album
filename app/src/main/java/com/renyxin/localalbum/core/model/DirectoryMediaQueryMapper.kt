@@ -9,26 +9,37 @@ data class DirectorySqlSpec(
 object DirectoryMediaQueryMapper {
     fun paging(query: DirectoryMediaQuery): DirectorySqlSpec {
         val (where, args) = where(query)
+        val table = if (query.includeOfflineExternal) "media_items m" else "media_items"
         return DirectorySqlSpec(
-            sql = "SELECT * FROM media_items WHERE $where ORDER BY ${orderBy(query.sort)}",
+            sql = "SELECT * FROM $table WHERE $where ORDER BY ${orderBy(query.sort)}",
             args = args,
         )
     }
 
     fun offset(query: DirectoryMediaQuery, item: DirectoryMediaAnchor): DirectorySqlSpec {
         val (where, args) = where(query)
+        val table = if (query.includeOfflineExternal) "media_items m" else "media_items"
         val before = beforeAnchor(query.sort)
         return DirectorySqlSpec(
-            sql = "SELECT COUNT(*) FROM media_items WHERE $where AND ($before)",
+            sql = "SELECT COUNT(*) FROM $table WHERE $where AND ($before)",
             args = args + anchorArgs(query.sort, item),
         )
     }
 
     private fun where(query: DirectoryMediaQuery): Pair<String, List<Any>> {
-        val clauses = mutableListOf("isTrashed = 0", "isOnline = 1", "parentPath = ?")
+        val clauses = if (query.includeOfflineExternal) {
+            mutableListOf(
+                "m.isTrashed = 0",
+                "(m.isOnline = 1 OR (m.libraryId IS NOT NULL AND NOT EXISTS (" +
+                    "SELECT 1 FROM library_volumes v WHERE v.libraryId = m.libraryId AND v.clearThumbsOnDisconnect = 1)))",
+                "m.parentPath = ?",
+            )
+        } else {
+            mutableListOf("isTrashed = 0", "isOnline = 1", "parentPath = ?")
+        }
         val args = mutableListOf<Any>(query.directoryPath)
         query.mediaType?.let {
-            clauses += "mediaType = ?"
+            clauses += if (query.includeOfflineExternal) "m.mediaType = ?" else "mediaType = ?"
             args += it.name
         }
         return clauses.joinToString(" AND ") to args

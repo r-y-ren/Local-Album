@@ -68,6 +68,8 @@ TEXT_ASSET_ROLES = frozenset(
         "spModel",
         "tokenizerConfig",
         "labels",
+        "tags",
+        "tagTranslations",
         "dictionary",
         "detectorConfig",
         "recognizerConfig",
@@ -75,12 +77,16 @@ TEXT_ASSET_ROLES = frozenset(
 )
 
 ALLOWED_ONNX_DOMAINS = frozenset({"", "ai.onnx", "ai.onnx.ml"})
+ALLOWED_RESIZE_MODES = frozenset({"center_crop", "squash"})
+ALLOWED_COLOR_ORDERS = frozenset({"rgb", "bgr"})
+ALLOWED_TAGGER_LAYOUTS = frozenset({"auto", "nhwc", "nchw"})
 
 SLOT_ARCHITECTURES: dict[str, dict[str, str]] = {
     "semantic": {"clip_dual_encoder_onnx": "onnx"},
     "scene": {
         "image_classifier_onnx": "onnx",
         "image_classifier_tflite": "tflite",
+        "multilabel_tagger_onnx": "onnx",
     },
     "face": {"scrfd_arcface_onnx": "onnx"},
     "ocr": {"ppocr_db_ctc_onnx": "onnx"},
@@ -912,13 +918,15 @@ def _parse_vocab_txt_lines(raw_bytes: bytes) -> list[str]:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise PackageValidationError(f"Invalid UTF-8 in vocabTxt: {exc}") from exc
-    lines = text.splitlines()
+    # Use explicit LF splitting (not str.splitlines()) because standard BERT Chinese vocab.txt
+    # contains U+2028 (LINE SEPARATOR) as a literal token at line 344.
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     while lines and lines[-1] == "":
         lines.pop()
     if not lines:
         raise PackageValidationError("semantic vocabTxt is empty")
     for idx, line in enumerate(lines):
-        if not line.strip():
+        if not line.strip(" \t"):
             raise PackageValidationError(f"Blank token line in vocabTxt at 1-based index {idx + 1}")
     return lines
 
@@ -1114,6 +1122,9 @@ def _validate_semantic_slot(
             "skipEnglishTranslation",
             "pooling",
             "inputBindings",
+            "resizeMode",
+            "addBos",
+            "padTokenId",
         }
         present_v2 = sorted(k for k in v2_only_keys if k in c)
         if present_v2:
@@ -1154,6 +1165,15 @@ def _validate_semantic_slot(
         _require_bool(c, "nfkcNormalize", default=False)
         _require_bool(c, "skipEnglishTranslation", default=False)
         _require_bool(c, "l2Normalize", default=True)
+        resize_mode = str(c.get("resizeMode", "center_crop")).strip().lower()
+        if resize_mode not in ALLOWED_RESIZE_MODES:
+            raise PackageValidationError(
+                f"contract.resizeMode must be one of {sorted(ALLOWED_RESIZE_MODES)}, got {c.get('resizeMode')!r}"
+            )
+        if "addBos" in c and c["addBos"] is not None and not isinstance(c["addBos"], bool):
+            raise PackageValidationError(f"contract.addBos must be a boolean or null, got {c['addBos']!r}")
+        if "padTokenId" in c and c["padTokenId"] is not None:
+            _require_nonneg_int(c, "padTokenId", default=0)
         embedding_dim = _require_pos_int(c, "embeddingDim")
 
         has_ctx = "contextLength" in c
@@ -1382,19 +1402,111 @@ def _validate_semantic_slot(
     report.models["textModel"] = txt_summary.to_dict()
 
 
+def _parse_multilabel_tag_count(raw_bytes: bytes) -> int:
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PackageValidationError(f"Invalid UTF-8 in tags file: {exc}") from exc
+    lines = [ln for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if ln.strip()]
+    if not lines:
+        raise PackageValidationError("multilabel_tagger_onnx tags file is empty")
+    first_low = lines[0].strip().lower()
+    has_header = first_low.startswith("tag_id,") or first_low == "tag_id,name,category,count"
+    count = len(lines) - 1 if has_header else len(lines)
+    if count <= 0:
+        raise PackageValidationError("multilabel_tagger_onnx tags file contains no tag entries")
+    return count
+
+
 def _validate_scene_slot(
     manifest: dict[str, Any],
     read_file_bytes: Any,
     report: ValidationReport,
 ) -> None:
     files = manifest["files"]
+    arch = manifest["architectureFamily"]
+    c = manifest["contract"]
+
+    if arch == "multilabel_tagger_onnx":
+        allowed_keys = {"model", "tags", "labels", "tagTranslations"}
+        if "model" not in files:
+            raise PackageValidationError("multilabel_tagger_onnx files missing required key 'model'")
+        if "tags" not in files and "labels" not in files:
+            raise PackageValidationError("multilabel_tagger_onnx files require 'tags' or 'labels'")
+        extra = set(files.keys()) - allowed_keys
+        if extra:
+            raise PackageValidationError(f"multilabel_tagger_onnx files contains unknown keys: {sorted(extra)}")
+
+        img_sz = _require_pos_int(c, "imageSize", default=448)
+        color_order = str(c.get("colorOrder", "bgr")).strip().lower()
+        if color_order not in ALLOWED_COLOR_ORDERS:
+            raise PackageValidationError(f"contract.colorOrder must be rgb/bgr, got {c.get('colorOrder')!r}")
+        scale = c.get("scale", 1.0)
+        if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0:
+            raise PackageValidationError(f"contract.scale must be positive finite number, got {scale!r}")
+        if c.get("mean") is not None:
+            _validate_float_vec3(c["mean"], name="mean")
+        if c.get("std") is not None:
+            _validate_float_vec3(c["std"], name="std", positive_only=True)
+        layout = str(c.get("layout", "auto")).strip().lower()
+        if layout not in ALLOWED_TAGGER_LAYOUTS:
+            raise PackageValidationError(f"contract.layout must be auto/nhwc/nchw, got {c.get('layout')!r}")
+        if c.get("applySigmoid") is not None and not isinstance(c["applySigmoid"], bool):
+            raise PackageValidationError("contract.applySigmoid must be bool or null")
+        for tk in ("generalThreshold", "characterThreshold"):
+            if tk in c and c[tk] is not None:
+                tv = c[tk]
+                if isinstance(tv, bool) or not isinstance(tv, (int, float)) or not (0.0 < float(tv) < 1.0):
+                    raise PackageValidationError(f"contract.{tk} must be in (0, 1), got {tv!r}")
+        _require_pos_int(c, "maxTags", default=32)
+        _require_bool(c, "includeRating", default=True)
+
+        tags_key = "tags" if "tags" in files else "labels"
+        tags_bytes = read_file_bytes(files[tags_key])
+        _validate_text_asset_size(tags_bytes, role=tags_key)
+        tag_count = _parse_multilabel_tag_count(tags_bytes)
+        report.assets["tags_count"] = tag_count
+
+        if "tagTranslations" in files:
+            tr_bytes = read_file_bytes(files["tagTranslations"])
+            _validate_text_asset_size(tr_bytes, role="tagTranslations")
+            try:
+                tr_text = tr_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise PackageValidationError(f"Invalid UTF-8 in tagTranslations: {exc}") from exc
+            if not tr_text.strip():
+                raise PackageValidationError("tagTranslations file is empty")
+
+        summary = inspect_onnx_bytes(read_file_bytes(files["model"]), label=files["model"])
+        if len(summary.inputs) != 1 or len(summary.outputs) != 1:
+            raise PackageValidationError("multilabel_tagger_onnx model must have 1 input and 1 output")
+        inp, out = summary.inputs[0], summary.outputs[0]
+        if inp.dtype != "FLOAT" or len(inp.dims) != 4:
+            raise PackageValidationError(f"multilabel_tagger_onnx input must be rank-4 FLOAT, got {inp}")
+        is_nhwc = (
+            layout == "nhwc"
+            or (layout == "auto" and inp.dims[3] == 3 and inp.dims[1] != 3)
+        )
+        if is_nhwc:
+            _check_static_dim(inp.dims[1], img_sz, context="tagger input height")
+            _check_static_dim(inp.dims[2], img_sz, context="tagger input width")
+            _check_static_dim(inp.dims[3], 3, context="tagger input channels")
+        else:
+            _check_static_dim(inp.dims[1], 3, context="tagger input channels")
+            _check_static_dim(inp.dims[2], img_sz, context="tagger input height")
+            _check_static_dim(inp.dims[3], img_sz, context="tagger input width")
+        if out.dtype != "FLOAT" or len(out.dims) != 2:
+            raise PackageValidationError(f"multilabel_tagger_onnx output must be rank-2 FLOAT, got {out}")
+        _check_static_dim(out.dims[1], tag_count, context="tagger output numTags")
+        report.models["model"] = summary.to_dict()
+        return
+
     required_keys = {"model", "labels"}
     if set(files.keys()) != required_keys:
         raise PackageValidationError(
             f"scene files must contain exactly {sorted(required_keys)}, got {sorted(files.keys())}"
         )
 
-    c = manifest["contract"]
     width = _require_pos_int(c, "inputWidth")
     height = _require_pos_int(c, "inputHeight")
     num_classes = _require_pos_int(c, "numClasses")
@@ -1420,7 +1532,6 @@ def _validate_scene_slot(
     report.assets["labels_count"] = len(labels)
 
     model_bytes = read_file_bytes(files["model"])
-    arch = manifest["architectureFamily"]
     if arch == "image_classifier_onnx":
         summary = inspect_onnx_bytes(model_bytes, label=files["model"])
         if len(summary.inputs) != 1 or len(summary.outputs) != 1:
@@ -1485,6 +1596,11 @@ def _validate_face_slot(
             f"contract.detInputSize={det_size} must be divisible by all scrfdStrides={strides}"
         )
     num_anchors = _require_pos_int(c, "scrfdNumAnchors", default=2)
+    rec_color_order = str(c.get("recColorOrder", "rgb")).strip().lower()
+    if rec_color_order not in ALLOWED_COLOR_ORDERS:
+        raise PackageValidationError(
+            f"contract.recColorOrder must be rgb/bgr, got {c.get('recColorOrder')!r}"
+        )
 
     det_summary = inspect_onnx_bytes(read_file_bytes(files["detectorModel"]), label=files["detectorModel"])
     if len(det_summary.inputs) != 1:
@@ -1739,9 +1855,14 @@ def _run_ort_dummy_inference(
             if seq_len > 1:
                 ids_arr[0, 1] = int(c.get("eotTokenId", 49407))
         else:
-            ids_arr[0, 0] = 1
+            pad_tok = c.get("padTokenId")
+            if pad_tok is not None and int(pad_tok) >= 0:
+                ids_arr.fill(int(pad_tok))
+            sot_tok = int(c.get("sotTokenId", 0))
+            eot_tok = int(c.get("eotTokenId", 2))
+            ids_arr[0, 0] = sot_tok
             if seq_len > 1:
-                ids_arr[0, 1] = 2
+                ids_arr[0, 1] = eot_tok
 
         feed: dict[str, np.ndarray] = {id_name: ids_arr}
         if mask_name is not None:
@@ -1763,7 +1884,25 @@ def _run_ort_dummy_inference(
         outputs_info["textModel"] = txt_shape
 
     elif slot == "scene":
-        if manifest["runtime"] == "onnx":
+        if manifest["architectureFamily"] == "multilabel_tagger_onnx":
+            img_sz = int(c.get("imageSize", 448))
+            layout = str(c.get("layout", "auto")).strip().lower()
+            tags_key = "tags" if "tags" in files else "labels"
+            tag_count = _parse_multilabel_tag_count(read_file_bytes(files[tags_key]))
+            sess = create_session(read_file_bytes(files["model"]))
+            inp = sess.get_inputs()[0]
+            shp = list(inp.shape or [])
+            is_nhwc = (
+                layout == "nhwc"
+                or (layout == "auto" and len(shp) == 4 and shp[3] == 3 and shp[1] != 3)
+            )
+            dummy_shape = (1, img_sz, img_sz, 3) if is_nhwc else (1, 3, img_sz, img_sz)
+            res = sess.run(None, {inp.name: np.zeros(dummy_shape, dtype=np.float32)})
+            shape = list(res[0].shape)
+            if shape != [1, tag_count]:
+                raise PackageValidationError(f"ORT tagger output shape {shape} != [1, {tag_count}]")
+            outputs_info["model"] = shape
+        elif manifest["runtime"] == "onnx":
             w = int(c["inputWidth"])
             h = int(c["inputHeight"])
             num_classes = int(c["numClasses"])
@@ -2106,6 +2245,9 @@ def _build_manifest_and_sources_from_args(args: argparse.Namespace) -> tuple[dic
             args.skip_english_translation is not None,
             args.pooling is not None,
             args.input_bindings is not None,
+            args.resize_mode is not None,
+            args.add_bos is not None,
+            args.pad_token_id is not None,
         )
     )
     schema_version = args.schema_version if args.schema_version is not None else (2 if v2_flags_used else SCHEMA_VERSION)
@@ -2160,6 +2302,12 @@ def _build_manifest_and_sources_from_args(args: argparse.Namespace) -> tuple[dic
             contract["skipEnglishTranslation"] = args.skip_english_translation
         if args.pooling is not None:
             contract["pooling"] = args.pooling
+        if args.resize_mode is not None:
+            contract["resizeMode"] = args.resize_mode
+        if args.add_bos is not None:
+            contract["addBos"] = args.add_bos
+        if args.pad_token_id is not None:
+            contract["padTokenId"] = args.pad_token_id
         if args.input_bindings is not None:
             try:
                 contract["inputBindings"] = json.loads(args.input_bindings)
@@ -2192,28 +2340,49 @@ def _build_manifest_and_sources_from_args(args: argparse.Namespace) -> tuple[dic
 
     elif slot == "scene":
         add_role("model", args.model, required=True)
-        add_role("labels", args.labels, required=True)
-        if args.input_width is not None:
-            contract["inputWidth"] = args.input_width
-        if args.input_height is not None:
-            contract["inputHeight"] = args.input_height
-        if args.num_classes is not None:
-            contract["numClasses"] = args.num_classes
-        if args.mean is not None:
-            contract["normalizeMean"] = args.mean
-        if args.std is not None:
-            contract["normalizeStd"] = args.std
-        if args.bgr_to_rgb is not None:
-            contract["bgrToRgb"] = args.bgr_to_rgb
-        if args.crop_to_square is not None:
-            contract["cropToSquare"] = args.crop_to_square
-        if args.has_background_class is not None:
-            contract["hasBackgroundClass"] = args.has_background_class
-        contract.setdefault("normalizeMean", [0.0, 0.0, 0.0])
-        contract.setdefault("normalizeStd", [1.0, 1.0, 1.0])
-        contract.setdefault("bgrToRgb", False)
-        contract.setdefault("cropToSquare", True)
-        contract.setdefault("hasBackgroundClass", False)
+        if arch == "multilabel_tagger_onnx":
+            if args.tags:
+                add_role("tags", args.tags, required=True)
+            else:
+                add_role("labels", args.labels, required=True)
+            add_role("tagTranslations", args.tag_translations, required=False)
+            if args.image_size is not None:
+                contract["imageSize"] = args.image_size
+            if args.color_order is not None:
+                contract["colorOrder"] = args.color_order
+            if args.layout is not None:
+                contract["layout"] = args.layout
+            contract.setdefault("imageSize", 448)
+            contract.setdefault("colorOrder", "bgr")
+            contract.setdefault("scale", 1.0)
+            contract.setdefault("layout", "auto")
+            contract.setdefault("generalThreshold", 0.35)
+            contract.setdefault("characterThreshold", 0.85)
+            contract.setdefault("maxTags", 32)
+            contract.setdefault("includeRating", True)
+        else:
+            add_role("labels", args.labels, required=True)
+            if args.input_width is not None:
+                contract["inputWidth"] = args.input_width
+            if args.input_height is not None:
+                contract["inputHeight"] = args.input_height
+            if args.num_classes is not None:
+                contract["numClasses"] = args.num_classes
+            if args.mean is not None:
+                contract["normalizeMean"] = args.mean
+            if args.std is not None:
+                contract["normalizeStd"] = args.std
+            if args.bgr_to_rgb is not None:
+                contract["bgrToRgb"] = args.bgr_to_rgb
+            if args.crop_to_square is not None:
+                contract["cropToSquare"] = args.crop_to_square
+            if args.has_background_class is not None:
+                contract["hasBackgroundClass"] = args.has_background_class
+            contract.setdefault("normalizeMean", [0.0, 0.0, 0.0])
+            contract.setdefault("normalizeStd", [1.0, 1.0, 1.0])
+            contract.setdefault("bgrToRgb", False)
+            contract.setdefault("cropToSquare", True)
+            contract.setdefault("hasBackgroundClass", False)
 
     elif slot == "face":
         add_role("detectorModel", args.detector_model, required=True)
@@ -2230,6 +2399,8 @@ def _build_manifest_and_sources_from_args(args: argparse.Namespace) -> tuple[dic
         contract.setdefault("supportsFivePointLandmarks", True)
         contract.setdefault("scrfdStrides", [8, 16, 32])
         contract.setdefault("scrfdNumAnchors", 2)
+        if args.rec_color_order is not None:
+            contract["recColorOrder"] = args.rec_color_order
 
     elif slot == "ocr":
         add_role("detectorModel", args.detector_model, required=True)
@@ -2315,6 +2486,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     pack_p.add_argument("--tokenizer-config")
     pack_p.add_argument("--model")
     pack_p.add_argument("--labels")
+    pack_p.add_argument("--tags")
+    pack_p.add_argument("--tag-translations")
     pack_p.add_argument("--detector-model")
     pack_p.add_argument("--recognizer-model")
     pack_p.add_argument("--dictionary")
@@ -2333,6 +2506,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     pack_p.add_argument("--nfkc-normalize", action=argparse.BooleanOptionalAction, default=None)
     pack_p.add_argument("--skip-english-translation", action=argparse.BooleanOptionalAction, default=None)
     pack_p.add_argument("--pooling", choices=sorted(ALLOWED_POOLING_MODES), default=None)
+    pack_p.add_argument("--resize-mode", choices=sorted(ALLOWED_RESIZE_MODES), default=None)
+    pack_p.add_argument("--add-bos", action=argparse.BooleanOptionalAction, default=None)
+    pack_p.add_argument("--pad-token-id", type=int, default=None)
+    pack_p.add_argument("--color-order", choices=sorted(ALLOWED_COLOR_ORDERS), default=None)
+    pack_p.add_argument("--layout", choices=sorted(ALLOWED_TAGGER_LAYOUTS), default=None)
+    pack_p.add_argument("--rec-color-order", choices=sorted(ALLOWED_COLOR_ORDERS), default=None)
     pack_p.add_argument("--input-bindings", help="JSON string for semantic textModel inputBindings")
     pack_p.add_argument("--input-width", type=int)
     pack_p.add_argument("--input-height", type=int)

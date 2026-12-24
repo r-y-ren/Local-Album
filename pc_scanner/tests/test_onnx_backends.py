@@ -1653,6 +1653,317 @@ def test_export_pc_model_suite_ppocr_and_all_5_models(tmp_path: Path, monkeypatc
     assert called == ["xlmr", "wd", "face", "asr", "ppocr"]
 
 
+def test_text_companion_add_bos_and_pad_token_id_passthrough(tmp_path: Path) -> None:
+    import onnx
+    from onnx import TensorProto, helper
+    from localalbum_scanner.pipeline import TextCompanionConfig, export_text_companion_package
+
+    inp_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 64])
+    attn_mask = helper.make_tensor_value_info("attention_mask", TensorProto.INT64, [1, 64])
+    out = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 8])
+    node = helper.make_node("Constant", inputs=[], outputs=["output"], value=helper.make_tensor("c", TensorProto.FLOAT, [1, 8], [0.0] * 8))
+    graph = helper.make_graph([node], "g", [inp_ids, attn_mask], [out])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    onnx_bytes = model.SerializeToString()
+    tok_json = json.dumps(
+        {
+            "added_tokens": [
+                {"id": 0, "content": "<pad>", "special": True},
+                {"id": 1, "content": "<eos>", "special": True},
+                {"id": 2, "content": "<bos>", "special": True},
+            ],
+            "model": {"type": "Unigram", "unk_id": 0, "vocab": [["<pad>", 0.0], ["<eos>", 0.0], ["<bos>", 0.0]]},
+        }
+    ).encode("utf-8")
+    cfg = TextCompanionConfig(
+        provider_id="imported:semantic:siglip2_so400m",
+        model_id="siglip2-so400m-384",
+        display_name="SigLIP 2 SO400M",
+        model_version=1,
+        embedding_dim=8,
+        tokenizer_type="sentencepiece",
+        text_model_bytes=onnx_bytes,
+        max_seq_len=64,
+        context_length=64,
+        pooling="eos",
+        add_bos=False,
+        pad_token_id=1,
+        input_bindings={"input_ids": "input_ids", "attention_mask": "attention_mask", "dtype": "int64"},
+        tokenizer_json_bytes=tok_json,
+    )
+    out_zip = export_text_companion_package(cfg, tmp_path / "siglip2_companion.zip")
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert manifest["contract"]["addBos"] is False
+        assert manifest["contract"]["padTokenId"] == 1
+
+
+def test_scrfd_arcface_rec_color_order_bgr(tmp_path: Path) -> None:
+    import threading
+    from PIL import Image
+    from localalbum_scanner.onnx_backends import ScrfdArcFaceOnnxBackend
+
+    img_path = tmp_path / "red_face.png"
+    Image.new("RGB", (64, 64), (255, 0, 0)).save(img_path)
+
+    captured: list[np.ndarray] = []
+
+    class _FakeInput:
+        def __init__(self, name: str, shape=None):
+            self.name = name
+            self.shape = shape or [1, 3, 64, 64]
+
+    class _DetSess:
+        def get_inputs(self):
+            return [_FakeInput("in")]
+
+        def get_outputs(self):
+            return [_FakeInput("s"), _FakeInput("b")]
+
+        def run(self, _outs, _feed):
+            # 1 stride (32 -> 2x2x1 = 4 anchors)
+            scores = np.array([[0.99], [0.0], [0.0], [0.0]], dtype=np.float32)
+            boxes = np.array([[1.0, 1.0, 1.5, 1.5]] * 4, dtype=np.float32)
+            return [scores, boxes]
+
+    class _RecSess:
+        def run(self, _outs, feed):
+            arr = feed["rec_in"]
+            captured.append(arr.copy())
+            return [np.ones((arr.shape[0], 4), dtype=np.float32)]
+
+    be = ScrfdArcFaceOnnxBackend.__new__(ScrfdArcFaceOnnxBackend)
+    be.provider_id = "imported:face:adaface"
+    be.model_id = "adaface-ir101"
+    be.model_version = 1
+    be.det_size = 64
+    be.rec_size = 112
+    be.strides = (32,)
+    be.num_anchors = 1
+    be.conf_threshold = 0.5
+    be.max_faces = 4
+    be.rec_color_order = "bgr"
+    be._det_session = _DetSess()
+    be._rec_session = _RecSess()
+    be._det_input_name = "in"
+    be._det_output_names = ["s", "b"]
+    be._rec_input_name = "rec_in"
+    be._rec_output_name = "emb"
+    be._rec_fixed_batch_one = True
+    be._lock = threading.Lock()
+
+    faces = be.detect_faces([img_path])[0]
+    assert len(faces) == 1
+    assert captured
+    # Pure red RGB(255,0,0) -> BGR(0,0,255): ch0=-1.0, ch2=+1.0
+    assert np.isclose(captured[0][0, 0, 56, 56], -1.0, atol=1e-2)
+    assert np.isclose(captured[0][0, 2, 56, 56], 1.0, atol=1e-2)
+
+
+def test_ram_tagger_parse_decode_and_tuning(tmp_path: Path) -> None:
+    import threading
+    from PIL import Image
+    from localalbum_scanner.onnx_backends import RamTaggerOnnxSceneBackend, parse_ram_tags
+
+    tags_en, tags_zh, ths = parse_ram_tags(
+        "cat\nbeach\nscreenshot\n",
+        tags_zh_text="猫\n海滩\n截图\n",
+        thresholds_text="0.5\n0.8\n0.6\n",
+    )
+    assert tags_en == ["cat", "beach", "screenshot"]
+    assert tags_zh == ["猫", "海滩", "截图"]
+    assert ths == [0.5, 0.8, 0.6]
+
+    img_p = tmp_path / "ram.png"
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(img_p)
+
+    class _Sess:
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+        def run(self, _outs, feed):
+            bs = feed["image"].shape[0]
+            # Raw logits triggering auto-sigmoid: cat=2.0 (~0.88 >= 0.5), beach=0.5 (~0.62 < 0.8), screenshot=3.0 (~0.95 >= 0.6)
+            return [np.tile(np.array([[2.0, 0.5, 3.0]], dtype=np.float32), (bs, 1))]
+
+    be = RamTaggerOnnxSceneBackend.__new__(RamTaggerOnnxSceneBackend)
+    be.provider_id = "imported:scene:ram_plus"
+    be.model_id = "ram-plus-swin-l"
+    be.model_version = 1
+    be.image_size = 384
+    be.color_order = "rgb"
+    be.mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 1, 3)
+    be.std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 1, 3)
+    be.default_threshold = 0.68
+    be.max_tags = 16
+    be.apply_sigmoid = None
+    be.tags = tags_en
+    be._tags_zh_aligned = tags_zh
+    be._per_tag_thresholds = ths
+    be.translations = {en: [zh] for en, zh in zip(tags_en, tags_zh)}
+    be._session = _Sess()
+    be._has_gpu = False
+    be._input_name = "image"
+    be._output_name = "scores"
+    be._fixed_batch_one = True
+    be._lock = threading.Lock()
+
+    res = be.classify_scenes([img_p])[0]
+    assert res.scene_type == "screenshot"
+    assert res.media_domain == "screenshot"
+    assert "cat" in res.labels and "猫" in res.labels
+    assert "beach" not in res.labels
+
+
+def test_paraformer_firered_and_whisper_decoders_and_frontend() -> None:
+    import base64
+    import threading
+    from localalbum_scanner.onnx_backends import (
+        WhisperVadOnnxAsrBackend,
+        compute_whisper_log_mel,
+        decode_ctc_generic,
+        decode_paraformer_logits,
+        parse_whisper_tokens,
+    )
+
+    # Paraformer decode with CIF token_num and @@ BPE merge
+    p_tokens = ["<blank>", "<s>", "</s>", "he@@", "llo", "世", "界"]
+    p_logits = np.full((6, len(p_tokens)), -5.0, dtype=np.float32)
+    for t, tid in enumerate([3, 4, 5, 6, 2, 0]):
+        p_logits[t, tid] = 5.0
+    assert decode_paraformer_logits(p_logits, p_tokens, token_num=4) == "hello世界"
+
+    # FireRedASR2-CTC decode with SentencePiece '▁' and dedup
+    c_tokens = ["<blank>", "▁hello", "▁world", "你", "好"]
+    c_logits = np.full((6, len(c_tokens)), -5.0, dtype=np.float32)
+    for t, tid in enumerate([0, 1, 1, 0, 2, 0]):
+        c_logits[t, tid] = 5.0
+    assert decode_ctc_generic(c_logits, c_tokens, blank_id=0) == "hello world"
+
+    # Whisper 128-mel frontend shape & range
+    sr = 16000
+    t = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
+    wav = 0.2 * np.sin(2.0 * np.pi * 440.0 * t)
+    mel = compute_whisper_log_mel(wav, n_mels=128, target_frames=3000)
+    assert mel.shape == (1, 128, 3000)
+    assert mel.dtype == np.float32
+    assert np.all(np.isfinite(mel))
+
+    # Whisper base64 tokens parser
+    tok_text = "\n".join(
+        [
+            f"{base64.b64encode(b'hello').decode('ascii')} 0",
+            f"{base64.b64encode(b' world').decode('ascii')} 1",
+            f"{base64.b64encode('<|endoftext|>'.encode('utf-8')).decode('ascii')} 50257",
+        ]
+    )
+    tok_bytes = parse_whisper_tokens(tok_text)
+    assert tok_bytes[0] == b"hello"
+    assert tok_bytes[1] == b" world"
+
+    # Whisper KV-cache autoregressive greedy decode loop (mocked encoder + decoder)
+    step = {"n": 0}
+
+    class _EncSess:
+        def run(self, _outs, _feed):
+            ck = np.zeros((2, 1, 1500, 8), dtype=np.float32)
+            cv = np.zeros((2, 1, 1500, 8), dtype=np.float32)
+            return [ck, cv]
+
+    class _DecSess:
+        def run(self, _outs, feed):
+            logits = np.full((1, feed["tokens"].shape[1], 50400), -5.0, dtype=np.float32)
+            n = step["n"]
+            if n == 0:
+                # Language probe -> pick English (50259)
+                logits[0, -1, 50259] = 10.0
+            elif n == 1:
+                logits[0, -1, 0] = 10.0  # "hello"
+            elif n == 2:
+                logits[0, -1, 1] = 10.0  # " world"
+            else:
+                logits[0, -1, 50257] = 10.0  # <|endoftext|>
+            step["n"] += 1
+            return [logits, feed["in_n_layer_self_k_cache"], feed["in_n_layer_self_v_cache"]]
+
+    wb = WhisperVadOnnxAsrBackend.__new__(WhisperVadOnnxAsrBackend)
+    wb._asr_lock = threading.Lock()
+    wb._enc_session = _EncSess()
+    wb._dec_session = _DecSess()
+    wb._enc_input_name = "mel"
+    wb._enc_output_names = ["ck", "cv"]
+    wb._dec_input_names = [
+        "tokens",
+        "in_n_layer_self_k_cache",
+        "in_n_layer_self_v_cache",
+        "n_layer_cross_k",
+        "n_layer_cross_v",
+        "offset",
+    ]
+    wb._dec_output_names = ["logits", "out_k", "out_v"]
+    wb.num_mels = 128
+    wb.n_text_layer = 2
+    wb.n_text_ctx = 64
+    wb.n_text_state = 8
+    wb.sot_id = 50258
+    wb.eot_id = 50257
+    wb.transcribe_id = 50360
+    wb.no_timestamps_id = 50364
+    wb.max_tokens = 16
+    wb.language = "auto"
+    wb._lang_tokens = [50259, 50260]
+    wb._lang_code_to_id = {"en": 50259, "zh": 50260}
+    wb._token_bytes = tok_bytes
+    wb._mel_fb = None
+
+    assert wb._transcribe_chunk(wav) == "hello world"
+
+
+def test_discover_supports_all_new_architecture_families(tmp_path: Path) -> None:
+    def _write_pkg(name: str, slot: str, arch: str, model_id: str, files: dict[str, str]):
+        zp = tmp_path / name
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.writestr(
+                "manifest.json",
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "slotId": slot,
+                        "architectureFamily": arch,
+                        "providerId": f"imported:{slot}:{model_id.replace('-', '_')}",
+                        "modelId": model_id,
+                        "displayName": model_id,
+                        "modelVersion": 1,
+                        "runtime": "onnx",
+                        "files": files,
+                        "contract": {},
+                    }
+                ),
+            )
+            for rel in files.values():
+                zf.writestr(rel, b"dummy")
+
+    _write_pkg("scene_cls.zip", "scene", "image_classifier_onnx", "places365", {"model": "m.onnx", "labels": "l.txt"})
+    _write_pkg("scene_ram.zip", "scene", "ram_tagger_onnx", "ram-plus", {"model": "m.onnx", "tags": "t.txt"})
+    _write_pkg("asr_p.zip", "asr", "paraformer_vad_onnx", "paraformer-zh", {"asrModel": "m.onnx", "tokens": "t.txt"})
+    _write_pkg("asr_f.zip", "asr", "firered_ctc_vad_onnx", "firered-ctc", {"asrModel": "m.onnx", "tokens": "t.txt"})
+    _write_pkg("asr_w.zip", "asr", "whisper_vad_onnx", "whisper-turbo", {"encoderModel": "e.onnx", "decoderModel": "d.onnx", "tokens": "t.txt"})
+
+    selected, _skipped = discover_model_packages(tmp_path)
+    # RAM++ must outrank basic image_classifier_onnx on scene slot
+    assert selected["scene"].architecture_family == "ram_tagger_onnx"
+    assert selected["asr"].architecture_family in {"paraformer_vad_onnx", "firered_ctc_vad_onnx", "whisper_vad_onnx"}
+
+    sel_w, _ = discover_model_packages(tmp_path, selected_models={"asr": "whisper-turbo"})
+    assert sel_w["asr"].model_id == "whisper-turbo"
+    sel_f, _ = discover_model_packages(tmp_path, selected_models={"asr": "firered-ctc"})
+    assert sel_f["asr"].model_id == "firered-ctc"
+    sel_p, _ = discover_model_packages(tmp_path, selected_models={"asr": "paraformer-zh"})
+    assert sel_p["asr"].model_id == "paraformer-zh"
+
+
+
 
 
 

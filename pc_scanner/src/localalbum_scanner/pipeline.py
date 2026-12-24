@@ -1384,6 +1384,8 @@ class TextCompanionConfig:
     l2_normalize: bool = True
     sot_token_id: int = 49406
     eot_token_id: int = 49407
+    add_bos: bool | None = None
+    pad_token_id: int | None = None
     input_bindings: dict[str, str | None] | None = None
     vocab_bytes: bytes | None = None
     merges_bytes: bytes | None = None
@@ -1435,6 +1437,8 @@ class TextCompanionConfig:
             l2_normalize=bool(raw.get("l2_normalize", True)),
             sot_token_id=int(raw.get("sot_token_id", 49406)),
             eot_token_id=int(raw.get("eot_token_id", 49407)),
+            add_bos=bool(raw["add_bos"]) if raw.get("add_bos") is not None else None,
+            pad_token_id=int(raw["pad_token_id"]) if raw.get("pad_token_id") is not None else None,
             input_bindings=dict(raw["input_bindings"]) if raw.get("input_bindings") is not None else None,
             vocab_bytes=_read_opt_bytes("vocab_bytes", "vocab_path"),
             merges_bytes=_read_opt_bytes("merges_bytes", "merges_path"),
@@ -1634,6 +1638,12 @@ def export_text_companion_package(
         "sotTokenId": cfg.sot_token_id,
         "eotTokenId": cfg.eot_token_id,
     }
+    if cfg.add_bos is not None:
+        contract["addBos"] = bool(cfg.add_bos)
+    if cfg.pad_token_id is not None:
+        if isinstance(cfg.pad_token_id, bool) or int(cfg.pad_token_id) < 0:
+            raise ValueError(f"pad_token_id must be >= 0, got {cfg.pad_token_id!r}")
+        contract["padTokenId"] = int(cfg.pad_token_id)
     if cfg.input_bindings is not None:
         contract["inputBindings"] = {
             "input_ids": cfg.input_bindings.get("input_ids", "input_ids"),
@@ -1918,6 +1928,8 @@ def write_webp_thumbnails(
     preview_quality: int = 85,
     face_quality: int = 82,
     fsync: bool = True,
+    on_blob: Callable[[str, str, bytes], None] | None = None,
+    write_loose_packed_kinds: bool = True,
 ) -> dict[str, str]:
     """Generate and atomically write `grid`, `preview`, and `faces` WebP thumbnails."""
     written: dict[str, str] = {}
@@ -1925,12 +1937,16 @@ def write_webp_thumbnails(
     def _write_for_img(img: Image.Image) -> None:
         grid_rel = thumb_rel_path("grid", media_key)
         preview_rel = thumb_rel_path("preview", media_key)
-        write_bytes_atomic_fast(
-            transport,
-            grid_rel,
-            encode_webp_grid(img, quality=grid_quality),
-            fsync=fsync,
-        )
+        grid_bytes = encode_webp_grid(img, quality=grid_quality)
+        if on_blob is not None:
+            on_blob("grid", media_key, grid_bytes)
+        if write_loose_packed_kinds:
+            write_bytes_atomic_fast(
+                transport,
+                grid_rel,
+                grid_bytes,
+                fsync=fsync,
+            )
         written[grid_rel] = "grid"
         write_bytes_atomic_fast(
             transport,
@@ -1947,7 +1963,10 @@ def write_webp_thumbnails(
                 face_bytes = encode_webp_face_crop(det.crop_bytes, None, quality=face_quality)
             else:
                 face_bytes = encode_webp_face_crop(img, det.box_norm, quality=face_quality)
-            write_bytes_atomic_fast(transport, face_rel, face_bytes, fsync=fsync)
+            if on_blob is not None:
+                on_blob("faces", fk, face_bytes)
+            if write_loose_packed_kinds:
+                write_bytes_atomic_fast(transport, face_rel, face_bytes, fsync=fsync)
             written[face_rel] = fk
 
     if isinstance(image_path, Image.Image):
@@ -2157,6 +2176,8 @@ class ImagePipelineRunner:
         retain_results: bool = True,
         cancel_event: threading.Event | None = None,
         on_item_failure: Callable[[str, str, str, str], None] | None = None,
+        on_thumb_blob: Callable[[str, str, str, bytes], None] | None = None,
+        write_loose_packed_kinds: bool = True,
     ) -> list[ImageAnalysisResult]:
         if not items:
             return []
@@ -2242,6 +2263,8 @@ class ImagePipelineRunner:
                             on_stage_event=on_stage_event,
                             prepared=prepared,
                             on_item_failure=on_item_failure,
+                            on_thumb_blob=on_thumb_blob,
+                            write_loose_packed_kinds=write_loose_packed_kinds,
                         )
                         if retain_results:
                             results.extend(batch_results)
@@ -2319,6 +2342,8 @@ class ImagePipelineRunner:
         on_stage_event: Callable[[str, int, int, float, int, int], None] | None = None,
         prepared: _PreparedBatchInputs | None = None,
         on_item_failure: Callable[[str, str, str, str], None] | None = None,
+        on_thumb_blob: Callable[[str, str, str, bytes], None] | None = None,
+        write_loose_packed_kinds: bool = True,
     ) -> list[ImageAnalysisResult]:
         active_configs = self.planner.active_configs
         if prepared is None:
@@ -2496,6 +2521,11 @@ class ImagePipelineRunner:
             img_or_path: Path | Image.Image = decoded_images.get(lpath, lpath)
             thumbs: dict[str, str] = {}
             try:
+                blob_cb = (
+                    (lambda kind, key, data, _mk=mk: on_thumb_blob(_mk, kind, key, data))
+                    if on_thumb_blob is not None
+                    else None
+                )
                 if it.generate_thumbnails:
                     thumbs = write_webp_thumbnails(
                         transport,
@@ -2506,6 +2536,8 @@ class ImagePipelineRunner:
                         preview_quality=preview_q,
                         face_quality=face_q,
                         fsync=thumb_fsync,
+                        on_blob=blob_cb,
+                        write_loose_packed_kinds=write_loose_packed_kinds,
                     )
                 elif faces:
                     if isinstance(img_or_path, Image.Image):
@@ -2517,7 +2549,10 @@ class ImagePipelineRunner:
                                 if det.crop_bytes is not None
                                 else encode_webp_face_crop(img_or_path, det.box_norm, quality=face_q)
                             )
-                            write_bytes_atomic_fast(transport, face_rel, face_bytes, fsync=thumb_fsync)
+                            if blob_cb is not None:
+                                blob_cb("faces", fk, face_bytes)
+                            if write_loose_packed_kinds:
+                                write_bytes_atomic_fast(transport, face_rel, face_bytes, fsync=thumb_fsync)
                             thumbs[face_rel] = fk
                     else:
                         with Image.open(img_or_path) as opened:
@@ -2529,7 +2564,10 @@ class ImagePipelineRunner:
                                     if det.crop_bytes is not None
                                     else encode_webp_face_crop(opened, det.box_norm, quality=face_q)
                                 )
-                                write_bytes_atomic_fast(transport, face_rel, face_bytes, fsync=thumb_fsync)
+                                if blob_cb is not None:
+                                    blob_cb("faces", fk, face_bytes)
+                                if write_loose_packed_kinds:
+                                    write_bytes_atomic_fast(transport, face_rel, face_bytes, fsync=thumb_fsync)
                                 thumbs[face_rel] = fk
                 return mk, thumbs, None
             except _IMAGE_DECODE_ERRORS as exc:

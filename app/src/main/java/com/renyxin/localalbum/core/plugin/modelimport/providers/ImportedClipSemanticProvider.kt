@@ -8,24 +8,26 @@ import com.renyxin.localalbum.core.image.AnalysisBitmapResolver
 import com.renyxin.localalbum.core.plugin.PluginManifest.TensorDataType
 import com.renyxin.localalbum.core.plugin.capability.PipelinedSemanticEmbedProvider
 import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
-import com.renyxin.localalbum.core.plugin.capability.builtin.ClipBpeTokenizer
 import com.renyxin.localalbum.core.plugin.modelimport.ImportedModelRecord
 import com.renyxin.localalbum.core.plugin.modelimport.ImportedModelStorage
 import com.renyxin.localalbum.core.plugin.modelimport.ImportedSlotContract
+import com.renyxin.localalbum.core.plugin.modelimport.ModelImportSpec
+import com.renyxin.localalbum.core.plugin.modelimport.SemanticEncodedText
+import com.renyxin.localalbum.core.plugin.modelimport.SemanticTextTokenizer
+import com.renyxin.localalbum.core.plugin.modelimport.SemanticTextTokenizerLoader
 import com.renyxin.localalbum.core.search.BilingualQueryBridge
+import com.renyxin.localalbum.edition.EditionConfiguration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.IntBuffer
 import java.nio.LongBuffer
-import java.nio.charset.StandardCharsets
 
 /**
  * 本地导入的 `semantic` 槽位（`clip_dual_encoder_onnx`）Provider。
@@ -38,7 +40,19 @@ class ImportedClipSemanticProvider internal constructor(
     private val record: ImportedModelRecord,
     private val sessionFactory: ImportedOnnxSessionFactory,
     private val bitmapDecoder: suspend (File, Int) -> Bitmap?,
+    private val tokenizerLoader: SemanticTextTokenizerLoader,
 ) : PipelinedSemanticEmbedProvider {
+
+    internal constructor(
+        record: ImportedModelRecord,
+        sessionFactory: ImportedOnnxSessionFactory,
+        bitmapDecoder: suspend (File, Int) -> Bitmap?,
+    ) : this(
+        record = record,
+        sessionFactory = sessionFactory,
+        bitmapDecoder = bitmapDecoder,
+        tokenizerLoader = EditionConfiguration.createSemanticTextTokenizerLoader(),
+    )
 
     constructor(
         context: Context,
@@ -84,10 +98,10 @@ class ImportedClipSemanticProvider internal constructor(
     @Volatile private var textSession: ImportedOnnxSessionHandle? = null
     @Volatile private var textInputName: String = ""
     @Volatile private var textInputType: TensorDataType = TensorDataType.INT64
-    @Volatile private var tokenizer: ClipBpeTokenizer? = null
-    @Volatile private var tokenizerDefaultSotId: Int = 49406
-    @Volatile private var tokenizerDefaultEotId: Int = 49407
-    @Volatile private var hasVocabEot: Boolean = false
+    @Volatile private var tokenizer: SemanticTextTokenizer? = null
+
+    private val effectiveSeqLen: Int =
+        if (record.manifest.schemaVersion >= 2) contract.maxSeqLen else contract.contextLength
 
     private val normLutR = FloatArray(256) { ((it * (1f / 255f)) - contract.mean[0]) * (1f / contract.std[0]) }
     private val normLutG = FloatArray(256) { ((it * (1f / 255f)) - contract.mean[1]) * (1f / contract.std[1]) }
@@ -162,19 +176,16 @@ class ImportedClipSemanticProvider internal constructor(
                 } else {
                     BilingualQueryBridge.toClipPrompt(query)
                 }
-                val ids = tk.encode(effectiveQuery)
-                remapSpecialTokensIfNeeded(ids)
+                val encoded = tk.encode(effectiveQuery, effectiveSeqLen)
+                val feed = buildTextFeedInputs(session, encoded, effectiveSeqLen)
 
-                val shape = longArrayOf(1L, contract.contextLength.toLong())
-                val inputTensor = if (textInputType == TensorDataType.INT32) {
-                    val ints = IntArray(ids.size) { i -> ids[i].toInt() }
-                    ImportedOnnxTensorInput.Int32Tensor(IntBuffer.wrap(ints), shape)
-                } else {
-                    ImportedOnnxTensorInput.Int64Tensor(LongBuffer.wrap(ids), shape)
-                }
-
-                val vec = session.run(mapOf(textInputName to inputTensor)).use { result ->
-                    extractPooledVector(result.outputs, embeddingDim)
+                val vec = session.run(feed).use { result ->
+                    extractPooledVector(
+                        outputs = result.outputs,
+                        dim = embeddingDim,
+                        pooling = contract.pooling,
+                        attentionMask = encoded.attentionMask,
+                    )
                 }
                 if (vec == null || vec.all { it == 0f }) {
                     FloatArray(embeddingDim)
@@ -230,22 +241,8 @@ class ImportedClipSemanticProvider internal constructor(
     private fun ensureTextSessionLocked(): ImportedOnnxSessionHandle? {
         textSession?.let { if (tokenizer != null) return it }
         return try {
-            val vocabFile = File(modelDir, record.manifest.files.getValue("vocab"))
-            val mergesFile = File(modelDir, record.manifest.files.getValue("merges"))
             if (tokenizer == null) {
-                val vocabObj = JSONObject(vocabFile.readText(StandardCharsets.UTF_8))
-                tokenizerDefaultSotId = vocabObj.optInt("<|startoftext|>", 49406)
-                hasVocabEot = vocabObj.has("<|endoftext|>")
-                tokenizerDefaultEotId = if (hasVocabEot) {
-                    vocabObj.optInt("<|endoftext|>", 49407)
-                } else {
-                    49407
-                }
-                tokenizer = vocabFile.bufferedReader(StandardCharsets.UTF_8).use { vr ->
-                    mergesFile.bufferedReader(StandardCharsets.UTF_8).use { mr ->
-                        ClipBpeTokenizer(vr, mr, contract.contextLength)
-                    }
-                }
+                tokenizer = tokenizerLoader.load(record)
             }
             val textFile = File(modelDir, record.manifest.files.getValue("textModel"))
             val cacheKey = ImportedModelStorage.ortCacheKeyForProvider(providerId, "text")
@@ -255,7 +252,7 @@ class ImportedClipSemanticProvider internal constructor(
                 disableXnnpack = false,
                 intraOpThreads = OnnxThreadPolicy.resolve(OnnxThreadPolicy.WorkloadKind.LIGHTWEIGHT_TEXT),
             )
-            val inputName = session.inputNames.first()
+            val inputName = contract.inputBindings?.inputIdsName ?: session.inputNames.first()
             textInputName = inputName
             textInputType = session.inputDataType(inputName)
             textSession = session
@@ -266,39 +263,58 @@ class ImportedClipSemanticProvider internal constructor(
         }
     }
 
-    private fun remapSpecialTokensIfNeeded(ids: LongArray) {
-        if (ids.isEmpty()) return
-        if (ids.size == 1) {
-            if (contract.eotTokenId != tokenizerDefaultEotId) {
-                ids[0] = contract.eotTokenId.toLong()
-            }
-            return
+    internal fun buildTextFeedInputs(
+        session: ImportedOnnxSessionHandle,
+        encoded: SemanticEncodedText,
+        seqLen: Int,
+    ): Map<String, ImportedOnnxTensorInput> {
+        val shape = longArrayOf(1L, seqLen.toLong())
+        val bindings = contract.inputBindings
+        val forcedType = when (bindings?.dtype) {
+            "int32" -> TensorDataType.INT32
+            "int64" -> TensorDataType.INT64
+            else -> null
         }
-        val eotIdx = if (tokenizerDefaultEotId == 0) {
-            val lastNonZero = ids.indexOfLast { it != 0L }
-            if (lastNonZero >= 0) (lastNonZero + 1).coerceAtMost(ids.lastIndex) else 1
+
+        fun toTensorInput(name: String, values: LongArray): ImportedOnnxTensorInput {
+            val dt = forcedType ?: session.inputDataType(name)
+            return if (dt == TensorDataType.INT32) {
+                val ints = IntArray(values.size) { i -> values[i].toInt() }
+                ImportedOnnxTensorInput.Int32Tensor(IntBuffer.wrap(ints), shape)
+            } else {
+                ImportedOnnxTensorInput.Int64Tensor(LongBuffer.wrap(values), shape)
+            }
+        }
+
+        val feed = LinkedHashMap<String, ImportedOnnxTensorInput>(3)
+        if (bindings != null) {
+            feed[bindings.inputIdsName] = toTensorInput(bindings.inputIdsName, encoded.inputIds)
+            bindings.attentionMaskName?.let { maskName ->
+                feed[maskName] = toTensorInput(maskName, encoded.attentionMask)
+            }
+            bindings.tokenTypeIdsName?.let { typeName ->
+                feed[typeName] = toTensorInput(typeName, encoded.tokenTypeIds)
+            }
         } else {
-            ids.indexOfLast { it != 0L }
+            val singleName = textInputName.ifEmpty { session.inputNames.first() }
+            feed[singleName] = toTensorInput(singleName, encoded.inputIds)
         }
-        if (contract.sotTokenId != tokenizerDefaultSotId) {
-            ids[0] = contract.sotTokenId.toLong()
-        }
-        if (contract.eotTokenId != tokenizerDefaultEotId && (hasVocabEot || tokenizerDefaultEotId != 0)) {
-            if (eotIdx > 0) {
-                ids[eotIdx] = contract.eotTokenId.toLong()
-            }
-        }
+        return feed
     }
 
     internal fun preprocessImage(bitmap: Bitmap): FloatBuffer {
         val size = contract.imageSize
-        val cropped = centerCrop(bitmap, size)
+        val prepared = if (contract.resizeMode == ModelImportSpec.RESIZE_SQUASH) {
+            squashResize(bitmap, size)
+        } else {
+            centerCrop(bitmap, size)
+        }
         val planeSize = size * size
         val px = IntArray(planeSize)
         try {
-            cropped.getPixels(px, 0, size, 0, 0, size, size)
+            prepared.getPixels(px, 0, size, 0, 0, size, size)
         } finally {
-            if (cropped !== bitmap && !cropped.isRecycled) cropped.recycle()
+            if (prepared !== bitmap && !prepared.isRecycled) prepared.recycle()
         }
         val floats = FloatArray(planeSize * 3)
         val lutR = normLutR
@@ -318,6 +334,19 @@ class ImportedClipSemanticProvider internal constructor(
         buf.put(floats)
         buf.rewind()
         return buf
+    }
+
+    private fun squashResize(src: Bitmap, size: Int): Bitmap {
+        val w = src.width
+        val h = src.height
+        require(w > 0 && h > 0 && size > 0) {
+            "无效图像或目标尺寸: ${w}x$h -> $size"
+        }
+        return if (w == size && h == size) {
+            src
+        } else {
+            Bitmap.createScaledBitmap(src, size, size, true)
+        }
     }
 
     private fun centerCrop(src: Bitmap, size: Int): Bitmap {
@@ -346,7 +375,12 @@ class ImportedClipSemanticProvider internal constructor(
         }
     }
 
-    internal fun extractPooledVector(outputs: Map<String, Any?>, dim: Int): FloatArray? {
+    internal fun extractPooledVector(
+        outputs: Map<String, Any?>,
+        dim: Int,
+        pooling: String = ModelImportSpec.POOLING_MEAN,
+        attentionMask: LongArray? = null,
+    ): FloatArray? {
         for (value in outputs.values) {
             if (value is Array<*> && value.size == 1 && value[0] is FloatArray) {
                 val arr = value[0] as FloatArray
@@ -357,14 +391,38 @@ class ImportedClipSemanticProvider internal constructor(
             if (value is Array<*> && value.size == 1 && value[0] is Array<*>) {
                 val tokens = value[0] as Array<*>
                 if (tokens.isNotEmpty() && tokens[0] is FloatArray && (tokens[0] as FloatArray).size == dim) {
-                    val out = FloatArray(dim)
-                    for (t in tokens) {
-                        val fa = t as FloatArray
-                        for (i in 0 until dim) out[i] += fa[i]
+                    return when (pooling) {
+                        ModelImportSpec.POOLING_CLS,
+                        ModelImportSpec.POOLING_FIRST_OUTPUT,
+                        -> (tokens[0] as FloatArray).copyOf()
+                        ModelImportSpec.POOLING_EOS -> {
+                            val lastActive = attentionMask?.indexOfLast { it == 1L } ?: -1
+                            val idx = if (lastActive in tokens.indices) lastActive else tokens.lastIndex
+                            (tokens[idx] as FloatArray).copyOf()
+                        }
+                        else -> {
+                            val out = FloatArray(dim)
+                            var count = 0
+                            for (tIdx in tokens.indices) {
+                                if (attentionMask != null && tIdx < attentionMask.size && attentionMask[tIdx] != 1L) {
+                                    continue
+                                }
+                                val fa = tokens[tIdx] as FloatArray
+                                for (i in 0 until dim) out[i] += fa[i]
+                                count++
+                            }
+                            if (count == 0) {
+                                for (t in tokens) {
+                                    val fa = t as FloatArray
+                                    for (i in 0 until dim) out[i] += fa[i]
+                                    count++
+                                }
+                            }
+                            val inv = 1f / count
+                            for (i in 0 until dim) out[i] *= inv
+                            out
+                        }
                     }
-                    val inv = 1f / tokens.size
-                    for (i in 0 until dim) out[i] *= inv
-                    return out
                 }
             }
         }

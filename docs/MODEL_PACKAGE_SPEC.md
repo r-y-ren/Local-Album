@@ -49,7 +49,7 @@ Both the Python packager/validator (`scripts/package_model_zip.py`) and the Andr
 | `MAX_UNCOMPRESSED_BYTES` | `2,147,483,648` (`2 GiB`) | Cap total extracted payload size |
 | `MAX_COMPRESSION_RATIO` | `50x` (for entries `> 1 MiB`) | Reject Zip Bomb decompression expansion |
 | `MAX_MANIFEST_BYTES` | `1,048,576` (`1 MiB`) | Bound JSON parsing memory |
-| `MAX_TEXT_ASSET_BYTES` | `33,554,432` (`32 MiB`) | Bound `vocab`, `merges`, `tokenizerJson`, `vocabTxt`, `spModel`, `labels`, `dictionary`, configs |
+| `MAX_TEXT_ASSET_BYTES` | `33,554,432` (`32 MiB`) | Bound `vocab`, `merges`, `tokenizerJson`, `vocabTxt`, `spModel`, `labels`, `tags`, `tagTranslations`, `dictionary`, configs |
 | Import / dummy-inference timeout | Bounded per-stage (e.g., `60s` extract, `30s` smoke test) | Prevent UI/worker hangs on malformed graphs |
 
 ---
@@ -63,7 +63,7 @@ Both the Python packager/validator (`scripts/package_model_zip.py`) and the Andr
   "schemaVersion": "1 | 2",
   "slotId": "semantic | scene | face | ocr",
   "mode": "full_dual_encoder | text_only_companion (v2 semantic only)",
-  "architectureFamily": "clip_dual_encoder_onnx | image_classifier_onnx | image_classifier_tflite | scrfd_arcface_onnx | ppocr_db_ctc_onnx",
+  "architectureFamily": "clip_dual_encoder_onnx | image_classifier_onnx | image_classifier_tflite | multilabel_tagger_onnx | scrfd_arcface_onnx | ppocr_db_ctc_onnx",
   "providerId": "imported:<slotId>:<id>",
   "modelId": "<string>",
   "displayName": "<string>",
@@ -97,6 +97,7 @@ Both the Python packager/validator (`scripts/package_model_zip.py`) and the Andr
 | `semantic` | `clip_dual_encoder_onnx` | `onnx` |
 | `scene` | `image_classifier_onnx` | `onnx` |
 | `scene` | `image_classifier_tflite` | `tflite` |
+| `scene` | `multilabel_tagger_onnx` | `onnx` |
 | `face` | `scrfd_arcface_onnx` | `onnx` |
 | `ocr` | `ppocr_db_ctc_onnx` | `onnx` |
 
@@ -110,7 +111,7 @@ Any other combination is invalid and **MUST** be rejected.
 1. **`schemaVersion == 1` (strict legacy compatibility)**:
    - `mode` **MUST** be omitted (or `"full_dual_encoder"`). Setting `mode = "text_only_companion"` with `schemaVersion == 1` **MUST** be rejected.
    - `visualModel`, `vocab`, `merges`, and `contract.imageSize` remain strictly required for `semantic`.
-   - v2-only `files` roles (`tokenizerJson`, `vocabTxt`, `spModel`) and v2-only `contract` keys (`tokenizerType`, `maxSeqLen`, `lowercase`, `nfkcNormalize`, `skipEnglishTranslation`, `pooling`, `inputBindings`) **MUST** be rejected under `schemaVersion == 1`.
+   - v2-only `files` roles (`tokenizerJson`, `vocabTxt`, `spModel`) and v2-only `contract` keys (`tokenizerType`, `maxSeqLen`, `lowercase`, `nfkcNormalize`, `skipEnglishTranslation`, `pooling`, `inputBindings`, `resizeMode`, `addBos`, `padTokenId`) **MUST** be rejected under `schemaVersion == 1`.
 2. **`schemaVersion == 2`**:
    - `mode` defaults to `"full_dual_encoder"` for `semantic` (omitted on `scene`/`face`/`ocr`).
    - `mode = "text_only_companion"` is **ONLY** valid when `slotId == "semantic"` (`architectureFamily == "clip_dual_encoder_onnx"`, `runtime == "onnx"`); using it on `scene`, `face`, or `ocr` **MUST** be rejected.
@@ -435,14 +436,28 @@ A desktop `clip_dual_encoder_onnx` (`mode = "full_dual_encoder"`) package may de
 
 When present, `pc_scanner` automatically extracts `companionTextModel`, the tokenizer assets, and `contract` fields into a standalone **`schemaVersion: 2`**, **`mode: "text_only_companion"`** `text_package.zip` (IR `<= 10`, compatible with Android ORT `1.19.2`), serves it once to the phone during LAN/USB upgrades (`skipEnglishTranslation` honored), and writes a cached copy under `.localalbum/models/<spaceId>/text_package.zip` for portable volumes.
 
-### 7.3 `multilabel_tagger_onnx` (`slotId = "scene"`, `runtime = "onnx"`, PC-only)
-Used for Danbooru-style multi-label scene/content taggers such as `wd-eva02-large-tagger-v3`.
+### 7.3 `multilabel_tagger_onnx` (`slotId = "scene"`, `runtime = "onnx"`, Android & PC)
+Used for Danbooru-style multi-label scene/content taggers such as `wd-eva02-large-tagger-v3`, `wd-swinv2-tagger-v3`, `wd-convnext-tagger-v3`, and mobile `wd-vit-tagger-v3-mobile-int8`.
 
 - **`files`**:
   - `model` *(required)*: ONNX classifier (`NCHW` or `NHWC`, rank 4 float input; rank 2 `[B, numTags]` logits or probabilities output).
   - `tags` or `labels` *(required)*: SmilingWolf `selected_tags.csv` (`tag_id,name,category,count` — category `0` = general, `4` = character, `9` = rating) or plain newline-separated `labels.txt`.
   - `tagTranslations` *(optional)*: static CSV mapping English tag names to localized (e.g. Chinese) keywords for FTS enrichment.
-- **`contract`**: `imageSize` (e.g. `448`), `colorOrder` (`"bgr"` or `"rgb"`), `scale` (`1.0` for `[0..255]` raw floats), optional `mean`/`std`/`layout`/`applySigmoid`, `generalThreshold` (`0.35`), `characterThreshold` (`0.85`), `maxTags` (`32`), `includeRating` (`true`).
+- **`contract`**: `imageSize` (e.g. `448`), `colorOrder` (`"bgr"` or `"rgb"`), `scale` (`1.0` for `[0..255]` raw floats), optional `mean`/`std`/`layout` (`"auto"`/`"nhwc"`/`"nchw"`)/`applySigmoid`, `generalThreshold` (`0.35`), `characterThreshold` (`0.85`), `maxTags` (`32`), `includeRating` (`true`).
+
+### 7.3b Additional Fields (`semantic` v2 & `face`)
+- **`semantic` v2 `contract` optional fields** (forbidden on `schemaVersion == 1`):
+  - `resizeMode`: `"center_crop"` (default) or `"squash"` (direct resize for SigLIP 2 / FG-CLIP 2).
+  - `addBos`: `bool | null` (set `false` for Gemma-tokenized SigLIP 2 / FG-CLIP 2).
+  - `padTokenId`: `int >= 0 | null` (explicit padding token ID override).
+- **`face` `contract` optional field**:
+  - `recColorOrder`: `"rgb"` (default, InsightFace) or `"bgr"` (`AdaFace IR-101`).
+
+### 7.3c Extended PC Companion Families (`ram_tagger_onnx`, `paraformer_vad_onnx`, `firered_ctc_vad_onnx`, `whisper_vad_onnx`)
+- **`ram_tagger_onnx`** (`scene`, PC-only): RAM++ Swin-Large 4,585+ bilingual real-world tags with `tags`, optional `tagsZh`, `tagThresholds`, `tagTranslations`.
+- **`paraformer_vad_onnx`** (`asr`, PC-only): FunASR `Paraformer-Zh` + Silero VAD (80-mel FBANK + LFR `7/6` + optional CIF `token_num` and `@@` merge).
+- **`firered_ctc_vad_onnx`** (`asr`, PC-only): `FireRedASR2-CTC` zh/en + Silero VAD (80-mel FBANK + generic greedy CTC + `▁` merge).
+- **`whisper_vad_onnx`** (`asr`, PC-only): `sherpa-onnx` Whisper (e.g. `Large-v3-Turbo`, 128-mel log-mel spectrogram, encoder/decoder KV-cache greedy decode, base64 `tokens.txt`, auto-language probe, Silero VAD).
 
 ### 7.4 `sensevoice_vad_onnx` (`slotId = "asr"`, `runtime = "onnx"`, PC-only)
 Offline pure-ONNX video speech recognition pairing Silero VAD segmentation with multilingual `SenseVoice-Small` CTC decoding (`zh/en/ja/ko/yue`).

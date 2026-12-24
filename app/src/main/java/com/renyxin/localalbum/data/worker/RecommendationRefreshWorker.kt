@@ -23,6 +23,7 @@ class RecommendationRefreshWorker(
         return try {
             if (container.albumRepository.isCoreScanActive() || EnhancementResourceGate.isCoreRequested) return Result.retry()
             val refreshed = EnhancementResourceGate.tryWithAutomaticEnhancement {
+                // 不再调用旧推荐引擎覆盖用户正在浏览的推荐批次；仅失效陈旧缓存并在快照为空时触发首批生成。
                 container.albumRepository.refreshRecommendationsForDirectories(
                     inputData.getStringArray(KEY_DIRECTORIES).orEmpty().toSet(),
                 )

@@ -1036,6 +1036,7 @@ class MediaSource(
         taskId: Long,
         leaseToken: String,
         publicationNonce: String = UUID.randomUUID().toString(),
+        onDownloadedOriginal: (suspend (File, Long, Long) -> Unit)? = null,
     ): ThumbnailGenerationResult {
         val dir = thumbDir ?: return ThumbnailGenerationResult.Failure("thumb_dir_unavailable", isPermanent = false)
         val identityHash = identity.sha256()
@@ -1114,9 +1115,13 @@ class MediaSource(
                         backend.openInputStream(relPath).use { input ->
                             FileOutputStream(tmpSrc).use { output -> input.copyTo(output) }
                         }
-                        com.renyxin.localalbum.core.image.RobustImageDecode
+                        val decoded = com.renyxin.localalbum.core.image.RobustImageDecode
                             .decodeFileWithExif(tmpSrc, targetPx)
                             ?: return fail("decode_failed", isPermanent = true)
+                        runCatching {
+                            onDownloadedOriginal?.invoke(tmpSrc, sig.fileSize, sig.modifiedAtMs)
+                        }
+                        decoded
                     } finally {
                         tmpSrc.delete()
                     }

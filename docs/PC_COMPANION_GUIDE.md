@@ -4,9 +4,9 @@
 
 电脑伴侣把照片和视频的 AI 识别放到你自己的电脑上运行（CPU、NVIDIA CUDA、Windows DirectML 或 Apple CoreML），100% 本地离线推理，不调用云端接口，也不在电脑上保留你的照片或视频。
 
-**客户端版本要求**：推荐手机安装 **Full `0.4.1`（versionCode 10）**，最低兼容 Full `0.4.0-rc.1`（versionCode 8）。更早的 Full（0.3.x）与任何版本的 Lite 都没有「局域网电脑全量 AI 升级」，不能连接伴侣。
+**客户端版本要求**：推荐手机安装 **Full `0.5.0`（versionCode 11）**，最低兼容 Full `0.4.0-rc.1`（versionCode 8）。更早的 Full（0.3.x）与任何版本的 Lite 都没有「局域网电脑全量 AI 升级」，不能连接伴侣。
 
-> 最新正式版：**[v0.4.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.1)**（同时包含手机安装包与网页伴侣压缩包，普通用户不需要克隆源代码）。从源码试跑请看文末 [附：从源码运行](#附从源码运行)。
+> 最新正式版：**[v0.5.0](https://github.com/r-y-ren/Local-Album/releases/tag/v0.5.0)**（同时包含手机安装包与网页伴侣压缩包，普通用户不需要克隆源代码）。从源码试跑请看文末 [附：从源码运行](#附从源码运行)。
 
 | 概览与进度 | 离线 AI 模型 | 识别参数 | 手机连接 |
 | :--: | :--: | :--: | :--: |
@@ -20,23 +20,42 @@
 
 ## 1. 下载软件与选择模型方案
 
-只需要在 **[v0.4.1 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.1)** 下载这两样东西：
+只需要在 **[v0.5.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.5.0)** 下载这两样东西：
 
 | 文件 | 装在哪里 | 说明 |
 | --- | --- | --- |
 | 文件名带 `fullRelease` 的 `.apk` | 手机 | Full 正式版（带 `lite` 的不能连电脑） |
-| `LocalAlbum-companion-v0.4.1.zip` | 电脑 | 解压后即见 `LocalAlbum.py`，**`dist/model_packages/` 里已附带开箱即用的离线模型** |
-| [xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.4.1/xlm-roberta-large-vit-h-14_text_package.zip) | 手机（高阶模型可选直下） | 若电脑采用方案 B 的高阶语义模型，且想直接拷贝/离线导入手机（约 783 MiB，含 `nfkcNormalize`），可直接在此下载 |
+| `LocalAlbum-companion-v0.5.0.zip` | 电脑 | 解压后即见 `LocalAlbum.py`，**`dist/model_packages/` 里已附带开箱即用的离线模型** |
+| [xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip) | 手机（高阶模型可选直下） | 若电脑采用方案 B 的高阶语义模型，且想直接拷贝/离线导入手机（约 783 MiB，含 `nfkcNormalize`），可直接在此下载 |
 
 ### 电脑端模型怎么选（二选一，不再零散下载）
 
 | 方案 | 怎么获取 | 包含能力 |
 | --- | --- | --- |
-| **方案 A：开箱默认（最快上手）** | 解压 `LocalAlbum-companion-v0.4.1.zip` **直接使用**，无需额外下载 | `dist/model_packages/` 已自带轻量化 `semantic`、`scene`、`face`、`ocr` 模型，装好依赖就能跑 |
+| **方案 A：开箱默认（最快上手）** | 解压 `LocalAlbum-companion-v0.5.0.zip` **直接使用**，无需额外下载 | `dist/model_packages/` 已自带轻量化 `semantic`、`scene`、`face`、`ocr` 模型，装好依赖就能跑 |
 | **方案 B：进阶高阶 5 件套（推荐）** | 在解压目录执行**同一条命令**，一次性自动下载并打包全部 5 个高阶模型：<br>`python scripts/export_pc_model_suite.py all` | 自动备齐 `xlm-roberta-large-vit-h-14`（中英日自然语言搜图）、`wd-eva02-large-tagger-v3`（真人/动漫多标签 + 中文对照）、`antelopev2`（人脸）、`sensevoice-small-vad`（视频语音转写）及 `ppocr-v6det-v5rec`（已对齐版 OCR） |
 
 - 访问 Hugging Face 较慢时，在上述命令后加 `--hf-endpoint https://hf-mirror.com`。
 - 手机端单独切换端侧模型用的可选 `.zip` 包见 [手机端使用与模型导入指南](ANDROID_GUIDE.md)；高阶语义模型手机文本伴侣包直链已在上方列出，也可由电脑伴侣自动下发或控制台一键下载，详见第 4 节。
+
+### 扩展离线模型包（Hugging Face Model Hub · 5 槽位全覆盖）
+
+除上述默认与 5 件套外，电脑伴侣现已解锁更多架构族与模型选择，可通过 `scripts/model_hub.py` 列出/下载（支持 `--hf-mirror`）：
+
+```bash
+python3 scripts/model_hub.py list --platform pc --hf-mirror
+python3 scripts/model_hub.py download whisper-large-v3-turbo-vad ram-plus-swin-large --out-dir dist/model_packages --hf-mirror
+```
+
+下载完成后，在网页控制台进入 **离线 AI 模型 → 保存并热重载模型** 即可识别并启用（Windows 终端如只有 `python` 命令，将上方 `python3` 替换为 `python` 即可）。
+
+| 槽位 | 扩展模型 | 架构族 / 说明 |
+| --- | --- | --- |
+| `semantic` | `cn-clip-vit-l14-336`、`mobileclip2-s4`、`siglip2-so400m-384`、`fg-clip2-so400m`、`metaclip2-worldwide-huge-378` | `clip_dual_encoder_onnx`（支持 `squash` / `addBos:false` / XLM-V BPE 无损剪枝伴侣） |
+| `scene` | `ram-plus-swin-large`、`wd-swinv2-tagger-v3`、`wd-convnext-tagger-v3`、`places365-resnet50-zh` | `ram_tagger_onnx`（4,585 类双语写实标签）、`multilabel_tagger_onnx`、`image_classifier_onnx` |
+| `face` | `auraface-v1`、`adaface-ir101`、`insightface-buffalo-s`、`insightface-buffalo-m` | `scrfd_arcface_onnx`（支持 `recColorOrder: "bgr"`） |
+| `ocr` | `ppocr-v5-server` | `ppocr_db_ctc_onnx`（Server Det + Server Rec 高精度） |
+| `asr` | `paraformer-zh-vad`、`firered-asr2-ctc-vad`、`whisper-large-v3-turbo-vad` | `paraformer_vad_onnx`、`firered_ctc_vad_onnx`、`whisper_vad_onnx`（99 语言，128-mel） |
 
 ---
 
@@ -50,7 +69,7 @@
 ### 电脑环境与启动
 电脑需安装 [Python 3.10+](https://www.python.org/downloads/)（Windows 安装器请勾选 **Add python.exe to PATH**）。视频语音转写另需 `ffmpeg`（Windows：`winget install Gyan.FFmpeg`）；USB 有线转发另需 Android Platform-Tools `adb`（Windows：`winget install Google.PlatformTools`）。仅用 Wi-Fi 处理照片可先不装这两项。
 
-1. 解压 `LocalAlbum-companion-v0.4.1.zip` 到固定目录（如 `Documents\LocalAlbum`），终端进入该目录并创建虚拟环境：
+1. 解压 `LocalAlbum-companion-v0.5.0.zip` 到固定目录（如 `Documents\LocalAlbum`），终端进入该目录并创建虚拟环境：
 
    **Windows PowerShell：**
    ```powershell
@@ -113,7 +132,7 @@
 - **为什么必须要有文本伴侣包**：电脑语义模型（如 `xlm-roberta-large-vit-h-14`）生成的向量与手机内置模型属于不同向量空间。**手机端必须安装同一语义模型对应的 `text_package.zip`**，才能把你输入的自然语言搜索词编码到电脑向量空间里；缺少它时，手机无法对电脑升级或电脑扫描出的结果执行语义搜图。
 - **来源与放到手机上的方法**（三种途径任选其一，最终结果完全相同）：
   1. **LAN / USB 升级自动下发（最省事）**：手机点 **LAN 全量升级** 时自动从电脑下载并缓存（约 780 MB+），只要不更换语义模型或清除 App 数据，后续不再重复下载。
-  2. **Release 直链单独下载（适合提前备好高阶语义伴侣包 / 外置库直接导入）**：如果你在电脑上使用 `xlm-roberta-large-vit-h-14` 高阶语义模型，可以直接用手机下载 **[xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.4.1/xlm-roberta-large-vit-h-14_text_package.zip)**（约 783 MiB）。
+  2. **Release 直链单独下载（适合提前备好高阶语义伴侣包 / 外置库直接导入）**：如果你在电脑上使用 `xlm-roberta-large-vit-h-14` 高阶语义模型，可以直接用手机下载 **[xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)**（约 783 MiB）。
   3. **从伴侣网页或外置盘导出**：在电脑网页控制台打开 **离线 AI 模型**，点击语义模型卡片下的 **下载文本伴侣包 (.zip)**（或拷取外置盘 `.localalbum/models/<spaceId>/text_package.zip`）传到手机。
   - 若走第 2 或第 3 种方式拿到 `.zip`，在手机进入 **设置 → 更多功能 → AI 插件管理 → 本地导入模型包 (.zip)** 直接选择该 `.zip`（不要解压）即可。
 - **查看与离线使用**：导入后可在 **AI 插件管理 → AI 模型列表 → 文本伴侣** 查看维度、体积或删除。文本伴侣包留在手机上后，**关闭电脑或断网依然可以直接语义搜图**。
@@ -126,7 +145,7 @@
 
 1. **添加库路径**：在控制台 **便携库目录**，可点 **浏览…** 选定插在电脑上的硬盘或已挂载目录后点 **添加库**；也可直接点 **连接 SMB 共享…** 输入路由器 / NAS 地址（如 `smb://192.168.8.1/Share`，需安装 `pc_scanner[smb]`），浏览挑选子目录后直接远程扫描。
 2. **开始扫描**：回到 **概览与进度** 点 **全量扫描**；之后新增文件用 **增量扫描**；若更换了部分模型或修复规则（如补充视频 ASR、更新场景/OCR），用 **阶段升级** 仅重跑受影响阶段并自动复用未变动表的快照分片。
-3. **手机挂载与冷归档**：扫完后根目录生成只读 `.localalbum/`。手机 **设置 → 外置存储与共享卷 → 探测并挂载外置库 / NAS** 即可浏览；支持 **全部来源 / 仅本机 / 仅外置** 切换，并可在手机用 **迁移本机照片到外置卷（冷归档）** 释放手机空间。手机改过的人物名字可用伴侣的 **压缩快照** 写回外置库。
+3. **手机挂载与冷归档**：扫完后根目录生成只读 `.localalbum/`（含自动生成的 `.localalbum/thumbs/packs/` `.tpack + .tidx + manifest.json` 零解压缩略图极速包；已有存量散落缩略图的 NAS / OpenWrt 图库可用 `scripts/openwrt_pack_thumbs.sh` 原地流式打包）。手机 **设置 → 外置存储与共享卷 → 探测并挂载外置库 / NAS** 即可浏览；同页 **远程缓存与离线预览** 支持自定义总缓存上限（GB）、缩略图上限、三路（缩略图 / 原图 / 视频块）联动比例及断连后离线浏览已缓存媒体，大幅改善远程浏览的流畅度与零跳动体验。照片页支持 **全部来源 / 仅本机 / 仅外置** 切换，并可在手机用 **迁移本机照片到外置卷（冷归档）** 释放手机空间。手机改过的人物名字可用伴侣的 **压缩快照** 写回外置库。
 4. **外置库语义搜索提示**：挂载外置盘/SMB 时**不会自动导入** `.localalbum/models/<spaceId>/text_package.zip`，请按上文 **第 4 节** 确保手机 **AI 插件管理 → 文本伴侣** 里已有对应包。
 
 ---

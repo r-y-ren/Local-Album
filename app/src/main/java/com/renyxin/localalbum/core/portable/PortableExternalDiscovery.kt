@@ -5,7 +5,10 @@ import com.renyxin.localalbum.core.exif.ExifExtractor
 import com.renyxin.localalbum.core.index.IgnorePatternMatcher
 import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.storage.MediaLocator
+import com.renyxin.localalbum.core.storage.SmbIoPriority
+import com.renyxin.localalbum.core.storage.SmbPriorityContext
 import com.renyxin.localalbum.core.storage.StorageBackend
+import kotlinx.coroutines.withContext
 import com.renyxin.localalbum.core.storage.StorageBackendRegistry
 import com.renyxin.localalbum.core.storage.StorageEntry
 import com.renyxin.localalbum.data.db.AppDatabase
@@ -46,8 +49,8 @@ object PortableExternalDiscovery {
         allowNomedia: Boolean = false,
         skipIfAlreadyInRoom: Boolean = true,
         nowMs: Long = System.currentTimeMillis(),
-    ): List<MediaEntity> {
-        if (maxItems <= 0) return emptyList()
+    ): List<MediaEntity> = withContext(SmbPriorityContext(SmbIoPriority.BACKGROUND)) {
+        if (maxItems <= 0) return@withContext emptyList()
         val compiledIgnore = IgnorePatternMatcher.compile(ignorePatterns)
         val visitedDirs = HashSet<String>()
         val queue = ArrayDeque<String>()
@@ -167,7 +170,7 @@ object PortableExternalDiscovery {
                 )
             }
         }
-        return discovered
+        return@withContext discovered
     }
 
     suspend fun discoverAndInsertUnindexed(

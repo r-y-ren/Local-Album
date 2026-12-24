@@ -51,6 +51,7 @@ class AlbumViewModel(
     val albumTree: StateFlow<List<Album>> = repository.albumTree
     val leafAlbums: StateFlow<List<Album>> = repository.leafAlbums
     val recommendations: StateFlow<List<Recommendation>> = repository.recommendations
+    val discoveryState: StateFlow<com.renyxin.localalbum.core.recommendation.DiscoveryState> = repository.discoveryState
     val scanState: StateFlow<ScanState> = repository.scanState
     val scanLifecycle = repository.scanLifecycle
     val indexAvailability = repository.indexAvailability
@@ -85,6 +86,9 @@ class AlbumViewModel(
 
     private val _dualBackedUpPaths = MutableStateFlow<Set<String>>(emptySet())
     val dualBackedUpPaths: StateFlow<Set<String>> = _dualBackedUpPaths.asStateFlow()
+    private var gridThumbnailsJob: Job? = null
+    private var dualBackedUpJob: Job? = null
+    private var lastDualBackedUpWindow: List<String> = emptyList()
 
     sealed interface ProbeUiState {
         data object Idle : ProbeUiState
@@ -142,7 +146,10 @@ class AlbumViewModel(
     suspend fun getMediaByPath(path: String): MediaItem? = repository.getMediaByPath(path)
 
     fun requestGridThumbnails(visible: List<MediaItem>, prefetch: List<MediaItem> = emptyList()) {
-        viewModelScope.launch {
+        val windowItems = visible + prefetch
+        val windowPaths = windowItems.map { it.filePath }.distinct()
+        gridThumbnailsJob?.cancel()
+        gridThumbnailsJob = viewModelScope.launch {
             repository.requestThumbnails(
                 buildList {
                     visible.forEach { item ->
@@ -165,10 +172,25 @@ class AlbumViewModel(
                     }
                 },
             )
-            val windowPaths = (visible + prefetch).map { it.filePath }.distinct()
-            if (windowPaths.isNotEmpty()) {
-                _dualBackedUpPaths.value = repository.findDualBackedUpPaths(windowPaths)
+            val missingExternalKeys = windowItems
+                .filter {
+                    it.mediaKey.isNullOrBlank() &&
+                        com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(it.filePath)
+                }
+                .map { it.filePath }
+            if (missingExternalKeys.isNotEmpty()) {
+                repository.prewarmExternalMediaKeys(missingExternalKeys)
             }
+        }
+        if (windowPaths.isEmpty() || windowPaths == lastDualBackedUpWindow) {
+            return
+        }
+        dualBackedUpJob?.cancel()
+        dualBackedUpJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(150L)
+            val matched = repository.findDualBackedUpPaths(windowPaths)
+            lastDualBackedUpWindow = windowPaths
+            _dualBackedUpPaths.value = matched
         }
     }
 
@@ -1094,6 +1116,57 @@ class AlbumViewModel(
      */
     fun refreshRecommendations() {
         viewModelScope.launch { repository.refreshRecommendations() }
+    }
+
+    fun refreshDiscovery(incrementEpoch: Boolean = true) {
+        viewModelScope.launch { repository.refreshDiscovery(incrementEpoch = incrementEpoch) }
+    }
+
+    fun loadMoreDiscovery() {
+        viewModelScope.launch { repository.loadMoreDiscovery() }
+    }
+
+    fun setRecommendationQuadrant(x: Float, y: Float) {
+        viewModelScope.launch { repository.setRecommendationQuadrant(x, y) }
+    }
+
+    fun setRecommendationHideUtilityMedia(hide: Boolean) {
+        viewModelScope.launch { repository.setRecommendationHideUtilityMedia(hide) }
+    }
+
+    fun setRecommendationMediaFilter(filter: com.renyxin.localalbum.core.recommendation.DiscoveryMediaFilter) {
+        viewModelScope.launch { repository.setRecommendationMediaFilter(filter) }
+    }
+
+    fun recordViewerVisit(
+        filePath: String,
+        rawDwellMs: Long,
+        videoWatchRatio: Float = 0f,
+        zoomed: Boolean = false,
+    ) {
+        viewModelScope.launch {
+            repository.recordViewerVisit(filePath, rawDwellMs, videoWatchRatio, zoomed)
+        }
+    }
+
+    fun recordDiscoveryExposure(filePath: String) {
+        repository.recordDiscoveryExposure(filePath)
+    }
+
+    fun flushDiscoveryExposures() {
+        viewModelScope.launch { repository.flushDiscoveryExposures() }
+    }
+
+    fun dislikeMedia(filePath: String) {
+        viewModelScope.launch { repository.dislikeMedia(filePath) }
+    }
+
+    fun undoDislikeMedia(filePath: String) {
+        viewModelScope.launch { repository.undoDislikeMedia(filePath) }
+    }
+
+    fun clearRecommendationHistory() {
+        viewModelScope.launch { repository.clearRecommendationHistory() }
     }
 
     // ---- 自定义多级虚拟相册 CRUD & 批量归类 ----

@@ -49,7 +49,7 @@ Python 打包校验工具（`scripts/package_model_zip.py`）与 Android SAF 导
 | `MAX_UNCOMPRESSED_BYTES` | `2,147,483,648`（`2 GiB`） | 限制手机端单包解压总体积 |
 | `MAX_COMPRESSION_RATIO` | `50x`（针对 `> 1 MiB` 条目） | 拦截高压缩率 Zip Bomb |
 | `MAX_MANIFEST_BYTES` | `1,048,576`（`1 MiB`） | 限制 `manifest.json` 解析内存 |
-| `MAX_TEXT_ASSET_BYTES` | `33,554,432`（`32 MiB`） | 限制 `vocab`、`merges`、`tokenizerJson`、`vocabTxt`、`spModel`、`labels`、`dictionary` 及配置文件体积 |
+| `MAX_TEXT_ASSET_BYTES` | `33,554,432`（`32 MiB`） | 限制 `vocab`、`merges`、`tokenizerJson`、`vocabTxt`、`spModel`、`labels`、`tags`、`tagTranslations`、`dictionary` 及配置文件体积 |
 | 导入 / 冒烟推理超时 | 分阶段限时（如解压 `60s`、冒烟推理 `30s`） | 防止异常计算图卡死 UI 或 Worker |
 
 ---
@@ -63,7 +63,7 @@ Python 打包校验工具（`scripts/package_model_zip.py`）与 Android SAF 导
   "schemaVersion": "1 | 2",
   "slotId": "semantic | scene | face | ocr",
   "mode": "full_dual_encoder | text_only_companion（仅 v2 semantic）",
-  "architectureFamily": "clip_dual_encoder_onnx | image_classifier_onnx | image_classifier_tflite | scrfd_arcface_onnx | ppocr_db_ctc_onnx",
+  "architectureFamily": "clip_dual_encoder_onnx | image_classifier_onnx | image_classifier_tflite | multilabel_tagger_onnx | scrfd_arcface_onnx | ppocr_db_ctc_onnx",
   "providerId": "imported:<slotId>:<id>",
   "modelId": "<string>",
   "displayName": "<string>",
@@ -97,6 +97,7 @@ Python 打包校验工具（`scripts/package_model_zip.py`）与 Android SAF 导
 | `semantic` | `clip_dual_encoder_onnx` | `onnx` |
 | `scene` | `image_classifier_onnx` | `onnx` |
 | `scene` | `image_classifier_tflite` | `tflite` |
+| `scene` | `multilabel_tagger_onnx` | `onnx` |
 | `face` | `scrfd_arcface_onnx` | `onnx` |
 | `ocr` | `ppocr_db_ctc_onnx` | `onnx` |
 
@@ -110,7 +111,7 @@ Python 打包校验工具（`scripts/package_model_zip.py`）与 Android SAF 导
 1. **`schemaVersion == 1`（严格向后兼容）**：
    - `mode` **必须** 省略或为 `"full_dual_encoder"`；若设置为 `"text_only_companion"` 必须拒绝。
    - `visualModel`、`vocab`、`merges` 与 `contract.imageSize` 仍为必填。
-   - v2 专属 `files` 角色（`tokenizerJson`、`vocabTxt`、`spModel`）以及 v2 专属 `contract` 键（`tokenizerType`、`maxSeqLen`、`lowercase`、`nfkcNormalize`、`skipEnglishTranslation`、`pooling`、`inputBindings`）在 `schemaVersion == 1` 下必须拒绝。
+   - v2 专属 `files` 角色（`tokenizerJson`、`vocabTxt`、`spModel`）以及 v2 专属 `contract` 键（`tokenizerType`、`maxSeqLen`、`lowercase`、`nfkcNormalize`、`skipEnglishTranslation`、`pooling`、`inputBindings`、`resizeMode`、`addBos`、`padTokenId`）在 `schemaVersion == 1` 下必须拒绝。
 2. **`schemaVersion == 2`**：
    - `semantic` 槽位 `mode` 默认为 `"full_dual_encoder"`（`scene`/`face`/`ocr` 保持省略）。
    - `mode = "text_only_companion"` **仅限** `slotId == "semantic"`（`architectureFamily == "clip_dual_encoder_onnx"`、`runtime == "onnx"`）；用于其他槽位必须拒绝。
@@ -383,14 +384,28 @@ Android `.zip` 导入器将单包限制在 `2 GiB` 以内，而电脑端高精�
 
 声明后，`pc_scanner` 会自动将该 Android-CPU INT8 量化文本编码器、分词器与 `contract` 导出为独立的 **`schemaVersion: 2`**、**`mode: "text_only_companion"`** 的 `text_package.zip`（IR `<= 10`，兼容 Android ORT `1.19.2`）：在局域网/USB 升级时一次性下发给手机并由手机持久化缓存，在扫描便携库时也会写入 `.localalbum/models/<spaceId>/text_package.zip`。
 
-### 7.3 `multilabel_tagger_onnx`（`slotId = "scene"`，`runtime = "onnx"`，仅电脑端）
-面向 Danbooru 体系多标签场景/内容打标模型（如 `wd-eva02-large-tagger-v3`）：
+### 7.3 `multilabel_tagger_onnx`（`slotId = "scene"`，`runtime = "onnx"`，手机端 & 电脑端）
+面向 Danbooru 体系多标签场景/内容打标模型（如 `wd-eva02-large-tagger-v3`、`wd-swinv2-tagger-v3`、`wd-convnext-tagger-v3` 以及手机端 `wd-vit-tagger-v3-mobile-int8`）：
 
 - **`files`**：
   - `model` *（必填）*：ONNX 分类器（4 维 `NCHW` 或 `NHWC` 浮点输入；输出 `[B, numTags]` logits 或概率）。
   - `tags` 或 `labels` *（必填）*：SmilingWolf 格式 `selected_tags.csv`（`tag_id,name,category,count`，其中 category `0` = 通用、`4` = 角色、`9` = 评级）或纯文本 `labels.txt`。
   - `tagTranslations` *（可选）*：英文标签到中文等本地化关键词的静态翻译 CSV，用于丰富全文索引。
-- **`contract`**：`imageSize`（如 `448`）、`colorOrder`（`"bgr"`/`"rgb"`）、`scale`（如 `1.0`）、可选 `mean`/`std`/`layout`/`applySigmoid`、`generalThreshold`（`0.35`）、`characterThreshold`（`0.85`）、`maxTags`（`32`）、`includeRating`（`true`）。
+- **`contract`**：`imageSize`（如 `448`）、`colorOrder`（`"bgr"`/`"rgb"`）、`scale`（如 `1.0`）、可选 `mean`/`std`/`layout`（`"auto"`/`"nhwc"`/`"nchw"`）/`applySigmoid`、`generalThreshold`（`0.35`）、`characterThreshold`（`0.85`）、`maxTags`（`32`）、`includeRating`（`true`）。
+
+### 7.3b 新增字段速查（`semantic` v2 与 `face`）
+- **`semantic` v2 `contract` 可选字段**（`schemaVersion == 1` 禁止）：
+  - `resizeMode`：`"center_crop"`（默认）或 `"squash"`（SigLIP 2 / FG-CLIP 2 直接缩放）。
+  - `addBos`：`bool | null`（Gemma 分词器的 SigLIP 2 / FG-CLIP 2 设 `false` 禁用前置 `<bos>`）。
+  - `padTokenId`：`int >= 0 | null`（显式覆盖填充 token ID）。
+- **`face` `contract` 可选字段**：
+  - `recColorOrder`：`"rgb"`（默认，InsightFace）或 `"bgr"`（`AdaFace IR-101`）。
+
+### 7.3c 电脑端扩展架构族（`ram_tagger_onnx`、`paraformer_vad_onnx`、`firered_ctc_vad_onnx`、`whisper_vad_onnx`）
+- **`ram_tagger_onnx`**（`scene`，仅电脑端）：RAM++ Swin-Large 4,585+ 中英双语写实标签；支持 `tags`、`tagsZh`、`tagThresholds`、`tagTranslations` 与 `defaultThreshold`/`maxTags`。
+- **`paraformer_vad_onnx`**（`asr`，仅电脑端）：FunASR `Paraformer-Zh` + Silero VAD（Kaldi 80-mel FBANK + LFR `7/6` + 可选 CIF `token_num` 与 `@@` 子词合并）。
+- **`firered_ctc_vad_onnx`**（`asr`，仅电脑端）：`FireRedASR2-CTC` zh/en + Silero VAD（80-mel FBANK + 通用 CTC 贪心解码与 `▁` 子词合并）。
+- **`whisper_vad_onnx`**（`asr`，仅电脑端）：`sherpa-onnx` Whisper（如 `Large-v3-Turbo`，128-mel 对数梅尔频谱、encoder/decoder KV-cache 贪心解码、base64 `tokens.txt`、自动语种检测与 Silero VAD）。
 
 ### 7.4 `sensevoice_vad_onnx`（`slotId = "asr"`，`runtime = "onnx"`，仅电脑端）
 结合 `Silero VAD` 语音分段与 `SenseVoice-Small` 多语言 CTC 转写（`zh/en/ja/ko/yue`）的纯 ONNX 离线视频语音识别包：

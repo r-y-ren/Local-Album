@@ -56,7 +56,7 @@ class DatabaseExporterTest {
             .filter { !it.isTrashed && it.parentPath in parentPaths }
             .sortedWith(compareByDescending<MediaEntity> { it.capturedAtMs }.thenBy { it.filePath })
             .take(limit)
-        override fun pagingSource(): androidx.paging.PagingSource<Int, MediaEntity> =
+        override fun pagingSource(includeOfflineExternal: Boolean): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
         override fun directoryPagingSource(query: androidx.sqlite.db.SupportSQLiteQuery): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
@@ -76,6 +76,7 @@ class DatabaseExporterTest {
             requiredTagCount: Int,
             tagKeyword: String?,
             sourceScope: String,
+            includeOfflineExternal: Boolean,
         ): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
         override fun filteredSearchPagingSource(
@@ -93,17 +94,34 @@ class DatabaseExporterTest {
             requiredTagCount: Int,
             tagKeyword: String?,
             sourceScope: String,
+            includeOfflineExternal: Boolean,
         ): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
         override suspend fun searchTopPathsByFts(ftsQuery: String, limit: Int): List<String> = emptyList()
         override fun trashPagingSource(): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
-        override fun faceClusterPagingSource(clusterId: String): androidx.paging.PagingSource<Int, MediaEntity> =
+        override fun faceClusterPagingSource(
+            clusterId: String,
+            includeOfflineExternal: Boolean,
+        ): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
-        override suspend fun timelineOffset(capturedAtMs: Long, path: String): Int = 0
+        override suspend fun timelineOffset(
+            capturedAtMs: Long,
+            path: String,
+            includeOfflineExternal: Boolean,
+        ): Int = 0
         override suspend fun directoryOffset(query: androidx.sqlite.db.SupportSQLiteQuery): Int = 0
-        override suspend fun favoritesOffset(capturedAtMs: Long, path: String): Int = 0
-        override suspend fun faceClusterOffset(clusterId: String, capturedAtMs: Long, path: String): Int = 0
+        override suspend fun favoritesOffset(
+            capturedAtMs: Long,
+            path: String,
+            includeOfflineExternal: Boolean,
+        ): Int = 0
+        override suspend fun faceClusterOffset(
+            clusterId: String,
+            capturedAtMs: Long,
+            path: String,
+            includeOfflineExternal: Boolean,
+        ): Int = 0
         override suspend fun searchOffset(
             ftsQuery: String,
             mediaType: String?,
@@ -122,6 +140,7 @@ class DatabaseExporterTest {
             requiredTagCount: Int,
             tagKeyword: String?,
             sourceScope: String,
+            includeOfflineExternal: Boolean,
         ): Int = 0
         override suspend fun filteredSearchOffset(
             mediaType: String?,
@@ -140,6 +159,7 @@ class DatabaseExporterTest {
             requiredTagCount: Int,
             tagKeyword: String?,
             sourceScope: String,
+            includeOfflineExternal: Boolean,
         ): Int = 0
         override suspend fun getDistinctModels(): List<String> = emptyList()
         override suspend fun getDistinctAigcModels(): List<String> = emptyList()
@@ -156,6 +176,7 @@ class DatabaseExporterTest {
             sourceScope: String,
         ): List<MediaDao.MonthBucket> = emptyList()
         override suspend fun findDualBackedUpPaths(paths: List<String>): List<String> = emptyList()
+        override suspend fun getMediaKeysByFilePaths(paths: List<String>): List<com.renyxin.localalbum.data.db.dao.FilePathMediaKey> = emptyList()
         override fun hasOnlineExternalMediaFlow(): Flow<Boolean> = flowOf(false)
         override suspend fun getDirectorySummaries(): List<DirectorySummary> = emptyList()
         override suspend fun getDirectorySummariesForPaths(parentPaths: List<String>): List<DirectorySummary> = emptyList()
@@ -165,7 +186,7 @@ class DatabaseExporterTest {
         override suspend fun searchPaged(query: String, limit: Int, offset: Int): List<MediaEntity> = emptyList()
         override suspend fun searchByDateRange(startMs: Long, endMs: Long): List<MediaEntity> = emptyList()
         override suspend fun getBySceneType(sceneType: String): List<MediaEntity> = emptyList()
-        override fun favoritesPagingSource(): androidx.paging.PagingSource<Int, MediaEntity> =
+        override fun favoritesPagingSource(includeOfflineExternal: Boolean): androidx.paging.PagingSource<Int, MediaEntity> =
             throw NotImplementedError("Not needed for test")
         override suspend fun getFavoriteCount(): Int = store.values.count { it.isFavorite && !it.isTrashed }
         override suspend fun setFavorite(path: String, favorite: Boolean) {}
@@ -208,6 +229,18 @@ class DatabaseExporterTest {
         override suspend fun getCountByDateRange(startMs: Long, endMs: Long): Int = 0
         override suspend fun searchFts(ftsQuery: String, limit: Int, offset: Int): List<MediaEntity> = emptyList()
         override suspend fun countFts(ftsQuery: String): Int = 0
+        override suspend fun getTopQualityOnlineCandidates(mediaType: String?, limit: Int): List<MediaEntity> = emptyList()
+        override suspend fun getOnlineCandidatesForDirectories(parentPaths: List<String>, mediaType: String?, offset: Int, limit: Int): List<MediaEntity> = emptyList()
+        override suspend fun getOnlineCandidatesByFaceClusters(clusterIds: List<String>, mediaType: String?, limit: Int): List<MediaEntity> = emptyList()
+        override suspend fun getOfflineCachedThumbCandidates(mediaType: String?, limit: Int): List<MediaEntity> = emptyList()
+        override suspend fun getOnlineFavoritesForDiscovery(limit: Int): List<MediaEntity> = emptyList()
+        override suspend fun getOnlineCustomAlbumSeeds(limit: Int): List<MediaEntity> = emptyList()
+        override suspend fun getOnlineTaggedSeeds(limit: Int): List<MediaEntity> = emptyList()
+        override suspend fun getOnlineCandidatesByTagIds(tagIds: List<Long>, mediaType: String?, limit: Int): List<MediaEntity> = emptyList()
+        override suspend fun getOnlineCandidatesMissingEmbeddings(spaceId: String, mediaType: String?, limit: Int): List<MediaEntity> = emptyList()
+        override suspend fun getOnlineCandidatesInTimeRange(startMs: Long, endMs: Long, limit: Int): List<MediaEntity> = emptyList()
+        override suspend fun filterEligibleOfflineCachedPaths(paths: List<String>): List<String> = emptyList()
+        override suspend fun getLiveEntitiesForDiscovery(paths: List<String>): List<MediaEntity> = emptyList()
         override suspend fun deleteFtsEntry(filePath: String) { ftsStore.remove(filePath) }
         override suspend fun deleteFtsEntries(filePaths: List<String>) {
             for (p in filePaths) ftsStore.remove(p)
@@ -287,8 +320,8 @@ class DatabaseExporterTest {
         override suspend fun getYearBuckets(): List<com.renyxin.localalbum.data.db.dao.TimelineBucket> = emptyList()
         override suspend fun getWithLocation(): List<MediaEntity> = store.values.filter { it.latitude != null }
         override suspend fun getSceneTypeStats(): List<com.renyxin.localalbum.data.db.dao.SceneTypeStat> = emptyList()
-        override fun getTotalCountFlow(): Flow<Int> = flowOf(store.size)
-        override fun getFavoriteCountFlow(): Flow<Int> = flowOf(0)
+        override fun getTotalCountFlow(includeOfflineExternal: Boolean): Flow<Int> = flowOf(store.size)
+        override fun getFavoriteCountFlow(includeOfflineExternal: Boolean): Flow<Int> = flowOf(0)
         override suspend fun markCorrupted(path: String) {}
         override suspend fun getMissingThumbnails(limit: Int): List<MediaEntity> = emptyList()
         override suspend fun updateThumbnailIfCanonical(
@@ -334,6 +367,17 @@ class DatabaseExporterTest {
         override suspend fun clearFaceClusterId(paths: List<String>) {}
         override suspend fun getFaceClusterIds(): List<String> = emptyList()
         override suspend fun getWithFaceCluster(): List<MediaEntity> = emptyList()
+        override suspend fun getExternalPrewarmCandidatesBefore(
+            libraryId: String,
+            mediaType: String?,
+            beforeCapturedAtMs: Long,
+            limit: Int,
+        ): List<com.renyxin.localalbum.data.db.dao.ExternalPrewarmMediaRow> = emptyList()
+        override suspend fun getExternalPrewarmCandidatesAtTimestamp(
+            libraryId: String,
+            mediaType: String?,
+            capturedAtMs: Long,
+        ): List<com.renyxin.localalbum.data.db.dao.ExternalPrewarmMediaRow> = emptyList()
     }
 
     private class FakeFaceDao : FaceDao {
@@ -397,6 +441,11 @@ class DatabaseExporterTest {
         override suspend fun getCount(): Int = store.size
         override suspend fun getClusteredCount(): Int = store.count { it.clusterId != null }
         override suspend fun getClusterCount(): Int = store.mapNotNull { it.clusterId }.distinct().size
+        override suspend fun getExternalFaceThumbRowsAfter(
+            libraryId: String,
+            afterFaceId: Long,
+            limit: Int,
+        ): List<com.renyxin.localalbum.data.db.dao.ExternalFaceThumbRow> = emptyList()
     }
 
     private class FakeEmbeddingDao : EmbeddingDao {

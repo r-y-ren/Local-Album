@@ -5,6 +5,8 @@ import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex
 import com.renyxin.localalbum.core.search.EmbeddingCodec
 import com.renyxin.localalbum.core.storage.MediaLocator
+import com.renyxin.localalbum.core.storage.SmbIoPriority
+import com.renyxin.localalbum.core.storage.SmbPriorityContext
 import com.renyxin.localalbum.core.storage.StorageBackend
 import com.renyxin.localalbum.core.storage.StorageBackendRegistry
 import com.renyxin.localalbum.data.db.AppDatabase
@@ -123,6 +125,7 @@ class PortableSnapshotSyncEngine(
     private val onPreliminaryMediaReady: suspend (String) -> Unit = {},
     private val onSyncProgress: (String, PortableSyncProgress?) -> Unit = { _, _ -> },
     private val stagingDirProvider: () -> File? = { null },
+    private val onRemotePathsInvalidated: (suspend (Collection<String>) -> Unit)? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     fallbackDeviceId: String = "and-${UUID.randomUUID().toString().replace("-", "").take(16)}",
 ) : VolumeSyncExecutor, ExternalTrashPurgePort {
@@ -309,7 +312,7 @@ class PortableSnapshotSyncEngine(
     suspend fun mountAndSync(
         volume: LibraryVolumeEntity,
         backend: StorageBackend,
-    ): VolumeSyncOutcome = withContext(Dispatchers.IO) {
+    ): VolumeSyncOutcome = withContext(Dispatchers.IO + SmbPriorityContext(SmbIoPriority.BACKGROUND)) {
         val currentJob = coroutineContext[Job]
         val jobSet = if (currentJob != null) {
             activeSyncJobs.computeIfAbsent(volume.libraryId) { ConcurrentHashMap.newKeySet() }.also {
@@ -335,7 +338,8 @@ class PortableSnapshotSyncEngine(
         }
     }
 
-    suspend fun flushPendingIfOnlineAndWritable(libraryIds: Collection<String>) = withContext(Dispatchers.IO) {
+    suspend fun flushPendingIfOnlineAndWritable(libraryIds: Collection<String>) =
+        withContext(Dispatchers.IO + SmbPriorityContext(SmbIoPriority.BACKGROUND)) {
         for (libraryId in libraryIds.distinct()) {
             if (libraryId.isBlank()) continue
             val mutex = volumeMutexes.computeIfAbsent(libraryId) { Mutex() }
@@ -597,6 +601,7 @@ class PortableSnapshotSyncEngine(
                     if (newlyInserted.isNotEmpty()) {
                         runCatching {
                             mediaDeletionCoordinator.purge(newlyInserted, removeFromHomeSnapshot = true)
+                            onRemotePathsInvalidated?.invoke(newlyInserted)
                             database.withTransaction {
                                 val summaries = database.mediaDao().getDirectorySummaries()
                                 database.albumSnapshotDao().rebuildFromDirectorySummaries(
@@ -741,6 +746,7 @@ class PortableSnapshotSyncEngine(
             if (pathsToPurge.isNotEmpty()) {
                 ensureVolumeActive(libraryId)
                 mediaDeletionCoordinator.purge(pathsToPurge, removeFromHomeSnapshot = true)
+                onRemotePathsInvalidated?.invoke(pathsToPurge)
                 database.withTransaction {
                     val summaries = database.mediaDao().getDirectorySummaries()
                     database.albumSnapshotDao().rebuildFromDirectorySummaries(
@@ -802,7 +808,9 @@ class PortableSnapshotSyncEngine(
         relPath: String,
         block: suspend (InputStream) -> T,
     ): T {
-        val rawStream = backend.openInputStream(relPath)
+        val rawStream = withContext(SmbPriorityContext(SmbIoPriority.PREFETCH)) {
+            backend.openInputStream(relPath)
+        }
         val streamSet = activeStreams.computeIfAbsent(libraryId) { ConcurrentHashMap.newKeySet() }
         streamSet.add(rawStream)
         return try {
@@ -958,6 +966,7 @@ class PortableSnapshotSyncEngine(
 
         if (purgedPaths.isNotEmpty()) {
             mediaDeletionCoordinator.purge(purgedPaths, removeFromHomeSnapshot = true)
+            onRemotePathsInvalidated?.invoke(purgedPaths)
             database.deletionTombstoneDao().upsertAll(tombstonesToSave)
             val summaries = database.mediaDao().getDirectorySummaries()
             database.albumSnapshotDao().rebuildFromDirectorySummaries(
@@ -2625,6 +2634,19 @@ class PortableSnapshotSyncEngine(
                 val clusterId = row.optNullableString("clusterId") ?: clusterUuid
                 val personName = row.optNullableString("personName")
                 val embeddingCsv = parseCsvOrArrayString(row.opt("embedding"))
+                val rawThumbPath = row.optNullableString("thumbnailPath")
+                val resolvedThumbPath = if (!rawThumbPath.isNullOrBlank()) {
+                    rawThumbPath
+                } else if (!verbatimFaceKey.isNullOrBlank() && verbatimFaceKey.trim().length >= 4) {
+                    runCatching {
+                        MediaLocator.toExternalPath(
+                            libraryId,
+                            MediaLocator.thumbRelPath("faces", verbatimFaceKey.trim().lowercase(java.util.Locale.ROOT)),
+                        )
+                    }.getOrNull()
+                } else {
+                    null
+                }
                 facesToInsert += FaceEntity(
                     filePath = fp,
                     clusterId = clusterId,
@@ -2634,7 +2656,7 @@ class PortableSnapshotSyncEngine(
                     boxTop = row.optDouble("boxTop", 0.0).toFloat(),
                     boxRight = row.optDouble("boxRight", 0.0).toFloat(),
                     boxBottom = row.optDouble("boxBottom", 0.0).toFloat(),
-                    thumbnailPath = row.optNullableString("thumbnailPath"),
+                    thumbnailPath = resolvedThumbPath,
                     detectedAtMs = row.optLong("detectedAtMs", now),
                     faceKey = verbatimFaceKey,
                     clusterUuid = clusterUuid,

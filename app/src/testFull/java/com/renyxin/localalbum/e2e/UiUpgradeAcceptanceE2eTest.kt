@@ -373,7 +373,7 @@ class UiUpgradeAcceptanceE2eTest {
         composeRule.onNodeWithText("关闭").performClick()
 
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "找相似").performClick()
-        ComposeE2eUtils.waitUntilText(composeRule, "相似照片").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "相似内容").assertIsDisplayed()
         ComposeE2eUtils.waitUntilExists(
             composeRule,
             hasContentDescription(photoB.fileName) and hasAnyAncestor(isDialog()),

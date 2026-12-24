@@ -68,6 +68,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -1634,6 +1635,25 @@ private fun CoverTileImage(
     val context = androidx.compose.ui.platform.LocalContext.current
     val effectiveFallback = fallbackPath?.takeIf { it.isNotBlank() && it != path }
     var loadStage by remember(path, effectiveFallback) { mutableIntStateOf(0) }
+    var hasLoadError by remember(path, effectiveFallback) { mutableStateOf(false) }
+    var reloadNonce by remember(path, effectiveFallback) { mutableIntStateOf(0) }
+    val isExternalPath = com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(path)
+    val appContainer = if (isExternalPath) {
+        (context.applicationContext as? com.renyxin.localalbum.LocalAlbumApplication)?.container
+    } else {
+        null
+    }
+    val packRevision by (appContainer?.thumbPackStore?.revision?.collectAsState()
+        ?: remember { mutableIntStateOf(0) })
+    val onlineVersion by (appContainer?.storageBackendRegistry?.onlineVersion?.collectAsState()
+        ?: remember { mutableIntStateOf(0) })
+    LaunchedEffect(packRevision, onlineVersion) {
+        if (isExternalPath && (loadStage == 2 || hasLoadError)) {
+            loadStage = 0
+            hasLoadError = false
+            reloadNonce += 1
+        }
+    }
     val activePath = when (loadStage) {
         0 -> path
         1 -> effectiveFallback ?: path
@@ -1650,11 +1670,21 @@ private fun CoverTileImage(
                 )
                 .crossfade(true)
                 .size(requestSize)
+                .apply {
+                    if (reloadNonce > 0) setParameter("reload", reloadNonce)
+                }
                 .build(),
             contentDescription = null,
             onState = { state ->
-                if (state is coil.compose.AsyncImagePainter.State.Error) {
-                    loadStage = if (loadStage == 0 && effectiveFallback != null) 1 else 2
+                when (state) {
+                    is coil.compose.AsyncImagePainter.State.Success -> {
+                        hasLoadError = false
+                    }
+                    is coil.compose.AsyncImagePainter.State.Error -> {
+                        hasLoadError = true
+                        loadStage = if (loadStage == 0 && effectiveFallback != null) 1 else 2
+                    }
+                    else -> Unit
                 }
             },
             modifier = modifier,

@@ -328,7 +328,7 @@ class Tier1DatabaseAndStorageRequirementsTest {
         ZipFile(outZip).use { zip ->
             val manifest = JSONObject(zip.getInputStream(zip.getEntry("manifest.json")).bufferedReader().readText())
             assertEquals(3, manifest.getInt("version"))
-            assertEquals(37, manifest.getInt("roomSchemaVersion"))
+            assertEquals(39, manifest.getInt("roomSchemaVersion"))
             val embLines = zip.getInputStream(zip.getEntry("embeddings.ndjson")).bufferedReader().readLines().filter { it.isNotBlank() }
             assertEquals(2, embLines.size)
             val segLines = zip.getInputStream(zip.getEntry("video_segment_embeddings.ndjson")).bufferedReader().readLines().filter { it.isNotBlank() }

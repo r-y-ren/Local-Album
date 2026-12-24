@@ -17,11 +17,18 @@ import com.renyxin.localalbum.core.model.DirectoryMediaQueryMapper
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaQueryContext
 import com.renyxin.localalbum.core.model.MediaType
+import com.renyxin.localalbum.core.recommendation.DiscoveryConfig
+import com.renyxin.localalbum.core.recommendation.DiscoveryMediaFilter
+import com.renyxin.localalbum.core.recommendation.DiscoveryRecommendationCoordinator
+import com.renyxin.localalbum.core.recommendation.DiscoveryState
+import com.renyxin.localalbum.core.recommendation.EngagementSignalRecorder
+import com.renyxin.localalbum.core.recommendation.NoOpVectorTasteRetriever
 import com.renyxin.localalbum.core.recommendation.Recommendation
 import com.renyxin.localalbum.core.recommendation.RecommendationDiversifier
 import com.renyxin.localalbum.core.recommendation.RecommendationEngine
 import com.renyxin.localalbum.core.recommendation.RecommendationFileRotator
 import com.renyxin.localalbum.core.recommendation.RecommendationSnapshotStore
+import com.renyxin.localalbum.core.recommendation.VectorTasteRetriever
 import com.renyxin.localalbum.core.search.FtsQueryBuilder
 import com.renyxin.localalbum.core.search.KeywordSearchProfile
 import com.renyxin.localalbum.core.search.SemanticSearcher
@@ -61,6 +68,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -310,6 +318,12 @@ class AlbumRepository(
     private val portableArchiveImporter: com.renyxin.localalbum.data.backup.PortableArchiveImporter? = null,
     private val onSyncVolumeNow: (suspend (String) -> Unit)? = null,
     private val smbConnectionPool: com.renyxin.localalbum.core.storage.SmbConnectionPool? = null,
+    private val remoteCacheManager: com.renyxin.localalbum.core.storage.RemoteCacheManager? = null,
+    private val remoteCachePrewarmer: com.renyxin.localalbum.core.storage.RemoteCachePrewarmer? = null,
+    private val externalVolumePreferencesStore: com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesStore? = null,
+    private val vectorTasteRetriever: VectorTasteRetriever = NoOpVectorTasteRetriever,
+    private val discoveryCoordinator: DiscoveryRecommendationCoordinator? = null,
+    private val engagementSignalRecorder: EngagementSignalRecorder? = null,
 ) {
     companion object {
         private const val TAG = "AlbumRepository"
@@ -465,6 +479,37 @@ class AlbumRepository(
     private val _recommendations = MutableStateFlow<List<Recommendation>>(emptyList())
     val recommendations: StateFlow<List<Recommendation>> = _recommendations.asStateFlow()
 
+    private val _discoveryState = MutableStateFlow(DiscoveryState())
+    val discoveryState: StateFlow<DiscoveryState> = _discoveryState.asStateFlow()
+
+    private val resolvedEngagementRecorder: EngagementSignalRecorder? by lazy {
+        engagementSignalRecorder ?: database?.mediaEngagementDao()?.let { dao ->
+            EngagementSignalRecorder(
+                dao = dao,
+                scope = scope,
+                onStrongSignalMutated = { vectorTasteRetriever.invalidate() },
+            )
+        }
+    }
+
+    private val resolvedDiscoveryCoordinator: DiscoveryRecommendationCoordinator? by lazy {
+        discoveryCoordinator ?: database?.mediaEngagementDao()?.let { engDao ->
+            DiscoveryRecommendationCoordinator(
+                mediaDao = mediaDao,
+                engagementDao = engDao,
+                vectorTasteRetriever = vectorTasteRetriever,
+                semanticDao = database.semanticDao(),
+                userTagDao = userTagDao,
+                customAlbumDao = customAlbumDao,
+                faceClusterDao = database.faceClusterDao(),
+                snapshotStore = recommendationSnapshotStore,
+            )
+        }
+    }
+
+    private val discoveryJobLock = Any()
+    private var pendingQuadrantRefreshJob: kotlinx.coroutines.Job? = null
+
     // ---- 推荐去重追踪 ----
 
     /** 每批展示的推荐数量 */
@@ -489,6 +534,18 @@ class AlbumRepository(
         // 冷启动恢复上次展示的推荐批次（含轮换游标）；无快照时在目录树就绪后
         // 自动建池一次，消除"每次打开都要手动刷新才有内容"。
         scope.launch { restoreRecommendationSnapshot() }
+        if (externalVolumePreferencesStore != null) {
+            scope.launch {
+                allowOfflineExternalFlow.drop(1).collect {
+                    runCatching { reloadAlbumTreeFromSnapshot() }
+                    runCatching {
+                        if (_discoveryState.value.feed.isNotEmpty() || _discoveryState.value.themes.isNotEmpty()) {
+                            refreshDiscovery(incrementEpoch = false)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /** 扫描/重分析互斥锁，串行化 rescan/forceReanalyzeAll/restoreFromDbIfNeeded，
@@ -600,11 +657,19 @@ class AlbumRepository(
      * 仅订阅聚合计数，禁止首页为展示收藏数而常驻完整媒体列表。
      * 大图库下完整实体 Flow 会在每一次索引写入时复制、映射并触发 Compose 重组。
      */
-    val favoriteCount: StateFlow<Int> = mediaDao.getFavoriteCountFlow()
+    private val allowOfflineExternalFlow: StateFlow<Boolean> =
+        (externalVolumePreferencesStore?.allowOfflineCachedBrowse ?: flowOf(false))
+            .stateIn(scope, SharingStarted.Eagerly, externalVolumePreferencesStore != null)
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val favoriteCount: StateFlow<Int> = allowOfflineExternalFlow
+        .flatMapLatest { includeOffline -> mediaDao.getFavoriteCountFlow(includeOffline) }
         .coalesceRoomBursts(ROOM_FAST_BURST_THROTTLE_MS, ROOM_FAST_BURST_WINDOW_MS)
         .stateIn(scope, SharingStarted.Eagerly, 0)
 
-    val totalCount: StateFlow<Int> = mediaDao.getTotalCountFlow()
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val totalCount: StateFlow<Int> = allowOfflineExternalFlow
+        .flatMapLatest { includeOffline -> mediaDao.getTotalCountFlow(includeOffline) }
         .coalesceRoomBursts(ROOM_FAST_BURST_THROTTLE_MS, ROOM_FAST_BURST_WINDOW_MS)
         .stateIn(scope, SharingStarted.Eagerly, 0)
 
@@ -614,6 +679,18 @@ class AlbumRepository(
         prefetchDistance = 20,
         enablePlaceholders = false,
         initialLoadSize = 100,
+    )
+
+    /**
+     * 主时间线与目录网格专用分页配置：开启占位符并扩大预取窗口，
+     * 避免 Room 差量刷新引发网格条目位置跳动。
+     */
+    private val gridMediaPagingConfig = PagingConfig(
+        pageSize = 60,
+        prefetchDistance = 40,
+        enablePlaceholders = true,
+        initialLoadSize = 120,
+        maxSize = 600,
     )
 
     /**
@@ -628,32 +705,61 @@ class AlbumRepository(
         initialLoadSize = 100,
     )
 
-    val pagedMedia: Flow<PagingData<MediaItem>> = (
-        database?.let { db ->
-            Pager(
-                config = mediaPagingConfig,
-                pagingSourceFactory = { db.homeMediaSnapshotDao().pagingSource() },
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val pagedMedia: Flow<PagingData<MediaItem>> = allowOfflineExternalFlow
+        .flatMapLatest { includeOffline ->
+            database?.let { db ->
+                Pager(
+                    config = gridMediaPagingConfig,
+                    pagingSourceFactory = { db.homeMediaSnapshotDao().pagingSource(includeOffline) },
+                ).flow.map { pagingData -> pagingData.map { it.toMediaItem() } }
+            } ?: Pager(
+                // Compatibility for narrow unit-test constructors that intentionally omit AppDatabase.
+                config = gridMediaPagingConfig,
+                pagingSourceFactory = { mediaDao.pagingSource(includeOffline) },
             ).flow.map { pagingData -> pagingData.map { it.toMediaItem() } }
-        } ?: Pager(
-            // Compatibility for narrow unit-test constructors that intentionally omit AppDatabase.
-            config = mediaPagingConfig,
-            pagingSourceFactory = { mediaDao.pagingSource() },
-        ).flow.map { pagingData -> pagingData.map { it.toMediaItem() } }
-    ).cachedIn(scope)
-
-    /** 收藏页独立分页，不能从全量媒体 Flow 过滤。 */
-    val pagedFavorites: Flow<PagingData<MediaItem>> = Pager(
-        config = mediaPagingConfig,
-        pagingSourceFactory = { mediaDao.favoritesPagingSource() },
-    ).flow
-        .map { pagingData -> pagingData.map { it.toMediaItem() } }
+        }
         .cachedIn(scope)
 
-    suspend fun requestThumbnail(item: MediaItem, sizeClass: String, priority: Int): String? =
-        thumbnailScheduler?.request(item, sizeClass, priority)
+    /** 收藏页独立分页，不能从全量媒体 Flow 过滤。 */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val pagedFavorites: Flow<PagingData<MediaItem>> = allowOfflineExternalFlow
+        .flatMapLatest { includeOffline ->
+            Pager(
+                config = mediaPagingConfig,
+                pagingSourceFactory = { mediaDao.favoritesPagingSource(includeOffline) },
+            ).flow.map { pagingData -> pagingData.map { it.toMediaItem() } }
+        }
+        .cachedIn(scope)
 
-    suspend fun requestThumbnails(requests: List<ThumbnailRequest>): List<String?> =
-        thumbnailScheduler?.requestBatch(requests) ?: List(requests.size) { null }
+    suspend fun requestThumbnail(item: MediaItem, sizeClass: String, priority: Int): String? {
+        if (com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(item.filePath)) {
+            return remoteCacheManager?.getCachedThumb(item.filePath, sizeClass)?.absolutePath
+        }
+        return thumbnailScheduler?.request(item, sizeClass, priority)
+    }
+
+    suspend fun requestThumbnails(requests: List<ThumbnailRequest>): List<String?> {
+        if (requests.isEmpty()) return emptyList()
+        val resolved = MutableList<String?>(requests.size) { null }
+        val localIndices = ArrayList<Int>(requests.size)
+        val localRequests = ArrayList<ThumbnailRequest>(requests.size)
+        requests.forEachIndexed { index, req ->
+            if (com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(req.item.filePath)) {
+                resolved[index] = remoteCacheManager?.getCachedThumb(req.item.filePath, req.sizeClass)?.absolutePath
+            } else {
+                localIndices.add(index)
+                localRequests.add(req)
+            }
+        }
+        if (localRequests.isNotEmpty()) {
+            val localResults = thumbnailScheduler?.requestBatch(localRequests) ?: List(localRequests.size) { null }
+            localIndices.forEachIndexed { i, origIndex ->
+                resolved[origIndex] = localResults.getOrNull(i)
+            }
+        }
+        return resolved
+    }
 
     val trashedCount: StateFlow<Int> = mediaDao.getTrashedCountFlow()
         .coalesceRoomBursts(ROOM_FAST_BURST_THROTTLE_MS, ROOM_FAST_BURST_WINDOW_MS)
@@ -666,10 +772,14 @@ class AlbumRepository(
     ).flow.map { data -> data.map { it.toMediaItem() } }.cachedIn(scope)
 
     /** P1-A：人物详情独立分页。 */
-    fun pagedMediaForFaceCluster(clusterId: String): Flow<PagingData<MediaItem>> = Pager(
-        config = mediaPagingConfig,
-        pagingSourceFactory = { mediaDao.faceClusterPagingSource(clusterId) },
-    ).flow.map { data -> data.map { it.toMediaItem() } }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun pagedMediaForFaceCluster(clusterId: String): Flow<PagingData<MediaItem>> = allowOfflineExternalFlow
+        .flatMapLatest { includeOffline ->
+            Pager(
+                config = mediaPagingConfig,
+                pagingSourceFactory = { mediaDao.faceClusterPagingSource(clusterId, includeOffline) },
+            ).flow.map { data -> data.map { it.toMediaItem() } }
+        }
 
     private fun escapeLikePattern(raw: String): String =
         raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -680,7 +790,10 @@ class AlbumRepository(
             ?.let(::escapeLikePattern)
 
     /** P1-A + Phase 8 + 统一标签：关键词、自定义多标签（AND/OR）与智能标签筛选全部下推 Room。 */
-    internal fun createSearchPagingSource(query: MediaSearchQuery): androidx.paging.PagingSource<Int, MediaEntity>? {
+    internal fun createSearchPagingSource(
+        query: MediaSearchQuery,
+        includeOfflineExternal: Boolean = allowOfflineExternalFlow.value,
+    ): androidx.paging.PagingSource<Int, MediaEntity>? {
         val trimmedText = query.text.trim()
         val fts = toFtsQueryOrNull(trimmedText)
         val escapedTagKeyword = normalizedEscapedTagKeyword(trimmedText)
@@ -708,6 +821,7 @@ class AlbumRepository(
                 requiredTagCount = requiredTagCount,
                 tagKeyword = escapedTagKeyword,
                 sourceScope = query.sourceScope.name,
+                includeOfflineExternal = includeOfflineExternal,
             )
         } else {
             mediaDao.filteredSearchPagingSource(
@@ -725,10 +839,12 @@ class AlbumRepository(
                 requiredTagCount = requiredTagCount,
                 tagKeyword = escapedTagKeyword,
                 sourceScope = query.sourceScope.name,
+                includeOfflineExternal = includeOfflineExternal,
             )
         }
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun pagedSearch(query: MediaSearchQuery): Flow<PagingData<MediaItem>> {
         val trimmedText = query.text.trim()
         val fts = toFtsQueryOrNull(trimmedText)
@@ -736,12 +852,14 @@ class AlbumRepository(
         if (fts == null && escapedTagKeyword == null && !query.hasActiveFilters) {
             return kotlinx.coroutines.flow.flowOf(PagingData.empty())
         }
-        return Pager(
-            config = mediaPagingConfig,
-            pagingSourceFactory = {
-                requireNotNull(createSearchPagingSource(query))
-            },
-        ).flow.map { data -> data.map { it.toMediaItem() } }
+        return allowOfflineExternalFlow.flatMapLatest { includeOffline ->
+            Pager(
+                config = mediaPagingConfig,
+                pagingSourceFactory = {
+                    requireNotNull(createSearchPagingSource(query, includeOffline))
+                },
+            ).flow.map { data -> data.map { it.toMediaItem() } }
+        }
     }
 
     suspend fun getSearchModels(): List<String> = withContext(Dispatchers.IO) {
@@ -809,10 +927,14 @@ class AlbumRepository(
                 emptyList()
             }
 
+            val includeOffline = allowOfflineExternalFlow.value
             val initialKey = when (context) {
-                MediaQueryContext.Timeline -> mediaDao.timelineOffset(initial.capturedAtMs, initialPath)
+                MediaQueryContext.Timeline -> mediaDao.timelineOffset(initial.capturedAtMs, initialPath, includeOffline)
                 is MediaQueryContext.Directory -> mediaDao.directoryOffset(
-                    DirectoryMediaQueryMapper.offset(context.query, initial.toDirectoryAnchor()).toRoomQuery()
+                    DirectoryMediaQueryMapper.offset(
+                        context.query.copy(includeOfflineExternal = includeOffline),
+                        initial.toDirectoryAnchor(),
+                    ).toRoomQuery(),
                 )
                 is MediaQueryContext.Search -> with(context.query) {
                     val trimmedText = text.trim()
@@ -841,6 +963,7 @@ class AlbumRepository(
                             requiredTagCount = requiredTagCount,
                             tagKeyword = escapedTagKeyword,
                             sourceScope = sourceScope.name,
+                            includeOfflineExternal = includeOffline,
                         )
                     } else {
                         mediaDao.filteredSearchOffset(
@@ -860,11 +983,12 @@ class AlbumRepository(
                             requiredTagCount = requiredTagCount,
                             tagKeyword = escapedTagKeyword,
                             sourceScope = sourceScope.name,
+                            includeOfflineExternal = includeOffline,
                         )
                     }
                 }
                 is MediaQueryContext.Face -> mediaDao.faceClusterOffset(
-                    context.clusterId, initial.capturedAtMs, initialPath
+                    context.clusterId, initial.capturedAtMs, initialPath, includeOffline,
                 )
                 is MediaQueryContext.CustomAlbum -> {
                     val dao = customAlbumDao
@@ -874,12 +998,13 @@ class AlbumRepository(
                             mediaType = context.mediaType?.name,
                             capturedAtMs = initial.capturedAtMs,
                             path = initialPath,
+                            includeOfflineExternal = includeOffline,
                         )
                     } else {
                         0
                     }
                 }
-                MediaQueryContext.Favorites -> mediaDao.favoritesOffset(initial.capturedAtMs, initialPath)
+                MediaQueryContext.Favorites -> mediaDao.favoritesOffset(initial.capturedAtMs, initialPath, includeOffline)
                 else -> 0
             }
             // 快速首帧：先用已取到的条目立即渲染（不等分页首页往返这一真正的慢源）。
@@ -887,9 +1012,13 @@ class AlbumRepository(
             // 并在首个多元素快照（分页窗口/完整列表）到达时定位到真实绝对索引。
             emit(PagingData.from(listOf(initial.toMediaItem())))
             val source = when (context) {
-                MediaQueryContext.Timeline -> { { mediaDao.pagingSource() } }
+                MediaQueryContext.Timeline -> { { mediaDao.pagingSource(includeOffline) } }
                 is MediaQueryContext.Directory -> { {
-                    mediaDao.directoryPagingSource(DirectoryMediaQueryMapper.paging(context.query).toRoomQuery())
+                    mediaDao.directoryPagingSource(
+                        DirectoryMediaQueryMapper.paging(
+                            context.query.copy(includeOfflineExternal = includeOffline),
+                        ).toRoomQuery(),
+                    )
                 } }
                 is MediaQueryContext.Search -> { {
                     with(context.query) {
@@ -917,6 +1046,7 @@ class AlbumRepository(
                                 requiredTagCount = requiredTagCount,
                                 tagKeyword = escapedTagKeyword,
                                 sourceScope = sourceScope.name,
+                                includeOfflineExternal = includeOffline,
                             )
                         } else {
                             mediaDao.filteredSearchPagingSource(
@@ -934,17 +1064,18 @@ class AlbumRepository(
                                 requiredTagCount = requiredTagCount,
                                 tagKeyword = escapedTagKeyword,
                                 sourceScope = sourceScope.name,
+                                includeOfflineExternal = includeOffline,
                             )
                         }
                     }
                 } }
-                is MediaQueryContext.Face -> { { mediaDao.faceClusterPagingSource(context.clusterId) } }
+                is MediaQueryContext.Face -> { { mediaDao.faceClusterPagingSource(context.clusterId, includeOffline) } }
                 is MediaQueryContext.CustomAlbum -> { {
                     val dao = requireNotNull(customAlbumDao)
                     val scopeIds = resolvedCustomAlbumIds.ifEmpty { listOf(context.albumId) }
-                    dao.mediaPagingSourceForAlbums(scopeIds, context.mediaType?.name)
+                    dao.mediaPagingSourceForAlbums(scopeIds, context.mediaType?.name, includeOffline)
                 } }
-                MediaQueryContext.Favorites -> { { mediaDao.favoritesPagingSource() } }
+                MediaQueryContext.Favorites -> { { mediaDao.favoritesPagingSource(includeOffline) } }
                 else -> error("Unsupported paging context: $context")
             }
             emitAll(
@@ -1712,6 +1843,7 @@ class AlbumRepository(
             com.renyxin.localalbum.data.db.entity.DeletionTombstoneEntity.OP_EXPIRED_TRASH,
         )
         removeFromMemoryTree(physicallyDeleted.toSet())
+        runCatching { resolvedEngagementRecorder?.deleteForPaths(physicallyDeleted) }
         ExpiredTrashBatchResult(paths.size, physicallyDeleted.size, paths.last())
     }
 
@@ -1825,16 +1957,29 @@ class AlbumRepository(
     }
 
     /**
-     * 以图搜图（找相似）：查找与 [filePath] 语义最相近的其他照片。
+     * 以图/以视频搜图（找相似）：解耦活跃 SemanticEmbedProvider 实例，
+     * 只要持久化向量存在（含 PC 伴侣写入与视频分段向量）即可零推理耗时检索。
      */
     suspend fun findSimilarMedia(filePath: String, topK: Int = 30): List<MediaItem> = withContext(Dispatchers.IO) {
         if (!semanticSearchEnabled) return@withContext emptyList()
+        val embDao = embeddingDao ?: return@withContext emptyList()
         val requestedLimit = topK.coerceAtLeast(1)
         val fetchTopK = requestedLimit + trashedCount.value.coerceIn(0, requestedLimit)
-        val searcher = buildSemanticSearcher() ?: return@withContext emptyList()
         val hits = runCatching {
-            searcher.findSimilar(filePath = filePath, topK = fetchTopK, excludeSelf = true)
+            com.renyxin.localalbum.core.search.SemanticSearcher.findSimilarFromPersistedVectors(
+                embeddingDao = embDao,
+                videoSegmentEmbeddingDao = videoSegmentEmbeddingDao,
+                filePath = filePath,
+                topK = fetchTopK,
+                excludeSelf = true,
+            )
         }.getOrDefault(emptyList())
+        runCatching {
+            resolvedEngagementRecorder?.recordFindSimilar(
+                filePath = filePath,
+                parentPath = filePath.substringBeforeLast('/', ""),
+            )
+        }
         if (hits.isEmpty()) return@withContext emptyList()
 
         val entityMap = HashMap<String, MediaEntity>(hits.size)
@@ -2208,16 +2353,38 @@ class AlbumRepository(
 
     // ---- 人脸聚类管理 (Phase 3.3) ----
 
+    private fun resolveExternalFaceAvatarPath(
+        filePath: String?,
+        thumbnailPath: String?,
+        faceKey: String?,
+    ): String? {
+        if (!thumbnailPath.isNullOrBlank()) return thumbnailPath
+        val fk = faceKey?.trim()?.lowercase(java.util.Locale.ROOT)?.takeIf { it.length >= 4 } ?: return null
+        val libId = filePath?.let { com.renyxin.localalbum.core.storage.MediaLocator.parseExternalPath(it)?.libraryId }
+            ?: return null
+        return runCatching {
+            com.renyxin.localalbum.core.storage.MediaLocator.toExternalPath(
+                libId,
+                com.renyxin.localalbum.core.storage.MediaLocator.thumbRelPath("faces", fk),
+            )
+        }.getOrNull()
+    }
+
     private fun FaceClusterSummary.toFaceCluster(
         tagsByUuid: Map<String, List<String>> = emptyMap(),
     ): FaceCluster {
         val resolvedUuid = clusterUuid?.takeIf { it.isNotBlank() }
             ?: com.renyxin.localalbum.data.db.dao.FaceClusterDao.defaultClusterUuid(clusterId)
+        val resolvedThumb = resolveExternalFaceAvatarPath(
+            filePath = representativeFilePath,
+            thumbnailPath = representativeThumb,
+            faceKey = representativeFaceKey,
+        )
         return FaceCluster(
             clusterId = clusterId,
             personName = personName,
             faceCount = faceCount,
-            representativeThumb = representativeThumb,
+            representativeThumb = resolvedThumb,
             // 摘要只保留一个回退封面路径，人物详情通过 PagingSource 查询。
             filePaths = listOfNotNull(representativeFilePath),
             identityTags = tagsByUuid[resolvedUuid].orEmpty(),
@@ -2660,7 +2827,11 @@ class AlbumRepository(
                 faceId = row.faceId,
                 clusterId = row.clusterId,
                 personName = row.personName,
-                avatarPath = row.thumbnailPath,
+                avatarPath = resolveExternalFaceAvatarPath(
+                    filePath = filePath,
+                    thumbnailPath = row.thumbnailPath,
+                    faceKey = row.faceKey,
+                ),
             )
         }
     }
@@ -2764,12 +2935,17 @@ class AlbumRepository(
     // ---- 内部方法 ----
 
     /** 目录详情独立 Paging 数据源；查询对象变化会重建 Pager。 */
-    fun pagedMediaForDirectory(query: DirectoryMediaQuery): Flow<PagingData<MediaItem>> = Pager(
-        config = mediaPagingConfig,
-        pagingSourceFactory = {
-            mediaDao.directoryPagingSource(DirectoryMediaQueryMapper.paging(query).toRoomQuery())
-        },
-    ).flow.map { pagingData -> pagingData.map { it.toMediaItem() } }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun pagedMediaForDirectory(query: DirectoryMediaQuery): Flow<PagingData<MediaItem>> =
+        allowOfflineExternalFlow.flatMapLatest { includeOffline ->
+            val effectiveQuery = query.copy(includeOfflineExternal = includeOffline)
+            Pager(
+                config = gridMediaPagingConfig,
+                pagingSourceFactory = {
+                    mediaDao.directoryPagingSource(DirectoryMediaQueryMapper.paging(effectiveQuery).toRoomQuery())
+                },
+            ).flow.map { pagingData -> pagingData.map { it.toMediaItem() } }
+        }
 
     private suspend fun rebuildTreeFromDirectorySummaries(
         summaries: List<DirectorySummary>? = null,
@@ -2833,7 +3009,8 @@ class AlbumRepository(
 
     /** 缩略图发布阶段刷新相册快照后，重载内存相册树使封面立即可见（空摘要时清空内存树）。 */
     suspend fun reloadAlbumTreeFromSnapshot() {
-        val summaries = database?.albumSnapshotDao()?.getDirectories()?.map { it.toDirectorySummary() }
+        val includeOffline = allowOfflineExternalFlow.value
+        val summaries = database?.albumSnapshotDao()?.getDirectories(includeOffline)?.map { it.toDirectorySummary() }
             ?: return
         rebuildTreeFromDirectorySummaries(summaries, rebuildRecommendations = false)
     }
@@ -2897,6 +3074,26 @@ class AlbumRepository(
             result += mediaDao.findDualBackedUpPaths(chunk)
         }
         result
+    }
+
+    suspend fun prewarmExternalMediaKeys(paths: List<String>) = withContext(Dispatchers.IO) {
+        val missing = paths.asSequence()
+            .filter { com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(it) }
+            .distinct()
+            .filter { com.renyxin.localalbum.core.storage.PortableMediaCoilFetcher.getCachedMediaKey(it) == null }
+            .toList()
+        if (missing.isEmpty()) return@withContext
+        val resolved = LinkedHashMap<String, String>(missing.size)
+        missing.chunked(250).forEach { chunk ->
+            mediaDao.getMediaKeysByFilePaths(chunk).forEach { row ->
+                if (row.mediaKey.isNotBlank()) {
+                    resolved[row.filePath] = row.mediaKey
+                }
+            }
+        }
+        if (resolved.isNotEmpty()) {
+            com.renyxin.localalbum.core.storage.PortableMediaCoilFetcher.putCachedMediaKeys(resolved)
+        }
     }
 
     fun isVolumeChannelWritable(libraryId: String): Boolean {
@@ -3316,6 +3513,7 @@ class AlbumRepository(
     }
 
     suspend fun onExternalVolumeMounted(libraryId: String) = withContext(Dispatchers.IO) {
+        remoteCachePrewarmer?.scheduleWarmup(libraryId)
         com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
         reloadAlbumTreeFromSnapshot()
         refreshStats()
@@ -3333,6 +3531,7 @@ class AlbumRepository(
         libraryId: String,
         clearExternalThumbs: Boolean,
     ) = withContext(Dispatchers.IO) {
+        remoteCachePrewarmer?.cancelLibrary(libraryId)
         updatePortableLease(libraryId, null)
         com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex.invalidate()
         pruneSemanticSearchResultsForLibrary(libraryId)
@@ -3391,17 +3590,27 @@ class AlbumRepository(
             if (db != null) {
                 clearCachedThumbsForLibrary(db, libraryId)
             }
+            remoteCacheManager?.evictLibrary(libraryId)
             externalShareCache?.evictByPrefix(libraryId)
+            appContext?.let { ctx ->
+                runCatching {
+                    val memCache = coil.Coil.imageLoader(ctx).memoryCache ?: return@runCatching
+                    val marker = "ext://$libraryId/"
+                    val toRemove = memCache.keys.filter { it.key.contains(marker) }
+                    toRemove.forEach { memCache.remove(it) }
+                }
+            }
         } else {
             if (db != null) {
                 db.libraryVolumeDao().getAll().forEach { vol ->
                     clearCachedThumbsForLibrary(db, vol.libraryId)
                 }
             }
+            remoteCacheManager?.evictAll()
             externalShareCache?.evictAll()
-        }
-        appContext?.let { ctx ->
-            runCatching { coil.Coil.imageLoader(ctx).memoryCache?.clear() }
+            appContext?.let { ctx ->
+                runCatching { coil.Coil.imageLoader(ctx).memoryCache?.clear() }
+            }
         }
     }
 
@@ -3410,6 +3619,7 @@ class AlbumRepository(
         val volume = db?.libraryVolumeDao()?.getById(libraryId)
 
         // Cancel in-flight syncs and tear down active SMB sockets first so DB writes never block.
+        remoteCachePrewarmer?.cancelLibrary(libraryId)
         onVolumeRemoved?.invoke(libraryId)
         updatePortableSyncProgress(libraryId, null)
         updatePortableLease(libraryId, null)
@@ -3499,53 +3709,140 @@ class AlbumRepository(
         else -> false
     }
 
-    /** User-triggered refresh may explicitly rebuild the full recommendation pool. */
-    suspend fun refreshRecommendations() = withContext(Dispatchers.IO) {
-        if (isCoreScanActive()) return@withContext
-        rebuildRecommendationPool(_leafAlbums.value)
+    private suspend fun currentDiscoveryConfig(): DiscoveryConfig {
+        val settings = settingsRepository.state.first()
+        val allowOffline = externalVolumePreferencesStore?.allowOfflineCachedBrowse?.first() ?: false
+        val hasOfflineVols = database?.libraryVolumeDao()?.getAll()
+            ?.any { vol -> storageBackendRegistry?.getBackend(vol.libraryId) == null } ?: false
+        return DiscoveryConfig(
+            x = settings.recommendationTasteExploreX,
+            y = settings.recommendationVarietyFocusY,
+            hideUtilityMedia = settings.recommendationHideUtilityMedia,
+            mediaFilter = settings.recommendationMediaFilter,
+            allowOfflineCachedBrowse = allowOffline,
+            hasOfflineExternalVolumes = hasOfflineVols,
+            enableSemanticSearch = semanticSearchEnabled,
+            showPeopleAlbums = allowFaceClusterMaintenance,
+        )
     }
 
-    /** Automatic post-core refresh is bounded to changed directories; an empty set is a no-op. */
+    suspend fun refreshDiscovery(incrementEpoch: Boolean = true) = withContext(Dispatchers.IO) {
+        val coordinator = resolvedDiscoveryCoordinator ?: run {
+            rebuildRecommendationPool(_leafAlbums.value)
+            return@withContext
+        }
+        val config = currentDiscoveryConfig()
+        _discoveryState.value = _discoveryState.value.copy(
+            isLoading = true,
+            moodParams = com.renyxin.localalbum.core.recommendation.RecommendationQuadrantPolicy.resolve(config.x, config.y),
+        )
+        val next = coordinator.refresh(config = config, incrementEpoch = incrementEpoch)
+        _discoveryState.value = next
+        _recommendations.value = next.themes.map { it.toRecommendation() }
+    }
+
+    suspend fun loadMoreDiscovery() = withContext(Dispatchers.IO) {
+        val coordinator = resolvedDiscoveryCoordinator ?: return@withContext
+        val current = _discoveryState.value
+        if (current.isLoading || current.isLoadingMore || !current.hasMore) return@withContext
+        _discoveryState.value = current.copy(isLoadingMore = true)
+        val next = coordinator.loadMore(currentDiscoveryConfig())
+        _discoveryState.value = next
+    }
+
+    suspend fun setRecommendationQuadrant(x: Float, y: Float) {
+        settingsRepository.setRecommendationQuadrant(x, y)
+        val params = com.renyxin.localalbum.core.recommendation.RecommendationQuadrantPolicy.resolve(x, y)
+        _discoveryState.value = _discoveryState.value.copy(moodParams = params)
+        synchronized(discoveryJobLock) {
+            pendingQuadrantRefreshJob?.cancel()
+            pendingQuadrantRefreshJob = scope.launch {
+                kotlinx.coroutines.delay(150L)
+                runCatching { refreshDiscovery(incrementEpoch = true) }
+            }
+        }
+    }
+
+    suspend fun setRecommendationHideUtilityMedia(hide: Boolean) {
+        settingsRepository.setRecommendationHideUtilityMedia(hide)
+        refreshDiscovery(incrementEpoch = false)
+    }
+
+    suspend fun setRecommendationMediaFilter(filter: DiscoveryMediaFilter) {
+        settingsRepository.setRecommendationMediaFilter(filter)
+        refreshDiscovery(incrementEpoch = false)
+    }
+
+    suspend fun recordViewerVisit(
+        filePath: String,
+        rawDwellMs: Long,
+        videoWatchRatio: Float = 0f,
+        zoomed: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
+        runCatching {
+            resolvedEngagementRecorder?.recordViewerVisit(
+                filePath = filePath,
+                parentPath = filePath.substringBeforeLast('/', ""),
+                rawDwellMs = rawDwellMs,
+                videoWatchRatio = videoWatchRatio,
+                zoomed = zoomed,
+            )
+        }
+    }
+
+    fun recordDiscoveryExposure(filePath: String) {
+        resolvedEngagementRecorder?.recordExposure(
+            filePath = filePath,
+            parentPath = filePath.substringBeforeLast('/', ""),
+        )
+    }
+
+    suspend fun flushDiscoveryExposures() = withContext(Dispatchers.IO) {
+        runCatching { resolvedEngagementRecorder?.flushNow() }
+    }
+
+    suspend fun dislikeMedia(filePath: String): Long = withContext(Dispatchers.IO) {
+        val ts = resolvedEngagementRecorder?.markDisliked(
+            filePath = filePath,
+            parentPath = filePath.substringBeforeLast('/', ""),
+        ) ?: 0L
+        resolvedDiscoveryCoordinator?.let { coord ->
+            coord.removeDislikedFromCurrentState(filePath)
+            _discoveryState.value = coord.snapshotState()
+        }
+        ts
+    }
+
+    suspend fun undoDislikeMedia(filePath: String) = withContext(Dispatchers.IO) {
+        resolvedEngagementRecorder?.undoDislike(filePath)
+        resolvedDiscoveryCoordinator?.let { coord ->
+            coord.restoreUndislikedState(filePath)
+            _discoveryState.value = coord.snapshotState()
+        }
+    }
+
+    suspend fun clearRecommendationHistory() = withContext(Dispatchers.IO) {
+        resolvedEngagementRecorder?.clearAll()
+        resolvedDiscoveryCoordinator?.invalidateAll()
+        refreshDiscovery(incrementEpoch = true)
+    }
+
+    /** User-triggered refresh now drives the 4-stage discovery coordinator. */
+    suspend fun refreshRecommendations() = withContext(Dispatchers.IO) {
+        if (isCoreScanActive()) return@withContext
+        refreshDiscovery(incrementEpoch = true)
+    }
+
+    /**
+     * 扫描结束后的后台增强回调：不再运行旧推荐引擎或覆写非空推荐流；
+     * 仅失效陈旧向量品味缓存，且仅在当前推荐快照为空（冷启动首次扫描完成）时触发一次首批生成。
+     */
     suspend fun refreshRecommendationsForDirectories(directoryPaths: Set<String>) = withContext(Dispatchers.IO) {
         if (isCoreScanActive() || directoryPaths.isEmpty()) return@withContext
-        val bounded = directoryPaths.asSequence()
-            .filter(String::isNotBlank)
-            .distinct()
-            .take(400)
-            .toList()
-        if (bounded.isEmpty()) return@withContext
-        val media = bounded.chunked(100).flatMap { directories ->
-            mediaDao.getRecommendationCandidatesForDirectories(
-                parentPaths = directories,
-                limit = RECOMMENDATION_DIRECTORY_LIMIT,
-            )
-        }.distinctBy { it.filePath }
-        if (media.isEmpty()) return@withContext
-        val itemsByDirectory = media.map { entity -> entity.toMediaItem() }
-            .groupBy { it.filePath.substringBeforeLast('/', "") }
-        val leafByPath = _leafAlbums.value.associateBy { it.directoryPath }
-        val affectedLeafs = itemsByDirectory.map { (directoryPath, items) ->
-            leafByPath[directoryPath]?.copy(mediaItems = items, directMediaCount = items.size)
-                ?: Album(
-                    id = java.util.UUID.nameUUIDFromBytes(directoryPath.toByteArray()).toString(),
-                    name = directoryPath.substringAfterLast('/').ifEmpty { directoryPath },
-                    directoryPath = directoryPath,
-                    mediaItems = items,
-                    directMediaCount = items.size,
-                )
-        }
-        // Rebuild only the bounded changed window; completed optional scene/quality values are read
-        // opportunistically from the same rows and never trigger analysis.
-        recommendationMutex.withLock {
-            val allMedia = affectedLeafs.flatMap { it.mediaItems }
-            val allRecs = recommendationEngine.generateAll(affectedLeafs)
-            val diversified = recommendationDiversifier.selectAll(allRecs)
-            diversifiedRecommendationPool = recommendationFileRotator.build(diversified, allMedia)
-            recommendationCursor = 0
-            pendingRestoredCursor = null
-            _recommendations.value = diversifiedRecommendationPool.take(recommendationBatchSize)
-            recommendationCursor = _recommendations.value.size
-            persistRecommendationSnapshot()
+        vectorTasteRetriever.invalidate()
+        val current = _discoveryState.value
+        if (current.feed.isEmpty() && current.themes.isEmpty()) {
+            refreshDiscovery(incrementEpoch = false)
         }
     }
 
@@ -3624,6 +3921,9 @@ class AlbumRepository(
 
     /** 清除内存与磁盘上的推荐缓存（用于语义/场景模型切换后失效旧向量空间推荐）。 */
     suspend fun invalidateRecommendations() {
+        vectorTasteRetriever.invalidate()
+        resolvedDiscoveryCoordinator?.invalidateAll()
+        _discoveryState.value = DiscoveryState()
         recommendationMutex.withLock {
             diversifiedRecommendationPool = emptyList()
             recommendationCursor = 0
@@ -3649,6 +3949,16 @@ class AlbumRepository(
         if (store == null) {
             maybeScheduleUnclusteredFaceMaintenance()
             return
+        }
+        val coord = resolvedDiscoveryCoordinator
+        if (coord != null) {
+            val restored = runCatching { coord.restoreSnapshot(currentDiscoveryConfig()) }.getOrNull()
+            if (restored != null) {
+                _discoveryState.value = restored
+                _recommendations.value = restored.themes.map { it.toRecommendation() }
+                maybeScheduleUnclusteredFaceMaintenance()
+                return
+            }
         }
         val snapshot = store.load()
         if (snapshot == null || snapshot.entries.isEmpty()) {
@@ -3749,31 +4059,34 @@ class AlbumRepository(
 
     // ---- 自定义多级虚拟相册（纯索引，不移动/复制原文件） ----
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val customAlbumTree: Flow<List<com.renyxin.localalbum.core.model.CustomAlbumNode>> by lazy {
         val dao = customAlbumDao
         if (dao == null) {
             flowOf(emptyList())
         } else {
-            @Suppress("USELESS_ELVIS")
-            val albumsFlow = dao.observeVisibleAlbums() ?: flowOf(emptyList())
-            @Suppress("USELESS_ELVIS")
-            val statsFlow = dao.observeDirectStats() ?: flowOf(emptyList())
-            @Suppress("USELESS_ELVIS")
-            val subtreeCountsFlow = dao.observeSubtreeCounts() ?: flowOf(emptyList())
-            @Suppress("USELESS_ELVIS")
-            val sortFlow = settingsRepository.state?.map { it.albumSortMode } ?: flowOf(0)
-            kotlinx.coroutines.flow.combine(
-                albumsFlow,
-                statsFlow,
-                subtreeCountsFlow,
-                sortFlow,
-            ) { albums, stats, subtreeList, sortMode ->
-                com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder.buildTree(
-                    albums = albums,
-                    directStats = stats,
-                    sortMode = sortMode,
-                    subtreeCounts = subtreeList.associate { it.albumId to it.totalMediaCount },
-                )
+            allowOfflineExternalFlow.flatMapLatest { includeOffline ->
+                @Suppress("USELESS_ELVIS")
+                val albumsFlow = dao.observeVisibleAlbums(includeOffline) ?: flowOf(emptyList())
+                @Suppress("USELESS_ELVIS")
+                val statsFlow = dao.observeDirectStats(includeOffline) ?: flowOf(emptyList())
+                @Suppress("USELESS_ELVIS")
+                val subtreeCountsFlow = dao.observeSubtreeCounts(includeOffline) ?: flowOf(emptyList())
+                @Suppress("USELESS_ELVIS")
+                val sortFlow = settingsRepository.state?.map { it.albumSortMode } ?: flowOf(0)
+                kotlinx.coroutines.flow.combine(
+                    albumsFlow,
+                    statsFlow,
+                    subtreeCountsFlow,
+                    sortFlow,
+                ) { albums, stats, subtreeList, sortMode ->
+                    com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder.buildTree(
+                        albums = albums,
+                        directStats = stats,
+                        sortMode = sortMode,
+                        subtreeCounts = subtreeList.associate { it.albumId to it.totalMediaCount },
+                    )
+                }
             }
         }
     }
@@ -3795,25 +4108,29 @@ class AlbumRepository(
     ): Flow<PagingData<MediaItem>> {
         val dao = customAlbumDao ?: return flowOf(PagingData.empty())
         if (!includeSubAlbums) {
-            return Pager(
-                config = mediaPagingConfig,
-                pagingSourceFactory = { dao.mediaPagingSourceForAlbums(listOf(albumId), mediaType?.name) },
-            ).flow.map { pagingData -> pagingData.map { it.toMediaItem() } }
-        }
-        return dao.observeVisibleAlbums()
-            .map { allAlbums ->
-                com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder.collectSubtreeIds(albumId, allAlbums)
-                    .ifEmpty { listOf(albumId) }
-            }
-            .distinctUntilChanged()
-            .flatMapLatest { scopeIds ->
+            return allowOfflineExternalFlow.flatMapLatest { includeOffline ->
                 Pager(
                     config = mediaPagingConfig,
-                    pagingSourceFactory = {
-                        dao.mediaPagingSourceForAlbums(scopeIds, mediaType?.name)
-                    },
+                    pagingSourceFactory = { dao.mediaPagingSourceForAlbums(listOf(albumId), mediaType?.name, includeOffline) },
                 ).flow.map { pagingData -> pagingData.map { it.toMediaItem() } }
             }
+        }
+        return allowOfflineExternalFlow.flatMapLatest { includeOffline ->
+            dao.observeVisibleAlbums(includeOffline)
+                .map { allAlbums ->
+                    com.renyxin.localalbum.core.model.CustomAlbumTreeBuilder.collectSubtreeIds(albumId, allAlbums)
+                        .ifEmpty { listOf(albumId) }
+                }
+                .distinctUntilChanged()
+                .flatMapLatest { scopeIds ->
+                    Pager(
+                        config = mediaPagingConfig,
+                        pagingSourceFactory = {
+                            dao.mediaPagingSourceForAlbums(scopeIds, mediaType?.name, includeOffline)
+                        },
+                    ).flow.map { pagingData -> pagingData.map { it.toMediaItem() } }
+                }
+        }
     }
 
     suspend fun createCustomAlbum(name: String, parentId: Long? = null): Long? = withContext(Dispatchers.IO) {
@@ -4711,6 +5028,8 @@ class AlbumRepository(
         aigcPrompt = aigcPrompt,
         aigcModel = aigcModel,
         libraryId = libraryId,
+        isOnline = isOnline,
+        mediaKey = mediaKey,
     )
 
     /** Home projection intentionally excludes AI fields so AI writes never invalidate timeline Paging. */
@@ -4739,6 +5058,7 @@ class AlbumRepository(
         thumbnailPath = thumbnailPath,
         isCorrupted = isCorrupted,
         libraryId = libraryId,
+        isOnline = isOnline,
     )
 }
 

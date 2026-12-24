@@ -25,6 +25,9 @@ import com.renyxin.localalbum.core.model.MediaType
         Index(value = ["isOnline", "isTrashed", "capturedAtMs"]),
         Index(value = ["mediaKey"]),
         Index(value = ["fileSize", "fingerprintHead"]),
+        // v39: 精选推荐有界高画质与视频遗珠召回复合索引
+        Index(value = ["mediaType", "isOnline", "isTrashed", "qualityScore"]),
+        Index(value = ["isOnline", "isTrashed", "qualityScore"]),
     ],
 )
 data class MediaEntity(

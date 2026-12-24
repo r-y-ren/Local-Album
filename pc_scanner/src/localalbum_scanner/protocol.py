@@ -22,6 +22,11 @@ PATCHES_DIR_REL = ".localalbum/patches"
 DELTAS_DIR_REL = ".localalbum/deltas"
 MODELS_DIR_REL = ".localalbum/models"
 THUMBS_DIR_REL = ".localalbum/thumbs"
+THUMBS_PACKS_DIR_REL = ".localalbum/thumbs/packs"
+THUMBS_PACKS_MANIFEST_REL = ".localalbum/thumbs/packs/manifest.json"
+THUMB_PACK_MAGIC = b"LATP0001"
+THUMB_PACK_IDX_HEADER = "# LATI 1\n"
+DEFAULT_THUMB_PACK_TARGET_BYTES = 32 * 1024 * 1024
 STAGING_DIR_REL = ".localalbum/.staging"
 
 EXT_SCHEME = "ext://"
@@ -656,3 +661,107 @@ def parse_delta_ndjson(text: str) -> list[DeltaOp]:
                 break
             raise ValueError(f"Malformed delta NDJSON at non-final line {idx + 1}: {exc}") from exc
     return ops
+
+
+@dataclass(frozen=True)
+class ThumbPackEntry:
+    packId: str
+    kind: str
+    packRelPath: str
+    packSha256: str
+    packBytes: int
+    idxRelPath: str
+    idxSha256: str
+    idxBytes: int
+    entryCount: int
+    newestCapturedAtMs: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.packId or "/" in self.packId or "\\" in self.packId or ".." in self.packId:
+            raise ValueError(f"Invalid packId {self.packId!r}")
+        if self.kind not in ("faces", "grid"):
+            raise ValueError(f"Invalid pack kind {self.kind!r}; expected 'faces' or 'grid'")
+        object.__setattr__(self, "packRelPath", normalize_rel_path(self.packRelPath))
+        object.__setattr__(self, "idxRelPath", normalize_rel_path(self.idxRelPath))
+        if len(self.packSha256) != 64 or not _HEX_RE.fullmatch(self.packSha256.lower()):
+            raise ValueError(f"Invalid packSha256 {self.packSha256!r}")
+        if len(self.idxSha256) != 64 or not _HEX_RE.fullmatch(self.idxSha256.lower()):
+            raise ValueError(f"Invalid idxSha256 {self.idxSha256!r}")
+        object.__setattr__(self, "packSha256", self.packSha256.lower())
+        object.__setattr__(self, "idxSha256", self.idxSha256.lower())
+        if self.packBytes < len(THUMB_PACK_MAGIC):
+            raise ValueError(f"packBytes too small: {self.packBytes}")
+        if self.idxBytes < len(THUMB_PACK_IDX_HEADER):
+            raise ValueError(f"idxBytes too small: {self.idxBytes}")
+        if self.entryCount < 0:
+            raise ValueError(f"entryCount must be >= 0: {self.entryCount}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "packId": self.packId,
+            "kind": self.kind,
+            "packRelPath": self.packRelPath,
+            "packSha256": self.packSha256,
+            "packBytes": int(self.packBytes),
+            "idxRelPath": self.idxRelPath,
+            "idxSha256": self.idxSha256,
+            "idxBytes": int(self.idxBytes),
+            "entryCount": int(self.entryCount),
+            "newestCapturedAtMs": int(self.newestCapturedAtMs),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ThumbPackEntry:
+        return cls(
+            packId=str(data["packId"]),
+            kind=str(data["kind"]),
+            packRelPath=str(data["packRelPath"]),
+            packSha256=str(data["packSha256"]),
+            packBytes=_require_int(data["packBytes"], "packBytes"),
+            idxRelPath=str(data["idxRelPath"]),
+            idxSha256=str(data["idxSha256"]),
+            idxBytes=_require_int(data["idxBytes"], "idxBytes"),
+            entryCount=_require_int(data["entryCount"], "entryCount"),
+            newestCapturedAtMs=_require_int(data.get("newestCapturedAtMs", 0), "newestCapturedAtMs"),
+        )
+
+
+@dataclass(frozen=True)
+class ThumbPackManifest:
+    libraryId: str
+    packVersion: str
+    createdAtMs: int
+    packs: list[ThumbPackEntry] = field(default_factory=list)
+    formatVersion: int = PROTOCOL_VERSION
+
+    def __post_init__(self) -> None:
+        _validate_library_id(self.libraryId)
+        if not self.packVersion or not str(self.packVersion).strip():
+            raise ValueError("packVersion must be non-empty")
+        object.__setattr__(self, "packs", list(self.packs))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "formatVersion": int(self.formatVersion),
+            "libraryId": self.libraryId,
+            "packVersion": self.packVersion,
+            "createdAtMs": int(self.createdAtMs),
+            "packs": [p.to_dict() for p in self.packs],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ThumbPackManifest:
+        return cls(
+            formatVersion=_require_int(data.get("formatVersion", PROTOCOL_VERSION), "formatVersion"),
+            libraryId=str(data["libraryId"]),
+            packVersion=str(data["packVersion"]),
+            createdAtMs=_require_int(data.get("createdAtMs", 0), "createdAtMs"),
+            packs=[ThumbPackEntry.from_dict(p) for p in data.get("packs", [])],
+        )
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), ensure_ascii=False)
+
+    @classmethod
+    def from_json(cls, raw: str) -> ThumbPackManifest:
+        return cls.from_dict(json.loads(raw))

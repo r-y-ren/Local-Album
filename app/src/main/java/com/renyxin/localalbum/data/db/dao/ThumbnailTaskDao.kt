@@ -384,7 +384,8 @@ abstract class ThumbnailTaskDao {
 
     @Query(
         """SELECT COUNT(*) FROM media_items media
-           WHERE media.isTrashed = 0 AND media.isOnline = 1 AND media.mediaType IN ('IMAGE','VIDEO')
+           WHERE media.isTrashed = 0 AND media.isOnline = 1 AND media.libraryId IS NULL
+             AND media.mediaType IN ('IMAGE','VIDEO')
              AND (
                NOT EXISTS(
                  SELECT 1 FROM home_media_snapshot home
@@ -464,6 +465,7 @@ abstract class ThumbnailTaskDao {
                  AND media.mediaType = thumbnail_tasks.mediaType
                  AND media.isTrashed = 0
                  AND media.isOnline = 1
+                 AND media.libraryId IS NULL
                  AND media.mediaType IN ('IMAGE','VIDEO')
                  AND ('sv1|m=' || media.modifiedAtMs || '|s=' || media.fileSize || '|f=' ||
                       COALESCE(LOWER(media.fingerprintHead),'-')) = thumbnail_tasks.sourceVersion
@@ -942,6 +944,12 @@ abstract class ThumbnailTaskDao {
         if (!exact || !isCanonicalCurrent(task.filePath, task.mediaType, task.sourceVersion)) {
             markSuperseded(task.taskId,leaseToken,now)
             return ThumbnailPublicationResult.SUPERSEDED
+        }
+        // External (`ext://`) thumbnails live exclusively in RemoteCacheManager Way 1 (`filesDir/remote_cache/thumbs/`).
+        // Skip `media_items.thumbnailPath` & `thumbnail_cache_entries` writes to prevent Paging/Room invalidation storms.
+        if (task.filePath.startsWith("ext://")) {
+            check(markDone(task.taskId, leaseToken, now) == 1) { "thumbnail publication lease changed" }
+            return ThumbnailPublicationResult.PUBLISHED
         }
         if (task.sizeClass == ThumbnailIdentity.SIZE_GRID &&
             updateCanonicalGridPointer(task.filePath,task.mediaType,task.sourceVersion,cacheEntry.path) != 1

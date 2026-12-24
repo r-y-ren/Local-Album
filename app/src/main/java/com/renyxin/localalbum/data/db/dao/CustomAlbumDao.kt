@@ -41,12 +41,16 @@ interface CustomAlbumDao {
               OR EXISTS (
                   SELECT 1 FROM custom_album_media cam_on
                   INNER JOIN media_items m_on ON m_on.filePath = cam_on.filePath
-                  WHERE cam_on.albumId = a.albumId AND m_on.isOnline = 1
+                  WHERE cam_on.albumId = a.albumId
+                    AND (m_on.isOnline = 1 OR (:includeOfflineExternal = 1 AND m_on.libraryId IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM library_volumes v
+                        WHERE v.libraryId = m_on.libraryId AND v.clearThumbsOnDisconnect = 1
+                    )))
               )
           )
         ORDER BY a.sortOrder ASC, a.name COLLATE NOCASE ASC, a.albumId ASC
     """)
-    fun observeVisibleAlbums(): Flow<List<CustomAlbumEntity>>
+    fun observeVisibleAlbums(includeOfflineExternal: Boolean = false): Flow<List<CustomAlbumEntity>>
 
     @Query("""
         SELECT * FROM custom_albums a
@@ -88,16 +92,24 @@ interface CustomAlbumDao {
                COALESCE(MAX(m.capturedAtMs), 0) AS latestCapturedAtMs,
                (SELECT COALESCE(m2.thumbnailPath, m2.filePath)
                 FROM custom_album_media cam2
-                INNER JOIN media_items m2 ON m2.filePath = cam2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
+                INNER JOIN media_items m2 ON m2.filePath = cam2.filePath AND m2.isTrashed = 0
+                    AND (m2.isOnline = 1 OR (:includeOfflineExternal = 1 AND m2.libraryId IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM library_volumes v2
+                        WHERE v2.libraryId = m2.libraryId AND v2.clearThumbsOnDisconnect = 1
+                    )))
                 WHERE cam2.albumId = cam.albumId
                 ORDER BY m2.capturedAtMs DESC, m2.filePath ASC
                 LIMIT 1) AS latestCoverPath
         FROM custom_album_media cam
         INNER JOIN custom_albums a ON a.albumId = cam.albumId AND a.isDeleted = 0
-        INNER JOIN media_items m ON m.filePath = cam.filePath AND m.isTrashed = 0 AND m.isOnline = 1
+        INNER JOIN media_items m ON m.filePath = cam.filePath AND m.isTrashed = 0
+            AND (m.isOnline = 1 OR (:includeOfflineExternal = 1 AND m.libraryId IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM library_volumes v
+                WHERE v.libraryId = m.libraryId AND v.clearThumbsOnDisconnect = 1
+            )))
         GROUP BY cam.albumId
     """)
-    fun observeDirectStats(): Flow<List<DirectAlbumStat>>
+    fun observeDirectStats(includeOfflineExternal: Boolean = false): Flow<List<DirectAlbumStat>>
 
     /**
      * 聚合每个自定义相册及其全部后代子分类的「去重」有效媒体总数（使用 UNION 递归 CTE 防环，
@@ -115,10 +127,14 @@ interface CustomAlbumDao {
                COUNT(DISTINCT m.filePath) AS totalMediaCount
         FROM subtree s
         INNER JOIN custom_album_media cam ON cam.albumId = s.albumId
-        INNER JOIN media_items m ON m.filePath = cam.filePath AND m.isTrashed = 0 AND m.isOnline = 1
+        INNER JOIN media_items m ON m.filePath = cam.filePath AND m.isTrashed = 0
+            AND (m.isOnline = 1 OR (:includeOfflineExternal = 1 AND m.libraryId IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM library_volumes v
+                WHERE v.libraryId = m.libraryId AND v.clearThumbsOnDisconnect = 1
+            )))
         GROUP BY s.rootId
     """)
-    fun observeSubtreeCounts(): Flow<List<SubtreeAlbumCount>>
+    fun observeSubtreeCounts(includeOfflineExternal: Boolean = false): Flow<List<SubtreeAlbumCount>>
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAlbum(album: CustomAlbumEntity): Long
@@ -165,7 +181,11 @@ interface CustomAlbumDao {
     /** 按指定相册集合（单级或含子分类整棵子树）分页读取去重后的有效媒体，零全量加载。 */
     @Query("""
         SELECT m.* FROM media_items m
-        WHERE m.isTrashed = 0 AND m.isOnline = 1
+        WHERE m.isTrashed = 0
+          AND (m.isOnline = 1 OR (:includeOfflineExternal = 1 AND m.libraryId IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM library_volumes v
+              WHERE v.libraryId = m.libraryId AND v.clearThumbsOnDisconnect = 1
+          )))
           AND (:mediaType IS NULL OR m.mediaType = :mediaType)
           AND EXISTS (
               SELECT 1 FROM custom_album_media cam
@@ -177,12 +197,17 @@ interface CustomAlbumDao {
     fun mediaPagingSourceForAlbums(
         albumIds: List<Long>,
         mediaType: String? = null,
+        includeOfflineExternal: Boolean = false,
     ): PagingSource<Int, MediaEntity>
 
     /** 查看器在自定义多级相册上下文中的首屏偏移定位。 */
     @Query("""
         SELECT COUNT(*) FROM media_items m
-        WHERE m.isTrashed = 0 AND m.isOnline = 1
+        WHERE m.isTrashed = 0
+          AND (m.isOnline = 1 OR (:includeOfflineExternal = 1 AND m.libraryId IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM library_volumes v
+              WHERE v.libraryId = m.libraryId AND v.clearThumbsOnDisconnect = 1
+          )))
           AND (:mediaType IS NULL OR m.mediaType = :mediaType)
           AND EXISTS (
               SELECT 1 FROM custom_album_media cam
@@ -196,5 +221,6 @@ interface CustomAlbumDao {
         mediaType: String? = null,
         capturedAtMs: Long,
         path: String,
+        includeOfflineExternal: Boolean = false,
     ): Int
 }

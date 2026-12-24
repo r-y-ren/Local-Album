@@ -13,6 +13,7 @@ import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import com.renyxin.localalbum.e2e.harness.ComposeE2eUtils
@@ -139,11 +140,14 @@ class ThemeAndSettingsE2eTest {
         }
 
         // 3. Verify Lite vs Full copy in ProgressUiToggleSection (H16)
+        ComposeE2eUtils.waitUntilExists(composeRule, ComposeE2eUtils.hasVerticalScrollAxis())
+            .performScrollToKey("section-progress-ui")
+        ComposeE2eUtils.pumpAndSettle(composeRule)
         if (h.isFullEdition) {
-            ComposeE2eUtils.scrollVerticalListToText(composeRule, "显示扫描识别进度").assertIsDisplayed()
+            ComposeE2eUtils.waitUntilText(composeRule, "显示扫描识别进度").assertIsDisplayed()
             ComposeE2eUtils.waitUntilText(composeRule, "人物页逐文件进度", substring = true).assertIsDisplayed()
         } else {
-            ComposeE2eUtils.scrollVerticalListToText(composeRule, "显示扫描进度").assertIsDisplayed()
+            ComposeE2eUtils.waitUntilText(composeRule, "显示扫描进度").assertIsDisplayed()
             ComposeE2eUtils.waitUntilText(composeRule, "缩略图处理进度浮层", substring = true).assertIsDisplayed()
             assertTrue(
                 "Lite must not mention 人物页 in ProgressUiToggleSection",

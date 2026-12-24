@@ -23,6 +23,7 @@ Privacy guarantee: zero network calls, zero online/cloud VLM attachment (`vlm=No
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import csv
 import io
@@ -75,14 +76,19 @@ SUPPORTED_ONNX_FAMILIES = frozenset(
     {
         "clip_dual_encoder_onnx",
         "multilabel_tagger_onnx",
+        "ram_tagger_onnx",
         "image_classifier_onnx",
         "scrfd_arcface_onnx",
         "ppocr_db_ctc_onnx",
         "sensevoice_vad_onnx",
+        "paraformer_vad_onnx",
+        "firered_ctc_vad_onnx",
+        "whisper_vad_onnx",
     }
 )
 
 _SENSEVOICE_CTRL_RE = re.compile(r"<\|[^|]+?\|>")
+_ASR_SPECIAL_TOKENS = frozenset({"<blank>", "<s>", "</s>", "<unk>", "<pad>", "<sos>", "<eos>", "<sos/eos>"})
 
 # Normalize slot aliases from Web console / CLI (`core:semantic` -> `semantic`, `video:asr` -> `asr`)
 def normalize_slot_name(slot: str) -> str:
@@ -389,11 +395,11 @@ def discover_model_packages(
                 reverse=True,
             )
         elif slot_id == "scene":
-            # Prefer rich multi-label tagger (e.g. wd-eva02-large-tagger-v3) over basic classifier
+            # Prefer rich multi-label tagger (WD-v3 / RAM++) over basic classifier
             ordered = sorted(
                 pkgs,
                 key=lambda p: (
-                    1 if p.architecture_family == "multilabel_tagger_onnx" else 0,
+                    2 if p.architecture_family in ("multilabel_tagger_onnx", "ram_tagger_onnx") else 0,
                     p.model_version,
                     p.model_id,
                 ),
@@ -1662,6 +1668,8 @@ class ClipOnnxSemanticBackend:
             l2_normalize=self.l2_normalize,
             sot_token_id=int(contract.get("sotTokenId", 0 if tok_type == "sentencepiece" else 49406)),
             eot_token_id=int(contract.get("eotTokenId", 2 if tok_type == "sentencepiece" else 49407)),
+            add_bos=bool(contract["addBos"]) if contract.get("addBos") is not None else None,
+            pad_token_id=int(contract["padTokenId"]) if contract.get("padTokenId") is not None else None,
             input_bindings=input_bindings,
             vocab_bytes=_opt_member("vocab"),
             merges_bytes=_opt_member("merges"),
@@ -1903,6 +1911,256 @@ class WdTaggerOnnxSceneBackend:
         return results
 
 
+def parse_ram_tags(
+    tags_text: str,
+    *,
+    tags_zh_text: str | None = None,
+    thresholds_text: str | None = None,
+    default_threshold: float = 0.68,
+) -> tuple[list[str], list[str], list[float]]:
+    """Parse RAM++ tag lists from either plain lines (+ optional zh/threshold files) or CSV/TSV."""
+    lines = [ln.strip() for ln in tags_text.splitlines() if ln.strip()]
+    if not lines:
+        return [], [], []
+    tags_en: list[str] = []
+    tags_zh: list[str] = []
+    thresholds: list[float] = []
+
+    first_low = lines[0].lower()
+    is_table = (
+        ("," in lines[0] or "\t" in lines[0])
+        and any(k in first_low for k in ("tag", "en", "name"))
+    )
+    if is_table:
+        delim = "\t" if "\t" in lines[0] else ","
+        reader = csv.DictReader(io.StringIO("\n".join(lines)), delimiter=delim)
+        fields_low = {f.lower(): f for f in (reader.fieldnames or [])}
+        en_col = fields_low.get("tag") or fields_low.get("en") or fields_low.get("name") or (reader.fieldnames[0] if reader.fieldnames else "")
+        zh_col = fields_low.get("zh") or fields_low.get("cn") or fields_low.get("zh_cn")
+        th_col = fields_low.get("threshold") or fields_low.get("thresh")
+        for row in reader:
+            en_val = str(row.get(en_col) or "").strip()
+            if not en_val:
+                continue
+            zh_val = str(row.get(zh_col) or "").strip() if zh_col else ""
+            try:
+                th_val = float(row[th_col]) if (th_col and str(row.get(th_col) or "").strip()) else default_threshold
+            except (TypeError, ValueError):
+                th_val = default_threshold
+            tags_en.append(en_val)
+            tags_zh.append(zh_val)
+            thresholds.append(th_val)
+    else:
+        tags_en = lines
+        zh_lines = [ln.strip() for ln in (tags_zh_text or "").splitlines()] if tags_zh_text else []
+        th_lines = [ln.strip() for ln in (thresholds_text or "").splitlines() if ln.strip()] if thresholds_text else []
+        for idx in range(len(tags_en)):
+            tags_zh.append(zh_lines[idx] if idx < len(zh_lines) else "")
+            if idx < len(th_lines):
+                try:
+                    thresholds.append(float(th_lines[idx]))
+                except ValueError:
+                    thresholds.append(default_threshold)
+            else:
+                thresholds.append(default_threshold)
+    return tags_en, tags_zh, thresholds
+
+
+def _infer_ram_media_domain(tags_en: Sequence[str]) -> str:
+    low = {t.lower() for t in tags_en}
+    if low & {"screenshot", "webpage", "desktop", "menu", "software", "interface", "chat"}:
+        return "screenshot"
+    if low & {"document", "receipt", "invoice", "paper", "form", "text", "newspaper"}:
+        return "document"
+    if low & {"comic", "manga", "comic book", "cartoon"}:
+        return "comic"
+    if low & {"illustration", "anime", "drawing", "sketch", "painting", "artwork"}:
+        return "illustration"
+    if low & {"3d", "render", "cgi", "video game"}:
+        return "3d_cg"
+    return "photo"
+
+
+class RamTaggerOnnxSceneBackend:
+    """`core:scene` backend for `ram_tagger_onnx` (RAM++ Swin-Large 4,585+ bilingual tags)."""
+
+    def __init__(
+        self,
+        pkg: DiscoveredModelPackage,
+        ort: Any,
+        providers: Sequence[str],
+        *,
+        external_translations_path: Path | str | None = None,
+    ) -> None:
+        files = pkg.manifest.get("files") or {}
+        contract = pkg.manifest.get("contract") or {}
+        self.provider_id = pkg.provider_id
+        self.model_id = pkg.model_id
+        self.model_version = pkg.model_version
+        self.image_size = int(contract.get("imageSize") or 384)
+        self.color_order = str(contract.get("colorOrder") or "rgb").strip().lower()
+        self.mean = np.asarray(
+            contract.get("mean") or [0.485, 0.456, 0.406], dtype=np.float32
+        ).reshape(1, 1, 3)
+        self.std = np.asarray(
+            contract.get("std") or [0.229, 0.224, 0.225], dtype=np.float32
+        ).reshape(1, 1, 3)
+        self.default_threshold = float(contract.get("defaultThreshold", 0.68))
+        self.max_tags = int(contract.get("maxTags", 32))
+        self.apply_sigmoid = (
+            bool(contract["applySigmoid"]) if contract.get("applySigmoid") is not None else None
+        )
+
+        tags_rel = str(files.get("tags") or files.get("labels"))
+        tags_text = pkg.read_member(tags_rel).decode("utf-8", errors="replace")
+        zh_text = (
+            pkg.read_member(str(files["tagsZh"])).decode("utf-8", errors="replace")
+            if files.get("tagsZh") and pkg.has_member(str(files["tagsZh"]))
+            else None
+        )
+        th_text = (
+            pkg.read_member(str(files["tagThresholds"])).decode("utf-8", errors="replace")
+            if files.get("tagThresholds") and pkg.has_member(str(files["tagThresholds"]))
+            else None
+        )
+        self.tags, self._tags_zh_aligned, self._per_tag_thresholds = parse_ram_tags(
+            tags_text,
+            tags_zh_text=zh_text,
+            thresholds_text=th_text,
+            default_threshold=self.default_threshold,
+        )
+        self.translations: dict[str, list[str]] = {}
+        for en, zh in zip(self.tags, self._tags_zh_aligned):
+            if zh:
+                self.translations.setdefault(en.lower(), []).append(zh)
+        if files.get("tagTranslations") and pkg.has_member(str(files["tagTranslations"])):
+            for en_k, zh_list in parse_tag_translations_csv(
+                pkg.read_member(str(files["tagTranslations"])).decode("utf-8", errors="replace")
+            ).items():
+                target = self.translations.setdefault(en_k, [])
+                for zh in zh_list:
+                    if zh not in target:
+                        target.append(zh)
+        if external_translations_path:
+            ext_p = Path(external_translations_path).expanduser()
+            if ext_p.is_file():
+                for en_k, zh_list in parse_tag_translations_csv(
+                    ext_p.read_text(encoding="utf-8", errors="replace")
+                ).items():
+                    target = self.translations.setdefault(en_k, [])
+                    for zh in zh_list:
+                        if zh not in target:
+                            target.append(zh)
+
+        self._session = _make_ort_session(ort, pkg.read_member(str(files["model"])), providers)
+        active_eps = (
+            set(self._session.get_providers())
+            if hasattr(self._session, "get_providers")
+            else set()
+        )
+        self._has_gpu = bool(active_eps & {"CUDAExecutionProvider", "DmlExecutionProvider"})
+        inp = self._session.get_inputs()[0]
+        self._input_name = inp.name
+        self._output_name = self._session.get_outputs()[0].name
+        self._fixed_batch_one = bool(inp.shape and inp.shape[0] == 1)
+        self._lock = threading.Lock()
+
+    def apply_tuning(self, tuning: Any) -> None:
+        if hasattr(tuning, "tag_general_threshold"):
+            self.default_threshold = float(tuning.tag_general_threshold)
+        if hasattr(tuning, "max_tags"):
+            self.max_tags = int(tuning.max_tags)
+
+    def _preprocess_one(
+        self,
+        image_path: Path,
+        *,
+        rgb_cache: Mapping[Path, Image.Image] | None = None,
+    ) -> np.ndarray:
+        img = _open_rgb_image(image_path, rgb_cache=rgb_cache)
+        if img.size != (self.image_size, self.image_size):
+            img = img.resize((self.image_size, self.image_size), Image.Resampling.BICUBIC)
+        arr = np.asarray(img, dtype=np.float32) / 255.0
+        if self.color_order == "bgr":
+            arr = arr[:, :, ::-1].copy()
+        arr = (arr - self.mean) / self.std
+        return np.transpose(arr, (2, 0, 1)).astype(np.float32, copy=False)
+
+    def _decode_row(self, row: np.ndarray) -> SceneResult:
+        scores = np.asarray(row, dtype=np.float32).reshape(-1)
+        count = min(scores.size, len(self.tags))
+        if count == 0:
+            return SceneResult(top_label="photo", confidence=0.0, media_domain="photo")
+        sliced = scores[:count]
+        do_sigmoid = (
+            self.apply_sigmoid
+            if self.apply_sigmoid is not None
+            else bool(np.any(sliced < 0.0) or np.any(sliced > 1.0))
+        )
+        if do_sigmoid:
+            probs = 1.0 / (1.0 + np.exp(-np.clip(sliced, -40.0, 40.0)))
+        else:
+            probs = np.clip(sliced, 0.0, 1.0)
+        selected: list[tuple[str, float]] = []
+        for idx in range(count):
+            th = self._per_tag_thresholds[idx] if idx < len(self._per_tag_thresholds) else self.default_threshold
+            p = float(probs[idx])
+            if p >= th:
+                selected.append((self.tags[idx], p))
+        selected.sort(key=lambda item: item[1], reverse=True)
+        capped = selected[: self.max_tags]
+        ai_labels: list[str] = []
+        all_scores: dict[str, float] = {}
+        en_only: list[str] = []
+        for en, p in capped:
+            en_only.append(en)
+            all_scores[en] = round(p, 4)
+            if en not in ai_labels:
+                ai_labels.append(en)
+            for zh in self.translations.get(en.lower(), ()):
+                if zh not in ai_labels:
+                    ai_labels.append(zh)
+        media_domain = _infer_ram_media_domain(en_only)
+        top_label = capped[0][0] if capped else media_domain
+        top_conf = float(capped[0][1]) if capped else 0.0
+        return SceneResult(
+            scene_type=top_label,
+            media_domain=media_domain,
+            labels=ai_labels,
+            confidence=top_conf,
+        )
+
+    def classify_scenes(self, image_paths: Sequence[Path]) -> list[SceneResult]:
+        if not image_paths:
+            return []
+        rgb_cache = _get_batch_rgb_cache()
+        tensors = _map_preprocess(
+            lambda p: self._preprocess_one(p, rgb_cache=rgb_cache),
+            image_paths,
+        )
+        if not self._fixed_batch_one and len(tensors) > 1:
+            sub_batch = 8 if self._has_gpu else 2
+            while sub_batch >= 2:
+                try:
+                    results: list[SceneResult] = []
+                    for start in range(0, len(tensors), sub_batch):
+                        batch = np.stack(tensors[start : start + sub_batch], axis=0).astype(
+                            np.float32, copy=False
+                        )
+                        with self._lock:
+                            out = self._session.run([self._output_name], {self._input_name: batch})[0]
+                        results.extend(self._decode_row(np.asarray(r)) for r in out)
+                    return results
+                except Exception:
+                    sub_batch //= 2
+        results = []
+        for tensor in tensors:
+            with self._lock:
+                out = self._session.run([self._output_name], {self._input_name: tensor[None, ...]})[0]
+            results.append(self._decode_row(np.asarray(out[0])))
+        return results
+
+
 class ImageClassifierOnnxSceneBackend:
     """`core:scene` backend for standard `image_classifier_onnx` packages."""
 
@@ -2017,6 +2275,7 @@ class ScrfdArcFaceOnnxBackend:
         self.num_anchors = int(contract.get("scrfdNumAnchors") or 2)
         self.conf_threshold = float(contract.get("confThreshold", 0.5))
         self.max_faces = int(contract.get("maxFaces", 8))
+        self.rec_color_order = str(contract.get("recColorOrder") or "rgb").strip().lower()
         self._det_session = _make_ort_session(ort, pkg.read_member(str(files["detectorModel"])), providers)
         self._rec_session = _make_ort_session(ort, pkg.read_member(str(files["recognizerModel"])), providers)
         det_eps = (
@@ -2122,7 +2381,10 @@ class ScrfdArcFaceOnnxBackend:
             )
             for box_xyxy, score, kps in raw_faces:
                 aligned = _align_face_crop(img, box_xyxy, kps, rec_size=self.rec_size)
-                rec_arr = np.asarray(aligned, dtype=np.float32) / 127.5 - 1.0
+                rec_rgb = np.asarray(aligned, dtype=np.float32)
+                if getattr(self, "rec_color_order", "rgb") == "bgr":
+                    rec_rgb = rec_rgb[:, :, ::-1].copy()
+                rec_arr = rec_rgb / 127.5 - 1.0
                 rec_chw = np.transpose(rec_arr, (2, 0, 1))
                 buf = io.BytesIO()
                 aligned.save(buf, format="WEBP", quality=82)
@@ -2393,8 +2655,169 @@ class PpOcrDbCtcOnnxBackend:
         return results
 
 
-class SenseVoiceVadOnnxAsrBackend:
-    """Pure-ONNX `AsrBackend` pairing `Silero VAD` (v4/v5) + `SenseVoice-Small`."""
+def _join_subword_tokens(tokens: Sequence[str]) -> str:
+    """Join FunASR `@@` BPE subwords and SentencePiece `▁` markers cleanly."""
+    pieces: list[str] = []
+    for raw in tokens:
+        if not raw or raw in _ASR_SPECIAL_TOKENS:
+            continue
+        if raw.startswith("<|") and raw.endswith("|>"):
+            continue
+        pieces.append(raw)
+    text = "".join(pieces)
+    text = text.replace("@@ ", "").replace("@@", "").replace("\u2581", " ")
+    return " ".join(text.split()).strip()
+
+
+def decode_ctc_generic(
+    logits_txc: np.ndarray,
+    tokens: Sequence[str],
+    *,
+    blank_id: int = 0,
+) -> str:
+    """Greedy CTC collapse over arbitrary token vocabularies (FireRedASR2-CTC / Conformer-CTC)."""
+    arr = np.asarray(logits_txc, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0 or not tokens:
+        return ""
+    ids = np.argmax(arr, axis=1)
+    kept: list[str] = []
+    prev = -1
+    n_tok = len(tokens)
+    for raw_id in ids:
+        cid = int(raw_id)
+        if cid != blank_id and cid != prev and 0 <= cid < n_tok:
+            kept.append(tokens[cid])
+        prev = cid
+    return _join_subword_tokens(kept)
+
+
+def decode_paraformer_logits(
+    logits_txc: np.ndarray,
+    tokens: Sequence[str],
+    *,
+    token_num: int | None = None,
+) -> str:
+    """Decode non-autoregressive Paraformer logits `[T, V]` with optional CIF `token_num`."""
+    arr = np.asarray(logits_txc, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0 or not tokens:
+        return ""
+    ids = np.argmax(arr, axis=1)
+    limit = min(int(token_num), ids.shape[0]) if (token_num is not None and token_num > 0) else ids.shape[0]
+    kept: list[str] = []
+    n_tok = len(tokens)
+    for idx in range(limit):
+        cid = int(ids[idx])
+        if 0 <= cid < n_tok:
+            tok = tokens[cid]
+            if token_num is None and tok in ("</s>", "<eos>"):
+                break
+            kept.append(tok)
+    return _join_subword_tokens(kept)
+
+
+def _whisper_mel_filterbank(sample_rate: int = 16000, n_fft: int = 400, n_mels: int = 128) -> np.ndarray:
+    """Pure-NumPy Slaney-scale mel filterbank matching OpenAI Whisper."""
+    f_min = 0.0
+    f_max = sample_rate / 2.0
+    freqs = np.linspace(0.0, f_max, n_fft // 2 + 1, dtype=np.float64)
+
+    def _hz_to_mel(hz: np.ndarray | float) -> np.ndarray | float:
+        f_sp = 200.0 / 3.0
+        min_log_hz = 1000.0
+        min_log_mel = min_log_hz / f_sp
+        logstep = math.log(6.4) / 27.0
+        arr = np.asarray(hz, dtype=np.float64)
+        out = arr / f_sp
+        mask = arr >= min_log_hz
+        out = np.where(mask, min_log_mel + np.log(np.maximum(arr, min_log_hz) / min_log_hz) / logstep, out)
+        return float(out) if np.ndim(hz) == 0 else out
+
+    def _mel_to_hz(mel: np.ndarray) -> np.ndarray:
+        f_sp = 200.0 / 3.0
+        min_log_hz = 1000.0
+        min_log_mel = min_log_hz / f_sp
+        logstep = math.log(6.4) / 27.0
+        out = f_sp * mel
+        mask = mel >= min_log_mel
+        out = np.where(mask, min_log_hz * np.exp(logstep * (mel - min_log_mel)), out)
+        return out
+
+    m_min = _hz_to_mel(f_min)
+    m_max = _hz_to_mel(f_max)
+    m_pts = np.linspace(m_min, m_max, n_mels + 2)
+    f_pts = _mel_to_hz(m_pts)
+    f_diff = np.diff(f_pts)
+    ramps = f_pts[:, None] - freqs[None, :]
+    fb = np.zeros((n_mels, n_fft // 2 + 1), dtype=np.float64)
+    for i in range(n_mels):
+        lower = -ramps[i] / max(f_diff[i], 1e-12)
+        upper = ramps[i + 2] / max(f_diff[i + 1], 1e-12)
+        fb[i] = np.maximum(0.0, np.minimum(lower, upper))
+    enorm = 2.0 / np.maximum(f_pts[2 : n_mels + 2] - f_pts[:n_mels], 1e-12)
+    fb *= enorm[:, None]
+    return fb.astype(np.float32)
+
+
+def compute_whisper_log_mel(
+    samples_16k: np.ndarray,
+    *,
+    n_mels: int = 128,
+    n_fft: int = 400,
+    hop_length: int = 160,
+    target_frames: int = 3000,
+    mel_fb: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute OpenAI Whisper log-mel spectrogram `[1, n_mels, target_frames]` in float32."""
+    wav = np.asarray(samples_16k, dtype=np.float32).reshape(-1)
+    max_samples = target_frames * hop_length
+    if wav.size > max_samples:
+        wav = wav[:max_samples]
+    elif wav.size < max_samples:
+        wav = np.pad(wav, (0, max_samples - wav.size))
+    pad = n_fft // 2
+    padded = np.pad(wav, (pad, pad), mode="reflect")
+    win = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+    n_frames = target_frames
+    idx = np.arange(n_fft)[None, :] + (np.arange(n_frames) * hop_length)[:, None]
+    frames = padded[idx] * win[None, :]
+    stft = np.fft.rfft(frames, n=n_fft, axis=1)
+    mag_sq = (np.abs(stft) ** 2).astype(np.float32)
+    fb = mel_fb if mel_fb is not None else _whisper_mel_filterbank(16000, n_fft, n_mels)
+    mel = fb @ mag_sq.T  # [n_mels, target_frames]
+    log_mel = np.log10(np.maximum(mel, 1e-10))
+    log_mel = np.maximum(log_mel, float(log_mel.max()) - 8.0)
+    log_mel = (log_mel + 4.0) / 4.0
+    return log_mel[None, :, :].astype(np.float32, copy=False)
+
+
+def parse_whisper_tokens(tokens_text: str) -> list[bytes]:
+    """Parse `sherpa-onnx` Whisper `tokens.txt` (`<base64_piece> <id>`) into byte pieces."""
+    by_id: dict[int, bytes] = {}
+    for line in tokens_text.splitlines():
+        raw = line.rstrip("\r\n")
+        if not raw:
+            continue
+        parts = raw.split()
+        if len(parts) < 2 or not parts[-1].isdigit():
+            continue
+        tid = int(parts[-1])
+        tok_str = parts[0]
+        try:
+            piece = base64.b64decode(tok_str.encode("ascii"), validate=True)
+        except Exception:
+            piece = tok_str.encode("utf-8", errors="replace")
+        by_id[tid] = piece
+    if not by_id:
+        return []
+    max_id = max(by_id.keys())
+    out = [b""] * (max_id + 1)
+    for tid, piece in by_id.items():
+        out[tid] = piece
+    return out
+
+
+class _BaseVadOnnxAsrBackend:
+    """Shared Silero VAD (v4/v5) + energy-fallback segmentation base for pure-ONNX ASR backends."""
 
     def __init__(
         self,
@@ -2409,83 +2832,55 @@ class SenseVoiceVadOnnxAsrBackend:
         self.provider_id = pkg.provider_id
         self.model_id = pkg.model_id
         self.model_version = pkg.model_version
-        self.num_mels = int(contract.get("numMels") or 80)
-        self.lfr_m = int(contract.get("lfrM") or 7)
-        self.lfr_n = int(contract.get("lfrN") or 6)
-        self.blank_id = int(contract.get("blankIndex") or 0)
-        self.language_id = int(contract.get("languageId", 0))  # 0 = auto (zh/en/ja/ko/yue)
-        self.text_norm_id = int(contract.get("textNormId", 14))  # 14 = with_itn, 15 = without_itn
         self.vad_threshold = float(contract.get("vadThreshold", 0.5))
         self.min_speech_ms = int(contract.get("minSpeechMs", 250))
         self.min_silence_ms = int(contract.get("minSilenceMs", 350))
         self.max_segment_ms = int(contract.get("maxSegmentMs", 28_000))
-
-        self.tokens = parse_sensevoice_tokens(
-            pkg.read_member(str(files["tokens"])).decode("utf-8", errors="replace")
-        )
-        self.cmvn_means: np.ndarray | None = None
-        self.cmvn_vars: np.ndarray | None = None
-        if files.get("cmvn") and pkg.has_member(str(files["cmvn"])):
-            parsed = parse_kaldi_am_mvn(
-                pkg.read_member(str(files["cmvn"])).decode("utf-8", errors="replace")
-            )
-            if parsed is not None:
-                self.cmvn_means, self.cmvn_vars = parsed
-        self._mel_fb = _kaldi_mel_filterbank(16000, 512, self.num_mels)
-
-        asr_rel = str(files["asrModel"])
-        norm_asr_dev = str(asr_device or "auto").strip().lower()
-        is_quant_asr = (
-            "int8" in asr_rel.lower()
-            or "quant" in asr_rel.lower()
-            or bool(contract.get("preferCpu", False))
-        )
-        has_cuda = "CUDAExecutionProvider" in providers
-        use_cpu_asr = (norm_asr_dev == "cpu") or (norm_asr_dev == "auto" and is_quant_asr and has_cuda)
-        if use_cpu_asr:
-            intra_threads = min(4, max(2, (os.cpu_count() or 4) // 4))
-            self._asr_session = _make_ort_cpu_session(
-                ort,
-                pkg.read_member(asr_rel),
-                intra_threads=intra_threads,
-                inter_threads=1,
-            )
-            self.active_providers: list[str] = ["CPUExecutionProvider"]
-        else:
-            self._asr_session = _make_ort_session(ort, pkg.read_member(asr_rel), providers)
-            self.active_providers = list(providers)
-        self._asr_inputs = {i.name: i for i in self._asr_session.get_inputs()}
-        self._asr_output_name = self._asr_session.get_outputs()[0].name
-        if self.cmvn_means is None or self.cmvn_vars is None:
-            try:
-                model_meta = self._asr_session.get_modelmeta()
-                meta_map = getattr(model_meta, "custom_metadata_map", None)
-                parsed_meta = parse_onnx_metadata_cmvn(meta_map)
-                expected_dim = self.num_mels * self.lfr_m
-                if parsed_meta is not None and parsed_meta[0].size == expected_dim:
-                    self.cmvn_means, self.cmvn_vars = parsed_meta
-                    logger.info(
-                        "Loaded SenseVoice CMVN (%d dims) from ONNX custom_metadata_map",
-                        expected_dim,
-                    )
-            except Exception:
-                logger.debug("Unable to inspect SenseVoice ONNX metadata for CMVN", exc_info=True)
-
+        self._ort = ort
+        self._providers = providers
+        self._asr_device = asr_device
+        self.active_providers: list[str] = list(providers)
         self._vad_session: Any | None = None
         self._vad_mode = "energy"
+        self._vad_lock = threading.Lock()
+        self._asr_lock = threading.Lock()
+        self._lock = self._asr_lock
+
+    def _init_vad_session(self, pkg: DiscoveredModelPackage) -> None:
+        files = pkg.manifest.get("files") or {}
         if files.get("vadModel") and pkg.has_member(str(files["vadModel"])):
-            # Silero VAD is tiny stateful RNN; 1 CPU thread avoids threadpool spinning and PCIe overhead
             self._vad_session = _make_ort_cpu_session(
-                ort,
+                self._ort,
                 pkg.read_member(str(files["vadModel"])),
                 intra_threads=1,
                 inter_threads=1,
             )
             vad_in_names = {i.name for i in self._vad_session.get_inputs()}
             self._vad_mode = "silero_v5" if "state" in vad_in_names else "silero_v4"
-        self._vad_lock = threading.Lock()
-        self._asr_lock = threading.Lock()
-        self._lock = self._asr_lock
+
+    def _create_asr_session(
+        self,
+        pkg: DiscoveredModelPackage,
+        model_rel: str,
+        *,
+        prefer_cpu: bool = False,
+    ) -> Any:
+        norm_asr_dev = str(self._asr_device or "auto").strip().lower()
+        is_quant_asr = "int8" in model_rel.lower() or "quant" in model_rel.lower() or prefer_cpu
+        has_cuda = "CUDAExecutionProvider" in self._providers
+        use_cpu = (norm_asr_dev == "cpu") or (norm_asr_dev == "auto" and is_quant_asr and has_cuda)
+        if use_cpu:
+            intra_threads = min(4, max(2, (os.cpu_count() or 4) // 4))
+            sess = _make_ort_cpu_session(
+                self._ort,
+                pkg.read_member(model_rel),
+                intra_threads=intra_threads,
+                inter_threads=1,
+            )
+            self.active_providers = ["CPUExecutionProvider"]
+            return sess
+        self.active_providers = list(self._providers)
+        return _make_ort_session(self._ort, pkg.read_member(model_rel), self._providers)
 
     def apply_tuning(self, tuning: Any) -> None:
         if hasattr(tuning, "vad_threshold"):
@@ -2521,7 +2916,6 @@ class SenseVoiceVadOnnxAsrBackend:
                     context = chunk[:, -64:]
                     probs.append(float(np.asarray(out).reshape(-1)[0]))
         else:
-            # Silero VAD v4 (`input`, `sr`, `h`, `c`)
             h = np.zeros((2, 1, 64), dtype=np.float32)
             c = np.zeros((2, 1, 64), dtype=np.float32)
             sr_arr = np.array([16000], dtype=np.int64)
@@ -2542,6 +2936,92 @@ class SenseVoiceVadOnnxAsrBackend:
             min_silence_ms=self.min_silence_ms,
             max_segment_ms=self.max_segment_ms,
         )
+
+    def _transcribe_chunk(self, chunk_16k: np.ndarray) -> str:
+        raise NotImplementedError
+
+    def transcribe(self, audio_wav_path: Path) -> AsrResult:
+        wav = Path(audio_wav_path)
+        if not wav.is_file():
+            return AsrResult()
+        samples, _sr = read_wav_mono_16k(wav)
+        if samples.size == 0:
+            return AsrResult()
+        spans = self._run_vad(samples)
+        if not spans:
+            return AsrResult()
+        segments: list[AsrSegment] = []
+        for start_ms, end_ms in spans:
+            s_idx = max(0, int(round(start_ms * 16.0)))
+            e_idx = min(samples.size, int(round(end_ms * 16.0)))
+            if (e_idx - s_idx) < 400:
+                continue
+            text = self._transcribe_chunk(samples[s_idx:e_idx])
+            if text:
+                segments.append(AsrSegment(start_ms=start_ms, end_ms=end_ms, text=text))
+        if not segments:
+            return AsrResult()
+        return AsrResult(
+            text="\n".join(seg.text for seg in segments),
+            segments=segments,
+        )
+
+
+class SenseVoiceVadOnnxAsrBackend(_BaseVadOnnxAsrBackend):
+    """Pure-ONNX `AsrBackend` pairing `Silero VAD` (v4/v5) + `SenseVoice-Small`."""
+
+    def __init__(
+        self,
+        pkg: DiscoveredModelPackage,
+        ort: Any,
+        providers: Sequence[str],
+        *,
+        asr_device: str = "auto",
+    ) -> None:
+        super().__init__(pkg, ort, providers, asr_device=asr_device)
+        files = pkg.manifest.get("files") or {}
+        contract = pkg.manifest.get("contract") or {}
+        self.num_mels = int(contract.get("numMels") or 80)
+        self.lfr_m = int(contract.get("lfrM") or 7)
+        self.lfr_n = int(contract.get("lfrN") or 6)
+        self.blank_id = int(contract.get("blankIndex") or 0)
+        self.language_id = int(contract.get("languageId", 0))  # 0 = auto (zh/en/ja/ko/yue)
+        self.text_norm_id = int(contract.get("textNormId", 14))  # 14 = with_itn, 15 = without_itn
+
+        self.tokens = parse_sensevoice_tokens(
+            pkg.read_member(str(files["tokens"])).decode("utf-8", errors="replace")
+        )
+        self.cmvn_means: np.ndarray | None = None
+        self.cmvn_vars: np.ndarray | None = None
+        if files.get("cmvn") and pkg.has_member(str(files["cmvn"])):
+            parsed = parse_kaldi_am_mvn(
+                pkg.read_member(str(files["cmvn"])).decode("utf-8", errors="replace")
+            )
+            if parsed is not None:
+                self.cmvn_means, self.cmvn_vars = parsed
+        self._mel_fb = _kaldi_mel_filterbank(16000, 512, self.num_mels)
+
+        asr_rel = str(files["asrModel"])
+        self._asr_session = self._create_asr_session(
+            pkg, asr_rel, prefer_cpu=bool(contract.get("preferCpu", False))
+        )
+        self._init_vad_session(pkg)
+        self._asr_inputs = {i.name: i for i in self._asr_session.get_inputs()}
+        self._asr_output_name = self._asr_session.get_outputs()[0].name
+        if self.cmvn_means is None or self.cmvn_vars is None:
+            try:
+                model_meta = self._asr_session.get_modelmeta()
+                meta_map = getattr(model_meta, "custom_metadata_map", None)
+                parsed_meta = parse_onnx_metadata_cmvn(meta_map)
+                expected_dim = self.num_mels * self.lfr_m
+                if parsed_meta is not None and parsed_meta[0].size == expected_dim:
+                    self.cmvn_means, self.cmvn_vars = parsed_meta
+                    logger.info(
+                        "Loaded SenseVoice CMVN (%d dims) from ONNX custom_metadata_map",
+                        expected_dim,
+                    )
+            except Exception:
+                logger.debug("Unable to inspect SenseVoice ONNX metadata for CMVN", exc_info=True)
 
     def _transcribe_chunk(self, chunk_16k: np.ndarray) -> str:
         feats = compute_sensevoice_fbank_lfr(
@@ -2571,31 +3051,326 @@ class SenseVoiceVadOnnxAsrBackend:
             logits = self._asr_session.run([self._asr_output_name], feed)[0]
         return decode_sensevoice_ctc(logits[0], self.tokens, blank_id=self.blank_id)
 
-    def transcribe(self, audio_wav_path: Path) -> AsrResult:
-        wav = Path(audio_wav_path)
-        if not wav.is_file():
-            return AsrResult()
-        samples, _sr = read_wav_mono_16k(wav)
-        if samples.size == 0:
-            return AsrResult()
-        spans = self._run_vad(samples)
-        if not spans:
-            return AsrResult()
-        segments: list[AsrSegment] = []
-        for start_ms, end_ms in spans:
-            s_idx = max(0, int(round(start_ms * 16.0)))
-            e_idx = min(samples.size, int(round(end_ms * 16.0)))
-            if (e_idx - s_idx) < 400:
-                continue
-            text = self._transcribe_chunk(samples[s_idx:e_idx])
-            if text:
-                segments.append(AsrSegment(start_ms=start_ms, end_ms=end_ms, text=text))
-        if not segments:
-            return AsrResult()
-        return AsrResult(
-            text="\n".join(seg.text for seg in segments),
-            segments=segments,
+
+class ParaformerVadOnnxAsrBackend(_BaseVadOnnxAsrBackend):
+    """Pure-ONNX `AsrBackend` pairing `Silero VAD` + FunASR `Paraformer-Zh`."""
+
+    def __init__(
+        self,
+        pkg: DiscoveredModelPackage,
+        ort: Any,
+        providers: Sequence[str],
+        *,
+        asr_device: str = "auto",
+    ) -> None:
+        super().__init__(pkg, ort, providers, asr_device=asr_device)
+        files = pkg.manifest.get("files") or {}
+        contract = pkg.manifest.get("contract") or {}
+        self.num_mels = int(contract.get("numMels") or 80)
+        self.lfr_m = int(contract.get("lfrM") or 7)
+        self.lfr_n = int(contract.get("lfrN") or 6)
+        self.tokens = parse_sensevoice_tokens(
+            pkg.read_member(str(files["tokens"])).decode("utf-8", errors="replace")
         )
+        self.cmvn_means: np.ndarray | None = None
+        self.cmvn_vars: np.ndarray | None = None
+        if files.get("cmvn") and pkg.has_member(str(files["cmvn"])):
+            parsed = parse_kaldi_am_mvn(
+                pkg.read_member(str(files["cmvn"])).decode("utf-8", errors="replace")
+            )
+            if parsed is not None:
+                self.cmvn_means, self.cmvn_vars = parsed
+        self._mel_fb = _kaldi_mel_filterbank(16000, 512, self.num_mels)
+
+        asr_rel = str(files.get("asrModel") or files["model"])
+        self._asr_session = self._create_asr_session(
+            pkg, asr_rel, prefer_cpu=bool(contract.get("preferCpu", False))
+        )
+        self._init_vad_session(pkg)
+        self._asr_inputs = {i.name: i for i in self._asr_session.get_inputs()}
+        self._asr_output_names = [o.name for o in self._asr_session.get_outputs()]
+        try:
+            meta_map = getattr(self._asr_session.get_modelmeta(), "custom_metadata_map", None) or {}
+            if meta_map.get("lfr_window_size") and "lfrM" not in contract:
+                self.lfr_m = int(meta_map["lfr_window_size"])
+            if meta_map.get("lfr_window_shift") and "lfrN" not in contract:
+                self.lfr_n = int(meta_map["lfr_window_shift"])
+            if self.cmvn_means is None or self.cmvn_vars is None:
+                parsed_meta = parse_onnx_metadata_cmvn(meta_map)
+                expected_dim = self.num_mels * self.lfr_m
+                if parsed_meta is not None and parsed_meta[0].size == expected_dim:
+                    self.cmvn_means, self.cmvn_vars = parsed_meta
+        except Exception:
+            logger.debug("Unable to inspect Paraformer ONNX metadata", exc_info=True)
+
+    def _transcribe_chunk(self, chunk_16k: np.ndarray) -> str:
+        feats = compute_sensevoice_fbank_lfr(
+            chunk_16k,
+            num_mels=self.num_mels,
+            lfr_m=self.lfr_m,
+            lfr_n=self.lfr_n,
+            cmvn_means=self.cmvn_means,
+            cmvn_vars=self.cmvn_vars,
+            mel_fb=self._mel_fb,
+        )
+        t_len = feats.shape[0]
+        feed: dict[str, Any] = {}
+        for name, meta in self._asr_inputs.items():
+            low = name.lower()
+            idtype = np.int32 if "int32" in (meta.type or "") else np.int64
+            if "len" in low:
+                feed[name] = np.array([t_len], dtype=idtype)
+            else:
+                feed[name] = feats[None, :, :]
+        with self._asr_lock:
+            outputs = self._asr_session.run(self._asr_output_names, feed)
+        logits = np.asarray(outputs[0])[0]
+        token_num: int | None = None
+        if len(outputs) >= 2:
+            raw_tn = np.asarray(outputs[1]).reshape(-1)
+            if raw_tn.size > 0 and math.isfinite(float(raw_tn[0])):
+                token_num = int(round(float(raw_tn[0])))
+        return decode_paraformer_logits(logits, self.tokens, token_num=token_num)
+
+
+class FireRedAsrCtcVadOnnxAsrBackend(_BaseVadOnnxAsrBackend):
+    """Pure-ONNX `AsrBackend` pairing `Silero VAD` + `FireRedASR2-CTC`."""
+
+    def __init__(
+        self,
+        pkg: DiscoveredModelPackage,
+        ort: Any,
+        providers: Sequence[str],
+        *,
+        asr_device: str = "auto",
+    ) -> None:
+        super().__init__(pkg, ort, providers, asr_device=asr_device)
+        files = pkg.manifest.get("files") or {}
+        contract = pkg.manifest.get("contract") or {}
+        self.num_mels = int(contract.get("numMels") or 80)
+        self.lfr_m = int(contract.get("lfrM") or 1)
+        self.lfr_n = int(contract.get("lfrN") or 1)
+        self.blank_id = int(contract.get("blankIndex") or 0)
+        self.tokens = parse_sensevoice_tokens(
+            pkg.read_member(str(files["tokens"])).decode("utf-8", errors="replace")
+        )
+        self.cmvn_means: np.ndarray | None = None
+        self.cmvn_vars: np.ndarray | None = None
+        if files.get("cmvn") and pkg.has_member(str(files["cmvn"])):
+            parsed = parse_kaldi_am_mvn(
+                pkg.read_member(str(files["cmvn"])).decode("utf-8", errors="replace")
+            )
+            if parsed is not None:
+                self.cmvn_means, self.cmvn_vars = parsed
+        self._mel_fb = _kaldi_mel_filterbank(16000, 512, self.num_mels)
+
+        asr_rel = str(files.get("asrModel") or files["model"])
+        self._asr_session = self._create_asr_session(
+            pkg, asr_rel, prefer_cpu=bool(contract.get("preferCpu", False))
+        )
+        self._init_vad_session(pkg)
+        self._asr_inputs = {i.name: i for i in self._asr_session.get_inputs()}
+        self._asr_output_name = self._asr_session.get_outputs()[0].name
+        try:
+            meta_map = getattr(self._asr_session.get_modelmeta(), "custom_metadata_map", None) or {}
+            if meta_map.get("lfr_window_size") and "lfrM" not in contract:
+                self.lfr_m = int(meta_map["lfr_window_size"])
+            if meta_map.get("lfr_window_shift") and "lfrN" not in contract:
+                self.lfr_n = int(meta_map["lfr_window_shift"])
+            if self.cmvn_means is None or self.cmvn_vars is None:
+                parsed_meta = parse_onnx_metadata_cmvn(meta_map)
+                expected_dim = self.num_mels * self.lfr_m
+                if parsed_meta is not None and parsed_meta[0].size == expected_dim:
+                    self.cmvn_means, self.cmvn_vars = parsed_meta
+        except Exception:
+            logger.debug("Unable to inspect FireRedASR2-CTC ONNX metadata", exc_info=True)
+
+    def _transcribe_chunk(self, chunk_16k: np.ndarray) -> str:
+        feats = compute_sensevoice_fbank_lfr(
+            chunk_16k,
+            num_mels=self.num_mels,
+            lfr_m=self.lfr_m,
+            lfr_n=self.lfr_n,
+            cmvn_means=self.cmvn_means,
+            cmvn_vars=self.cmvn_vars,
+            mel_fb=self._mel_fb,
+        )
+        t_len = feats.shape[0]
+        feed: dict[str, Any] = {}
+        for name, meta in self._asr_inputs.items():
+            low = name.lower()
+            idtype = np.int32 if "int32" in (meta.type or "") else np.int64
+            if "len" in low:
+                feed[name] = np.array([t_len], dtype=idtype)
+            else:
+                feed[name] = feats[None, :, :]
+        with self._asr_lock:
+            logits = self._asr_session.run([self._asr_output_name], feed)[0]
+        return decode_ctc_generic(np.asarray(logits)[0], self.tokens, blank_id=self.blank_id)
+
+
+class WhisperVadOnnxAsrBackend(_BaseVadOnnxAsrBackend):
+    """Pure-ONNX `AsrBackend` pairing `Silero VAD` + `sherpa-onnx` Whisper (e.g. Large-v3-Turbo)."""
+
+    def __init__(
+        self,
+        pkg: DiscoveredModelPackage,
+        ort: Any,
+        providers: Sequence[str],
+        *,
+        asr_device: str = "auto",
+    ) -> None:
+        super().__init__(pkg, ort, providers, asr_device=asr_device)
+        files = pkg.manifest.get("files") or {}
+        contract = pkg.manifest.get("contract") or {}
+        enc_rel = str(files["encoderModel"])
+        dec_rel = str(files["decoderModel"])
+        self._enc_session = self._create_asr_session(
+            pkg, enc_rel, prefer_cpu=bool(contract.get("preferCpu", False))
+        )
+        self._dec_session = self._create_asr_session(
+            pkg, dec_rel, prefer_cpu=bool(contract.get("preferCpu", False))
+        )
+        self._init_vad_session(pkg)
+        self._enc_input_name = self._enc_session.get_inputs()[0].name
+        self._enc_output_names = [o.name for o in self._enc_session.get_outputs()]
+        self._dec_input_names = [i.name for i in self._dec_session.get_inputs()]
+        self._dec_output_names = [o.name for o in self._dec_session.get_outputs()]
+
+        meta: dict[str, str] = {}
+        try:
+            enc_meta = getattr(self._enc_session.get_modelmeta(), "custom_metadata_map", None) or {}
+            dec_meta = getattr(self._dec_session.get_modelmeta(), "custom_metadata_map", None) or {}
+            meta.update({str(k): str(v) for k, v in enc_meta.items()})
+            meta.update({str(k): str(v) for k, v in dec_meta.items()})
+        except Exception:
+            logger.debug("Unable to read Whisper ONNX custom_metadata_map", exc_info=True)
+
+        enc_shape = self._enc_session.get_inputs()[0].shape or []
+        inferred_mels = int(enc_shape[1]) if (len(enc_shape) == 3 and isinstance(enc_shape[1], int) and enc_shape[1] > 0) else 128
+        self.num_mels = int(contract.get("numMels") or meta.get("n_mels") or inferred_mels)
+        self.n_text_layer = int(contract.get("nTextLayer") or meta.get("n_text_layer") or 4)
+        self.n_text_ctx = int(contract.get("nTextCtx") or meta.get("n_text_ctx") or 448)
+        self.n_text_state = int(contract.get("nTextState") or meta.get("n_text_state") or 1280)
+        self.sot_id = int(contract.get("sotTokenId") or meta.get("sot") or 50258)
+        self.eot_id = int(contract.get("eotTokenId") or meta.get("eot") or 50257)
+        self.transcribe_id = int(contract.get("transcribeTokenId") or meta.get("transcribe") or 50360)
+        self.no_timestamps_id = int(contract.get("noTimestampsTokenId") or meta.get("no_timestamps") or 50364)
+        self.max_tokens = int(contract.get("maxTokens") or min(224, max(16, self.n_text_ctx - 8)))
+        self.language = str(contract.get("language") or "auto").strip().lower()
+
+        raw_lang_toks = str(meta.get("all_language_tokens") or "").replace(",", " ").split()
+        raw_lang_codes = str(meta.get("all_language_codes") or "").replace(",", " ").split()
+        self._lang_tokens: list[int] = [int(x) for x in raw_lang_toks if x.isdigit()]
+        self._lang_code_to_id: dict[str, int] = {
+            c.lower(): tid for c, tid in zip(raw_lang_codes, self._lang_tokens)
+        }
+        self._token_bytes = parse_whisper_tokens(
+            pkg.read_member(str(files["tokens"])).decode("utf-8", errors="replace")
+        )
+        self._mel_fb = _whisper_mel_filterbank(16000, 400, self.num_mels)
+
+    def _run_decoder_step(
+        self,
+        tokens: np.ndarray,
+        self_k: np.ndarray,
+        self_v: np.ndarray,
+        cross_k: np.ndarray,
+        cross_v: np.ndarray,
+        offset: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        names = self._dec_input_names
+        feed: dict[str, Any] = {}
+        if len(names) >= 6:
+            ordered = [tokens, self_k, self_v, cross_k, cross_v, offset]
+            for nm, val in zip(names, ordered):
+                low = nm.lower()
+                if "token" in low:
+                    feed[nm] = tokens
+                elif "self_k" in low:
+                    feed[nm] = self_k
+                elif "self_v" in low:
+                    feed[nm] = self_v
+                elif "cross_k" in low:
+                    feed[nm] = cross_k
+                elif "cross_v" in low:
+                    feed[nm] = cross_v
+                elif "offset" in low:
+                    feed[nm] = offset
+                else:
+                    feed[nm] = val
+        else:
+            for nm, val in zip(names, [tokens, self_k, self_v, cross_k, cross_v, offset]):
+                feed[nm] = val
+        outs = self._dec_session.run(self._dec_output_names, feed)
+        return np.asarray(outs[0]), np.asarray(outs[1]), np.asarray(outs[2])
+
+    def _transcribe_chunk(self, chunk_16k: np.ndarray) -> str:
+        mel = compute_whisper_log_mel(chunk_16k, n_mels=self.num_mels, mel_fb=self._mel_fb)
+        with self._asr_lock:
+            enc_outs = self._enc_session.run(self._enc_output_names, {self._enc_input_name: mel})
+            cross_k = np.asarray(enc_outs[0], dtype=np.float32)
+            cross_v = np.asarray(enc_outs[1], dtype=np.float32)
+            n_layers = int(cross_k.shape[0]) if cross_k.ndim == 4 else self.n_text_layer
+            n_state = int(cross_k.shape[-1]) if cross_k.ndim == 4 else self.n_text_state
+            self_k = np.zeros((n_layers, 1, self.n_text_ctx, n_state), dtype=np.float32)
+            self_v = np.zeros((n_layers, 1, self.n_text_ctx, n_state), dtype=np.float32)
+
+            if self.language != "auto" and self.language in self._lang_code_to_id:
+                lang_id: int | None = self._lang_code_to_id[self.language]
+                prompt = [self.sot_id, lang_id, self.transcribe_id, self.no_timestamps_id]
+                offset_val = 0
+            elif self._lang_tokens:
+                logits0, _, _ = self._run_decoder_step(
+                    np.array([[self.sot_id]], dtype=np.int64),
+                    self_k,
+                    self_v,
+                    cross_k,
+                    cross_v,
+                    np.array([0], dtype=np.int64),
+                )
+                scores0 = logits0[0, -1]
+                best_lang = max(self._lang_tokens, key=lambda tid: float(scores0[tid]) if tid < scores0.size else -1e9)
+                prompt = [self.sot_id, best_lang, self.transcribe_id, self.no_timestamps_id]
+                offset_val = 0
+            else:
+                prompt = [self.sot_id, self.transcribe_id, self.no_timestamps_id]
+                offset_val = 0
+
+            logits, self_k, self_v = self._run_decoder_step(
+                np.array([prompt], dtype=np.int64),
+                self_k,
+                self_v,
+                cross_k,
+                cross_v,
+                np.array([offset_val], dtype=np.int64),
+            )
+            offset_val += len(prompt)
+            next_tok = int(np.argmax(logits[0, -1]))
+            generated: list[int] = []
+            for _ in range(self.max_tokens):
+                if next_tok == self.eot_id or offset_val >= self.n_text_ctx:
+                    break
+                generated.append(next_tok)
+                if len(generated) >= 8 and len(set(generated[-8:])) == 1:
+                    break
+                logits, self_k, self_v = self._run_decoder_step(
+                    np.array([[next_tok]], dtype=np.int64),
+                    self_k,
+                    self_v,
+                    cross_k,
+                    cross_v,
+                    np.array([offset_val], dtype=np.int64),
+                )
+                offset_val += 1
+                next_tok = int(np.argmax(logits[0, -1]))
+
+        raw_bytes = b"".join(
+            self._token_bytes[tid]
+            for tid in generated
+            if 0 <= tid < len(self._token_bytes) and tid < self.eot_id
+        )
+        return " ".join(raw_bytes.decode("utf-8", errors="ignore").split()).strip()
 
 
 def load_local_onnx_backends(
@@ -2697,6 +3472,26 @@ def load_local_onnx_backends(
                         "providers": providers,
                     }
                 )
+            elif pkg.architecture_family == "ram_tagger_onnx":
+                ram = RamTaggerOnnxSceneBackend(
+                    pkg,
+                    ort,
+                    providers,
+                    external_translations_path=tag_translations_path,
+                )
+                bundle.backends.scene = ram
+                bundle.loaded.append(
+                    {
+                        "slot": "core:scene",
+                        "modelId": pkg.model_id,
+                        "displayName": pkg.display_name,
+                        "providerId": pkg.provider_id,
+                        "fileName": pkg.path.name,
+                        "tagCount": len(ram.tags),
+                        "zhTranslationCount": len(ram.translations),
+                        "providers": providers,
+                    }
+                )
             elif pkg.architecture_family == "image_classifier_onnx":
                 bundle.backends.scene = ImageClassifierOnnxSceneBackend(pkg, ort, providers)
                 bundle.loaded.append(
@@ -2735,6 +3530,48 @@ def load_local_onnx_backends(
                 )
             elif pkg.architecture_family == "sensevoice_vad_onnx":
                 asr_b = SenseVoiceVadOnnxAsrBackend(pkg, ort, providers)
+                bundle.backends.asr = asr_b
+                bundle.loaded.append(
+                    {
+                        "slot": "video:asr",
+                        "modelId": pkg.model_id,
+                        "displayName": pkg.display_name,
+                        "providerId": pkg.provider_id,
+                        "fileName": pkg.path.name,
+                        "vadMode": asr_b._vad_mode,
+                        "providers": getattr(asr_b, "active_providers", providers),
+                    }
+                )
+            elif pkg.architecture_family == "paraformer_vad_onnx":
+                asr_b = ParaformerVadOnnxAsrBackend(pkg, ort, providers)
+                bundle.backends.asr = asr_b
+                bundle.loaded.append(
+                    {
+                        "slot": "video:asr",
+                        "modelId": pkg.model_id,
+                        "displayName": pkg.display_name,
+                        "providerId": pkg.provider_id,
+                        "fileName": pkg.path.name,
+                        "vadMode": asr_b._vad_mode,
+                        "providers": getattr(asr_b, "active_providers", providers),
+                    }
+                )
+            elif pkg.architecture_family == "firered_ctc_vad_onnx":
+                asr_b = FireRedAsrCtcVadOnnxAsrBackend(pkg, ort, providers)
+                bundle.backends.asr = asr_b
+                bundle.loaded.append(
+                    {
+                        "slot": "video:asr",
+                        "modelId": pkg.model_id,
+                        "displayName": pkg.display_name,
+                        "providerId": pkg.provider_id,
+                        "fileName": pkg.path.name,
+                        "vadMode": asr_b._vad_mode,
+                        "providers": getattr(asr_b, "active_providers", providers),
+                    }
+                )
+            elif pkg.architecture_family == "whisper_vad_onnx":
+                asr_b = WhisperVadOnnxAsrBackend(pkg, ort, providers)
                 bundle.backends.asr = asr_b
                 bundle.loaded.append(
                     {

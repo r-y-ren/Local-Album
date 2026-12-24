@@ -48,6 +48,8 @@ data class MediaItem(
     // ---- M5B Task 19: 双端共存与外置卷归属 ----
     val isDualBackedUp: Boolean = false,
     val libraryId: String? = null,
+    val isOnline: Boolean = true,
+    val mediaKey: String? = null,
 ) {
     /** 是否为视频 */
     val isVideo: Boolean get() = type == MediaType.VIDEO

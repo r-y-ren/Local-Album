@@ -18,6 +18,7 @@ Cross-platform offline ONNX AI pipeline, Web console, and LAN/USB phone upgrade 
 | [`src/localalbum_scanner/lan_server.py`](src/localalbum_scanner/lan_server.py) | `/api/lan/v1/` phone AI upgrade endpoints, model package serving & text companion caching |
 | [`src/localalbum_scanner/compactor.py`](src/localalbum_scanner/compactor.py) | Portable `.localalbum/` LWW patch compaction & incremental resume state |
 | [`src/localalbum_scanner/snapshot_writer.py`](src/localalbum_scanner/snapshot_writer.py) | Sharded NDJSON snapshot writer (`media`, `faces`, `embeddings`, `video_segments`, `fts`, `feature_store`, `analysis_state`) with atomic manifest commit |
+| [`src/localalbum_scanner/thumb_packs.py`](src/localalbum_scanner/thumb_packs.py) | Immutable LSM thumbnail packfile writer (`.tpack` + `.tidx` + `manifest.json`) for zero-unpack Android `pread` sync |
 | [`src/localalbum_scanner/transport.py`](src/localalbum_scanner/transport.py) & [`lease.py`](src/localalbum_scanner/lease.py) | Local FS / SMB transport & distributed write-lease coordination |
 | [`web/static/`](web/static/) | Vanilla HTML/CSS/JS Web console UI (`index.html`, `app.js`, `styles.css`) |
 | [`tests/`](tests/) | Unit, pipeline, backend, and Tier 1–5 E2E test suites |

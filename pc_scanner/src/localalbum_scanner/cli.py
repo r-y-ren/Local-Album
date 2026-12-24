@@ -61,6 +61,11 @@ from localalbum_scanner.snapshot_writer import (
     SnapshotPayload,
     SnapshotWriter,
 )
+from localalbum_scanner.thumb_packs import (
+    IncrementalThumbPackWriter,
+    load_packed_keys,
+    pack_existing_thumbs,
+)
 from localalbum_scanner.transport import (
     StorageTransport,
     TransportFileStat,
@@ -344,10 +349,14 @@ def run_scan_command(
     tuning: ScanTuningConfig | None = None,
     cancel_event: threading.Event | None = None,
     force_stages: Sequence[str] | set[str] | str | None = None,
+    pack_only_thumbs: bool = False,
 ) -> dict[str, Any]:
     transport, library_alias = open_library_transport(library_root)
     forced_stage_set = _normalize_force_stages(force_stages)
     meta = _ensure_library_metadata(transport, library_alias)
+    pack_writer = IncrementalThumbPackWriter(transport, meta.libraryId)
+    packed_grid_keys = load_packed_keys(transport, "grid")["grid"]
+    captured_at_by_media_key: dict[str, int] = {}
     eff_owner_id = owner_id or f"pc-{uuid.uuid4().hex[:8]}"
     eff_owner_name = owner_name or _default_owner_name()
     lease_mgr = LeaseManager(transport, ttl_ms=ttl_ms)
@@ -683,6 +692,9 @@ def run_scan_command(
             if not prev_row or row_meta != prev_row:
                 fingerprint_media_dirty = True
             media_records[ext_path] = row_meta
+            captured_at_by_media_key[mk] = int(
+                row_meta.get("capturedAtMs") or row_meta.get("modifiedAtMs") or 0
+            )
             if mode == "full":
                 item_states: list[dict[str, Any]] = []
             else:
@@ -708,11 +720,15 @@ def run_scan_command(
                     )
                 )
             else:
+                already_packed_and_indexed = (mk in packed_grid_keys) and bool(prev_row)
                 item_gen_thumbs = should_gen_thumbs and (
                     mode == "full"
-                    or not (
-                        transport.exists(thumb_rel_path("grid", mk))
-                        and transport.exists(thumb_rel_path("preview", mk))
+                    or (
+                        not already_packed_and_indexed
+                        and not (
+                            (mk in packed_grid_keys or transport.exists(thumb_rel_path("grid", mk)))
+                            and transport.exists(thumb_rel_path("preview", mk))
+                        )
                     )
                 )
                 image_items.append(
@@ -905,6 +921,7 @@ def run_scan_command(
                 prev_manifest=current_prev_manifest,
                 reuse_unchanged_tables=reusable_tables,
             )
+            pack_writer.flush_and_publish()
             dirty_tables.clear()
             current_prev_manifest = manifest
             compactor.persist_lww_state(manifest.snapshotDir, compacted_out)
@@ -1245,6 +1262,10 @@ def run_scan_command(
                     event=f"图片批次 {b_idx + 1}/{b_count} 完成（累计 {img_done_count}/{len(image_items)}）",
                 )
 
+        def _on_img_thumb_blob(mk: str, kind: str, key: str, data: bytes) -> None:
+            ts_val = captured_at_by_media_key.get(mk, 0) if kind == "grid" else 0
+            pack_writer.add(kind, key, data, captured_at_ms=ts_val)
+
         runner = ImagePipelineRunner(
             eff_backends,
             batch_config=batch_cfg,
@@ -1261,6 +1282,8 @@ def run_scan_command(
             retain_results=False,
             cancel_event=cancel_event,
             on_item_failure=_on_img_failure,
+            on_thumb_blob=_on_img_thumb_blob,
+            write_loose_packed_kinds=not pack_only_thumbs,
         )
         for ai_sid in ("core:semantic", "core:scene", "core:face", "core:ocr"):
             if stage_states[ai_sid]["status"] in ("pending", "active"):
@@ -1430,9 +1453,17 @@ def run_scan_command(
                                     keep.append(tf)
                             pending_thumb_futs[:] = keep
 
-                        def _write_face_crop_task(crop_bytes: bytes, rel: str, quality: int, fsync_flag: bool) -> None:
+                        def _write_face_crop_task(
+                            crop_bytes: bytes,
+                            fk: str,
+                            rel: str,
+                            quality: int,
+                            fsync_flag: bool,
+                        ) -> None:
                             face_bytes = encode_webp_face_crop(crop_bytes, None, quality=quality)
-                            write_bytes_atomic_fast(transport, rel, face_bytes, fsync=fsync_flag)
+                            pack_writer.add("faces", fk, face_bytes, captured_at_ms=0)
+                            if not pack_only_thumbs:
+                                write_bytes_atomic_fast(transport, rel, face_bytes, fsync=fsync_flag)
 
                         def _merge_single_video_result(
                             vit: MediaWorkItem,
@@ -1520,6 +1551,7 @@ def run_scan_command(
                                         vthumb_pool.submit(
                                             _write_face_crop_task,
                                             det.crop_bytes,
+                                            fk,
                                             thumb_rel_path("faces", fk),
                                             int(eff_tuning.thumb_face_quality),
                                             bool(eff_tuning.thumbnail_fsync),
@@ -1589,15 +1621,22 @@ def run_scan_command(
                                     }
 
                             if eff_tuning.generate_thumbnails and vres.cover_frame_bytes_grid:
-                                pending_thumb_futs.append(
-                                    vthumb_pool.submit(
-                                        write_bytes_atomic_fast,
-                                        transport,
-                                        thumb_rel_path("grid", vit.media_key),
-                                        vres.cover_frame_bytes_grid,
-                                        fsync=eff_tuning.thumbnail_fsync,
-                                    )
+                                pack_writer.add(
+                                    "grid",
+                                    vit.media_key,
+                                    vres.cover_frame_bytes_grid,
+                                    captured_at_ms=captured_at_by_media_key.get(vit.media_key, 0),
                                 )
+                                if not pack_only_thumbs:
+                                    pending_thumb_futs.append(
+                                        vthumb_pool.submit(
+                                            write_bytes_atomic_fast,
+                                            transport,
+                                            thumb_rel_path("grid", vit.media_key),
+                                            vres.cover_frame_bytes_grid,
+                                            fsync=eff_tuning.thumbnail_fsync,
+                                        )
+                                    )
                                 thumbs_count += 1
                             if eff_tuning.generate_thumbnails and vres.cover_frame_bytes_preview:
                                 pending_thumb_futs.append(
@@ -1961,6 +2000,7 @@ def run_compact_command(
     owner_id: str | None = None,
     owner_name: str | None = None,
     ttl_ms: int = DEFAULT_LEASE_TTL_MS,
+    prune_loose: bool = False,
 ) -> dict[str, Any]:
     transport, library_alias = open_library_transport(library_root)
     meta = _ensure_library_metadata(transport, library_alias)
@@ -1971,12 +2011,96 @@ def run_compact_command(
     with lease_mgr.lease_session("compact", eff_owner_id, eff_owner_name):
         compactor = Compactor(transport, library_id=meta.libraryId)
         result = compactor.compact_and_publish()
+        active_media_keys = {
+            str(m.get("mediaKey")).lower()
+            for m in result.payload.media
+            if m.get("mediaKey") and not m.get("isTrashed")
+        }
+        active_face_keys = {
+            str(f.get("faceKey")).lower()
+            for f in result.payload.faces
+            if f.get("faceKey")
+        }
+        captured_by_key = {
+            str(m.get("mediaKey")).lower(): int(m.get("capturedAtMs") or m.get("modifiedAtMs") or 0)
+            for m in result.payload.media
+            if m.get("mediaKey")
+        }
+        pack_manifest = pack_existing_thumbs(
+            transport,
+            meta.libraryId,
+            active_media_keys=active_media_keys or None,
+            active_face_keys=active_face_keys or None,
+            media_captured_at_by_key=captured_by_key,
+            prune_loose=prune_loose,
+        )
         return {
             "libraryId": meta.libraryId,
             "snapshotVersion": result.manifest.snapshotVersion,
             "mediaCount": result.manifest.mediaCount,
             "compactedPatches": len(result.compacted_patches),
             "appliedDeltaOps": result.applied_delta_ops,
+            "thumbPackVersion": pack_manifest.packVersion,
+            "thumbPacks": len(pack_manifest.packs),
+        }
+
+
+def run_pack_thumbs_command(
+    library_root: Path | str,
+    *,
+    target_mb: int = 32,
+    rebuild: bool = False,
+    prune_loose: bool = False,
+    owner_id: str | None = None,
+    owner_name: str | None = None,
+    ttl_ms: int = DEFAULT_LEASE_TTL_MS,
+) -> dict[str, Any]:
+    transport, library_alias = open_library_transport(library_root)
+    meta = _ensure_library_metadata(transport, library_alias)
+    eff_owner_id = owner_id or f"pc-pack-thumbs-{uuid.uuid4().hex[:8]}"
+    eff_owner_name = owner_name or _default_owner_name()
+    lease_mgr = LeaseManager(transport, ttl_ms=ttl_ms)
+
+    with lease_mgr.lease_session("pack-thumbs", eff_owner_id, eff_owner_name):
+        active_media_keys: set[str] | None = None
+        active_face_keys: set[str] | None = None
+        captured_by_key: dict[str, int] = {}
+        try:
+            comp_payload, _prev = Compactor(transport, library_id=meta.libraryId).load_current_snapshot()
+            if comp_payload is not None and comp_payload.media:
+                active_media_keys = {
+                    str(m.get("mediaKey")).lower()
+                    for m in comp_payload.media
+                    if m.get("mediaKey") and not m.get("isTrashed")
+                }
+                active_face_keys = {
+                    str(f.get("faceKey")).lower()
+                    for f in comp_payload.faces
+                    if f.get("faceKey")
+                }
+                captured_by_key = {
+                    str(m.get("mediaKey")).lower(): int(m.get("capturedAtMs") or m.get("modifiedAtMs") or 0)
+                    for m in comp_payload.media
+                    if m.get("mediaKey")
+                }
+        except Exception:
+            logger.debug("Skipping active key filter during pack-thumbs", exc_info=True)
+        manifest = pack_existing_thumbs(
+            transport,
+            meta.libraryId,
+            target_pack_bytes=max(1, int(target_mb)) * 1024 * 1024,
+            active_media_keys=active_media_keys,
+            active_face_keys=active_face_keys,
+            media_captured_at_by_key=captured_by_key,
+            force_rebuild=rebuild,
+            prune_loose=prune_loose,
+        )
+        return {
+            "libraryId": meta.libraryId,
+            "packVersion": manifest.packVersion,
+            "packs": len(manifest.packs),
+            "entries": sum(p.entryCount for p in manifest.packs),
+            "totalBytes": sum(p.packBytes for p in manifest.packs),
         }
 
 
@@ -2433,12 +2557,27 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated stage IDs to force re-run (e.g. scene,ocr,asr)",
     )
+    p_scan.add_argument(
+        "--pack-only-thumbs",
+        action="store_true",
+        help="Write faces/grid thumbnails only into .localalbum/thumbs/packs/ (skip loose files)",
+    )
 
     p_compact = sub.add_parser("compact", help="Compact patches/ and deltas/ into a snapshot")
     p_compact.add_argument("--library", required=True, help="Path to portable library root")
     p_compact.add_argument("--owner-id", default=None, help="Lease owner device ID")
     p_compact.add_argument("--owner-name", default=None, help="Lease owner display name")
     p_compact.add_argument("--ttl-ms", type=int, default=DEFAULT_LEASE_TTL_MS)
+    p_compact.add_argument("--prune-loose", action="store_true", help="Remove loose faces/grid files after packing")
+
+    p_pack = sub.add_parser("pack-thumbs", help="Pack existing loose faces/grid thumbnails into LSM .tpack/.tidx segments")
+    p_pack.add_argument("--library", required=True, help="Path to portable library root")
+    p_pack.add_argument("--target-mb", type=int, default=32, help="Target packfile size in MiB (default 32)")
+    p_pack.add_argument("--rebuild", action="store_true", help="Force full compaction rebuild of all packs")
+    p_pack.add_argument("--prune-loose", action="store_true", help="Remove loose faces/grid WebP files after verified manifest swap")
+    p_pack.add_argument("--owner-id", default=None, help="Lease owner device ID")
+    p_pack.add_argument("--owner-name", default=None, help="Lease owner display name")
+    p_pack.add_argument("--ttl-ms", type=int, default=DEFAULT_LEASE_TTL_MS)
 
     p_serve = sub.add_parser("serve", help="Run LAN upgrade HTTP service and local Web console")
     p_serve.add_argument("--host", default=DEFAULT_LAN_HOST)
@@ -2533,6 +2672,7 @@ def main(
             auto_load_models=not args.no_models,
             tuning=cli_tuning,
             force_stages=getattr(args, "force_stages", None),
+            pack_only_thumbs=bool(getattr(args, "pack_only_thumbs", False)),
         )
         logger.info(
             "Scan complete: mode=%s snapshot=%s media=%d processed=%d",
@@ -2549,12 +2689,33 @@ def main(
             owner_id=args.owner_id,
             owner_name=args.owner_name,
             ttl_ms=args.ttl_ms,
+            prune_loose=bool(getattr(args, "prune_loose", False)),
         )
         logger.info(
-            "Compaction complete: snapshot=%s patches=%d ops=%d",
+            "Compaction complete: snapshot=%s patches=%d ops=%d thumbPacks=%d",
             summary["snapshotVersion"],
             summary["compactedPatches"],
             summary["appliedDeltaOps"],
+            summary["thumbPacks"],
+        )
+        return 0
+
+    if args.command == "pack-thumbs":
+        summary = run_pack_thumbs_command(
+            args.library,
+            target_mb=int(getattr(args, "target_mb", 32)),
+            rebuild=bool(getattr(args, "rebuild", False)),
+            prune_loose=bool(getattr(args, "prune_loose", False)),
+            owner_id=args.owner_id,
+            owner_name=args.owner_name,
+            ttl_ms=args.ttl_ms,
+        )
+        logger.info(
+            "Thumb pack complete: version=%s packs=%d entries=%d totalMB=%.1f",
+            summary["packVersion"],
+            summary["packs"],
+            summary["entries"],
+            summary["totalBytes"] / (1024.0 * 1024.0),
         )
         return 0
 

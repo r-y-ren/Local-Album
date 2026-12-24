@@ -334,7 +334,7 @@ class ImportedScrfdArcFaceProvider internal constructor(
         return buf
     }
 
-    private fun preprocessRecognition(bitmap: Bitmap, size: Int): FloatBuffer {
+    internal fun preprocessRecognition(bitmap: Bitmap, size: Int): FloatBuffer {
         val planeSize = size * size
         val px = IntArray(planeSize)
         bitmap.getPixels(px, 0, size, 0, 0, size, size)
@@ -342,11 +342,21 @@ class ImportedScrfdArcFaceProvider internal constructor(
         val lut = REC_NORM_LUT
         val gOffset = planeSize
         val bOffset = planeSize * 2
-        for (i in 0 until planeSize) {
-            val p = px[i]
-            floats[i] = lut[(p shr 16) and 0xFF]
-            floats[gOffset + i] = lut[(p shr 8) and 0xFF]
-            floats[bOffset + i] = lut[p and 0xFF]
+        val isBgr = contract.recColorOrder == com.renyxin.localalbum.core.plugin.modelimport.ModelImportSpec.COLOR_ORDER_BGR
+        if (isBgr) {
+            for (i in 0 until planeSize) {
+                val p = px[i]
+                floats[i] = lut[p and 0xFF]
+                floats[gOffset + i] = lut[(p shr 8) and 0xFF]
+                floats[bOffset + i] = lut[(p shr 16) and 0xFF]
+            }
+        } else {
+            for (i in 0 until planeSize) {
+                val p = px[i]
+                floats[i] = lut[(p shr 16) and 0xFF]
+                floats[gOffset + i] = lut[(p shr 8) and 0xFF]
+                floats[bOffset + i] = lut[p and 0xFF]
+            }
         }
         val buf = ByteBuffer.allocateDirect(planeSize * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         buf.put(floats)

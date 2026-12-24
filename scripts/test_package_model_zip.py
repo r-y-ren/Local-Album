@@ -1933,6 +1933,194 @@ class TestPackageModelZip(unittest.TestCase):
         )
         self.assertTrue(report.ort_verified)
 
+    def test_v2_resize_mode_add_bos_pad_token_id_and_v1_rejection(self) -> None:
+        vis = self._write(
+            "sig_vis.onnx",
+            _make_conv_or_identity_onnx(
+                [("pixel_values", TensorProto.FLOAT, [1, 3, 224, 224])],
+                [("image_embeds", TensorProto.FLOAT, [1, 768])],
+            ),
+        )
+        txt = self._write(
+            "sig_txt.onnx",
+            _make_conv_or_identity_onnx(
+                [("input_ids", TensorProto.INT64, [1, 64])],
+                [("text_embeds", TensorProto.FLOAT, [1, 768])],
+            ),
+        )
+        tok = self._write("sig_tok.json", _make_minimal_tokenizer_json(model_type="Unigram"))
+        out_zip = self.root / "siglip2.zip"
+        report = pmz.pack_model_zip(
+            {
+                "schemaVersion": 2,
+                "slotId": "semantic",
+                "mode": "full_dual_encoder",
+                "architectureFamily": "clip_dual_encoder_onnx",
+                "providerId": "imported:semantic:siglip2_base",
+                "modelId": "siglip2-base",
+                "displayName": "SigLIP 2 Base",
+                "modelVersion": 1,
+                "runtime": "onnx",
+                "files": {"visualModel": "visual.onnx", "textModel": "text.onnx", "tokenizerJson": "tokenizer.json"},
+                "contract": {
+                    "imageSize": 224,
+                    "maxSeqLen": 64,
+                    "embeddingDim": 768,
+                    "tokenizerType": "sentencepiece",
+                    "resizeMode": "squash",
+                    "addBos": False,
+                    "padTokenId": 1,
+                    "mean": [0.5, 0.5, 0.5],
+                    "std": [0.5, 0.5, 0.5],
+                },
+            },
+            {"visualModel": vis, "textModel": txt, "tokenizerJson": tok},
+            out_zip,
+        )
+        self.assertEqual(report.manifest["contract"]["resizeMode"], "squash")
+        self.assertIs(report.manifest["contract"]["addBos"], False)
+        self.assertEqual(report.manifest["contract"]["padTokenId"], 1)
+
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                {
+                    "schemaVersion": 2,
+                    "slotId": "semantic",
+                    "mode": "full_dual_encoder",
+                    "architectureFamily": "clip_dual_encoder_onnx",
+                    "providerId": "imported:semantic:bad_resize",
+                    "modelId": "bad-resize",
+                    "displayName": "Bad Resize",
+                    "modelVersion": 1,
+                    "runtime": "onnx",
+                    "files": {"visualModel": "visual.onnx", "textModel": "text.onnx", "tokenizerJson": "tokenizer.json"},
+                    "contract": {"imageSize": 224, "maxSeqLen": 64, "embeddingDim": 768, "tokenizerType": "sentencepiece", "resizeMode": "invalid"},
+                },
+                {"visualModel": vis, "textModel": txt, "tokenizerJson": tok},
+                self.root / "bad_resize.zip",
+            )
+
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                {
+                    "schemaVersion": 1,
+                    "slotId": "semantic",
+                    "architectureFamily": "clip_dual_encoder_onnx",
+                    "providerId": "imported:semantic:v1_resize",
+                    "modelId": "v1-resize",
+                    "displayName": "V1 Resize",
+                    "modelVersion": 1,
+                    "runtime": "onnx",
+                    "files": {"visualModel": "visual.onnx", "textModel": "text.onnx", "vocab": "vocab.json", "merges": "merges.txt"},
+                    "contract": {"imageSize": 224, "embeddingDim": 768, "resizeMode": "squash"},
+                },
+                {"visualModel": vis, "textModel": txt, "vocab": tok, "merges": tok},
+                self.root / "v1_resize.zip",
+            )
+
+    def test_face_rec_color_order_bgr_and_invalid_rejected(self) -> None:
+        det_outputs = []
+        for s in (8, 16, 32):
+            n = (64 // s) ** 2 * 2
+            det_outputs.extend(
+                [
+                    (f"s{s}", TensorProto.FLOAT, [n, 1]),
+                    (f"b{s}", TensorProto.FLOAT, [n, 4]),
+                    (f"k{s}", TensorProto.FLOAT, [n, 10]),
+                ]
+            )
+        det = self._write(
+            "face_det.onnx",
+            _make_conv_or_identity_onnx(
+                [("input", TensorProto.FLOAT, [1, 3, 64, 64])],
+                det_outputs,
+            ),
+        )
+        rec = self._write(
+            "face_rec.onnx",
+            _make_conv_or_identity_onnx(
+                [("input", TensorProto.FLOAT, [1, 3, 112, 112])],
+                [("emb", TensorProto.FLOAT, [1, 512])],
+            ),
+        )
+        report = pmz.pack_model_zip(
+            {
+                "schemaVersion": 1,
+                "slotId": "face",
+                "architectureFamily": "scrfd_arcface_onnx",
+                "providerId": "imported:face:adaface_ir101",
+                "modelId": "adaface-ir101",
+                "displayName": "AdaFace IR-101",
+                "modelVersion": 1,
+                "runtime": "onnx",
+                "files": {"detectorModel": "det.onnx", "recognizerModel": "rec.onnx"},
+                "contract": {
+                    "detInputSize": 64,
+                    "recInputSize": 112,
+                    "embeddingDim": 512,
+                    "recColorOrder": "bgr",
+                },
+            },
+            {"detectorModel": det, "recognizerModel": rec},
+            self.root / "adaface.zip",
+        )
+        self.assertEqual(report.manifest["contract"]["recColorOrder"], "bgr")
+
+        with self.assertRaises(pmz.PackageValidationError):
+            pmz.pack_model_zip(
+                {
+                    "schemaVersion": 1,
+                    "slotId": "face",
+                    "architectureFamily": "scrfd_arcface_onnx",
+                    "providerId": "imported:face:bad_order",
+                    "modelId": "bad-order",
+                    "displayName": "Bad Order",
+                    "modelVersion": 1,
+                    "runtime": "onnx",
+                    "files": {"detectorModel": "det.onnx", "recognizerModel": "rec.onnx"},
+                    "contract": {
+                        "detInputSize": 64,
+                        "recInputSize": 112,
+                        "embeddingDim": 512,
+                        "recColorOrder": "hsv",
+                    },
+                },
+                {"detectorModel": det, "recognizerModel": rec},
+                self.root / "bad_order.zip",
+            )
+
+    def test_multilabel_tagger_onnx_pack_and_validate(self) -> None:
+        model_p = self._write(
+            "wd_nhwc.onnx",
+            _make_conv_or_identity_onnx(
+                [("input_1", TensorProto.FLOAT, [1, 448, 448, 3])],
+                [("predictions_sigmoid", TensorProto.FLOAT, [1, 3])],
+            ),
+        )
+        tags_p = self._write(
+            "selected_tags.csv",
+            "tag_id,name,category,count\n9999,general,9,1000\n1,blue_sky,0,500\n2,miku,4,300\n",
+        )
+        tr_p = self._write("tags_zh.csv", "blue_sky,蓝天\n")
+        out_zip = self.root / "wd_vit_v3.zip"
+        report = pmz.pack_model_zip(
+            {
+                "schemaVersion": 1,
+                "slotId": "scene",
+                "architectureFamily": "multilabel_tagger_onnx",
+                "providerId": "imported:scene:wd_vit_v3",
+                "modelId": "wd-vit-v3-int8",
+                "displayName": "WD ViT v3",
+                "modelVersion": 1,
+                "runtime": "onnx",
+                "files": {"model": "model.onnx", "tags": "selected_tags.csv", "tagTranslations": "tags_zh.csv"},
+                "contract": {"imageSize": 448, "colorOrder": "bgr", "layout": "nhwc"},
+            },
+            {"model": model_p, "tags": tags_p, "tagTranslations": tr_p},
+            out_zip,
+        )
+        self.assertEqual(report.assets["tags_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -545,6 +545,67 @@ class VolumeMountMonitorTest {
     }
 
     @Test
+    fun disconnect_withOfflineCachedBrowseEnabled_retainsAlbumTreeWhenClearFalse() = runBlocking {
+        val libId = "lib-offline-keep"
+        val parentDir = "ext://$libId/Trip"
+        val extPath = "$parentDir/p1.jpg"
+        db.libraryVolumeDao().upsert(
+            LibraryVolumeEntity(
+                libraryId = libId,
+                alias = "KeepOffline",
+                transportKind = LibraryVolumeEntity.TRANSPORT_SMB,
+                smbHost = "192.168.1.99",
+                smbPort = 445,
+                smbShare = "photos",
+                clearThumbsOnDisconnect = false,
+                isOnline = true,
+            ),
+        )
+        insertExternalMedia(libId, extPath, parentDir, isOnline = true)
+        db.albumSnapshotDao().replaceSnapshot(
+            entries = listOf(
+                AlbumSnapshotDirectoryEntity(
+                    directoryPath = parentDir,
+                    mediaCount = 1,
+                    latestCapturedAtMs = 1_000L,
+                    coverThumbnailPath = null,
+                    coverFilePath = extPath,
+                    snapshotVersion = 1L,
+                ),
+            ),
+            version = 1L,
+            updatedAtMs = 1_000L,
+        )
+        val settingsRepo = SettingsRepository(SettingsStore(context)) {}
+        val repo = AlbumRepository(
+            settingsRepository = settingsRepo,
+            mediaDao = db.mediaDao(),
+            database = db,
+            context = context,
+            externalVolumePreferencesStore = prefsStore,
+        )
+        repo.reloadAlbumTreeFromSnapshot()
+        assertTrue(repo.leafAlbums.value.isNotEmpty())
+
+        val monitor = VolumeMountMonitor(
+            context = context,
+            database = db,
+            prefsStore = prefsStore,
+            storageBackendRegistry = registry,
+            monitorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            onVolumeUiRefresh = { repo.onExternalVolumeMounted(it) },
+            onVolumeDisconnected = { id, clear -> repo.onExternalVolumeDisconnected(id, clear) },
+        )
+        monitor.disconnectNow(libId)
+        assertFalse(db.libraryVolumeDao().getById(libId)!!.isOnline)
+        assertTrue("Offline cached browse must retain leafAlbums", repo.leafAlbums.value.isNotEmpty())
+        assertTrue("Offline cached browse must retain albumTree", repo.albumTree.value.isNotEmpty())
+
+        monitor.close()
+        repo.dispose()
+    }
+
+    @Test
     fun wifiAndUsbTriggers_probeSmbAndSafVolumes() = runTest {
         val smbLib = "lib-smb"
         val safLib = "lib-saf"

@@ -5,6 +5,8 @@ import com.renyxin.localalbum.core.plugin.PluginManifest.TensorDataType
 import com.renyxin.localalbum.core.plugin.capability.CapabilityRegistryV2
 import com.renyxin.localalbum.core.plugin.capability.CapabilitySlot
 import com.renyxin.localalbum.core.plugin.capability.SemanticEmbedProvider
+import com.renyxin.localalbum.core.plugin.modelimport.ImportedModelManifest
+import com.renyxin.localalbum.core.plugin.modelimport.ImportedSlotContract
 import com.renyxin.localalbum.core.plugin.modelimport.ModelContractAndSmokeValidator
 import com.renyxin.localalbum.core.plugin.modelimport.ModelRuntimeVerifier
 import com.renyxin.localalbum.core.plugin.modelimport.OnnxGraphInspector
@@ -632,6 +634,120 @@ class TokenizerAndV2ImportTest {
             listOf(0L, 4L, 5L, 6L, 2L, 1L, 1L, 1L),
             encoded.inputIds.toList(),
         )
+    }
+
+    @Test
+    fun `sentencePieceTokenizer honors addBosOverride false and padIdOverride for SigLIP2 Gemma`() {
+        val tokFile = tempFolder.newFile("gemma_siglip2.json").apply {
+            writeText(
+                """
+                {
+                  "added_tokens": [
+                    {"id": 0, "content": "<pad>", "special": true},
+                    {"id": 1, "content": "<eos>", "special": true},
+                    {"id": 2, "content": "<bos>", "special": true},
+                    {"id": 3, "content": "<unk>", "special": true}
+                  ],
+                  "model": {
+                    "type": "Unigram",
+                    "unk_id": 3,
+                    "vocab": [
+                      ["<pad>", 0.0],
+                      ["<eos>", 0.0],
+                      ["<bos>", 0.0],
+                      ["<unk>", 0.0],
+                      ["▁cat", -1.0]
+                    ]
+                  }
+                }
+                """.trimIndent(),
+                StandardCharsets.UTF_8,
+            )
+        }
+        val tk = SentencePieceTokenizer.fromTokenizerJson(
+            tokenizerJsonFile = tokFile,
+            lowercase = true,
+            nfkcNormalize = true,
+            addBosOverride = false,
+            padIdOverride = 1,
+        )
+        val encoded = tk.encode("Cat", maxSeqLen = 5)
+        // Expected: [▁cat(4), <eos>(1), pad(1), pad(1), pad(1)] — NO <bos>(2)!
+        assertEquals(listOf(4L, 1L, 1L, 1L, 1L), encoded.inputIds.toList())
+        assertEquals(listOf(1L, 1L, 0L, 0L, 0L), encoded.attentionMask.toList())
+    }
+
+    @Test
+    fun `fullSemanticTextTokenizerLoader loads sentencepiece with addBos false`() {
+        val dir = tempFolder.newFolder("full_loader_sp")
+        File(dir, "tokenizer.json").writeText(
+            """
+            {
+              "added_tokens": [
+                {"id": 0, "content": "<pad>", "special": true},
+                {"id": 1, "content": "<eos>", "special": true},
+                {"id": 2, "content": "<bos>", "special": true},
+                {"id": 3, "content": "<unk>", "special": true}
+              ],
+              "model": {
+                "type": "Unigram",
+                "unk_id": 3,
+                "vocab": [
+                  ["<pad>", 0.0],
+                  ["<eos>", 0.0],
+                  ["<bos>", 0.0],
+                  ["<unk>", 0.0],
+                  ["▁dog", -1.0]
+                ]
+              }
+            }
+            """.trimIndent(),
+            StandardCharsets.UTF_8,
+        )
+        val record = com.renyxin.localalbum.core.plugin.modelimport.ImportedModelRecord(
+            providerId = "imported:semantic:siglip2_full",
+            slotId = "semantic",
+            modelId = "siglip2-full",
+            displayName = "SigLIP 2 Full",
+            modelVersion = 1,
+            architectureFamily = "clip_dual_encoder_onnx",
+            runtime = "onnx",
+            storageDirPath = dir.absolutePath,
+            importedAtMs = 1L,
+            totalBytes = 10L,
+            manifest = ImportedModelManifest(
+                schemaVersion = 2,
+                slotId = "semantic",
+                mode = "full_dual_encoder",
+                architectureFamily = "clip_dual_encoder_onnx",
+                providerId = "imported:semantic:siglip2_full",
+                modelId = "siglip2-full",
+                displayName = "SigLIP 2 Full",
+                modelVersion = 1,
+                runtime = "onnx",
+                description = null,
+                files = mapOf(
+                    "visualModel" to "visual.onnx",
+                    "textModel" to "text.onnx",
+                    "tokenizerJson" to "tokenizer.json",
+                ),
+                contract = ImportedSlotContract.SemanticClipContract(
+                    imageSize = 224,
+                    contextLength = 5,
+                    maxSeqLen = 5,
+                    embeddingDim = 4,
+                    tokenizerType = "sentencepiece",
+                    lowercase = true,
+                    nfkcNormalize = true,
+                    addBos = false,
+                    padTokenId = 0,
+                ),
+            ),
+        )
+        val tk = com.renyxin.localalbum.core.plugin.modelimport.FullSemanticTextTokenizerLoader.load(record)
+        val encoded = tk.encode("DOG", maxSeqLen = 5)
+        assertEquals(listOf(4L, 1L, 0L, 0L, 0L), encoded.inputIds.toList())
+        assertEquals(listOf(1L, 1L, 0L, 0L, 0L), encoded.attentionMask.toList())
     }
 
     private fun buildSentencePieceProtoWithTypes(

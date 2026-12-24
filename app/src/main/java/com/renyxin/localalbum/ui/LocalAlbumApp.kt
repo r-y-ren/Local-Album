@@ -749,6 +749,10 @@ fun LocalAlbumApp(
                     volumeAliases = albumViewModel.libraryVolumes
                         .collectAsStateWithLifecycle().value
                         .associate { it.libraryId to it.alias },
+                    onRetryVolumeConnect = albumViewModel::triggerVolumeSyncNow,
+                    onRecordVisit = albumViewModel::recordViewerVisit,
+                    onDislikeMedia = albumViewModel::dislikeMedia,
+                    onUndoDislikeMedia = albumViewModel::undoDislikeMedia,
                 )
 
                 // 手势引导浮层置于顶栏下方，避免遮挡底部元数据栏与视频播放控制栏（4秒后自动消失）
@@ -878,6 +882,7 @@ fun LocalAlbumApp(
         }
 
         is Screen.Recommendations -> {
+            val recSettings by settingsViewModel.state.collectAsStateWithLifecycle()
             RecommendationTab(
                 viewModel = albumViewModel,
                 onNavigateToSettings = {
@@ -888,6 +893,56 @@ fun LocalAlbumApp(
                 onRecommendationClick = { recommendation ->
                     navigateTo(Screen.RecommendationDetail(recommendation))
                 },
+                onDiscoveryMediaClick = { items, index ->
+                    val maxWin = MediaQueryContext.StablePaths.MAX_PATHS
+                    val windowPaths = if (items.size <= maxWin) {
+                        items.map { it.filePath }
+                    } else {
+                        val half = maxWin / 2
+                        val start = (index - half).coerceIn(0, items.size - maxWin)
+                        items.subList(start, start + maxWin).map { it.filePath }
+                    }
+                    navigateTo(
+                        Screen.MediaViewer(
+                            initialPath = items[index].filePath,
+                            queryContext = MediaQueryContext.StablePaths.of(windowPaths),
+                            returnTo = s,
+                        ),
+                    )
+                },
+                onLocateDirectory = { dirPath ->
+                    if (dirPath.isNotBlank()) {
+                        val dirName = dirPath.substringAfterLast('/').ifBlank { dirPath }
+                        navigateTo(
+                            Screen.AlbumDetail(
+                                com.renyxin.localalbum.core.model.Album(
+                                    id = dirPath,
+                                    name = dirName,
+                                    directoryPath = dirPath,
+                                ),
+                            ),
+                        )
+                    }
+                },
+                onFindSimilar = if (editionFeatures.enableSemanticSearch) {
+                    { path -> albumViewModel.findSimilarMedia(path, 30) }
+                } else {
+                    null
+                },
+                onOpenSimilarResult = { targetPath, siblings ->
+                    navigateTo(
+                        Screen.MediaViewer(
+                            initialPath = targetPath,
+                            queryContext = MediaQueryContext.StablePaths.of(siblings),
+                            returnTo = s,
+                        ),
+                    )
+                },
+                showFindSimilar = editionFeatures.enableSemanticSearch,
+                quadrantX = recSettings.recommendationTasteExploreX,
+                quadrantY = recSettings.recommendationVarietyFocusY,
+                hideUtilityMedia = recSettings.recommendationHideUtilityMedia,
+                mediaFilter = recSettings.recommendationMediaFilter,
             )
         }
 

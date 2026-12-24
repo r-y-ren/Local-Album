@@ -870,9 +870,9 @@ class OnlineVisibilityAndTrashExclusionDaoTest {
 
     @Test
     fun `publishGeneratedThumbnailsBatch commits valid items and handles lease loss and superseded`() = runTest {
-        val m1 = makeMedia("ext://nas-batch/p1.jpg", capturedAtMs = 1_000L, libraryId = "nas-batch", relativePath = "p1.jpg")
-        val m2 = makeMedia("ext://nas-batch/p2.jpg", capturedAtMs = 2_000L, libraryId = "nas-batch", relativePath = "p2.jpg")
-        val m3 = makeMedia("ext://nas-batch/p3.jpg", capturedAtMs = 3_000L, libraryId = "nas-batch", relativePath = "p3.jpg")
+        val m1 = makeMedia("/storage/emulated/0/DCIM/nas-batch/p1.jpg", capturedAtMs = 1_000L)
+        val m2 = makeMedia("/storage/emulated/0/DCIM/nas-batch/p2.jpg", capturedAtMs = 2_000L)
+        val m3 = makeMedia("/storage/emulated/0/DCIM/nas-batch/p3.jpg", capturedAtMs = 3_000L)
         db.mediaDao().insertAll(listOf(m1, m2, m3))
 
         val now = 10_000L

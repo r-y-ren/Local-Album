@@ -8,6 +8,7 @@ import android.media.MediaMetadataRetriever
 import androidx.exifinterface.media.ExifInterface
 import com.renyxin.localalbum.core.storage.ExternalShareCache
 import com.renyxin.localalbum.core.storage.MediaLocator
+import com.renyxin.localalbum.core.storage.RemoteCacheManager
 import com.renyxin.localalbum.core.storage.StorageBackendRegistry
 import com.renyxin.localalbum.core.storage.StorageMediaDataSource
 import com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
@@ -38,16 +39,21 @@ object AnalysisBitmapResolver {
     @Volatile
     private var shareCache: ExternalShareCache? = null
 
+    @Volatile
+    private var remoteCacheManager: RemoteCacheManager? = null
+
     fun initialize(
         mediaDao: MediaDao,
         thumbnailCacheDao: ThumbnailCacheDao,
         backendRegistry: StorageBackendRegistry? = null,
         shareCache: ExternalShareCache? = null,
+        remoteCacheManager: RemoteCacheManager? = null,
     ) {
         this.mediaDao = mediaDao
         this.thumbnailCacheDao = thumbnailCacheDao
         this.backendRegistry = backendRegistry
         this.shareCache = shareCache
+        this.remoteCacheManager = remoteCacheManager
     }
 
     /** 仅用于测试重置。 */
@@ -56,6 +62,7 @@ object AnalysisBitmapResolver {
         thumbnailCacheDao = null
         backendRegistry = null
         shareCache = null
+        remoteCacheManager = null
     }
 
     /**
@@ -180,6 +187,23 @@ object AnalysisBitmapResolver {
             ext in VIDEO_EXTENSIONS
         if (isVideo && !allowVideoPoster) return null
 
+        val l2 = remoteCacheManager
+        if (l2 != null) {
+            l2.getCachedThumb(filePath, ThumbnailIdentity.SIZE_PREVIEW)
+                ?.takeIf { it.isFile && it.length() > 0L }
+                ?.let { return it }
+            if (allowCroppedGridFallback && minAcceptableDim <= 256) {
+                l2.getCachedThumb(filePath, ThumbnailIdentity.SIZE_GRID)
+                    ?.takeIf { it.isFile && it.length() > 0L }
+                    ?.let { return it }
+            }
+            if (!isVideo) {
+                l2.getCachedOriginal(filePath, interactive = false)
+                    ?.takeIf { it.isFile && it.length() > 0L }
+                    ?.let { return it }
+            }
+        }
+
         if (entity != null && cacheDao != null) {
             val mediaKind = if (isVideo) ThumbnailIdentity.MEDIA_VIDEO else ThumbnailIdentity.MEDIA_IMAGE
             val sourceVersion = com.renyxin.localalbum.core.thumbnail.SourceVersionCodec.encode(
@@ -261,6 +285,29 @@ object AnalysisBitmapResolver {
         val isVideo = entity?.mediaType == com.renyxin.localalbum.core.model.MediaType.VIDEO ||
             ext in VIDEO_EXTENSIONS
         if (isVideo && !allowVideoPoster) return null
+
+        val l2 = remoteCacheManager
+        if (l2 != null) {
+            l2.getCachedThumb(filePath, ThumbnailIdentity.SIZE_PREVIEW)
+                ?.takeIf { it.isFile && it.length() > 0L }
+                ?.let { cached ->
+                    RobustImageDecode.decodeFile(cached, maxDim = maxDim)?.let { return it }
+                }
+            if (allowCroppedGridFallback && minAcceptableCacheDim <= 256) {
+                l2.getCachedThumb(filePath, ThumbnailIdentity.SIZE_GRID)
+                    ?.takeIf { it.isFile && it.length() > 0L }
+                    ?.let { cached ->
+                        RobustImageDecode.decodeFile(cached, maxDim = maxDim)?.let { return it }
+                    }
+            }
+            if (!isVideo) {
+                l2.getCachedOriginal(filePath, interactive = false)
+                    ?.takeIf { it.isFile && it.length() > 0L }
+                    ?.let { orig ->
+                        RobustImageDecode.decodeFileWithExif(orig, maxDim = maxDim)?.let { return it }
+                    }
+            }
+        }
 
         // 1. Local ThumbnailCacheDao check
         if (entity != null && cacheDao != null) {

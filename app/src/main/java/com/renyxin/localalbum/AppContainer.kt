@@ -140,6 +140,11 @@ class AppContainer(context: Context) {
 
     private val mediaSource = MediaSource(context.applicationContext)
 
+    /**
+     * 协程作用域，用于后台任务（ContentObserver、插件加载、远程缓存维护等）。
+     */
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     val externalVolumePreferencesStore =
         com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesStore(appContext)
     val smbCredentialStore = com.renyxin.localalbum.core.storage.SmbCredentialStore(appContext)
@@ -148,9 +153,49 @@ class AppContainer(context: Context) {
         config = com.renyxin.localalbum.core.storage.SmbPoolConfig.forMobileRuntime(),
     )
     val storageBackendRegistry = com.renyxin.localalbum.core.storage.StorageBackendRegistry()
+    val remoteCacheManager = com.renyxin.localalbum.core.storage.RemoteCacheManager(
+        rootDir = java.io.File(
+            appContext.filesDir,
+            com.renyxin.localalbum.core.storage.RemoteCacheManager.ROOT_DIR_NAME,
+        ),
+        dao = database.remoteCacheDao(),
+        backendRegistry = storageBackendRegistry,
+        prefsStore = externalVolumePreferencesStore,
+        scope = appScope,
+        waitForInitialize = true,
+    )
+    val thumbPackStore = com.renyxin.localalbum.core.storage.ThumbPackStore(
+        rootDir = java.io.File(
+            remoteCacheManager.rootDir,
+            com.renyxin.localalbum.core.storage.ThumbPackStore.SUBDIR_PACKS,
+        ),
+        waitForInitialize = true,
+    )
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    val remoteVideoCache: com.renyxin.localalbum.core.storage.RemoteVideoCache by lazy {
+        com.renyxin.localalbum.core.storage.RemoteVideoCache(
+            context = appContext,
+            videoCacheDir = remoteCacheManager.videoDir,
+        )
+    }
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    val remoteCachePrewarmer: com.renyxin.localalbum.core.storage.RemoteCachePrewarmer by lazy {
+        com.renyxin.localalbum.core.storage.RemoteCachePrewarmer(
+            context = appContext,
+            mediaDao = database.mediaDao(),
+            faceDao = database.faceDao(),
+            volumeDao = database.libraryVolumeDao(),
+            backendRegistry = storageBackendRegistry,
+            remoteCacheManager = remoteCacheManager,
+            remoteVideoCache = remoteVideoCache,
+            thumbPackStore = thumbPackStore,
+            scope = appScope,
+        )
+    }
     val externalShareCache = com.renyxin.localalbum.core.storage.ExternalShareCache(
         context = appContext,
         backendRegistry = storageBackendRegistry,
+        remoteCacheManager = remoteCacheManager,
     )
     val portableLibraryProbe = com.renyxin.localalbum.core.portable.PortableLibraryProbe(
         database = database,
@@ -382,8 +427,6 @@ class AppContainer(context: Context) {
     /**
      * 协程作用域，用于后台任务（ContentObserver、插件加载等）。
      */
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
     val scanFeaturePolicy: ScanFeaturePolicy = editionFeatures.scanFeaturePolicy
 
     private val analysisStageFactory: AnalysisStageFactory by lazy {
@@ -487,12 +530,28 @@ class AppContainer(context: Context) {
                 thumbnailColdStartRecovery.complete(Unit)
             }
         }
+        // 后台 IO 异步初始化 L2 远程缓存索引、孤儿对账并执行一次性旧 cacheDir 清理
+        appScope.launch(Dispatchers.IO) {
+            runCatching {
+                thumbPackStore.initialize()
+                remoteCacheManager.attachThumbPackBridge(thumbPackStore)
+                remoteCacheManager.attachVideoCacheBridge(remoteVideoCache)
+                remoteCacheManager.initializeAndReconcile()
+                remoteCacheManager.cleanupLegacyCacheDirOnce(
+                    cacheDir = appContext.cacheDir,
+                    thumbnailCacheDao = database.thumbnailCacheDao(),
+                )
+            }.onFailure { error ->
+                android.util.Log.e("AppContainer", "远程分级缓存初始化失败", error)
+            }
+        }
         // 仅绑定 Room DAO 引用以支持分析阶段复用预览缓存，不触发任何原生运行时初始化
         com.renyxin.localalbum.core.image.AnalysisBitmapResolver.initialize(
             mediaDao = database.mediaDao(),
             thumbnailCacheDao = database.thumbnailCacheDao(),
             backendRegistry = storageBackendRegistry,
             shareCache = externalShareCache,
+            remoteCacheManager = remoteCacheManager,
         )
         // 启动时刷新存储统计
         modelStorageManager.refresh()
@@ -906,6 +965,44 @@ class AppContainer(context: Context) {
             volumeMountMonitor.triggerProbeNow(libraryId)
         },
         smbConnectionPool = smbConnectionPool,
+        remoteCacheManager = remoteCacheManager,
+        remoteCachePrewarmer = remoteCachePrewarmer,
+        externalVolumePreferencesStore = externalVolumePreferencesStore,
+        vectorTasteRetriever = if (editionFeatures.enableSemanticSearch) {
+            val exactIndex = com.renyxin.localalbum.core.search.ExactPagedVectorIndex(
+                embeddingDao = database.embeddingDao(),
+                decode = { emb ->
+                    com.renyxin.localalbum.core.search.EmbeddingCodec.decode(
+                        requireNotNull(emb.embeddingBlob) { "向量 BLOB 尚未建立" },
+                    )
+                },
+                cosineSimilarity = { a, b ->
+                    var dot = 0.0
+                    var normA = 0.0
+                    var normB = 0.0
+                    for (i in a.indices) {
+                        dot += (a[i] * b[i]).toDouble()
+                        normA += (a[i] * a[i]).toDouble()
+                        normB += (b[i] * b[i]).toDouble()
+                    }
+                    val denom = kotlin.math.sqrt(normA) * kotlin.math.sqrt(normB)
+                    if (denom > 0.0) (dot / denom).toFloat() else 0f
+                },
+                videoSegmentEmbeddingDao = database.videoSegmentEmbeddingDao(),
+            )
+            val compactIndex = com.renyxin.localalbum.core.search.CompactQuantizedVectorIndex(
+                embeddingDao = database.embeddingDao(),
+                fallback = exactIndex,
+                videoSegmentEmbeddingDao = database.videoSegmentEmbeddingDao(),
+            )
+            com.renyxin.localalbum.core.recommendation.DefaultVectorTasteRetriever(
+                embeddingDao = database.embeddingDao(),
+                videoSegmentEmbeddingDao = database.videoSegmentEmbeddingDao(),
+                vectorIndex = compactIndex,
+            )
+        } else {
+            com.renyxin.localalbum.core.recommendation.NoOpVectorTasteRetriever
+        },
     ).also { repo ->
         libraryPipelineCoordinator.onSnapshotPublished = {
             runCatching { repo.reloadAlbumTreeFromSnapshot() }
@@ -920,6 +1017,7 @@ class AppContainer(context: Context) {
             prefsStore = externalVolumePreferencesStore,
             isLite = editionFeatures.editionId == "lite",
             onVolumeUiRefresh = { libraryId ->
+                com.renyxin.localalbum.core.storage.PortableMediaCoilFetcher.clearNegativeCacheForLibrary(libraryId)
                 albumRepository.onExternalVolumeMounted(libraryId)
             },
             onLeaseObserved = { libraryId, lease ->
@@ -933,6 +1031,9 @@ class AppContainer(context: Context) {
             },
             stagingDirProvider = {
                 java.io.File(appContext.cacheDir, "portable_sync_staging")
+            },
+            onRemotePathsInvalidated = { paths ->
+                remoteCacheManager.invalidatePaths(paths)
             },
         )
 

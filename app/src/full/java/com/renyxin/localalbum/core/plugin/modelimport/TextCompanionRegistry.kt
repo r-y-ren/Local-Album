@@ -494,11 +494,15 @@ class TextCompanionRegistry internal constructor(
                     tokenizerJsonFile = tokenizerJson,
                     lowercase = contract.lowercase,
                     nfkcNormalize = contract.nfkcNormalize,
+                    addBosOverride = contract.addBos,
+                    padIdOverride = contract.padTokenId,
                 )
                 spModel != null && spModel.isFile -> SentencePieceTokenizer.fromModelProto(
                     modelFile = spModel,
                     lowercase = contract.lowercase,
                     nfkcNormalize = contract.nfkcNormalize,
+                    addBosOverride = contract.addBos,
+                    padIdOverride = contract.padTokenId,
                 )
                 else -> throw ModelImportException("sentencepiece 缺少模型或 tokenizer.json 文件")
             }

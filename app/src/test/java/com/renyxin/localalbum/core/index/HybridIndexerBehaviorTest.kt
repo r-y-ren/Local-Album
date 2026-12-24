@@ -351,7 +351,7 @@ class HybridIndexerBehaviorTest {
     fun `AlbumSnapshotDao patchSnapshot chunks deleteDirectories at SQL_CHUNK_SIZE 500`() = runTest {
         val deleteChunkSizes = mutableListOf<Int>()
         val dao = object : AlbumSnapshotDao() {
-            override suspend fun getDirectories(): List<AlbumSnapshotDirectoryEntity> = emptyList()
+            override suspend fun getDirectories(includeOfflineExternal: Boolean): List<AlbumSnapshotDirectoryEntity> = emptyList()
             override suspend fun getMeta(): AlbumSnapshotMetaEntity? = null
             override suspend fun deleteDirectories(directoryPaths: List<String>) {
                 deleteChunkSizes += directoryPaths.size

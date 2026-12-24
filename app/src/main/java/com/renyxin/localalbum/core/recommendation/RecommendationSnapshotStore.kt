@@ -103,6 +103,87 @@ class RecommendationSnapshotStore(private val file: File) {
         runCatching { File(file.parentFile, file.name + ".tmp").delete() }
     }
 
+    /** v2：读取双区精选推荐快照；遇旧版 v1 或损坏文件直接丢弃并清理。 */
+    fun loadDiscovery(): DiscoverySnapshotV2? {
+        if (!file.isFile) return null
+        return try {
+            val json = JSONObject(file.readText(Charsets.UTF_8))
+            if (json.optInt(KEY_VERSION) != VERSION_DISCOVERY_V2) {
+                file.delete()
+                null
+            } else {
+                val themesArr = json.optJSONArray(KEY_THEMES) ?: JSONArray()
+                val themes = (0 until themesArr.length()).mapNotNull { i ->
+                    themesArr.optJSONObject(i)?.let { obj ->
+                        val pathsArr = obj.optJSONArray(KEY_PATHS) ?: JSONArray()
+                        DiscoverySnapshotV2.ThemeSnapshotEntry(
+                            id = obj.optString(KEY_ID),
+                            title = obj.optString(KEY_TITLE),
+                            subtitle = obj.optString(KEY_SUBTITLE),
+                            category = runCatching {
+                                RecommendationCategory.valueOf(obj.optString(KEY_CATEGORY))
+                            }.getOrDefault(RecommendationCategory.TASTE_DISCOVERY),
+                            badgeLabel = obj.optString(KEY_BADGE).takeIf { it.isNotBlank() },
+                            paths = (0 until pathsArr.length()).map { pathsArr.optString(it) },
+                        )
+                    }
+                }
+                val feedArr = json.optJSONArray(KEY_FEED_PATHS) ?: JSONArray()
+                val feedPaths = (0 until feedArr.length()).map { feedArr.optString(it) }
+                DiscoverySnapshotV2(
+                    x = json.optDouble(KEY_QUAD_X, 0.0).toFloat().coerceIn(-1f, 1f),
+                    y = json.optDouble(KEY_QUAD_Y, 0.0).toFloat().coerceIn(-1f, 1f),
+                    mediaFilter = DiscoveryMediaFilter.fromPersistedValue(json.optInt(KEY_MEDIA_FILTER, 0)),
+                    hideUtilityMedia = json.optBoolean(KEY_HIDE_UTILITY, true),
+                    refreshEpoch = json.optInt(KEY_REFRESH_EPOCH, 0),
+                    savedAtMs = json.optLong(KEY_SAVED_AT, 0L),
+                    themes = themes,
+                    feedPaths = feedPaths,
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "发现推荐快照 v2 读取失败，按缺失处理", e)
+            file.delete()
+            null
+        }
+    }
+
+    /** v2：原子写入顶部主题卡与首屏/最近探索路径（最多 108 条）。 */
+    fun saveDiscovery(snapshot: DiscoverySnapshotV2) {
+        try {
+            val themesArr = JSONArray()
+            snapshot.themes.take(8).forEach { theme ->
+                themesArr.put(
+                    JSONObject()
+                        .put(KEY_ID, theme.id)
+                        .put(KEY_TITLE, theme.title)
+                        .put(KEY_SUBTITLE, theme.subtitle)
+                        .put(KEY_CATEGORY, theme.category.name)
+                        .put(KEY_BADGE, theme.badgeLabel.orEmpty())
+                        .put(KEY_PATHS, JSONArray(theme.paths.take(20))),
+                )
+            }
+            val json = JSONObject()
+                .put(KEY_VERSION, VERSION_DISCOVERY_V2)
+                .put(KEY_SAVED_AT, snapshot.savedAtMs)
+                .put(KEY_QUAD_X, snapshot.x.toDouble())
+                .put(KEY_QUAD_Y, snapshot.y.toDouble())
+                .put(KEY_MEDIA_FILTER, snapshot.mediaFilter.persistedValue)
+                .put(KEY_HIDE_UTILITY, snapshot.hideUtilityMedia)
+                .put(KEY_REFRESH_EPOCH, snapshot.refreshEpoch)
+                .put(KEY_THEMES, themesArr)
+                .put(KEY_FEED_PATHS, JSONArray(snapshot.feedPaths.take(MAX_FEED_SNAPSHOT_PATHS)))
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(json.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "发现推荐快照 v2 写入失败", e)
+        }
+    }
+
     private fun parseEntry(o: JSONObject): Entry {
         val pathsJson = o.optJSONArray(KEY_PATHS) ?: JSONArray()
         return Entry(
@@ -122,6 +203,8 @@ class RecommendationSnapshotStore(private val file: File) {
     private companion object {
         private const val TAG = "RecSnapshot"
         private const val VERSION = 1
+        private const val VERSION_DISCOVERY_V2 = 2
+        private const val MAX_FEED_SNAPSHOT_PATHS = 108
         private const val KEY_VERSION = "version"
         private const val KEY_SAVED_AT = "savedAtMs"
         private const val KEY_CURSOR = "cursor"
@@ -135,5 +218,16 @@ class RecommendationSnapshotStore(private val file: File) {
         private const val KEY_SCORE = "score"
         private const val KEY_CATEGORY = "category"
         private const val KEY_PATHS = "paths"
+        private const val KEY_QUAD_X = "quadX"
+        private const val KEY_QUAD_Y = "quadY"
+        private const val KEY_MEDIA_FILTER = "mediaFilter"
+        private const val KEY_HIDE_UTILITY = "hideUtilityMedia"
+        private const val KEY_REFRESH_EPOCH = "refreshEpoch"
+        private const val KEY_THEMES = "themes"
+        private const val KEY_FEED_PATHS = "feedPaths"
+        private const val KEY_ID = "id"
+        private const val KEY_TITLE = "title"
+        private const val KEY_SUBTITLE = "subtitle"
+        private const val KEY_BADGE = "badge"
     }
 }

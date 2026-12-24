@@ -10,6 +10,7 @@ data class DirectoryMediaQuery(
     val directoryPath: String,
     val mediaType: MediaType? = null,
     val sort: DirectoryMediaSort = DirectoryMediaSort.DATE_DESC,
+    val includeOfflineExternal: Boolean = false,
 ) {
     init {
         require(directoryPath.isNotBlank()) { "directoryPath must not be blank" }

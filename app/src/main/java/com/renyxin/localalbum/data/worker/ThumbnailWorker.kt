@@ -13,6 +13,9 @@ import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingResolver
 import com.renyxin.localalbum.core.concurrent.EnhancementResourceGate
 import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.storage.MediaLocator
+import com.renyxin.localalbum.core.storage.RemoteCacheManager
+import com.renyxin.localalbum.core.storage.SmbIoPriority
+import com.renyxin.localalbum.core.storage.SmbPriorityContext
 import com.renyxin.localalbum.core.storage.StorageBackendRegistry
 import com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
 import com.renyxin.localalbum.data.db.AppDatabase
@@ -136,6 +139,7 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
                                         database = database,
                                         mediaSource = mediaSource,
                                         storageBackendRegistry = container.storageBackendRegistry,
+                                        remoteCacheManager = container.remoteCacheManager,
                                     ).also { outcome ->
                                         if (outcome is PreparedOutcome.ReadyToPublish && outcome.installedOwnedPath != null) {
                                             readyToCleanupOnAbort.add(outcome)
@@ -340,6 +344,7 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
         database: AppDatabase,
         mediaSource: MediaSource,
         storageBackendRegistry: StorageBackendRegistry? = null,
+        remoteCacheManager: RemoteCacheManager? = null,
     ): PreparedOutcome {
         val taskStartedAt = SystemClock.elapsedRealtime()
         var decodeMs = 0L
@@ -360,8 +365,35 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
             logTaskTiming(laneId, task, taskStartedAt, decodeMs, encodeMs, installMs, 0L, "superseded")
             return PreparedOutcome.Superseded
         }
+        val isExternal = MediaLocator.isExternalPath(identity.canonicalPath)
+        if (isExternal && remoteCacheManager != null) {
+            val l2Existing = remoteCacheManager.getCachedThumb(identity.canonicalPath, identity.sizeClass)
+            if (l2Existing != null && l2Existing.isFile && l2Existing.length() > 0L) {
+                val timestamp = System.currentTimeMillis()
+                return PreparedOutcome.ReadyToPublish(
+                    task = task,
+                    cacheEntry = ThumbnailCacheEntryEntity(
+                        filePath = identity.canonicalPath,
+                        mediaType = identity.mediaType,
+                        sourceVersion = identity.sourceVersion,
+                        sizeClass = identity.sizeClass,
+                        formatVersion = identity.formatVersion,
+                        path = l2Existing.absolutePath,
+                        byteSize = l2Existing.length(),
+                        lastAccessAt = timestamp,
+                        createdAt = timestamp,
+                    ),
+                    installedOwnedPath = null,
+                    startedAtElapsedMs = taskStartedAt,
+                    decodeMs = 0L,
+                    encodeMs = 0L,
+                    installMs = 0L,
+                    outcomeTag = "remote_l2_hit",
+                )
+            }
+        }
         val cacheDao = database.thumbnailCacheDao()
-        val existing = cacheDao.getReadyExact(
+        val existing = if (isExternal) null else cacheDao.getReadyExact(
             identity.canonicalPath,identity.mediaType,identity.sourceVersion,
             identity.sizeClass,identity.formatVersion,
         )
@@ -380,22 +412,29 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
         val publicationNonce = UUID.randomUUID().toString()
         var staged: String? = null
         var installed: String? = null
-        val generationResult = if (MediaLocator.isExternalPath(identity.canonicalPath)) {
+        val generationResult = if (isExternal) {
             val pair = storageBackendRegistry?.getForExternalPath(identity.canonicalPath)
             if (pair == null) {
                 logTaskTiming(laneId, task, taskStartedAt, decodeMs, encodeMs, installMs, 0L, "external_backend_unavailable")
                 return PreparedOutcome.Failed(task, TaskFailure("external_backend_unavailable", isPermanent = false))
             }
-            mediaSource.generateExternalThumbnailResult(
-                backend = pair.first,
-                relPath = pair.second,
-                mediaKey = media.mediaKey,
-                type = MediaType.valueOf(identity.mediaType),
-                identity = identity,
-                taskId = task.taskId,
-                leaseToken = leaseToken,
-                publicationNonce = publicationNonce,
-            )
+            withContext(SmbPriorityContext(SmbIoPriority.BACKGROUND)) {
+                mediaSource.generateExternalThumbnailResult(
+                    backend = pair.first,
+                    relPath = pair.second,
+                    mediaKey = media.mediaKey,
+                    type = MediaType.valueOf(identity.mediaType),
+                    identity = identity,
+                    taskId = task.taskId,
+                    leaseToken = leaseToken,
+                    publicationNonce = publicationNonce,
+                    onDownloadedOriginal = remoteCacheManager?.let { manager ->
+                        { tmp, size, mtime ->
+                            manager.promoteOriginalFile(identity.canonicalPath, tmp, size, mtime)
+                        }
+                    },
+                )
+            }
         } else {
             var localResult = mediaSource.generateThumbnailResult(
                 file = File(identity.canonicalPath),
@@ -435,6 +474,38 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
             encodeMs = generated.encodeMs
             staged = generated.stagedPath
             val installStartedAt = SystemClock.elapsedRealtime()
+            if (isExternal && remoteCacheManager != null) {
+                val saved = remoteCacheManager.putThumbFile(
+                    extPath = identity.canonicalPath,
+                    sizeClass = identity.sizeClass,
+                    sourceFile = File(generated.stagedPath),
+                    moveIfPossible = true,
+                    remoteSize = generated.signatureAfter.fileSize,
+                    remoteModifiedAtMs = generated.signatureAfter.modifiedAtMs,
+                ) ?: error("remote_l2_install_failed")
+                installMs = SystemClock.elapsedRealtime() - installStartedAt
+                val timestamp = System.currentTimeMillis()
+                return PreparedOutcome.ReadyToPublish(
+                    task = task,
+                    cacheEntry = ThumbnailCacheEntryEntity(
+                        filePath = identity.canonicalPath,
+                        mediaType = identity.mediaType,
+                        sourceVersion = identity.sourceVersion,
+                        sizeClass = identity.sizeClass,
+                        formatVersion = identity.formatVersion,
+                        path = saved.absolutePath,
+                        byteSize = saved.length(),
+                        lastAccessAt = timestamp,
+                        createdAt = timestamp,
+                    ),
+                    installedOwnedPath = null,
+                    startedAtElapsedMs = taskStartedAt,
+                    decodeMs = decodeMs,
+                    encodeMs = encodeMs,
+                    installMs = installMs,
+                    outcomeTag = "remote_l2_ok",
+                )
+            }
             installed = mediaSource.installGeneratedThumbnail(
                 generated.stagedPath,identity,task.taskId,leaseToken,publicationNonce,
             ) ?: error("atomic_install_failed")

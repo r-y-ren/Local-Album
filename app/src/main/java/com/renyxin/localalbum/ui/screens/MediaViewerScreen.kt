@@ -16,6 +16,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -41,7 +42,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.ThumbDownOffAlt
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -140,7 +143,12 @@ import com.renyxin.localalbum.core.model.MediaType
 import com.renyxin.localalbum.core.storage.ExternalShareCache
 import com.renyxin.localalbum.core.storage.MediaCoilModel
 import com.renyxin.localalbum.core.storage.MediaLocator
+import com.renyxin.localalbum.core.storage.RemoteCacheManager
+import com.renyxin.localalbum.core.storage.RemoteMediaOfflineUncachedException
+import com.renyxin.localalbum.core.storage.RemoteVideoCache
 import com.renyxin.localalbum.core.storage.SeekableStorageDataSource
+import com.renyxin.localalbum.core.storage.SmbIoPriority
+import com.renyxin.localalbum.core.storage.SmbPriorityContext
 import com.renyxin.localalbum.core.storage.StorageBackendRegistry
 import com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
 import com.renyxin.localalbum.data.db.entity.UserTagEntity
@@ -158,6 +166,29 @@ import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+
+internal data class ViewerVisitTelemetry(
+    val rawDwellMs: Long,
+    val zoomed: Boolean,
+    val videoWatchRatio: Float,
+)
+
+internal fun computeVisitTelemetry(
+    enteredAtMs: Long,
+    exitedAtMs: Long,
+    maxScale: Float,
+    videoPositionMs: Long,
+    videoDurationMs: Long,
+): ViewerVisitTelemetry {
+    val dwell = (exitedAtMs - enteredAtMs).coerceAtLeast(0L)
+    val zoomed = maxScale > 1.5f
+    val ratio = if (videoDurationMs > 0L) {
+        (videoPositionMs.toFloat() / videoDurationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    return ViewerVisitTelemetry(rawDwellMs = dwell, zoomed = zoomed, videoWatchRatio = ratio)
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @androidx.compose.foundation.ExperimentalFoundationApi
@@ -181,6 +212,12 @@ fun MediaViewerScreen(
     onFilterByTag: ((tagId: Long) -> Unit)? = null,
     storageBackendRegistry: StorageBackendRegistry? = null,
     externalShareCache: ExternalShareCache? = null,
+    remoteCacheManager: RemoteCacheManager? = null,
+    remoteVideoCache: RemoteVideoCache? = null,
+    onRetryVolumeConnect: ((String) -> Unit)? = null,
+    onRecordVisit: ((filePath: String, rawDwellMs: Long, videoWatchRatio: Float, zoomed: Boolean) -> Unit)? = null,
+    onDislikeMedia: ((String) -> Unit)? = null,
+    onUndoDislikeMedia: ((String) -> Unit)? = null,
     initialSeekMs: Long? = null,
     loadVideoMarkers: (suspend (String) -> List<VideoTimelineMarker>)? = null,
     onVideoSeekTo: ((Long) -> Unit)? = null,
@@ -189,6 +226,13 @@ fun MediaViewerScreen(
     val appContainer = (LocalContext.current.applicationContext as? LocalAlbumApplication)?.container
     val resolvedBackendRegistry = storageBackendRegistry ?: appContainer?.storageBackendRegistry
     val resolvedShareCache = externalShareCache ?: appContainer?.externalShareCache
+    val resolvedRemoteCache = remoteCacheManager ?: appContainer?.remoteCacheManager
+    val resolvedVideoCache = remoteVideoCache ?: appContainer?.remoteVideoCache
+    val resolvedThumbPackStore = appContainer?.thumbPackStore
+    val backendOnlineVersion by (resolvedBackendRegistry?.onlineVersion?.collectAsStateWithLifecycle()
+        ?: remember { mutableIntStateOf(0) })
+    val packRevision by (resolvedThumbPackStore?.revision?.collectAsStateWithLifecycle()
+        ?: remember { mutableIntStateOf(0) })
     val mediaItems = mediaPaging.collectAsLazyPagingItems()
     var hadMediaItems by remember(initialPath) { mutableStateOf(false) }
     LaunchedEffect(mediaItems.itemCount) {
@@ -266,10 +310,91 @@ fun MediaViewerScreen(
     val safeCurrentPage = pagerState.currentPage.coerceIn(0, (mediaItems.itemCount - 1).coerceAtLeast(0))
     val currentItem = mediaItems[safeCurrentPage]
     val latestCurrentPath = rememberUpdatedState(currentItem?.filePath)
+
+    // 静默本地浏览信号采集（提升至根作用域，避免显隐 chrome 误触发 onDispose）
+    val activeVisitPath = currentItem?.filePath
+    var visitMaxScale by remember(activeVisitPath) { mutableStateOf(1f) }
+    var visitVideoPos by remember(activeVisitPath) { mutableStateOf(0L) }
+    var visitVideoDur by remember(activeVisitPath) { mutableStateOf(currentItem?.durationMs ?: 0L) }
+    val visitEnteredAtMs = remember(activeVisitPath) { System.currentTimeMillis() }
+    val latestOnRecordVisit = rememberUpdatedState(onRecordVisit)
+    DisposableEffect(activeVisitPath) {
+        onDispose {
+            val path = activeVisitPath ?: return@onDispose
+            val cb = latestOnRecordVisit.value ?: return@onDispose
+            val t = computeVisitTelemetry(
+                enteredAtMs = visitEnteredAtMs,
+                exitedAtMs = System.currentTimeMillis(),
+                maxScale = visitMaxScale,
+                videoPositionMs = visitVideoPos,
+                videoDurationMs = visitVideoDur,
+            )
+            cb(path, t.rawDwellMs, t.videoWatchRatio, t.zoomed)
+        }
+    }
     var resolvedPreviewPath by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(currentItem?.filePath, currentItem?.modifiedAt, currentItem?.fileSize) {
+    LaunchedEffect(currentItem?.filePath, currentItem?.modifiedAt, currentItem?.fileSize, backendOnlineVersion, packRevision) {
         resolvedPreviewPath = null
-        resolvedPreviewPath = currentItem?.let { resolvePreview(it) }
+        resolvedPreviewPath = currentItem?.let { item ->
+            if (MediaLocator.isExternalPath(item.filePath) && resolvedRemoteCache != null) {
+                resolvedRemoteCache.getCachedThumb(item.filePath, ThumbnailIdentity.SIZE_PREVIEW)?.absolutePath
+                    ?: resolvedRemoteCache.getCachedThumb(item.filePath, ThumbnailIdentity.SIZE_GRID)?.absolutePath
+                    ?: run {
+                        val parts = MediaLocator.parseExternalPath(item.filePath)
+                        val hasPack = if (parts != null && resolvedThumbPackStore != null) {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                val mk = item.mediaKey?.takeIf { it.isNotBlank() }
+                                    ?: com.renyxin.localalbum.core.storage.PortableMediaCoilFetcher.getCachedMediaKey(item.filePath)
+                                    ?: appContainer?.database?.mediaDao()?.getMediaKeyByFilePath(item.filePath)
+                                mk != null && resolvedThumbPackStore.hasLocalThumb(parts.libraryId, "grid", mk)
+                            }
+                        } else {
+                            false
+                        }
+                        if (hasPack) item.filePath else resolvePreview(item)
+                    }
+            } else {
+                resolvePreview(item)
+            }
+        }
+    }
+
+    // Viewer adjacent prefetch: ±2 images (preview + original <= 32 MiB) & ±1 videos (header + trailing moov)
+    LaunchedEffect(safeCurrentPage, mediaItems.itemCount, resolvedRemoteCache, resolvedVideoCache, resolvedBackendRegistry) {
+        val registry = resolvedBackendRegistry ?: return@LaunchedEffect
+        if (resolvedRemoteCache == null && resolvedVideoCache == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(120L)
+        val offsets = listOf(1, -1, 2, -2)
+        for (offset in offsets) {
+            val targetIdx = safeCurrentPage + offset
+            if (targetIdx !in 0 until mediaItems.itemCount) continue
+            val neighbor = mediaItems.peek(targetIdx) ?: continue
+            val parts = MediaLocator.parseExternalPath(neighbor.filePath) ?: continue
+            if (registry.getBackend(parts.libraryId) == null) continue
+            if (neighbor.type == MediaType.IMAGE && resolvedRemoteCache != null) {
+                if (neighbor.fileSize in 1L..VIEWER_PREFETCH_MAX_IMAGE_BYTES) {
+                    launch(kotlinx.coroutines.Dispatchers.IO + SmbPriorityContext(SmbIoPriority.PREFETCH)) {
+                        runCatching {
+                            resolvedRemoteCache.getOrFetchOriginal(
+                                extPath = neighbor.filePath,
+                                interactive = false,
+                                priority = SmbIoPriority.PREFETCH,
+                            )
+                        }
+                    }
+                }
+            } else if (neighbor.type == MediaType.VIDEO && kotlin.math.abs(offset) == 1 && resolvedVideoCache != null) {
+                launch(kotlinx.coroutines.Dispatchers.IO + SmbPriorityContext(SmbIoPriority.PREFETCH)) {
+                    runCatching {
+                        resolvedVideoCache.prefetchHeader(
+                            extPath = neighbor.filePath,
+                            fileSize = neighbor.fileSize,
+                            backendRegistry = registry,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // Delete confirmation dialog
@@ -366,11 +491,11 @@ fun MediaViewerScreen(
         )
     }
 
-    // 找相似（以图搜图）对话框
+    // 找相似（以图/视频搜相似）对话框
     if (showSimilarDialog && currentItem != null) {
         AlertDialog(
             onDismissRequest = { showSimilarDialog = false },
-            title = { Text("相似照片") },
+            title = { Text("相似内容") },
             text = {
                 Box(modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 420.dp)) {
                     when {
@@ -381,12 +506,12 @@ fun MediaViewerScreen(
                             ) {
                                 CircularProgressIndicator()
                                 Spacer(Modifier.height(LocalAlbumSpacing.Medium))
-                                Text("正在检索语义相似图片…", style = MaterialTheme.typography.bodySmall)
+                                Text("正在检索语义相似内容…", style = MaterialTheme.typography.bodySmall)
                             }
                         }
                         similarItems.isEmpty() -> {
                             Text(
-                                "未找到相似照片（可能当前图片尚未建立语义向量索引）。",
+                                "暂无相似内容或该媒体尚未建立语义向量。",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.align(Alignment.Center),
@@ -445,9 +570,15 @@ fun MediaViewerScreen(
         LaunchedEffect(item.filePath) {
             if (item.type == MediaType.IMAGE) {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    exifInfo = ExifExtractor.extractFromPath(item.filePath, resolvedBackendRegistry)
+                    val localCachedPath = if (MediaLocator.isExternalPath(item.filePath)) {
+                        resolvedRemoteCache?.getCachedOriginal(item.filePath, interactive = false)?.absolutePath
+                    } else {
+                        null
+                    }
+                    val exifTarget = localCachedPath ?: item.filePath
+                    exifInfo = ExifExtractor.extractFromPath(exifTarget, resolvedBackendRegistry)
                     if (item.aigcPrompt.isNullOrBlank() && item.aigcModel.isNullOrBlank()) {
-                        liveAigc = AigcMetadataExtractor.extractFromPath(item.filePath, resolvedBackendRegistry)
+                        liveAigc = AigcMetadataExtractor.extractFromPath(exifTarget, resolvedBackendRegistry)
                     }
                 }
             } else {
@@ -826,57 +957,140 @@ fun MediaViewerScreen(
         ) { page ->
             val item = mediaItems[page] ?: return@HorizontalPager
             when (item.type) {
-                MediaType.IMAGE -> ZoomableImageContent(
-                    sources = viewerImageSources(
-                        originalPath = item.filePath,
-                        previewPath = resolvedPreviewPath.takeIf { page == pagerState.currentPage },
-                    ),
-                    dismissOffset = dismissOffset.value,
-                    onTap = { showOverlay = !showOverlay },
-                    onVerticalDrag = { delta ->
-                        coroutineScope.launch {
-                            dismissOffset.snapTo(dismissOffset.value + delta)
+                MediaType.IMAGE -> {
+                    val parts = MediaLocator.parseExternalPath(item.filePath)
+                    val isExtOffline = remember(item.filePath, backendOnlineVersion, resolvedBackendRegistry) {
+                        parts != null && resolvedBackendRegistry?.getBackend(parts.libraryId) == null
+                    }
+                    val hasCachedOriginal = remember(item.filePath, isExtOffline, resolvedRemoteCache) {
+                        if (isExtOffline) {
+                            resolvedRemoteCache?.getCachedOriginal(item.filePath, interactive = false) != null
+                        } else {
+                            false
                         }
-                    },
-                    onVerticalDragEnd = {
-                        coroutineScope.launch {
-                            if (abs(dismissOffset.value) > dismissThreshold) {
-                                val direction = if (dismissOffset.value > 0) 1f else -1f
-                                dismissOffset.animateTo(
-                                    direction * screenHeight,
-                                    spring(),
-                                )
-                                onBack()
-                            } else {
+                    }
+                    val cachedPreviewFile = remember(item.filePath, isExtOffline, hasCachedOriginal, resolvedRemoteCache) {
+                        if (isExtOffline && !hasCachedOriginal) {
+                            resolvedRemoteCache?.getCachedThumb(item.filePath, ThumbnailIdentity.SIZE_PREVIEW)
+                                ?: resolvedRemoteCache?.getCachedThumb(item.filePath, ThumbnailIdentity.SIZE_GRID)
+                        } else {
+                            null
+                        }
+                    }
+                    var hasPackGridThumb by remember(item.filePath, packRevision) { mutableStateOf(false) }
+                    LaunchedEffect(item.filePath, parts?.libraryId, packRevision, resolvedThumbPackStore) {
+                        hasPackGridThumb = if (parts != null && resolvedThumbPackStore != null) {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                val mk = item.mediaKey?.takeIf { it.isNotBlank() }
+                                    ?: com.renyxin.localalbum.core.storage.PortableMediaCoilFetcher.getCachedMediaKey(item.filePath)
+                                    ?: appContainer?.database?.mediaDao()?.getMediaKeyByFilePath(item.filePath)
+                                mk != null && resolvedThumbPackStore.hasLocalThumb(parts.libraryId, "grid", mk)
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    val offlineState = resolveOfflineViewerState(
+                        isExternal = parts != null,
+                        isVideo = false,
+                        isVolumeOnline = !isExtOffline,
+                        hasCachedOriginal = hasCachedOriginal,
+                        hasCachedPreview = cachedPreviewFile != null || hasPackGridThumb,
+                        cachedVideoBytes = 0L,
+                    )
+                    val retryAction = parts?.libraryId?.let { libId ->
+                        onRetryVolumeConnect?.let { cb -> { cb(libId) } }
+                    }
+                    ZoomableImageContent(
+                        sources = viewerImageSources(
+                            originalPath = item.filePath,
+                            previewPath = resolvedPreviewPath.takeIf { page == pagerState.currentPage },
+                        ),
+                        offlineState = offlineState,
+                        offlinePreviewPath = cachedPreviewFile?.absolutePath,
+                        hasPackPreviewFallback = hasPackGridThumb,
+                        fileName = item.fileName,
+                        onRetryConnect = retryAction,
+                        onScaleChanged = { scale ->
+                            if (page == pagerState.currentPage && scale > visitMaxScale) {
+                                visitMaxScale = scale
+                            }
+                        },
+                        dismissOffset = dismissOffset.value,
+                        onTap = { showOverlay = !showOverlay },
+                        onVerticalDrag = { delta ->
+                            coroutineScope.launch {
+                                dismissOffset.snapTo(dismissOffset.value + delta)
+                            }
+                        },
+                        onVerticalDragEnd = {
+                            coroutineScope.launch {
+                                if (abs(dismissOffset.value) > dismissThreshold) {
+                                    val direction = if (dismissOffset.value > 0) 1f else -1f
+                                    dismissOffset.animateTo(
+                                        direction * screenHeight,
+                                        spring(),
+                                    )
+                                    onBack()
+                                } else {
+                                    dismissOffset.animateTo(0f, spring())
+                                }
+                            }
+                        },
+                        onVerticalDragCancel = {
+                            coroutineScope.launch {
                                 dismissOffset.animateTo(0f, spring())
                             }
+                        },
+                    )
+                }
+                MediaType.VIDEO -> {
+                    val parts = MediaLocator.parseExternalPath(item.filePath)
+                    val isExtOffline = remember(item.filePath, backendOnlineVersion, resolvedBackendRegistry) {
+                        parts != null && resolvedBackendRegistry?.getBackend(parts.libraryId) == null
+                    }
+                    val cachedVideoBytes = remember(item.filePath, isExtOffline, item.fileSize, resolvedVideoCache) {
+                        if (isExtOffline && resolvedVideoCache != null) {
+                            resolvedVideoCache.getCachedBytes(item.filePath, item.fileSize)
+                        } else {
+                            0L
                         }
-                    },
-                    onVerticalDragCancel = {
-                        coroutineScope.launch {
-                            dismissOffset.animateTo(0f, spring())
-                        }
-                    },
-                )
-                MediaType.VIDEO -> VideoContent(
-                    filePath = item.filePath,
-                    durationMs = item.durationMs,
-                    isCurrentPage = (page == pagerState.currentPage),
-                    chromeVisible = showOverlay,
-                    onShowChrome = { showOverlay = true },
-                    onToggleChrome = { showOverlay = !showOverlay },
-                    onChromeAutoHide = { showOverlay = false },
-                    onPlaybackActiveChanged = { videoPlaybackActive = it },
-                    storageBackendRegistry = resolvedBackendRegistry,
-                    initialSeekMs = initialSeekMs?.takeIf { it >= 0L && item.filePath == initialPath },
-                    loadVideoMarkers = loadVideoMarkers,
-                    onSeekTo = onVideoSeekTo,
-                    keepChromeOpen = sharingPath != null ||
-                        showDeleteConfirm ||
-                        showExifDialog ||
-                        showOcrDialog ||
-                        showSimilarDialog,
-                )
+                    }
+                    val retryAction = parts?.libraryId?.let { libId ->
+                        onRetryVolumeConnect?.let { cb -> { cb(libId) } }
+                    }
+                    VideoContent(
+                        filePath = item.filePath,
+                        durationMs = item.durationMs,
+                        fileSizeBytes = item.fileSize,
+                        isCurrentPage = (page == pagerState.currentPage),
+                        chromeVisible = showOverlay,
+                        onShowChrome = { showOverlay = true },
+                        onToggleChrome = { showOverlay = !showOverlay },
+                        onChromeAutoHide = { showOverlay = false },
+                        onPlaybackActiveChanged = { videoPlaybackActive = it },
+                        storageBackendRegistry = resolvedBackendRegistry,
+                        remoteVideoCache = resolvedVideoCache,
+                        onVideoCacheChanged = { resolvedRemoteCache?.notifyExternalWayChanged() },
+                        isVolumeOffline = isExtOffline,
+                        cachedVideoBytes = cachedVideoBytes,
+                        onRetryConnect = retryAction,
+                        initialSeekMs = initialSeekMs?.takeIf { it >= 0L && item.filePath == initialPath },
+                        loadVideoMarkers = loadVideoMarkers,
+                        onSeekTo = onVideoSeekTo,
+                        onProgressReported = { pos, dur ->
+                            if (page == pagerState.currentPage) {
+                                if (pos > visitVideoPos) visitVideoPos = pos
+                                if (dur > 0L) visitVideoDur = dur
+                            }
+                        },
+                        keepChromeOpen = sharingPath != null ||
+                            showDeleteConfirm ||
+                            showExifDialog ||
+                            showOcrDialog ||
+                            showSimilarDialog,
+                    )
+                }
             }
         }
 
@@ -907,8 +1121,20 @@ fun MediaViewerScreen(
                     // 按需提取文字（Live Text）按钮
                     if (currentItem.type == MediaType.IMAGE && onRecognizeOcr != null) {
                         IconButton(onClick = {
-                            showOcrDialog = true
                             val cached = currentItem.ocrText?.takeIf { it.isNotBlank() }
+                            val parts = MediaLocator.parseExternalPath(currentItem.filePath)
+                            val isExtOffline = parts != null &&
+                                resolvedBackendRegistry?.getBackend(parts.libraryId) == null
+                            val hasCachedOrig = resolvedShareCache?.getCachedIfPresent(currentItem.filePath) != null
+                            if (isExtOffline && cached == null && !hasCachedOrig) {
+                                Toast.makeText(
+                                    context,
+                                    "远程存储已离线，原图尚未缓存，暂无法离线识别文字",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                return@IconButton
+                            }
+                            showOcrDialog = true
                             if (cached != null) {
                                 ocrLiveText = cached
                                 ocrLoading = false
@@ -932,8 +1158,8 @@ fun MediaViewerScreen(
                             )
                         }
                     }
-                    // 找相似（以图搜图）按钮（仅图片支持语义相似度检索）
-                    if (currentItem.type == MediaType.IMAGE && onFindSimilar != null) {
+                    // 找相似（以图/视频搜相似）按钮
+                    if ((currentItem.type == MediaType.IMAGE || currentItem.type == MediaType.VIDEO) && onFindSimilar != null) {
                         IconButton(onClick = {
                             showSimilarDialog = true
                             similarItems = emptyList()
@@ -954,6 +1180,20 @@ fun MediaViewerScreen(
                             )
                         }
                     }
+                    // 少推此类（本地负反馈）
+                    if (onDislikeMedia != null) {
+                        IconButton(onClick = {
+                            val targetPath = currentItem.filePath
+                            onDislikeMedia(targetPath)
+                            Toast.makeText(context, "已减少推荐此类内容", Toast.LENGTH_SHORT).show()
+                        }) {
+                            Icon(
+                                Icons.Default.ThumbDownOffAlt,
+                                contentDescription = "少推此类",
+                                tint = Color.White,
+                            )
+                        }
+                    }
                     // Share button
                     val isSharingCurrent = sharingPath != null
                     IconButton(
@@ -962,9 +1202,20 @@ fun MediaViewerScreen(
                             val targetPath = currentItem.filePath
                             val targetType = currentItem.type
                             if (MediaLocator.isExternalPath(targetPath)) {
+                                val parts = MediaLocator.parseExternalPath(targetPath)
+                                val isExtOffline = parts != null &&
+                                    resolvedBackendRegistry?.getBackend(parts.libraryId) == null
                                 val cache = resolvedShareCache
                                 if (cache == null) {
                                     Toast.makeText(context, "无法生成分享链接", Toast.LENGTH_SHORT).show()
+                                    return@IconButton
+                                }
+                                if (isExtOffline && cache.getCachedIfPresent(targetPath) == null) {
+                                    Toast.makeText(
+                                        context,
+                                        "远程存储已离线，原图尚未缓存，暂无法分享",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
                                     return@IconButton
                                 }
                                 sharingPath = targetPath
@@ -1137,14 +1388,27 @@ fun MediaViewerScreen(
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
+                            val currentParts = MediaLocator.parseExternalPath(currentItem.filePath)
+                            val isCurrentExtOffline = currentParts != null &&
+                                resolvedBackendRegistry?.getBackend(currentParts.libraryId) == null
                             IconButton(
-                                onClick = { showDeleteConfirm = true },
+                                onClick = {
+                                    if (isCurrentExtOffline) {
+                                        Toast.makeText(
+                                            context,
+                                            "远程存储已离线，连接后才能删除远程文件",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    } else {
+                                        showDeleteConfirm = true
+                                    }
+                                },
                                 modifier = Modifier.size(LocalAlbumTouchTarget.MinSize),
                             ) {
                                 Icon(
                                     Icons.Default.Delete,
                                     contentDescription = "删除",
-                                    tint = Color.White.copy(alpha = 0.7f),
+                                    tint = Color.White.copy(alpha = if (isCurrentExtOffline) 0.35f else 0.7f),
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
@@ -1184,6 +1448,38 @@ internal fun viewerImageSources(originalPath: String, previewPath: String?): Vie
         originalPath = originalPath,
     )
 
+internal enum class OfflineViewerState {
+    ONLINE,
+    OFFLINE_ORIGINAL_CACHED,
+    OFFLINE_PREVIEW_ONLY,
+    OFFLINE_UNCACHED,
+    OFFLINE_VIDEO_CACHED,
+    OFFLINE_VIDEO_UNCACHED,
+}
+
+internal fun resolveOfflineViewerState(
+    isExternal: Boolean,
+    isVideo: Boolean,
+    isVolumeOnline: Boolean,
+    hasCachedOriginal: Boolean,
+    hasCachedPreview: Boolean,
+    cachedVideoBytes: Long,
+): OfflineViewerState {
+    if (!isExternal || isVolumeOnline) return OfflineViewerState.ONLINE
+    return if (isVideo) {
+        if (cachedVideoBytes > 0L) OfflineViewerState.OFFLINE_VIDEO_CACHED
+        else OfflineViewerState.OFFLINE_VIDEO_UNCACHED
+    } else {
+        when {
+            hasCachedOriginal -> OfflineViewerState.OFFLINE_ORIGINAL_CACHED
+            hasCachedPreview -> OfflineViewerState.OFFLINE_PREVIEW_ONLY
+            else -> OfflineViewerState.OFFLINE_UNCACHED
+        }
+    }
+}
+
+private const val VIEWER_PREFETCH_MAX_IMAGE_BYTES = 32L * 1024L * 1024L
+
 @Composable
 private fun ZoomableImageContent(
     sources: ViewerImageSources,
@@ -1192,6 +1488,12 @@ private fun ZoomableImageContent(
     onVerticalDrag: (Float) -> Unit,
     onVerticalDragEnd: () -> Unit,
     onVerticalDragCancel: () -> Unit,
+    offlineState: OfflineViewerState = OfflineViewerState.ONLINE,
+    offlinePreviewPath: String? = null,
+    hasPackPreviewFallback: Boolean = false,
+    fileName: String = "",
+    onRetryConnect: (() -> Unit)? = null,
+    onScaleChanged: (Float) -> Unit = {},
 ) {
     // telephoto（me.saket.telephoto:zoomable-image-coil）同时提供质心锚定捏合/定点双击缩放与
     // 基于 BitmapRegionDecoder 的分块子采样（SubSamplingImage）：超清原图、长条漫画与 16-bit PNG
@@ -1199,18 +1501,47 @@ private fun ZoomableImageContent(
     val context = LocalContext.current
     val zoomableState = rememberZoomableState()
     val imageState = rememberZoomableImageState(zoomableState)
-    val originalRequest = remember(sources.originalPath) {
+    val latestOnScaleChanged = rememberUpdatedState(onScaleChanged)
+    LaunchedEffect(zoomableState.zoomFraction) {
+        val fraction = zoomableState.zoomFraction ?: 0f
+        latestOnScaleChanged.value(1f + fraction * 3f)
+    }
+    val effectiveMainPath = if (offlineState == OfflineViewerState.OFFLINE_PREVIEW_ONLY && offlinePreviewPath != null) {
+        offlinePreviewPath
+    } else {
+        sources.originalPath
+    }
+    val originalRequest = remember(effectiveMainPath, offlineState, offlinePreviewPath, hasPackPreviewFallback) {
+        val usePackGrid = offlineState == OfflineViewerState.OFFLINE_PREVIEW_ONLY &&
+            offlinePreviewPath == null &&
+            hasPackPreviewFallback &&
+            MediaLocator.isExternalPath(effectiveMainPath)
         ImageRequest.Builder(context)
-            .data(MediaCoilModel.forPath(sources.originalPath, MediaCoilModel.SIZE_ORIGINAL))
+            .data(
+                when {
+                    effectiveMainPath == offlinePreviewPath && !MediaLocator.isExternalPath(effectiveMainPath) ->
+                        File(effectiveMainPath)
+                    usePackGrid ->
+                        MediaCoilModel.forPath(effectiveMainPath, ThumbnailIdentity.SIZE_GRID)
+                    else ->
+                        MediaCoilModel.forPath(effectiveMainPath, MediaCoilModel.SIZE_ORIGINAL)
+                },
+            )
             // 查看器大图禁用 RGB_565 降色，确保色彩精度与分块子采样一致性
             .allowRgb565(false)
             .build()
     }
-    val previewRequest = remember(sources.previewPlaceholderPath) {
-        sources.previewPlaceholderPath?.let { path ->
-            ImageRequest.Builder(context)
-                .data(MediaCoilModel.forPath(path, ThumbnailIdentity.SIZE_PREVIEW))
+    val previewRequest = remember(sources.previewPlaceholderPath, sources.originalPath, hasPackPreviewFallback) {
+        val placeholder = sources.previewPlaceholderPath
+        when {
+            placeholder != null -> ImageRequest.Builder(context)
+                .data(MediaCoilModel.forPath(placeholder, ThumbnailIdentity.SIZE_PREVIEW))
                 .build()
+            hasPackPreviewFallback && MediaLocator.isExternalPath(sources.originalPath) ->
+                ImageRequest.Builder(context)
+                    .data(MediaCoilModel.forPath(sources.originalPath, ThumbnailIdentity.SIZE_GRID))
+                    .build()
+            else -> null
         }
     }
 
@@ -1272,23 +1603,102 @@ private fun ZoomableImageContent(
                     translationY = if (!zoomed) dismissOffset else 0f
                 },
         ) {
-            // 已有预览缓存时先显示为底层占位；待 ZoomableAsyncImage 首帧绘制后撤除占位，避免双层绘制与黑屏
-            if (previewRequest != null && !imageState.isImageDisplayed) {
-                AsyncImage(
-                    model = previewRequest,
+            if (offlineState == OfflineViewerState.OFFLINE_UNCACHED) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable(onClick = onTap),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CloudOff,
+                            contentDescription = "离线未缓存",
+                            tint = Color.White.copy(alpha = 0.72f),
+                            modifier = Modifier.size(48.dp),
+                        )
+                        if (fileName.isNotBlank()) {
+                            Text(
+                                text = fileName,
+                                color = Color.White.copy(alpha = 0.9f),
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = "远程存储已离线，该图片尚未缓存到本地",
+                            color = Color.White.copy(alpha = 0.8f),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = "连接远程存储后即可查看原图",
+                            color = Color.White.copy(alpha = 0.58f),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        if (onRetryConnect != null) {
+                            Spacer(Modifier.height(4.dp))
+                            TextButton(onClick = onRetryConnect) {
+                                Text("重新检测连接", color = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                    }
+                }
+            } else {
+                // 已有预览缓存时先显示为底层占位；待 ZoomableAsyncImage 首帧绘制后撤除占位，避免双层绘制与黑屏
+                if (previewRequest != null && !imageState.isImageDisplayed) {
+                    AsyncImage(
+                        model = previewRequest,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Fit,
+                    )
+                }
+                ZoomableAsyncImage(
+                    model = originalRequest,
                     contentDescription = null,
+                    state = imageState,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Fit,
+                    onClick = { onTap() },
                 )
+                if (offlineState == OfflineViewerState.OFFLINE_PREVIEW_ONLY) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 72.dp, start = 16.dp, end = 16.dp)
+                            .background(Color.Black.copy(alpha = 0.68f), RoundedCornerShape(20.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CloudOff,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "远程存储已离线 · 当前为本地缓存预览，原图尚未缓存",
+                            color = Color.White.copy(alpha = 0.9f),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 2,
+                        )
+                        if (onRetryConnect != null) {
+                            TextButton(
+                                onClick = onRetryConnect,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) {
+                                Text("重试连接", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
             }
-            ZoomableAsyncImage(
-                model = originalRequest,
-                contentDescription = null,
-                state = imageState,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Fit,
-                onClick = { onTap() },
-            )
         }
     }
 }
@@ -1305,13 +1715,22 @@ internal fun VideoContent(
     onChromeAutoHide: () -> Unit,
     onPlaybackActiveChanged: (Boolean) -> Unit,
     storageBackendRegistry: StorageBackendRegistry? = null,
+    remoteVideoCache: RemoteVideoCache? = null,
+    onVideoCacheChanged: (() -> Unit)? = null,
+    fileSizeBytes: Long = 0L,
+    isVolumeOffline: Boolean = false,
+    cachedVideoBytes: Long = 0L,
+    onRetryConnect: (() -> Unit)? = null,
     initialSeekMs: Long? = null,
     loadVideoMarkers: (suspend (String) -> List<VideoTimelineMarker>)? = null,
     onSeekTo: ((Long) -> Unit)? = null,
+    onProgressReported: (positionMs: Long, durationMs: Long) -> Unit = { _, _ -> },
     playerFactory: ((Context) -> androidx.media3.common.Player)? = null,
     keepChromeOpen: Boolean = false,
 ) {
     val context = LocalContext.current
+    var offlineVideoMessage by remember(filePath) { mutableStateOf<String?>(null) }
+    val latestOnProgressReported = rememberUpdatedState(onProgressReported)
 
     // ---- 三态模型（Google Photos 范式）----
     // POSTER：详情态——Coil 视频帧海报 + 播放按钮 + 时长徽标，零播放器实例；
@@ -1378,8 +1797,10 @@ internal fun VideoContent(
                             .setUri(SeekableStorageDataSource.toMedia3Uri(filePath))
                             .setCustomCacheKey(filePath)
                             .build()
+                        val upstreamFactory = remoteVideoCache?.createCacheDataSourceFactory(storageBackendRegistry)
+                            ?: SeekableStorageDataSource.Factory(storageBackendRegistry)
                         val mediaSource = androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(
-                            SeekableStorageDataSource.Factory(storageBackendRegistry),
+                            upstreamFactory,
                         ).createMediaSource(mediaItem)
                         setMediaSource(mediaSource)
                     } else if (!MediaLocator.isExternalPath(filePath)) {
@@ -1447,6 +1868,28 @@ internal fun VideoContent(
                     if (state == androidx.media3.common.Player.STATE_ENDED) {
                         playbackState = VideoPlaybackState.ENDED
                         currentPosition = duration
+                        latestOnProgressReported.value(duration, duration)
+                    }
+                }
+                override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                    var cur: Throwable? = error
+                    var isOfflineError = isVolumeOffline
+                    var depth = 0
+                    while (cur != null && depth < 8) {
+                        if (cur is RemoteMediaOfflineUncachedException) {
+                            isOfflineError = true
+                            break
+                        }
+                        cur = cur.cause
+                        depth++
+                    }
+                    if (isOfflineError) {
+                        player.pause()
+                        offlineVideoMessage = if (cachedVideoBytes > 0L) {
+                            "已播放完本地缓存片段 · 远程存储已离线，剩余部分未缓存"
+                        } else {
+                            "远程存储已离线，该视频尚未缓存到本地，连接远程存储后即可播放"
+                        }
                     }
                 }
             }
@@ -1461,9 +1904,13 @@ internal fun VideoContent(
             }
             lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
             onDispose {
+                latestOnProgressReported.value(currentPosition, duration)
                 lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
                 player.removeListener(listener)
                 player.release()
+                if (MediaLocator.isExternalPath(filePath)) {
+                    onVideoCacheChanged?.invoke()
+                }
             }
         }
 
@@ -1472,7 +1919,9 @@ internal fun VideoContent(
             while (isPlaying) {
                 kotlinx.coroutines.delay(200)
                 if (!isUserSeeking) {
-                    currentPosition = player.currentPosition.coerceIn(0L, duration)
+                    val pos = player.currentPosition.coerceIn(0L, duration)
+                    currentPosition = pos
+                    latestOnProgressReported.value(pos, duration)
                 }
             }
         }
@@ -1541,6 +1990,29 @@ internal fun VideoContent(
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
+            if (isVolumeOffline && cachedVideoBytes == 0L) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 72.dp)
+                        .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CloudOff,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "离线 · 未缓存",
+                        color = Color.White.copy(alpha = 0.9f),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
         }
 
         // ---- 播放器 surface（播放态/结束态） ----
@@ -1566,8 +2038,14 @@ internal fun VideoContent(
                             when (playbackState) {
                                 // 详情态：点击海报开始播放并显式展示 chrome
                                 VideoPlaybackState.POSTER -> {
-                                    playbackState = VideoPlaybackState.PLAYING
-                                    onShowChrome()
+                                    if (isVolumeOffline && cachedVideoBytes == 0L) {
+                                        offlineVideoMessage = "远程存储已离线，该视频尚未缓存到本地，连接远程存储后即可播放"
+                                        onShowChrome()
+                                    } else {
+                                        offlineVideoMessage = null
+                                        playbackState = VideoPlaybackState.PLAYING
+                                        onShowChrome()
+                                    }
                                 }
                                 // 播放态：切换整套 chrome（顶栏+控制栏同显同隐）
                                 VideoPlaybackState.PLAYING -> onToggleChrome()
@@ -1594,8 +2072,14 @@ internal fun VideoContent(
                     .clickable {
                         when (playbackState) {
                             VideoPlaybackState.POSTER -> {
-                                playbackState = VideoPlaybackState.PLAYING
-                                onShowChrome()
+                                if (isVolumeOffline && cachedVideoBytes == 0L) {
+                                    offlineVideoMessage = "远程存储已离线，该视频尚未缓存到本地，连接远程存储后即可播放"
+                                    onShowChrome()
+                                } else {
+                                    offlineVideoMessage = null
+                                    playbackState = VideoPlaybackState.PLAYING
+                                    onShowChrome()
+                                }
                             }
                             VideoPlaybackState.ENDED -> {
                                 player?.seekTo(0L)
@@ -1614,6 +2098,45 @@ internal fun VideoContent(
                     tint = Color.White,
                     modifier = Modifier.size(40.dp),
                 )
+            }
+        }
+
+        // ---- 离线未缓存/片段结束覆盖提示 ----
+        val activeOfflineMsg = offlineVideoMessage
+        if (activeOfflineMsg != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp)
+                    .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CloudOff,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(32.dp),
+                    )
+                    Text(
+                        text = activeOfflineMsg,
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (onRetryConnect != null) {
+                            TextButton(onClick = onRetryConnect) {
+                                Text("重新检测连接", color = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                        TextButton(onClick = { offlineVideoMessage = null }) {
+                            Text("知道了", color = Color.White.copy(alpha = 0.8f))
+                        }
+                    }
+                }
             }
         }
 

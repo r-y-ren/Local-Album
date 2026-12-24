@@ -69,9 +69,11 @@ interface FaceDao {
     /** 按 faceId keyset 有界读取尚未分配聚类且所属媒体在线未回收的人脸（如 PC 伴侣导入的未聚类人脸）。 */
     @Query("""
         SELECT f.* FROM faces f
-        INNER JOIN media_items m ON m.filePath = f.filePath AND m.isTrashed = 0 AND m.isOnline = 1
-        WHERE f.faceId > :afterId AND (f.clusterId IS NULL OR f.clusterId LIKE 'pending:%')
-        ORDER BY f.faceId LIMIT :limit
+        CROSS JOIN media_items m ON m.filePath = f.filePath
+        WHERE f.faceId > :afterId
+          AND (f.clusterId IS NULL OR f.clusterId LIKE 'pending:%')
+          AND m.isTrashed = 0 AND m.isOnline = 1
+        ORDER BY f.faceId ASC LIMIT :limit
     """)
     suspend fun getUnclusteredOnlineAfter(afterId: Long, limit: Int): List<FaceEntity>
 
@@ -123,13 +125,19 @@ interface FaceDao {
                (SELECT f2.thumbnailPath FROM faces f2
                  INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
                  WHERE f2.clusterId = f1.clusterId
-                 ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
+                 ORDER BY CASE WHEN (f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath) OR (f2.faceKey IS NOT NULL AND f2.faceKey != '') THEN 0 ELSE 1 END ASC,
                           (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
                           f2.detectedAtMs DESC, f2.faceId ASC LIMIT 1) AS representativeThumb,
+               (SELECT f2.faceKey FROM faces f2
+                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
+                 WHERE f2.clusterId = f1.clusterId
+                 ORDER BY CASE WHEN (f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath) OR (f2.faceKey IS NOT NULL AND f2.faceKey != '') THEN 0 ELSE 1 END ASC,
+                          (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
+                          f2.detectedAtMs DESC, f2.faceId ASC LIMIT 1) AS representativeFaceKey,
                (SELECT f2.filePath FROM faces f2
                  INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
                  WHERE f2.clusterId = f1.clusterId
-                 ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
+                 ORDER BY CASE WHEN (f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath) OR (f2.faceKey IS NOT NULL AND f2.faceKey != '') THEN 0 ELSE 1 END ASC,
                           (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
                           f2.detectedAtMs DESC, f2.faceId ASC LIMIT 1) AS representativeFilePath,
                COALESCE(
@@ -169,13 +177,19 @@ interface FaceDao {
                (SELECT f2.thumbnailPath FROM faces f2
                  INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
                  WHERE f2.clusterId = f1.clusterId
-                 ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
+                 ORDER BY CASE WHEN (f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath) OR (f2.faceKey IS NOT NULL AND f2.faceKey != '') THEN 0 ELSE 1 END ASC,
                           (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
                           f2.detectedAtMs DESC, f2.faceId ASC LIMIT 1) AS representativeThumb,
+               (SELECT f2.faceKey FROM faces f2
+                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
+                 WHERE f2.clusterId = f1.clusterId
+                 ORDER BY CASE WHEN (f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath) OR (f2.faceKey IS NOT NULL AND f2.faceKey != '') THEN 0 ELSE 1 END ASC,
+                          (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
+                          f2.detectedAtMs DESC, f2.faceId ASC LIMIT 1) AS representativeFaceKey,
                (SELECT f2.filePath FROM faces f2
                  INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
                  WHERE f2.clusterId = f1.clusterId
-                 ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
+                 ORDER BY CASE WHEN (f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath) OR (f2.faceKey IS NOT NULL AND f2.faceKey != '') THEN 0 ELSE 1 END ASC,
                           (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
                           f2.detectedAtMs DESC, f2.faceId ASC LIMIT 1) AS representativeFilePath,
                COALESCE(
@@ -213,13 +227,19 @@ interface FaceDao {
                (SELECT f2.thumbnailPath FROM faces f2
                  INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
                  WHERE f2.clusterId = f1.clusterId
-                 ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
+                 ORDER BY CASE WHEN (f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath) OR (f2.faceKey IS NOT NULL AND f2.faceKey != '') THEN 0 ELSE 1 END ASC,
                           (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
                           f2.detectedAtMs DESC, f2.faceId ASC LIMIT 1) AS representativeThumb,
+               (SELECT f2.faceKey FROM faces f2
+                 INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
+                 WHERE f2.clusterId = f1.clusterId
+                 ORDER BY CASE WHEN (f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath) OR (f2.faceKey IS NOT NULL AND f2.faceKey != '') THEN 0 ELSE 1 END ASC,
+                          (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
+                          f2.detectedAtMs DESC, f2.faceId ASC LIMIT 1) AS representativeFaceKey,
                (SELECT f2.filePath FROM faces f2
                  INNER JOIN media_items m2 ON m2.filePath = f2.filePath AND m2.isTrashed = 0 AND m2.isOnline = 1
                  WHERE f2.clusterId = f1.clusterId
-                 ORDER BY CASE WHEN f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath THEN 0 ELSE 1 END ASC,
+                 ORDER BY CASE WHEN (f2.thumbnailPath IS NOT NULL AND f2.thumbnailPath != f2.filePath) OR (f2.faceKey IS NOT NULL AND f2.faceKey != '') THEN 0 ELSE 1 END ASC,
                           (f2.boxRight - f2.boxLeft) * (f2.boxBottom - f2.boxTop) DESC,
                           f2.detectedAtMs DESC, f2.faceId ASC LIMIT 1) AS representativeFilePath,
                COALESCE(
@@ -253,7 +273,7 @@ interface FaceDao {
 
     /** 查询单张照片中检测到的所有人物（用于查看器信息面板显示人物头像与姓名）。 */
     @Query("""
-        SELECT f.faceId, f.clusterId, f.thumbnailPath, f.boxLeft, f.boxTop, f.boxRight, f.boxBottom,
+        SELECT f.faceId, f.clusterId, f.thumbnailPath, f.faceKey, f.boxLeft, f.boxTop, f.boxRight, f.boxBottom,
                COALESCE(
                  (SELECT meta.personName FROM face_cluster_meta meta
                    WHERE meta.clusterId = f.clusterId AND meta.personName IS NOT NULL
@@ -335,7 +355,32 @@ interface FaceDao {
         WHERE f.clusterId IS NOT NULL AND f.clusterId NOT LIKE 'pending:%'
     """)
     suspend fun getClusterCount(): Int
+
+    @Query("""
+        SELECT f.faceId AS faceId, f.thumbnailPath AS thumbnailPath
+        FROM faces f
+        CROSS JOIN media_items m ON m.filePath = f.filePath
+        WHERE f.faceId > :afterFaceId
+          AND f.thumbnailPath IS NOT NULL
+          AND f.thumbnailPath != ''
+          AND m.libraryId = :libraryId
+          AND m.isTrashed = 0
+          AND m.isOnline = 1
+        ORDER BY f.faceId ASC
+        LIMIT :limit
+    """)
+    suspend fun getExternalFaceThumbRowsAfter(
+        libraryId: String,
+        afterFaceId: Long,
+        limit: Int,
+    ): List<ExternalFaceThumbRow>
 }
+
+/** 后台预热外置库人脸头像所需的 keyset 游标投影（强制走 faces 主键有序扫描）。 */
+data class ExternalFaceThumbRow(
+    val faceId: Long,
+    val thumbnailPath: String,
+)
 
 /** 人脸聚类摘要，用于人脸相册分组展示。 */
 data class FaceClusterSummary(
@@ -345,6 +390,7 @@ data class FaceClusterSummary(
     val representativeFilePath: String?,
     val personName: String? = null,
     val clusterUuid: String? = null,
+    val representativeFaceKey: String? = null,
 )
 
 /** 人物页统计聚合 DTO。 */
@@ -364,4 +410,5 @@ data class PhotoFaceRow(
     val boxRight: Float,
     val boxBottom: Float,
     val personName: String?,
+    val faceKey: String? = null,
 )

@@ -713,7 +713,7 @@ class Tier2SharedBoundariesRequirementsTest {
 
     @Test
     fun f15_tier2_seekableStorageDataSourceCachesAtMost4BlocksOnRandomSeek() = runBlocking {
-        val payload = ByteArray(2 * 1024 * 1024) { (it and 0xFF).toByte() }
+        val payload = ByteArray(4 * 1024 * 1024) { (it and 0xFF).toByte() }
         val backend = FakeStorageBackend("cache4-f15", StorageChannel.SMB)
         backend.putBytes("video.mp4", payload)
         val registry = StorageBackendRegistry().apply { register(backend) }

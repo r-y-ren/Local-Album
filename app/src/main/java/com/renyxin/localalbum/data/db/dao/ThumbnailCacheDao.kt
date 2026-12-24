@@ -212,4 +212,10 @@ interface ThumbnailCacheDao {
            WHERE state = 'READY' AND path IN (:paths)""",
     )
     suspend fun retainManagedReadyPaths(paths: List<String>): List<String>
+
+    @Query("SELECT path FROM thumbnail_cache_entries WHERE filePath LIKE 'ext://%'")
+    suspend fun getPathsForExternalEntries(): List<String>
+
+    @Query("DELETE FROM thumbnail_cache_entries WHERE filePath LIKE 'ext://%'")
+    suspend fun deleteExternalEntries(): Int
 }

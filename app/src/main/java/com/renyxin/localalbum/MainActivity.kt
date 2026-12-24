@@ -76,6 +76,8 @@ class MainActivity : ComponentActivity() {
                 SettingsViewModel(
                     repository = container.settingsRepository,
                     externalVolumePreferencesStore = container.externalVolumePreferencesStore,
+                    remoteCacheManager = container.remoteCacheManager,
+                    remoteCachePrewarmer = container.remoteCachePrewarmer,
                 ) as T
         }
     }

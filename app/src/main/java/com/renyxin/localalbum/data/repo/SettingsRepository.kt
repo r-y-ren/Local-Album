@@ -6,6 +6,8 @@ import com.renyxin.localalbum.core.analysis.OcrAnalysisScope
 import com.renyxin.localalbum.core.analysis.RecommendationPreference
 import com.renyxin.localalbum.core.analysis.SemanticSearchStrictness
 import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingMode
+import com.renyxin.localalbum.core.recommendation.DiscoveryMediaFilter
+import com.renyxin.localalbum.core.recommendation.RecommendationQuadrantPolicy
 import com.renyxin.localalbum.data.prefs.SettingsStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -28,6 +30,10 @@ data class SettingsState(
     val showAnalysisProgressUi: Boolean = true,
     /** 相册排序模式: 0=名称, 1=日期, 2=大小, 3=数量 */
     val albumSortMode: Int = 0,
+    val recommendationTasteExploreX: Float = 0f,
+    val recommendationVarietyFocusY: Float = 0f,
+    val recommendationHideUtilityMedia: Boolean = true,
+    val recommendationMediaFilter: DiscoveryMediaFilter = DiscoveryMediaFilter.ALL,
 )
 
 /** [SettingsRepository.state] 的中间层之一：扫描与基础显示设置（命名解构，字段与流一一对应）。 */
@@ -60,6 +66,14 @@ private data class MiscSettings(
 private data class PowerAndSmartSettings(
     val skipNonPhotoFaceDetection: Boolean,
     val analyzeOnlyWhenCharging: Boolean,
+)
+
+/** [SettingsRepository.state] 的中间层之一：二维象限探索推荐设置。 */
+private data class DiscoveryPrefSettings(
+    val rawX: Float?,
+    val rawY: Float?,
+    val hideUtilityMedia: Boolean,
+    val mediaFilter: Int,
 )
 
 /**
@@ -125,16 +139,35 @@ class SettingsRepository(
                 analyzeOnlyWhenCharging = analyzeOnlyWhenCharging,
             )
         },
-    ) { basic, ai, misc, power ->
+        combine(
+            store.recommendationTasteExploreX,
+            store.recommendationVarietyFocusY,
+            store.recommendationHideUtilityMedia,
+            store.recommendationMediaFilter,
+        ) { rawX, rawY, hideUtilityMedia, mediaFilter ->
+            DiscoveryPrefSettings(
+                rawX = rawX,
+                rawY = rawY,
+                hideUtilityMedia = hideUtilityMedia,
+                mediaFilter = mediaFilter,
+            )
+        },
+    ) { basic, ai, misc, power, discovery ->
+        val legacyRecPref = RecommendationPreference.fromPersistedValue(misc.recommendationPreference)
         val aiPreferences = AiAnalysisPreferences(
             faceGroupingStrictness = FaceGroupingStrictness.fromPersistedValue(ai.faceGroupingStrictness),
             faceMinimumGroupSize = ai.faceMinimumGroupSize,
             ocrAnalysisScope = OcrAnalysisScope.fromPersistedValue(ai.ocrAnalysisScope),
             semanticSearchStrictness = SemanticSearchStrictness.fromPersistedValue(ai.semanticSearchStrictness),
             semanticSearchResultCount = ai.semanticSearchResultCount,
-            recommendationPreference = RecommendationPreference.fromPersistedValue(misc.recommendationPreference),
+            recommendationPreference = legacyRecPref,
             skipNonPhotoFaceDetection = power.skipNonPhotoFaceDetection,
         ).normalized()
+        val (resolvedX, resolvedY) = if (discovery.rawX == null && discovery.rawY == null && legacyRecPref != RecommendationPreference.BALANCED) {
+            RecommendationQuadrantPolicy.fromLegacyPreference(legacyRecPref)
+        } else {
+            (discovery.rawX ?: 0f).coerceIn(-1f, 1f) to (discovery.rawY ?: 0f).coerceIn(-1f, 1f)
+        }
         SettingsState(
             scanRoots = basic.scanRoots,
             ignoreDirNames = basic.ignoreDirNames,
@@ -146,6 +179,10 @@ class SettingsRepository(
             showNomediaDirectories = misc.showNomediaDirectories,
             showAnalysisProgressUi = misc.showAnalysisProgressUi,
             albumSortMode = misc.albumSortMode,
+            recommendationTasteExploreX = resolvedX,
+            recommendationVarietyFocusY = resolvedY,
+            recommendationHideUtilityMedia = discovery.hideUtilityMedia,
+            recommendationMediaFilter = DiscoveryMediaFilter.fromPersistedValue(discovery.mediaFilter),
         )
     }
 
@@ -234,6 +271,10 @@ class SettingsRepository(
     }
 
     suspend fun setShowAnalysisProgressUi(show: Boolean) = store.setShowAnalysisProgressUi(show)
+    suspend fun setRecommendationQuadrant(x: Float, y: Float) = store.setRecommendationQuadrant(x, y)
+    suspend fun setRecommendationHideUtilityMedia(hide: Boolean) = store.setRecommendationHideUtilityMedia(hide)
+    suspend fun setRecommendationMediaFilter(filter: DiscoveryMediaFilter) =
+        store.setRecommendationMediaFilter(filter.persistedValue)
     suspend fun setAlbumSortMode(mode: Int) = store.setAlbumSortMode(mode)
     suspend fun setGestureGuideShown(shown: Boolean) = store.setGestureGuideShown(shown)
     suspend fun setQuickAccessOrder(order: List<String>) = store.setQuickAccessOrder(order)

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -58,10 +59,13 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,14 +73,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.renyxin.localalbum.core.portable.PortableLibraryProbe
+import com.renyxin.localalbum.core.storage.RemoteCacheBudgetPolicy
+import com.renyxin.localalbum.core.storage.RemoteCacheRatios
+import com.renyxin.localalbum.core.storage.RemoteCacheWay
+import java.util.Locale
 import com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity
 import com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesSnapshot
 import com.renyxin.localalbum.edition.EditionUiContribution
@@ -580,7 +590,7 @@ internal fun ExternalVolumesSection(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = "此卷断连时清空缩略图缓存",
+                                text = "此卷断连时清空本地缓存并隐藏条目",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f),
@@ -661,6 +671,395 @@ internal fun ExternalVolumesSection(
                 onCheckedChange = settingsViewModel::setClearThumbsOnDisconnectDefault,
             )
         }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+        RemoteCacheSettingsCard(
+            externalPrefs = externalPrefs,
+            settingsViewModel = settingsViewModel,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RemoteCacheSettingsCard(
+    externalPrefs: ExternalVolumePreferencesSnapshot,
+    settingsViewModel: SettingsViewModel,
+) {
+    val usage by settingsViewModel.remoteCacheUsage.collectAsStateWithLifecycle()
+    val prewarmState by settingsViewModel.remoteCachePrewarmState.collectAsStateWithLifecycle()
+    val budget = usage.budget
+    val gib = 1024.0 * 1024.0 * 1024.0
+
+    var totalCapInput by remember(externalPrefs.remoteCacheMaxBytes) {
+        mutableStateOf(formatGibInput(externalPrefs.remoteCacheMaxBytes))
+    }
+    var thumbCapInput by remember(externalPrefs.remoteCacheThumbCapBytes) {
+        mutableStateOf(formatGibInput(externalPrefs.remoteCacheThumbCapBytes))
+    }
+    var inputError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        settingsViewModel.refreshRemoteCacheUsage()
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(LocalAlbumRadius.Card),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(LocalAlbumSpacing.Medium),
+            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+        ) {
+            Text(
+                text = "远程缓存与离线预览",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = "已用 ${formatCacheBytes(usage.totalUsedBytes)} / 有效上限 ${formatCacheBytes(budget.effectiveTotalBytes)}" +
+                    "（设定 ${formatCacheBytes(budget.userMaxBytes)}）",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            // 三路堆叠占用进度条（缩略图 / 原图 / 视频块）
+            val barTotal = budget.effectiveTotalBytes.coerceAtLeast(usage.totalUsedBytes).coerceAtLeast(1L).toFloat()
+            val thumbFrac = (usage.way1ThumbBytes.toFloat() / barTotal).coerceIn(0f, 1f)
+            val origFrac = (usage.way2OriginalBytes.toFloat() / barTotal).coerceIn(0f, 1f)
+            val videoFrac = (usage.way3VideoBytes.toFloat() / barTotal).coerceIn(0f, 1f)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(10.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            ) {
+                if (thumbFrac > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .weight(thumbFrac)
+                            .height(10.dp)
+                            .background(MaterialTheme.colorScheme.primary),
+                    )
+                }
+                if (origFrac > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .weight(origFrac)
+                            .height(10.dp)
+                            .background(MaterialTheme.colorScheme.secondary),
+                    )
+                }
+                if (videoFrac > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .weight(videoFrac)
+                            .height(10.dp)
+                            .background(MaterialTheme.colorScheme.tertiary),
+                    )
+                }
+                val emptyFrac = (1f - thumbFrac - origFrac - videoFrac).coerceAtLeast(0f)
+                if (emptyFrac > 0f) {
+                    Box(modifier = Modifier.weight(emptyFrac).height(10.dp))
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text("缩略图 ${formatCacheBytes(usage.way1ThumbBytes)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                Text("原图 ${formatCacheBytes(usage.way2OriginalBytes)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                Text("视频块 ${formatCacheBytes(usage.way3VideoBytes)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+            }
+
+            if (budget.isDiskClamped) {
+                Text(
+                    text = "受设备可用空间安全水位保护（需保留至少 ${formatCacheBytes(budget.reserveFreeBytes)} 空余空间），实际有效上限已自动下调。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            // 直接输入总上限 (GB) 与缩略图上限 (GB) —— 两栏等宽，避免标签截断
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = totalCapInput,
+                    onValueChange = {
+                        totalCapInput = it
+                        inputError = null
+                    },
+                    label = { Text("总缓存上限 (GB)", maxLines = 1) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = thumbCapInput,
+                    onValueChange = {
+                        thumbCapInput = it
+                        inputError = null
+                    },
+                    label = { Text("缩略图上限 (GB)", maxLines = 1) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            if (inputError != null) {
+                Text(
+                    text = inputError!!,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+            ) {
+                Text(
+                    text = if (usage.availableStorageBytes > 0L) {
+                        "设备可用空间 ${formatCacheBytes(usage.availableStorageBytes)} · 安全预留 ${formatCacheBytes(budget.reserveFreeBytes)}"
+                    } else {
+                        "调小后若超出新上限，将自动清空原图与视频缓存"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    onClick = {
+                        val totalGb = totalCapInput.trim().toDoubleOrNull()
+                        val thumbGb = thumbCapInput.trim().toDoubleOrNull()
+                        when {
+                            totalGb == null || totalGb < 1.0 -> inputError = "总上限需 >= 1 GB"
+                            thumbGb == null || thumbGb < 0.25 -> inputError = "缩略图上限需 >= 0.25 GB"
+                            else -> {
+                                inputError = null
+                                settingsViewModel.setRemoteCacheMaxBytes(
+                                    (totalGb * gib).toLong().coerceAtLeast(RemoteCacheBudgetPolicy.MIN_MAX_BYTES),
+                                )
+                                settingsViewModel.setRemoteCacheThumbCapBytes(
+                                    (thumbGb * gib).toLong().coerceAtLeast(RemoteCacheBudgetPolicy.MIN_THUMB_CAP_BYTES),
+                                )
+                            }
+                        }
+                    },
+                ) {
+                    Text("应用上限", maxLines = 1)
+                }
+            }
+
+            // 三路联动分配比例滑块（总和恒为 100%，松手时提交以避免拖动期间频繁写盘与重触发预热）
+            var draftRatios by remember(externalPrefs.remoteCacheRatios) {
+                mutableStateOf(externalPrefs.remoteCacheRatios)
+            }
+            val previewBudget = remember(
+                draftRatios,
+                externalPrefs.remoteCacheMaxBytes,
+                externalPrefs.remoteCacheThumbCapBytes,
+                usage.totalUsedBytes,
+                usage.totalStorageBytes,
+                usage.availableStorageBytes,
+            ) {
+                RemoteCacheBudgetPolicy.compute(
+                    userMaxBytes = externalPrefs.remoteCacheMaxBytes,
+                    userThumbCapBytes = externalPrefs.remoteCacheThumbCapBytes,
+                    ratios = draftRatios,
+                    currentCacheUsedBytes = usage.totalUsedBytes,
+                    totalStorageBytes = usage.totalStorageBytes,
+                    availableStorageBytes = usage.availableStorageBytes,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "三路分配比例（总和 100%）",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "默认 15% / 40% / 45%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    onClick = {
+                        draftRatios = RemoteCacheRatios.DEFAULT
+                        settingsViewModel.setRemoteCacheRatios(RemoteCacheRatios.DEFAULT)
+                    },
+                ) {
+                    Text("恢复默认", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                }
+            }
+
+            RatioSliderRow(
+                label = "缩略图",
+                percent = draftRatios.thumbPercent,
+                ceilingBytes = previewBudget.way1ThumbBytes,
+                valueRange = RemoteCacheRatios.THUMB_MIN.toFloat()..RemoteCacheRatios.THUMB_MAX.toFloat(),
+                onValueChange = { next ->
+                    draftRatios = draftRatios.adjust(RemoteCacheWay.THUMBS, next)
+                },
+                onValueChangeFinished = {
+                    if (draftRatios != externalPrefs.remoteCacheRatios) {
+                        settingsViewModel.setRemoteCacheRatios(draftRatios)
+                    }
+                },
+            )
+            RatioSliderRow(
+                label = "原图",
+                percent = draftRatios.originalPercent,
+                ceilingBytes = previewBudget.way2OriginalBytes,
+                valueRange = RemoteCacheRatios.ORIGINAL_MIN.toFloat()..RemoteCacheRatios.ORIGINAL_MAX.toFloat(),
+                onValueChange = { next ->
+                    draftRatios = draftRatios.adjust(RemoteCacheWay.ORIGINALS, next)
+                },
+                onValueChangeFinished = {
+                    if (draftRatios != externalPrefs.remoteCacheRatios) {
+                        settingsViewModel.setRemoteCacheRatios(draftRatios)
+                    }
+                },
+            )
+            RatioSliderRow(
+                label = "视频块",
+                percent = draftRatios.videoPercent,
+                ceilingBytes = previewBudget.way3VideoBytes,
+                valueRange = RemoteCacheRatios.VIDEO_MIN.toFloat()..RemoteCacheRatios.VIDEO_MAX.toFloat(),
+                onValueChange = { next ->
+                    draftRatios = draftRatios.adjust(RemoteCacheWay.VIDEO, next)
+                },
+                onValueChangeFinished = {
+                    if (draftRatios != externalPrefs.remoteCacheRatios) {
+                        settingsViewModel.setRemoteCacheRatios(draftRatios)
+                    }
+                },
+            )
+
+            if (previewBudget.isThumbCapReached) {
+                Text(
+                    text = "缩略图已达上限（${formatCacheBytes(previewBudget.userThumbCapBytes)}），多余配额已自动分配给原图与视频块。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.tertiary,
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "离线时允许浏览已缓存远程媒体",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        text = "断连后保留已索引列表，点击未缓存项时给出提示",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = externalPrefs.allowOfflineCachedBrowse,
+                    onCheckedChange = settingsViewModel::setAllowOfflineCachedBrowse,
+                )
+            }
+
+            Text(
+                text = "调小缓存上限时若当前已用超出新容量，将自动清空原图与视频缓存以释放空间；否则直接缩小上限。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (prewarmState.isPrewarming) {
+                val progressText = when {
+                    prewarmState.packTotal > 0 -> {
+                        val rateText = formatPrewarmByteRate(prewarmState.bytesPerSec)
+                        val suffix = if (rateText.isNotEmpty()) " · $rateText" else ""
+                        "正在高速同步缩略图包：${prewarmState.packCompleted}/${prewarmState.packTotal} 包（已就绪 ${prewarmState.warmedCount} 项$suffix）"
+                    }
+                    prewarmState.scannedCount > 0 ->
+                        "正在后台预热远程缓存：${prewarmState.phaseLabel}（已扫描 ${prewarmState.scannedCount} / 新增 ${prewarmState.warmedCount} 项）"
+                    else ->
+                        "正在后台预热远程缓存：${prewarmState.phaseLabel}（已预热 ${prewarmState.warmedCount} 项）"
+                }
+                Text(
+                    text = progressText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+    }
+}
+
+private fun formatPrewarmByteRate(bytesPerSec: Long): String = when {
+    bytesPerSec >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
+    bytesPerSec >= 1024L -> "${bytesPerSec / 1024L} KB/s"
+    else -> ""
+}
+
+@Composable
+private fun RatioSliderRow(
+    label: String,
+    percent: Int,
+    ceilingBytes: Long,
+    valueRange: ClosedFloatingPointRange<Float>,
+    onValueChange: (Int) -> Unit,
+    onValueChangeFinished: () -> Unit = {},
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(text = "$label · $percent%", style = MaterialTheme.typography.bodySmall)
+            Text(
+                text = "配额 ${formatCacheBytes(ceilingBytes)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Slider(
+            value = percent.toFloat().coerceIn(valueRange.start, valueRange.endInclusive),
+            onValueChange = { onValueChange(it.toInt()) },
+            onValueChangeFinished = onValueChangeFinished,
+            valueRange = valueRange,
+        )
+    }
+}
+
+private fun formatGibInput(bytes: Long): String {
+    val gb = bytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+    return if (gb == gb.toLong().toDouble()) gb.toLong().toString()
+    else String.format(Locale.US, "%.2f", gb).trimEnd('0').trimEnd('.')
+}
+
+private fun formatCacheBytes(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    val mib = safe.toDouble() / (1024.0 * 1024.0)
+    val gib = mib / 1024.0
+    return when {
+        gib >= 1.0 -> String.format(Locale.US, "%.1f GB", gib)
+        mib >= 1.0 -> String.format(Locale.US, "%.0f MB", mib)
+        else -> "${safe / 1024L} KB"
     }
 }
 

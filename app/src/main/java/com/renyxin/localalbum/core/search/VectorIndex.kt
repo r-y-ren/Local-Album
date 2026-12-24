@@ -27,6 +27,28 @@ interface VectorIndex {
         val spaceId: String,
     )
 
+    data class MultiQueryGroup(
+        val groupId: String,
+        val queries: List<FloatArray>,
+        val topK: Int,
+        val minSimilarity: Float = 0.20f,
+        val maxSimilarity: Float = 1.0f,
+    )
+
+    data class MultiQueryHit(
+        val filePath: String,
+        val maxSimilarity: Float,
+        val bestQueryIndex: Int,
+        val bestSegmentStartMs: Long? = null,
+    )
+
+    data class MultiQueryResult(
+        val hitsByGroup: Map<String, List<MultiQueryHit>>,
+        val negativeMaxSimByPath: Map<String, Float>,
+        val scannedCount: Int,
+        val spaceId: String,
+    )
+
     /** 所有查询必须显式携带向量空间，禁止无 scope 的精确或 ANN 查询。 */
     suspend fun search(
         spaceId: String,
@@ -408,6 +430,430 @@ class CompactQuantizedVectorIndex(
     private fun effectiveVideoBudgetBytes(): Long {
         val heapCap = Runtime.getRuntime().maxMemory().coerceAtLeast(64L * 1024L * 1024L)
         return minOf(maxVideoMatrixBytes, heapCap / 5L).coerceAtLeast(0L)
+    }
+
+    private fun normalizeUnitOrNull(vec: FloatArray): FloatArray? {
+        if (vec.isEmpty()) return null
+        var normSq = 0.0
+        for (v in vec) {
+            if (!v.isFinite()) return null
+            normSq += (v * v).toDouble()
+        }
+        val norm = sqrt(normSq)
+        if (!norm.isFinite() || norm <= 1e-12) return null
+        val inv = (1.0 / norm).toFloat()
+        return FloatArray(vec.size) { vec[it] * inv }
+    }
+
+    /**
+     * 按路径有界读取当前空间的向量（供 MMR 语义去重使用），仅解码 [paths] 命中的条目。
+     */
+    suspend fun getCandidateVectors(
+        spaceId: String,
+        paths: Collection<String>,
+    ): Map<String, FloatArray> {
+        if (spaceId.isBlank() || paths.isEmpty()) return emptyMap()
+        val unique = paths.distinct()
+        val out = LinkedHashMap<String, FloatArray>(unique.size)
+        unique.chunked(500).forEach { chunk ->
+            val rows = embeddingDao.getByFilePathsInSpace(chunk, spaceId)
+            for (row in rows) {
+                val blob = row.embeddingBlob ?: continue
+                runCatching { EmbeddingCodec.decode(blob) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotEmpty() && it.all(Float::isFinite) }
+                    ?.let { out[row.filePath] = it }
+            }
+        }
+        val videoDao = videoSegmentEmbeddingDao
+        if (videoDao != null) {
+            val missing = unique.filterNot { it in out }
+            for (path in missing) {
+                val segs = videoDao.getByFilePathInSpace(path, spaceId)
+                if (segs.isEmpty()) continue
+                var sum: FloatArray? = null
+                var count = 0
+                for (seg in segs) {
+                    val vec = runCatching { EmbeddingCodec.decode(seg.embeddingBlob) }.getOrNull() ?: continue
+                    if (vec.isEmpty() || !vec.all(Float::isFinite)) continue
+                    val acc = sum
+                    if (acc == null) {
+                        sum = vec.copyOf()
+                        count = 1
+                    } else if (acc.size == vec.size) {
+                        for (i in acc.indices) acc[i] += vec[i]
+                        count++
+                    }
+                }
+                val finalVec = sum?.let { normalizeUnitOrNull(it) }
+                if (finalVec != null && count > 0) {
+                    out[path] = finalVec
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * 单遍多查询 SQ8 紧凑矩阵扫描（含超预算流式回退与视频分段 max-pooling）。
+     * 一次遍历同时计算所有正向查询组与负向排斥原型相似度，严禁跨 `spaceId` 混算。
+     */
+    suspend fun searchMultiQuery(
+        spaceId: String,
+        groups: List<VectorIndex.MultiQueryGroup>,
+        negativeQueries: List<FloatArray> = emptyList(),
+        negativeThreshold: Float = 0.65f,
+        excludedPaths: Set<String> = emptySet(),
+    ): VectorIndex.MultiQueryResult {
+        require(spaceId.isNotBlank()) { "向量查询必须指定 spaceId" }
+
+        data class PreparedGroup(
+            val groupId: String,
+            val unitQueries: List<FloatArray>,
+            val topK: Int,
+            val minSim: Float,
+            val maxSim: Float,
+            val heap: PriorityQueue<VectorIndex.MultiQueryHit>,
+        )
+
+        val preparedGroups = groups.mapNotNull { g ->
+            val safeTopK = g.topK.coerceAtLeast(0)
+            if (safeTopK <= 0) return@mapNotNull null
+            val unit = g.queries.mapNotNull(::normalizeUnitOrNull)
+            if (unit.isEmpty()) return@mapNotNull null
+            PreparedGroup(
+                groupId = g.groupId,
+                unitQueries = unit,
+                topK = safeTopK,
+                minSim = g.minSimilarity,
+                maxSim = g.maxSimilarity,
+                heap = PriorityQueue(compareBy { it.maxSimilarity }),
+            )
+        }
+        val expectedDim = preparedGroups.firstOrNull()?.unitQueries?.firstOrNull()?.size
+            ?: negativeQueries.firstNotNullOfOrNull(::normalizeUnitOrNull)?.size
+            ?: return VectorIndex.MultiQueryResult(emptyMap(), emptyMap(), 0, spaceId)
+
+        val validGroups = preparedGroups.mapNotNull { pg ->
+            val filtered = pg.unitQueries.filter { it.size == expectedDim }
+            if (filtered.isEmpty()) null else pg.copy(unitQueries = filtered)
+        }
+        val validNeg = negativeQueries.mapNotNull(::normalizeUnitOrNull).filter { it.size == expectedDim }
+        if (validGroups.isEmpty()) {
+            return VectorIndex.MultiQueryResult(emptyMap(), emptyMap(), 0, spaceId)
+        }
+
+        val negativeMaxSimByPath = HashMap<String, Float>()
+        val expectedVersion = expectedVersionFor(spaceId)
+
+        fun pushHit(pg: PreparedGroup, path: String, sim: Float, bestIdx: Int, startMs: Long?) {
+            if (!sim.isFinite() || sim < pg.minSim || sim > pg.maxSim) return
+            val cand = VectorIndex.MultiQueryHit(path, sim, bestIdx, startMs)
+            if (pg.heap.size < pg.topK) {
+                pg.heap += cand
+            } else {
+                val lowest = pg.heap.peek()
+                if (lowest != null && cand.maxSimilarity > lowest.maxSimilarity) {
+                    pg.heap.poll()
+                    pg.heap += cand
+                }
+            }
+        }
+
+        // ---- 图像矩阵单遍扫描（Tier-1 缓存 / Tier-2 零分配 SQ8 流式回退） ----
+        val dbCount = embeddingDao.getCountInSpace(spaceId)
+        val imageScanned = if (dbCount <= 0) {
+            0
+        } else {
+            val imgBudget = effectiveImageBudgetBytes()
+            val canCacheImages = dbCount <= maxCachedVectors && dbCount.toLong() * expectedDim.toLong() <= imgBudget
+            val cached = if (canCacheImages) {
+                getOrBuildMatrix(spaceId, dbCount, expectedVersion, expectedDim, imgBudget)
+            } else {
+                null
+            }
+            if (cached != null && cached.dimension == expectedDim) {
+                val matrix = cached.matrix
+                val scales = cached.scales
+                val paths = cached.paths
+                for (idx in 0 until cached.count) {
+                    val path = paths[idx]
+                    if (path in excludedPaths) continue
+                    val scale = scales[idx]
+                    if (scale == 0f || !scale.isFinite()) continue
+                    val base = idx * expectedDim
+                    var anyHit = false
+                    for (pg in validGroups) {
+                        var bestSim = Float.NEGATIVE_INFINITY
+                        var bestQIdx = -1
+                        for (qIdx in pg.unitQueries.indices) {
+                            val q = pg.unitQueries[qIdx]
+                            var dot = 0f
+                            for (d in 0 until expectedDim) dot += q[d] * matrix[base + d].toInt()
+                            val sim = dot * scale
+                            if (sim.isFinite() && sim > bestSim) {
+                                bestSim = sim
+                                bestQIdx = qIdx
+                            }
+                        }
+                        if (bestQIdx >= 0 && bestSim >= pg.minSim && bestSim <= pg.maxSim) {
+                            pushHit(pg, path, bestSim, bestQIdx, null)
+                            anyHit = true
+                        }
+                    }
+                    if (anyHit && validNeg.isNotEmpty()) {
+                        var maxNeg = Float.NEGATIVE_INFINITY
+                        for (nq in validNeg) {
+                            var dot = 0f
+                            for (d in 0 until expectedDim) dot += nq[d] * matrix[base + d].toInt()
+                            val sim = dot * scale
+                            if (sim.isFinite() && sim > maxNeg) maxNeg = sim
+                        }
+                        if (maxNeg.isFinite() && maxNeg > negativeThreshold) {
+                            negativeMaxSimByPath[path] = maxNeg
+                        }
+                    }
+                }
+                cached.dbRowCount
+            } else {
+                var afterPath: String? = null
+                var scanned = 0
+                while (true) {
+                    val page = embeddingDao.getPagedAfterInSpace(spaceId, afterPath, pageSize)
+                    if (page.isEmpty()) break
+                    scanned += page.size
+                    for (row in page) {
+                        val path = row.filePath
+                        if (path in excludedPaths) continue
+                        val blob = row.embeddingBlob
+                        if (blob == null) {
+                            onInvalidEmbedding(path, null)
+                            continue
+                        }
+                        val rowDim = EmbeddingCodec.dimensionOf(blob)
+                        if (rowDim == null || rowDim != expectedDim) {
+                            onInvalidEmbedding(path, null)
+                            continue
+                        }
+                        val quantized = try {
+                            EmbeddingCodec.decodeUnitQuantized(blob)
+                        } catch (err: Throwable) {
+                            onInvalidEmbedding(path, err)
+                            continue
+                        }
+                        if (quantized.data.size != expectedDim || quantized.scale == 0f || !quantized.scale.isFinite()) {
+                            continue
+                        }
+                        val data = quantized.data
+                        val scale = quantized.scale
+                        var anyHit = false
+                        for (pg in validGroups) {
+                            var bestSim = Float.NEGATIVE_INFINITY
+                            var bestQIdx = -1
+                            for (qIdx in pg.unitQueries.indices) {
+                                val q = pg.unitQueries[qIdx]
+                                var dot = 0f
+                                for (d in 0 until expectedDim) dot += q[d] * data[d].toInt()
+                                val sim = dot * scale
+                                if (sim.isFinite() && sim > bestSim) {
+                                    bestSim = sim
+                                    bestQIdx = qIdx
+                                }
+                            }
+                            if (bestQIdx >= 0 && bestSim >= pg.minSim && bestSim <= pg.maxSim) {
+                                pushHit(pg, path, bestSim, bestQIdx, null)
+                                anyHit = true
+                            }
+                        }
+                        if (anyHit && validNeg.isNotEmpty()) {
+                            var maxNeg = Float.NEGATIVE_INFINITY
+                            for (nq in validNeg) {
+                                var dot = 0f
+                                for (d in 0 until expectedDim) dot += nq[d] * data[d].toInt()
+                                val sim = dot * scale
+                                if (sim.isFinite() && sim > maxNeg) maxNeg = sim
+                            }
+                            if (maxNeg.isFinite() && maxNeg > negativeThreshold) {
+                                negativeMaxSimByPath[path] = maxNeg
+                            }
+                        }
+                    }
+                    if (page.size < pageSize) break
+                    afterPath = page.last().filePath
+                }
+                scanned
+            }
+        }
+
+        // ---- 视频分段矩阵单遍 max-pooling 扫描 ----
+        val videoDao = videoSegmentEmbeddingDao
+        val videoScanned = if (videoDao == null) {
+            0
+        } else {
+            val videoDbCount = videoDao.getCountInSpace(spaceId)
+            if (videoDbCount <= 0) {
+                0
+            } else {
+                val vidBudget = effectiveVideoBudgetBytes()
+                val canCacheVideos = videoDbCount <= maxCachedVideoSegments &&
+                    videoDbCount.toLong() * expectedDim.toLong() <= vidBudget
+                val cachedVid = if (canCacheVideos) {
+                    getOrBuildVideoMatrix(videoDao, spaceId, videoDbCount, expectedVersion, expectedDim, vidBudget)
+                } else {
+                    null
+                }
+
+                val groupMaxSim = FloatArray(validGroups.size) { Float.NEGATIVE_INFINITY }
+                val groupBestQ = IntArray(validGroups.size) { -1 }
+                val groupBestStartMs = LongArray(validGroups.size)
+                var currentNegMax = Float.NEGATIVE_INFINITY
+                var currentPath: String? = null
+
+                fun flushVideo() {
+                    val path = currentPath ?: return
+                    if (path !in excludedPaths) {
+                        var anyHit = false
+                        for (gi in validGroups.indices) {
+                            val sim = groupMaxSim[gi]
+                            val qIdx = groupBestQ[gi]
+                            if (qIdx >= 0 && sim.isFinite() && sim >= validGroups[gi].minSim && sim <= validGroups[gi].maxSim) {
+                                pushHit(validGroups[gi], path, sim, qIdx, groupBestStartMs[gi])
+                                anyHit = true
+                            }
+                            groupMaxSim[gi] = Float.NEGATIVE_INFINITY
+                            groupBestQ[gi] = -1
+                            groupBestStartMs[gi] = 0L
+                        }
+                        if (anyHit && currentNegMax.isFinite() && currentNegMax > negativeThreshold) {
+                            val prev = negativeMaxSimByPath[path]
+                            if (prev == null || currentNegMax > prev) {
+                                negativeMaxSimByPath[path] = currentNegMax
+                            }
+                        }
+                    } else {
+                        for (gi in validGroups.indices) {
+                            groupMaxSim[gi] = Float.NEGATIVE_INFINITY
+                            groupBestQ[gi] = -1
+                            groupBestStartMs[gi] = 0L
+                        }
+                    }
+                    currentNegMax = Float.NEGATIVE_INFINITY
+                    currentPath = null
+                }
+
+                if (cachedVid != null && cachedVid.dimension == expectedDim) {
+                    val vPaths = cachedVid.videoPaths
+                    val vIndices = cachedVid.videoIndices
+                    val startMs = cachedVid.startMs
+                    val scales = cachedVid.scales
+                    val matrix = cachedVid.matrix
+                    for (segIdx in 0 until cachedVid.segmentCount) {
+                        val path = vPaths[vIndices[segIdx]]
+                        if (path != currentPath) {
+                            flushVideo()
+                            currentPath = path
+                        }
+                        if (path in excludedPaths) continue
+                        val scale = scales[segIdx]
+                        if (scale == 0f || !scale.isFinite()) continue
+                        val base = segIdx * expectedDim
+                        for (gi in validGroups.indices) {
+                            val pg = validGroups[gi]
+                            for (qIdx in pg.unitQueries.indices) {
+                                val q = pg.unitQueries[qIdx]
+                                var dot = 0f
+                                for (d in 0 until expectedDim) dot += q[d] * matrix[base + d].toInt()
+                                val sim = dot * scale
+                                if (sim.isFinite() && sim > groupMaxSim[gi]) {
+                                    groupMaxSim[gi] = sim
+                                    groupBestQ[gi] = qIdx
+                                    groupBestStartMs[gi] = startMs[segIdx]
+                                }
+                            }
+                        }
+                        for (nq in validNeg) {
+                            var dot = 0f
+                            for (d in 0 until expectedDim) dot += nq[d] * matrix[base + d].toInt()
+                            val sim = dot * scale
+                            if (sim.isFinite() && sim > currentNegMax) currentNegMax = sim
+                        }
+                    }
+                    flushVideo()
+                    cachedVid.dbRowCount
+                } else {
+                    var afterPath: String? = null
+                    var afterSegment = -1
+                    var scanned = 0
+                    while (true) {
+                        val page = videoDao.getSearchRowsPagedAfterInSpace(spaceId, afterPath, afterSegment, pageSize)
+                        if (page.isEmpty()) break
+                        scanned += page.size
+                        for (seg in page) {
+                            if (seg.filePath != currentPath) {
+                                flushVideo()
+                                currentPath = seg.filePath
+                            }
+                            if (seg.filePath in excludedPaths) continue
+                            val quantized = try {
+                                EmbeddingCodec.decodeUnitQuantized(seg.embeddingBlob)
+                            } catch (err: Throwable) {
+                                onInvalidEmbedding(seg.filePath, err)
+                                continue
+                            }
+                            if (quantized.data.size != expectedDim || quantized.scale == 0f || !quantized.scale.isFinite()) {
+                                continue
+                            }
+                            val data = quantized.data
+                            val scale = quantized.scale
+                            for (gi in validGroups.indices) {
+                                val pg = validGroups[gi]
+                                for (qIdx in pg.unitQueries.indices) {
+                                    val q = pg.unitQueries[qIdx]
+                                    var dot = 0f
+                                    for (d in 0 until expectedDim) dot += q[d] * data[d].toInt()
+                                    val sim = dot * scale
+                                    if (sim.isFinite() && sim > groupMaxSim[gi]) {
+                                        groupMaxSim[gi] = sim
+                                        groupBestQ[gi] = qIdx
+                                        groupBestStartMs[gi] = seg.startMs
+                                    }
+                                }
+                            }
+                            for (nq in validNeg) {
+                                var dot = 0f
+                                for (d in 0 until expectedDim) dot += nq[d] * data[d].toInt()
+                                val sim = dot * scale
+                                if (sim.isFinite() && sim > currentNegMax) currentNegMax = sim
+                            }
+                        }
+                        if (page.size < pageSize) break
+                        val last = page.last()
+                        afterPath = last.filePath
+                        afterSegment = last.segmentIndex
+                    }
+                    flushVideo()
+                    scanned
+                }
+            }
+        }
+
+        val hitsByGroup = LinkedHashMap<String, List<VectorIndex.MultiQueryHit>>(validGroups.size)
+        for (pg in validGroups) {
+            hitsByGroup[pg.groupId] = pg.heap.toList().sortedByDescending { it.maxSimilarity }
+        }
+        // 仅保留确实进入某组 Top-K 的负向相似度记录
+        val retainedPaths = hitsByGroup.values.asSequence().flatten().mapTo(HashSet()) { it.filePath }
+        val filteredNeg = if (validNeg.isEmpty()) {
+            emptyMap()
+        } else {
+            negativeMaxSimByPath.filterKeys { it in retainedPaths }
+        }
+        return VectorIndex.MultiQueryResult(
+            hitsByGroup = hitsByGroup,
+            negativeMaxSimByPath = filteredNeg,
+            scannedCount = imageScanned + videoScanned,
+            spaceId = spaceId,
+        )
     }
 
     override suspend fun search(

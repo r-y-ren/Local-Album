@@ -16,12 +16,19 @@ abstract class AlbumSnapshotDao {
             d.directoryPath LIKE 'ext://%'
             AND NOT EXISTS (
                 SELECT 1 FROM media_items m
-                WHERE m.parentPath = d.directoryPath AND m.isTrashed = 0 AND m.isOnline = 1
+                WHERE m.parentPath = d.directoryPath AND m.isTrashed = 0
+                  AND (
+                      m.isOnline = 1
+                      OR (:includeOfflineExternal = 1 AND m.libraryId IS NOT NULL AND NOT EXISTS (
+                          SELECT 1 FROM library_volumes v
+                          WHERE v.libraryId = m.libraryId AND v.clearThumbsOnDisconnect = 1
+                      ))
+                  )
             )
         )
         ORDER BY d.latestCapturedAtMs DESC
     """)
-    abstract suspend fun getDirectories(): List<AlbumSnapshotDirectoryEntity>
+    abstract suspend fun getDirectories(includeOfflineExternal: Boolean = false): List<AlbumSnapshotDirectoryEntity>
 
     @Query("SELECT * FROM album_snapshot_meta WHERE id = 1 LIMIT 1")
     abstract suspend fun getMeta(): AlbumSnapshotMetaEntity?

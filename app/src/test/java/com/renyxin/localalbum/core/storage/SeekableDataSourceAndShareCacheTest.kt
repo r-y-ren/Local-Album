@@ -132,7 +132,7 @@ class SeekableDataSourceAndShareCacheTest {
 
     @Test
     fun seekableDataSource_reads256KiBBlocksWith1MiBLruAndRandomSeek() {
-        val totalSize = 2 * 1024 * 1024 // 2 MiB = 8 blocks of 256 KiB
+        val totalSize = 4 * 1024 * 1024 // 4 MiB = 8 blocks of 512 KiB
         val payload = ByteArray(totalSize) { i -> ((i * 31 + (i ushr 8)) and 0xFF).toByte() }
         val backend = FakeSeekableBackend(libraryId = "nas1")
         backend.putFile("videos/sample#1?v=2%20test.mp4", payload)
@@ -162,9 +162,9 @@ class SeekableDataSourceAndShareCacheTest {
         assertEquals(-1, ds.read(ByteArray(16), 0, 16))
         assertArrayEquals(payload.copyOfRange(1_500_000, 1_500_000 + 65_536), out)
 
-        // Block 5 aligned fetch only (262_144 bytes at offset 5 * 262_144)
+        // Block 2 aligned fetch only (524_288 bytes at offset 2 * 524_288 = 1_048_576)
         assertEquals(1, backend.readCalls.size)
-        assertEquals(5L * SeekableStorageDataSource.BLOCK_SIZE to SeekableStorageDataSource.BLOCK_SIZE, backend.readCalls.single())
+        assertEquals(2L * SeekableStorageDataSource.BLOCK_SIZE to SeekableStorageDataSource.BLOCK_SIZE, backend.readCalls.single())
         ds.close()
         assertEquals(1, backend.closedReaderCount.get())
 
@@ -225,8 +225,8 @@ class SeekableDataSourceAndShareCacheTest {
         val n = mediaDs.readAt(300_000L, sample, 0, sample.size)
         assertEquals(1024, n)
         assertArrayEquals(payload.copyOfRange(300_000, 301_024), sample)
-        // Aligned block 1 read (262_144 .. 524_288)
-        assertEquals(262_144L to 262_144, backend.readCalls.single())
+        // Aligned block 0 read (0 .. 524_288)
+        assertEquals(0L to SeekableStorageDataSource.BLOCK_SIZE, backend.readCalls.single())
 
         mediaDs.close()
         assertEquals(1, backend.closedReaderCount.get())

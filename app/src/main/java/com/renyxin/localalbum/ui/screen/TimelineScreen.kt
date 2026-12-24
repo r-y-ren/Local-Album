@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -300,11 +301,18 @@ fun PagedTimelineScreen(
                     key = pagedItems.itemKey { it.filePath },
                 ) { index ->
                     val mediaItem = pagedItems[index]
-                    mediaItem?.let { item ->
+                    if (mediaItem == null) {
+                        Box(
+                            modifier = Modifier
+                                .aspectRatio(1f)
+                                .clip(RoundedCornerShape(LocalAlbumRadius.Thumbnail))
+                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                        )
+                    } else {
+                        val item = mediaItem
                         val isSelected = item.filePath in selectedPaths
                         MediaGridCell(
                             item = item,
-                            modifier = Modifier.animateItem(),
                             isSelected = isSelected,
                             inSelectionMode = isSelectionMode,
                             badgeText = if (item.isDualBackedUp || item.filePath in dualBackedUpPaths) {

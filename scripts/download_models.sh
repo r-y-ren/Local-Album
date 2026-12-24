@@ -4,18 +4,47 @@
 #
 # 用法:
 #   chmod +x scripts/download_models.sh
-#   ./scripts/download_models.sh
+#   ./scripts/download_models.sh                        # 默认：从 GitHub Releases 下载内置 APK 资源
+#   ./scripts/download_models.sh --hub --list           # 列出 Hugging Face Model Hub 可选模型包
+#   ./scripts/download_models.sh --hub --hf-mirror --model siglip2-base-224-mobile
 #
 # 共享换脸模型: app/src/main/assets/models/
 # Full-only 语义/OCR 模型: app/src/full/assets/models/
 #
 # 模型来源: https://github.com/r-y-ren/Local-Album/releases/tag/v0.1.0
+# 可选离线包来源: https://huggingface.co/renyxin/LocalAlbum-Models (镜像: https://hf-mirror.com)
 # ──────────────────────────────────────────────────────────────
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+
+# Optional Hugging Face Model Hub pass-through mode
+if [ "${1:-}" = "--hub" ]; then
+    shift
+    HUB_ARGS=()
+    USE_LIST=0
+    MODEL_IDS=()
+    OUT_DIR="$PROJECT_DIR/dist/model_packages"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --list) USE_LIST=1; shift ;;
+            --hf-mirror) HUB_ARGS+=("--hf-mirror"); shift ;;
+            --out-dir) OUT_DIR="$2"; shift 2 ;;
+            --model) MODEL_IDS+=("$2"); shift 2 ;;
+            *) HUB_ARGS+=("$1"); shift ;;
+        esac
+    done
+    if [ "$USE_LIST" -eq 1 ]; then
+        exec python3 "$SCRIPT_DIR/model_hub.py" list "${HUB_ARGS[@]}"
+    fi
+    if [ "${#MODEL_IDS[@]}" -eq 0 ]; then
+        echo "用法: $0 --hub [--hf-mirror] [--out-dir DIR] --model <id> [--model <id> ...]" >&2
+        exit 2
+    fi
+    exec python3 "$SCRIPT_DIR/model_hub.py" download "${MODEL_IDS[@]}" --out-dir "$OUT_DIR" "${HUB_ARGS[@]}"
+fi
 SHARED_ASSETS_DIR="$PROJECT_DIR/app/src/main/assets/models"
 FULL_ASSETS_DIR="$PROJECT_DIR/app/src/full/assets/models"
 

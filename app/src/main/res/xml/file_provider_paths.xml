@@ -3,4 +3,5 @@
     <external-path name="external" path="." />
     <root-path name="storage" path="storage" />
     <cache-path name="ext_share" path="ext_share/" />
+    <files-path name="remote_cache_originals" path="remote_cache/originals/" />
 </paths>

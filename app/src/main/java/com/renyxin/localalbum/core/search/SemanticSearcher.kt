@@ -43,6 +43,178 @@ class SemanticSearcher(
                 value
             }.toFloatArray()
         }
+
+        /**
+         * 从视频分段向量表提取代表向量（免加载 AI 模型）：
+         * - 段数 ≤ [maxRepresentatives] 时返回 L2 归一化的均值向量；
+         * - 否则取首/中/尾最多 [maxRepresentatives] 个代表分段，避免长视频风格被均值过度稀释。
+         */
+        suspend fun extractRepresentativeVideoVectors(
+            videoSegmentEmbeddingDao: VideoSegmentEmbeddingDao,
+            filePath: String,
+            spaceId: String,
+            maxRepresentatives: Int = 3,
+        ): List<FloatArray> {
+            val safeMax = maxRepresentatives.coerceAtLeast(1)
+            val segments = videoSegmentEmbeddingDao.getByFilePathInSpace(filePath, spaceId)
+            if (segments.isEmpty()) return emptyList()
+            val decoded = segments.mapNotNull { seg ->
+                runCatching { EmbeddingCodec.decode(seg.embeddingBlob) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotEmpty() && it.all(Float::isFinite) }
+                    ?.let(::l2NormalizeOrNull)
+            }
+            if (decoded.isEmpty()) return emptyList()
+            if (decoded.size <= safeMax) {
+                val dim = decoded.first().size
+                val acc = FloatArray(dim)
+                var valid = 0
+                for (vec in decoded) {
+                    if (vec.size != dim) continue
+                    for (i in 0 until dim) acc[i] += vec[i]
+                    valid++
+                }
+                return if (valid > 0) listOfNotNull(l2NormalizeOrNull(acc)) else emptyList()
+            }
+            val selectedIndices = linkedSetOf(0, decoded.size / 2, decoded.lastIndex)
+            return selectedIndices.take(safeMax).map { decoded[it] }
+        }
+
+        /**
+         * 解耦 `SemanticEmbedProvider` 的持久化向量以图/以视频搜相似：
+         * 图片优先读 `media_embeddings`，若缺失且存在 `videoSegmentEmbeddingDao` 则回退提取视频分段代表向量。
+         */
+        suspend fun findSimilarFromPersistedVectors(
+            embeddingDao: EmbeddingDao,
+            videoSegmentEmbeddingDao: VideoSegmentEmbeddingDao?,
+            filePath: String,
+            topK: Int = DEFAULT_TOP_K,
+            excludeSelf: Boolean = true,
+            requestedSpaceId: String? = null,
+            vectorIndex: CompactQuantizedVectorIndex? = null,
+        ): List<SearchResult> = withContext(Dispatchers.IO) {
+            val candidateSpaces = buildList {
+                if (!requestedSpaceId.isNullOrBlank() &&
+                    requestedSpaceId != SemanticVectorSpace.LEGACY_SPACE_ID
+                ) {
+                    add(requestedSpaceId)
+                }
+                for (spaceId in embeddingDao.getDistinctSpaces()) {
+                    if (spaceId.isNotBlank() &&
+                        spaceId != SemanticVectorSpace.LEGACY_SPACE_ID &&
+                        spaceId !in this
+                    ) {
+                        add(spaceId)
+                    }
+                }
+                if (videoSegmentEmbeddingDao != null) {
+                    for (spaceId in videoSegmentEmbeddingDao.getDistinctSpaces()) {
+                        if (spaceId.isNotBlank() &&
+                            spaceId != SemanticVectorSpace.LEGACY_SPACE_ID &&
+                            spaceId !in this
+                        ) {
+                            add(spaceId)
+                        }
+                    }
+                }
+            }
+            if (candidateSpaces.isEmpty()) return@withContext emptyList()
+
+            val refsBySpace = LinkedHashMap<String, List<FloatArray>>()
+            for (spaceId in candidateSpaces) {
+                val imgRow = embeddingDao.getByFilePathInSpace(filePath, spaceId)
+                val imgVec = imgRow?.embeddingBlob?.let { blob ->
+                    runCatching { EmbeddingCodec.decode(blob) }.getOrNull()?.let(::l2NormalizeOrNull)
+                }
+                if (imgVec != null) {
+                    refsBySpace[spaceId] = listOf(imgVec)
+                } else if (videoSegmentEmbeddingDao != null) {
+                    val vidReps = extractRepresentativeVideoVectors(videoSegmentEmbeddingDao, filePath, spaceId)
+                    if (vidReps.isNotEmpty()) {
+                        refsBySpace[spaceId] = vidReps
+                    }
+                }
+            }
+            if (refsBySpace.isEmpty()) return@withContext emptyList()
+
+            val index = vectorIndex ?: CompactQuantizedVectorIndex(
+                embeddingDao = embeddingDao,
+                fallback = ExactPagedVectorIndex(
+                    embeddingDao = embeddingDao,
+                    pageSize = EMBEDDING_PAGE_SIZE,
+                    decode = { emb -> EmbeddingCodec.decode(requireNotNull(emb.embeddingBlob)) },
+                    cosineSimilarity = ::cosineSimilarityUnitSafe,
+                    videoSegmentEmbeddingDao = videoSegmentEmbeddingDao,
+                ),
+                pageSize = EMBEDDING_PAGE_SIZE,
+                videoSegmentEmbeddingDao = videoSegmentEmbeddingDao,
+            )
+            val excluded = if (excludeSelf) setOf(filePath) else emptySet()
+            val safeTopK = topK.coerceAtLeast(1)
+
+            if (refsBySpace.size == 1) {
+                val (spaceId, queries) = refsBySpace.entries.first()
+                val multi = index.searchMultiQuery(
+                    spaceId = spaceId,
+                    groups = listOf(
+                        VectorIndex.MultiQueryGroup(
+                            groupId = "similar",
+                            queries = queries,
+                            topK = safeTopK,
+                            minSimilarity = MIN_SIMILARITY,
+                            maxSimilarity = 1.0f,
+                        ),
+                    ),
+                    excludedPaths = excluded,
+                )
+                return@withContext multi.hitsByGroup["similar"].orEmpty().map { hit ->
+                    SearchResult(hit.filePath, hit.maxSimilarity, hit.bestSegmentStartMs)
+                }
+            }
+
+            val perSpaceLists = refsBySpace.map { (spaceId, queries) ->
+                val multi = index.searchMultiQuery(
+                    spaceId = spaceId,
+                    groups = listOf(
+                        VectorIndex.MultiQueryGroup(
+                            groupId = "similar",
+                            queries = queries,
+                            topK = safeTopK,
+                            minSimilarity = MIN_SIMILARITY,
+                            maxSimilarity = 1.0f,
+                        ),
+                    ),
+                    excludedPaths = excluded,
+                )
+                multi.hitsByGroup["similar"].orEmpty().map { hit ->
+                    SearchResult(hit.filePath, hit.maxSimilarity, hit.bestSegmentStartMs)
+                }
+            }
+            HybridSearchRanker.fuseMultiSpaceResults(
+                semanticLists = perSpaceLists,
+                keywordPaths = emptyList(),
+                limit = safeTopK,
+            ).map { hit ->
+                SearchResult(
+                    filePath = hit.filePath,
+                    similarity = hit.displayScore,
+                    matchedTimestampMs = hit.bestTimestampMs,
+                )
+            }
+        }
+
+        private fun l2NormalizeOrNull(vector: FloatArray): FloatArray? {
+            if (vector.isEmpty()) return null
+            var sumSq = 0.0
+            for (v in vector) {
+                if (!v.isFinite()) return null
+                sumSq += (v * v).toDouble()
+            }
+            val norm = sqrt(sumSq)
+            if (!norm.isFinite() || norm <= 1e-12) return null
+            val inv = (1.0 / norm).toFloat()
+            return FloatArray(vector.size) { vector[it] * inv }
+        }
     }
 
     /**
@@ -354,63 +526,15 @@ class SemanticSearcher(
         filePath: String,
         topK: Int = DEFAULT_TOP_K,
         excludeSelf: Boolean = true,
-    ): List<SearchResult> = withContext(Dispatchers.IO) {
-        val candidateSpaces = buildList {
-            if (requestedSpace.spaceId.isNotBlank() &&
-                requestedSpace.spaceId != SemanticVectorSpace.LEGACY_SPACE_ID
-            ) {
-                add(requestedSpace.spaceId)
-            }
-            for (spaceId in embeddingDao.getDistinctSpaces()) {
-                if (spaceId.isNotBlank() &&
-                    spaceId != SemanticVectorSpace.LEGACY_SPACE_ID &&
-                    spaceId !in this
-                ) {
-                    add(spaceId)
-                }
-            }
-        }
-        val refEmbeddings = candidateSpaces.mapNotNull { spaceId ->
-            embeddingDao.getByFilePathInSpace(filePath, spaceId)
-                ?.takeIf { it.embeddingBlob != null }
-        }
-        if (refEmbeddings.isEmpty()) return@withContext emptyList()
-
-        val excludedPath = if (excludeSelf) filePath else null
-        if (refEmbeddings.size == 1) {
-            val single = refEmbeddings[0]
-            val refVec = deserialize(single)
-            return@withContext vectorIndex.search(
-                spaceId = single.spaceId,
-                queryVector = refVec,
-                topK = topK,
-                minSimilarity = MIN_SIMILARITY,
-                excludedPath = excludedPath,
-            ).results.map { SearchResult(it.filePath, it.similarity, it.bestSegmentStartMs) }
-        }
-
-        val perSpaceLists = refEmbeddings.map { ref ->
-            val refVec = deserialize(ref)
-            vectorIndex.search(
-                spaceId = ref.spaceId,
-                queryVector = refVec,
-                topK = topK,
-                minSimilarity = MIN_SIMILARITY,
-                excludedPath = excludedPath,
-            ).results.map { SearchResult(it.filePath, it.similarity, it.bestSegmentStartMs) }
-        }
-        HybridSearchRanker.fuseMultiSpaceResults(
-            semanticLists = perSpaceLists,
-            keywordPaths = emptyList(),
-            limit = topK.coerceAtLeast(1),
-        ).map { hit ->
-            SearchResult(
-                filePath = hit.filePath,
-                similarity = hit.displayScore,
-                matchedTimestampMs = hit.bestTimestampMs,
-            )
-        }
-    }
+    ): List<SearchResult> = findSimilarFromPersistedVectors(
+        embeddingDao = embeddingDao,
+        videoSegmentEmbeddingDao = videoSegmentEmbeddingDao,
+        filePath = filePath,
+        topK = topK,
+        excludeSelf = excludeSelf,
+        requestedSpaceId = requestedSpace.spaceId,
+        vectorIndex = vectorIndex as? CompactQuantizedVectorIndex,
+    )
 
     /**
      * 获取语义嵌入索引统计信息。

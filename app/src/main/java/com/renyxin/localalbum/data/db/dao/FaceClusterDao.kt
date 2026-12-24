@@ -24,23 +24,41 @@ abstract class FaceClusterDao {
     @Query("SELECT * FROM maintenance_runs WHERE taskType = :taskType AND isActive = 1 ORDER BY generation DESC LIMIT 1")
     abstract suspend fun activeRun(taskType: String = MaintenanceRunEntity.TASK_FACE_PROTOTYPES): MaintenanceRunEntity?
 
-    /** 单页上限由调用者限制为 MAX_PROTOTYPES_IN_MEMORY；禁止一次读完整 generation。 */
     @Query("""
-        SELECT p.* FROM face_cluster_prototypes p
-        INNER JOIN maintenance_runs r ON r.generation = p.generation
-          AND r.taskType = :taskType AND r.isActive = 1
-        WHERE p.providerScope = :providerScope AND p.modelScope = :modelScope
-          AND (p.clusterId > :afterClusterId OR (p.clusterId = :afterClusterId AND p.prototypeIndex > :afterPrototypeIndex))
-        ORDER BY p.clusterId, p.prototypeIndex LIMIT :limit
+        SELECT * FROM face_cluster_prototypes
+        WHERE generation = :generation
+          AND providerScope = :providerScope AND modelScope = :modelScope
+          AND (clusterId > :afterClusterId OR (clusterId = :afterClusterId AND prototypeIndex > :afterPrototypeIndex))
+        ORDER BY clusterId, prototypeIndex LIMIT :limit
     """)
-    abstract suspend fun activePrototypesAfter(
+    protected abstract suspend fun generationScopedPrototypesAfter(
+        generation: Long,
+        providerScope: String,
+        modelScope: String,
+        afterClusterId: String,
+        afterPrototypeIndex: Int,
+        limit: Int,
+    ): List<FaceClusterPrototypeEntity>
+
+    /** 单页上限由调用者限制为 MAX_PROTOTYPES_IN_MEMORY；禁止一次读完整 generation。 */
+    open suspend fun activePrototypesAfter(
         providerScope: String,
         modelScope: String,
         afterClusterId: String,
         afterPrototypeIndex: Int,
         limit: Int,
         taskType: String = MaintenanceRunEntity.TASK_FACE_PROTOTYPES,
-    ): List<FaceClusterPrototypeEntity>
+    ): List<FaceClusterPrototypeEntity> {
+        val generation = activeRun(taskType)?.generation ?: return emptyList()
+        return generationScopedPrototypesAfter(
+            generation = generation,
+            providerScope = providerScope,
+            modelScope = modelScope,
+            afterClusterId = afterClusterId,
+            afterPrototypeIndex = afterPrototypeIndex,
+            limit = limit,
+        )
+    }
 
     @Query("""
         SELECT * FROM face_cluster_prototypes

@@ -30,6 +30,12 @@ class ThumbnailCacheTrimmerTest {
             return 1
         }
         override suspend fun retainManagedReadyPaths(paths:List<String>)=store.values.filter { it.path in paths && it.state=="READY" }.map { it.path }
+        override suspend fun getPathsForExternalEntries()=store.values.filter { it.filePath.startsWith("ext://") }.map { it.path }
+        override suspend fun deleteExternalEntries():Int {
+            val keys=store.entries.filter { it.value.filePath.startsWith("ext://") }.map { it.key }
+            keys.forEach { store.remove(it) }
+            return keys.size
+        }
     }
 
     @Test fun `successful eviction retains tombstone for controlled regeneration`()=runBlocking {

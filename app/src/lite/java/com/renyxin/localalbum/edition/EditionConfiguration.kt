@@ -4,7 +4,9 @@ import android.content.Context
 import com.renyxin.localalbum.core.pipeline.LiteScanFeaturePolicy
 import com.renyxin.localalbum.core.plugin.capability.CapabilityRegistryV2
 import com.renyxin.localalbum.core.plugin.model.ModelManager
+import com.renyxin.localalbum.core.plugin.modelimport.ByteBpeOnlySemanticTextTokenizerLoader
 import com.renyxin.localalbum.core.plugin.modelimport.NoOpTextCompanionLookup
+import com.renyxin.localalbum.core.plugin.modelimport.SemanticTextTokenizerLoader
 import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionLookup
 import com.renyxin.localalbum.core.search.KeywordSearchProfile
 import com.renyxin.localalbum.data.db.dao.EmbeddingDao
@@ -50,6 +52,9 @@ object EditionConfiguration {
     @Suppress("UNUSED_PARAMETER")
     fun createTextCompanionLookup(appContext: Context): TextCompanionLookup =
         NoOpTextCompanionLookup
+
+    fun createSemanticTextTokenizerLoader(): SemanticTextTokenizerLoader =
+        ByteBpeOnlySemanticTextTokenizerLoader
 
     @Suppress("UNUSED_PARAMETER")
     fun createMobileFallbackRunner(

@@ -46,7 +46,8 @@ class FaceClusterMaintenanceWorker(context: Context, params: WorkerParameters) :
         ) {
             if (
                 app.container.albumRepository.isCoreScanActive() ||
-                EnhancementResourceGate.isAutomaticWorkBlocked
+                EnhancementResourceGate.isAutomaticWorkBlocked ||
+                app.container.remoteCachePrewarmer.state.value.isPrewarming
             ) {
                 scheduleDeferred(applicationContext, PREEMPTION_DEFER_SECONDS, unclusteredCursor)
                 return Result.success()
@@ -290,7 +291,7 @@ class FaceClusterMaintenanceWorker(context: Context, params: WorkerParameters) :
         internal const val MAX_BATCHES_PER_WORK = 4
         private const val MAX_WORK_WALL_NS = 3_000_000_000L
         private const val BATCH_YIELD_MS = 150L
-        private const val SUCCESSOR_DELAY_SECONDS = 5L
+        private const val SUCCESSOR_DELAY_SECONDS = 15L
         private const val PREEMPTION_DEFER_SECONDS = 30L
         private const val WORK_NAME = "face_cluster_prototype_maintenance"
         private const val KEY_UNCLUSTERED_CURSOR = "unclustered_cursor"

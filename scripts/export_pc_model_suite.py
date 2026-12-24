@@ -141,15 +141,20 @@ def prune_unigram_tokenizer_json(
     keep_japanese: bool = True,
     keep_latin: bool = True,
     keep_korean: bool = False,
+    strict_cjk_ascii: bool = False,
+    max_vocab_size: int | None = None,
 ) -> tuple[dict[str, Any], list[int], dict[str, Any]]:
-    """Losslessly prune a HuggingFace Unigram `tokenizer.json` (e.g. XLM-RoBERTa).
+    """Losslessly prune a HuggingFace Unigram `tokenizer.json` (e.g. XLM-RoBERTa / XLM-V).
 
     Preserves exact relative ordering of retained pieces (so `<s>=0, <pad>=1, </s>=2, <unk>=3`
     remain unchanged), remaps `unk_id`, `added_tokens`, and `post_processor.special_tokens`,
     and returns `(pruned_json, kept_old_ids, stats)`.
 
-    Slicing the embedding table by `weight[kept_old_ids]` leaves every retained token's
-    representation mathematically identical to the original full-vocabulary model.
+    When `strict_cjk_ascii=True`, drops Latin-Extended (`0x00A0..0x024F`) and CJK Ext-A/B so
+    huge multilingual vocabs (e.g. MetaCLIP 2 XLM-V 901k) stay focused on ASCII + common CJK +
+    Japanese Hiragana/Katakana + byte fallback/specials. When `max_vocab_size` is also set,
+    guarantees specials + single-char tokens + all CJK/JP tokens first, then fills remaining
+    budget with the highest-score multi-char ASCII tokens.
     """
     pruned = copy.deepcopy(tokenizer_json)
     model = pruned.get("model")
@@ -167,28 +172,75 @@ def prune_unigram_tokenizer_json(
             if 0 <= entry["id"] < orig_size:
                 special_ids.add(int(entry["id"]))
 
+    def _is_strict_char(ch: str) -> bool:
+        cp = ord(ch)
+        if ch == SPACE_MARKER or 0x20 <= cp <= 0x7E:
+            return True
+        if keep_cjk and (0x3000 <= cp <= 0x303F or 0x4E00 <= cp <= 0x9FFF or 0xFF00 <= cp <= 0xFFEF):
+            return True
+        if keep_japanese and (0x3040 <= cp <= 0x30FF):
+            return True
+        return False
+
+    keep_flags: dict[int, tuple[str, float]] = {}
+    if strict_cjk_ascii:
+        priority_ids: set[int] = set()
+        ascii_multi: list[tuple[float, int]] = []
+        for old_id, pair in enumerate(vocab):
+            if not isinstance(pair, list) or len(pair) < 2:
+                continue
+            piece = str(pair[0])
+            score = float(pair[1])
+            is_spec = old_id in special_ids or piece in _DEFAULT_SPECIAL_PIECES
+            if is_spec or piece == SPACE_MARKER or _BYTE_TOKEN_RE.match(piece):
+                priority_ids.add(old_id)
+                continue
+            if not piece or not all(_is_strict_char(ch) for ch in piece):
+                continue
+            body = piece.replace(SPACE_MARKER, "")
+            is_ascii_only = bool(body) and all(0x20 <= ord(ch) <= 0x7E for ch in body)
+            if is_ascii_only and len(body) > 1:
+                ascii_multi.append((score, old_id))
+            else:
+                priority_ids.add(old_id)
+
+        selected_ids = set(priority_ids)
+        if max_vocab_size is not None and len(selected_ids) + len(ascii_multi) > max_vocab_size:
+            budget = max(0, max_vocab_size - len(selected_ids))
+            ascii_multi.sort(key=lambda t: (-t[0], t[1]))
+            selected_ids.update(oid for _, oid in ascii_multi[:budget])
+        else:
+            selected_ids.update(oid for _, oid in ascii_multi)
+
+        for old_id in sorted(selected_ids):
+            pair = vocab[old_id]
+            keep_flags[old_id] = (str(pair[0]), float(pair[1]))
+    else:
+        for old_id, pair in enumerate(vocab):
+            if not isinstance(pair, list) or len(pair) < 2:
+                continue
+            piece = str(pair[0])
+            score = float(pair[1])
+            is_spec = old_id in special_ids
+            if should_keep_unigram_piece(
+                piece,
+                is_special=is_spec,
+                keep_cjk=keep_cjk,
+                keep_japanese=keep_japanese,
+                keep_latin=keep_latin,
+                keep_korean=keep_korean,
+            ):
+                keep_flags[old_id] = (piece, score)
+
     kept_old_ids: list[int] = []
     new_vocab: list[list[Any]] = []
     old_to_new: dict[int, int] = {}
-
-    for old_id, pair in enumerate(vocab):
-        if not isinstance(pair, list) or len(pair) < 2:
-            continue
-        piece = str(pair[0])
-        score = float(pair[1])
-        is_spec = old_id in special_ids
-        if should_keep_unigram_piece(
-            piece,
-            is_special=is_spec,
-            keep_cjk=keep_cjk,
-            keep_japanese=keep_japanese,
-            keep_latin=keep_latin,
-            keep_korean=keep_korean,
-        ):
-            new_id = len(new_vocab)
-            old_to_new[old_id] = new_id
-            kept_old_ids.append(old_id)
-            new_vocab.append([piece, score])
+    for old_id in sorted(keep_flags.keys()):
+        piece, score = keep_flags[old_id]
+        new_id = len(new_vocab)
+        old_to_new[old_id] = new_id
+        kept_old_ids.append(old_id)
+        new_vocab.append([piece, score])
 
     if old_unk_id not in old_to_new:
         raise RuntimeError(f"Failed to retain unk_id={old_unk_id}")
@@ -242,31 +294,129 @@ def slice_embedding_matrix(weight: np.ndarray, kept_old_ids: list[int]) -> np.nd
     return np.ascontiguousarray(arr[idx])
 
 
-def convert_onnx_weights_to_fp16_storage(
-    src_onnx: Path,
-    dst_onnx: Path,
+def prune_bpe_tokenizer_json(
+    tokenizer_json: dict[str, Any],
+    *,
+    keep_cjk: bool = True,
+    keep_japanese: bool = True,
+    keep_latin: bool = True,
+    keep_korean: bool = False,
+    min_keep_top_k: int = 32768,
+) -> tuple[dict[str, Any], list[int], dict[str, Any]]:
+    """Losslessly prune a HuggingFace BPE `tokenizer.json` (e.g. XLM-V 901k for MetaCLIP 2).
+
+    Retains:
+    - All `added_tokens` / special tokens
+    - Top-`min_keep_top_k` most frequent tokens by ID order (guarantees base alphabet & byte tokens)
+    - Tokens whose characters are all in the retained scripts (CJK / JP / Latin / optional KR)
+    - Any constituent sub-tokens required to keep surviving merges intact
+
+    Remaps `model.vocab` contiguously, filters `model.merges` so only valid `(a, b) -> a+b`
+    triples where all three pieces remain in the kept vocab survive, updates `added_tokens`,
+    and returns `(pruned_json, kept_old_ids, stats)` compatible with `slice_embedding_matrix`.
+    """
+    pruned = copy.deepcopy(tokenizer_json)
+    model = pruned.get("model")
+    if not isinstance(model, dict) or not isinstance(model.get("vocab"), dict):
+        raise ValueError("Expected HuggingFace BPE tokenizer.json with dict `model.vocab`")
+
+    vocab: dict[str, int] = {str(k): int(v) for k, v in model["vocab"].items()}
+    orig_size = len(vocab)
+    id_to_tok: dict[int, str] = {tid: tok for tok, tid in vocab.items()}
+
+    special_ids: set[int] = set()
+    unk_tok = model.get("unk_token")
+    if isinstance(unk_tok, str) and unk_tok in vocab:
+        special_ids.add(vocab[unk_tok])
+    added_tokens = pruned.get("added_tokens") or []
+    for entry in added_tokens:
+        if isinstance(entry, dict) and isinstance(entry.get("id"), int):
+            if 0 <= entry["id"] < orig_size:
+                special_ids.add(int(entry["id"]))
+
+    keep_tok_set: set[str] = set()
+    for tok, tid in vocab.items():
+        if tid in special_ids or tok in _DEFAULT_SPECIAL_PIECES or tid < min_keep_top_k or len(tok) <= 1:
+            keep_tok_set.add(tok)
+            continue
+        if should_keep_unigram_piece(
+            tok,
+            is_special=False,
+            keep_cjk=keep_cjk,
+            keep_japanese=keep_japanese,
+            keep_latin=keep_latin,
+            keep_korean=keep_korean,
+        ):
+            keep_tok_set.add(tok)
+
+    raw_merges = model.get("merges") or []
+    kept_merges: list[Any] = []
+    for m in raw_merges:
+        if isinstance(m, str):
+            parts = m.split(" ", 1)
+            if len(parts) != 2:
+                continue
+            a, b = parts[0], parts[1]
+            merged = a + b
+            if a in keep_tok_set and b in keep_tok_set and merged in keep_tok_set:
+                kept_merges.append(m)
+        elif isinstance(m, list) and len(m) >= 2:
+            a, b = str(m[0]), str(m[1])
+            merged = a + b
+            if a in keep_tok_set and b in keep_tok_set and merged in keep_tok_set:
+                kept_merges.append([a, b])
+
+    kept_old_ids = sorted(tid for tid, tok in id_to_tok.items() if tok in keep_tok_set)
+    old_to_new: dict[int, int] = {old_id: new_id for new_id, old_id in enumerate(kept_old_ids)}
+    model["vocab"] = {id_to_tok[old_id]: new_id for new_id, old_id in enumerate(kept_old_ids)}
+    model["merges"] = kept_merges
+
+    if "added_tokens" in pruned:
+        remapped_added: list[dict[str, Any]] = []
+        for entry in added_tokens:
+            if not isinstance(entry, dict):
+                continue
+            oid = entry.get("id")
+            if isinstance(oid, int) and oid in old_to_new:
+                item = dict(entry)
+                item["id"] = old_to_new[oid]
+                remapped_added.append(item)
+        pruned["added_tokens"] = remapped_added
+
+    # Remap TemplateProcessing / Sequence post_processor special_tokens IDs if present
+    def _remap_pp(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        st = node.get("special_tokens")
+        if isinstance(st, dict):
+            for spec in st.values():
+                if isinstance(spec, dict) and isinstance(spec.get("ids"), list):
+                    spec["ids"] = [old_to_new.get(int(i), int(i)) for i in spec["ids"]]
+        if isinstance(node.get("processors"), list):
+            for child in node["processors"]:
+                _remap_pp(child)
+
+    _remap_pp(pruned.get("post_processor"))
+
+    stats = {
+        "originalVocabSize": orig_size,
+        "prunedVocabSize": len(kept_old_ids),
+        "removedTokens": orig_size - len(kept_old_ids),
+        "originalMerges": len(raw_merges),
+        "prunedMerges": len(kept_merges),
+        "retentionRatio": round(len(kept_old_ids) / float(max(orig_size, 1)), 4),
+    }
+    return pruned, kept_old_ids, stats
+
+
+def convert_onnx_model_weights_to_fp16_storage_in_memory(
+    model: Any,
     *,
     min_elements: int = 4096,
 ) -> dict[str, int]:
-    """Store large FP32 ONNX weight initializers as FP16 while executing all math in FP32 on CPU.
-
-    Why this exists:
-    - Android ONNX Runtime 1.19.2 CPUExecutionProvider lacks MLFloat16 compute kernels for
-      `LayerNormalization`, `Erf`, `Softmax`, and `MatMul`.
-    - Naive per-tensor `quantize_dynamic(..., QUInt8)` crushes XLM-R-Large word embeddings and
-      24-layer Transformer FFN weights into ~22-35 discrete levels, causing severe text-space collapse.
-    - Storing 2D+ weight tensors (`>= min_elements`) as `FLOAT16` and inserting `Cast(FLOAT16 -> FLOAT)`
-      keeps every compute op in standard FP32 (cosine fidelity > 0.9999 vs pristine FP32) while halving
-      on-disk & ZIP size (~845 MiB raw / ~760 MiB zip, comfortably below Android's 1 GiB single-entry
-      and archive security limits).
-    - For `Gather`-only tables (e.g., `word_embeddings` [132939, 1024]), `Gather` reads `FLOAT16`
-      directly and `Cast(FLOAT16 -> FLOAT)` is inserted *after* `Gather`, preventing ORT constant
-      folding from expanding the 260 MiB embedding table back to 520 MiB FP32 in mobile RAM.
-    """
-    import onnx
+    """In-memory version of `convert_onnx_weights_to_fp16_storage` (avoids >2 GiB FP32 save)."""
     from onnx import TensorProto, helper, numpy_helper
 
-    model = onnx.load(str(src_onnx), load_external_data=True)
     graph = model.graph
 
     init_by_name = {init.name: init for init in graph.initializer}
@@ -382,13 +532,27 @@ def convert_onnx_weights_to_fp16_storage(
     graph.value_info.extend(kept_vi)
 
     model.ir_version = min(model.ir_version, 10)
-    onnx.save_model(model, str(dst_onnx), save_as_external_data=False)
     return {
         "convertedGatherTables": converted_gather_tables,
         "convertedWeightTensors": converted_cast_before,
         "skippedOverflow": skipped_overflow,
         "bytesSaved": bytes_saved,
     }
+
+
+def convert_onnx_weights_to_fp16_storage(
+    src_onnx: Path,
+    dst_onnx: Path,
+    *,
+    min_elements: int = 4096,
+) -> dict[str, int]:
+    """Store large FP32 ONNX weight initializers as FP16 while executing all math in FP32 on CPU."""
+    import onnx
+
+    model = onnx.load(str(src_onnx), load_external_data=True)
+    stats = convert_onnx_model_weights_to_fp16_storage_in_memory(model, min_elements=min_elements)
+    onnx.save_model(model, str(dst_onnx), save_as_external_data=False)
+    return stats
 
 
 def _write_package_zip_or_dir(
@@ -1333,7 +1497,605 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--zh-csv", default=None, help="Optional static EN->ZH CSV for wd-tagger")
     p_all.add_argument("--ppocr-url", default=DEFAULT_PPOCR_URL, help="Source URL for ppocr-v6det-v5rec.zip")
     p_all.set_defaults(func=cmd_all)
+
+    # Batch A/B/C expanded model recipes (registry + guided export/packaging entrypoints)
+    _register_expanded_model_subcommands(sub)
     return p
+
+
+EXPANDED_MODEL_RECIPES: dict[str, dict[str, Any]] = {
+    # ── Batch A: Zero-code drop-in packs ──
+    "antelopev2-mobile": {
+        "batch": "A",
+        "platform": "mobile",
+        "slotId": "face",
+        "architectureFamily": "scrfd_arcface_onnx",
+        "repoId": "immich-app/antelopev2",
+        "outZip": "antelopev2-mobile.zip",
+        "notes": "InsightFace antelopev2 (SCRFD-10G + Glint360K-R100) mobile package",
+    },
+    "buffalo-s": {
+        "batch": "A",
+        "platform": "both",
+        "slotId": "face",
+        "architectureFamily": "scrfd_arcface_onnx",
+        "repoId": "deepghs/insightface",
+        "outZip": "insightface-buffalo-s.zip",
+        "notes": "Lightweight ~16 MB face detection & recognition (SCRFD-500M + MobileFaceNet)",
+    },
+    "buffalo-m": {
+        "batch": "A",
+        "platform": "both",
+        "slotId": "face",
+        "architectureFamily": "scrfd_arcface_onnx",
+        "repoId": "deepghs/insightface",
+        "outZip": "insightface-buffalo-m.zip",
+        "notes": "Balanced ~110 MB face detection & recognition",
+    },
+    "auraface-v1": {
+        "batch": "A",
+        "platform": "both",
+        "slotId": "face",
+        "architectureFamily": "scrfd_arcface_onnx",
+        "repoId": "fal/AuraFace-v1",
+        "detRepoId": "immich-app/antelopev2",
+        "outZip": "auraface-v1.zip",
+        "notes": "Apache-2.0 commercial-friendly face recognizer paired with SCRFD-10G",
+    },
+    "ppocr-v5-server": {
+        "batch": "A",
+        "platform": "pc",
+        "slotId": "ocr",
+        "architectureFamily": "ppocr_db_ctc_onnx",
+        "repoId": "PaddlePaddle/PP-OCRv5_server_det",
+        "outZip": "ppocr-v5-server.zip",
+        "notes": "PC high-accuracy PP-OCRv5 Server Det + Server Rec (~170 MB)",
+    },
+    "ppocr-mobile-hybrid": {
+        "batch": "A",
+        "platform": "mobile",
+        "slotId": "ocr",
+        "architectureFamily": "ppocr_db_ctc_onnx",
+        "repoId": "PaddlePaddle/PP-OCRv5_server_rec",
+        "outZip": "ppocr-mobile-v6det-v5srvrec.zip",
+        "notes": "Mobile hybrid PP-OCRv6 Small Det + PP-OCRv5 Server Rec (~86 MB)",
+    },
+    "places365": {
+        "batch": "A",
+        "platform": "both",
+        "slotId": "scene",
+        "architectureFamily": "image_classifier_onnx",
+        "repoId": "CSAILVision/places365",
+        "outZip": "places365-resnet50-zh.zip",
+        "labelsFile": "scripts/data/places365_labels_zh.txt",
+        "notes": "MIT Places365 365-class scene classifier with bilingual Chinese labels",
+    },
+    "wd-swinv2-v3": {
+        "batch": "A",
+        "platform": "pc",
+        "slotId": "scene",
+        "architectureFamily": "multilabel_tagger_onnx",
+        "repoId": "SmilingWolf/wd-swinv2-tagger-v3",
+        "outZip": "wd-swinv2-tagger-v3.zip",
+        "notes": "PC WD-SwinV2-v3 multi-label tagger (~380 MB)",
+    },
+    "wd-convnext-v3": {
+        "batch": "A",
+        "platform": "pc",
+        "slotId": "scene",
+        "architectureFamily": "multilabel_tagger_onnx",
+        "repoId": "SmilingWolf/wd-convnext-tagger-v3",
+        "outZip": "wd-convnext-tagger-v3.zip",
+        "notes": "PC WD-ConvNeXt-v3 multi-label tagger (~350 MB)",
+    },
+    "mobileclip2-s2": {
+        "batch": "A",
+        "platform": "mobile",
+        "slotId": "semantic",
+        "architectureFamily": "clip_dual_encoder_onnx",
+        "repoId": "apple/MobileCLIP2-S2",
+        "outZip": "mobileclip2-s2.zip",
+        "notes": "Fast Apple MobileCLIP2-S2 dual encoder for mobile",
+    },
+    "mobileclip2-s4": {
+        "batch": "A",
+        "platform": "pc",
+        "slotId": "semantic",
+        "architectureFamily": "clip_dual_encoder_onnx",
+        "repoId": "apple/MobileCLIP2-S4",
+        "outZip": "mobileclip2-s4.zip",
+        "notes": "Apple MobileCLIP2-S4 high-speed PC semantic encoder + text companion",
+    },
+    "cn-clip-vit-l14-336": {
+        "batch": "A",
+        "platform": "pc",
+        "slotId": "semantic",
+        "architectureFamily": "clip_dual_encoder_onnx",
+        "repoId": "OFA-Sys/chinese-clip-vit-large-patch14-336px",
+        "outZip": "cn-clip-vit-l14-336.zip",
+        "notes": "Chinese-CLIP ViT-L/14-336 with WordPiece text_package.zip companion",
+    },
+    # ── Batch B: Unlocked capabilities ──
+    "cn-clip-vit-b16-mobile": {
+        "batch": "B",
+        "platform": "mobile",
+        "slotId": "semantic",
+        "architectureFamily": "clip_dual_encoder_onnx",
+        "repoId": "OFA-Sys/chinese-clip-vit-base-patch16",
+        "outZip": "cn-clip-vit-b16-mobile.zip",
+        "tokenizerType": "wordpiece",
+        "pooling": "cls",
+        "notes": "Native Chinese-CLIP ViT-B/16 for mobile (schema v2 WordPiece)",
+    },
+    "xlm-roberta-base-mobile": {
+        "batch": "B",
+        "platform": "mobile",
+        "slotId": "semantic",
+        "architectureFamily": "clip_dual_encoder_onnx",
+        "repoId": "laion/CLIP-ViT-B-32-xlm-roberta-base-laion5B-s13B-b90k",
+        "outZip": "xlm-roberta-base-vit-b32-mobile.zip",
+        "tokenizerType": "sentencepiece",
+        "pooling": "mean",
+        "notes": "Low-filter multilingual LAION-5B ViT-B/32 (pruned Unigram + FP16 weights)",
+    },
+    "siglip2-base-mobile": {
+        "batch": "B",
+        "platform": "mobile",
+        "slotId": "semantic",
+        "architectureFamily": "clip_dual_encoder_onnx",
+        "repoId": "google/siglip2-base-patch16-224",
+        "outZip": "siglip2-base-224-mobile.zip",
+        "tokenizerType": "sentencepiece",
+        "resizeMode": "squash",
+        "addBos": False,
+        "padTokenId": 0,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5],
+        "maxSeqLen": 64,
+        "notes": "Google SigLIP 2 Base 224 (squash resize, Gemma tokenizer no-BOS)",
+    },
+    "siglip2-so400m-384": {
+        "batch": "B",
+        "platform": "pc",
+        "slotId": "semantic",
+        "architectureFamily": "clip_dual_encoder_onnx",
+        "repoId": "google/siglip2-so400m-patch14-384",
+        "outZip": "siglip2-so400m-384.zip",
+        "tokenizerType": "sentencepiece",
+        "resizeMode": "squash",
+        "addBos": False,
+        "padTokenId": 0,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5],
+        "maxSeqLen": 64,
+        "notes": "Google SigLIP 2 SO400M-384 + pruned Android text companion",
+    },
+    "fg-clip2-base-mobile": {
+        "batch": "B",
+        "platform": "mobile",
+        "slotId": "semantic",
+        "architectureFamily": "clip_dual_encoder_onnx",
+        "repoId": "qihoo360/fg-clip2-base",
+        "outZip": "fg-clip2-base-mobile.zip",
+        "tokenizerType": "sentencepiece",
+        "resizeMode": "squash",
+        "addBos": False,
+        "padTokenId": 0,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5],
+        "maxSeqLen": 64,
+        "notes": "Qihoo360 FG-CLIP 2 Base fine-grained bilingual mobile encoder",
+    },
+    "fg-clip2-so400m": {
+        "batch": "B",
+        "platform": "pc",
+        "slotId": "semantic",
+        "architectureFamily": "clip_dual_encoder_onnx",
+        "repoId": "qihoo360/fg-clip2-so400m",
+        "outZip": "fg-clip2-so400m.zip",
+        "tokenizerType": "sentencepiece",
+        "resizeMode": "squash",
+        "addBos": False,
+        "padTokenId": 0,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5],
+        "maxSeqLen": 64,
+        "notes": "Qihoo360 FG-CLIP 2 SO400M + pruned Android text companion",
+    },
+    "adaface-ir101": {
+        "batch": "B",
+        "platform": "both",
+        "slotId": "face",
+        "architectureFamily": "scrfd_arcface_onnx",
+        "repoId": "yakhyo/adaface-onnx",
+        "outZip": "adaface-ir101.zip",
+        "recColorOrder": "bgr",
+        "notes": "AdaFace IR-101 (recColorOrder=bgr) for low-light/blurry face clustering",
+    },
+    "wd-vit-v3-mobile": {
+        "batch": "B",
+        "platform": "mobile",
+        "slotId": "scene",
+        "architectureFamily": "multilabel_tagger_onnx",
+        "repoId": "SmilingWolf/wd-vit-tagger-v3",
+        "outZip": "wd-vit-tagger-v3-mobile-int8.zip",
+        "notes": "Mobile WD-ViT-v3 INT8 multi-label tagger",
+    },
+    "paraformer-zh": {
+        "batch": "B",
+        "platform": "pc",
+        "slotId": "asr",
+        "architectureFamily": "paraformer_vad_onnx",
+        "repoId": "csukuangfj/sherpa-onnx-paraformer-zh-2024-03-09",
+        "vadRepoId": "onnx-community/silero-vad",
+        "outZip": "paraformer-zh-vad.zip",
+        "notes": "FunASR Paraformer-Zh + Silero VAD (pure ONNX)",
+    },
+    "firered-asr2-ctc": {
+        "batch": "B",
+        "platform": "pc",
+        "slotId": "asr",
+        "architectureFamily": "firered_ctc_vad_onnx",
+        "repoId": "csukuangfj2/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25",
+        "vadRepoId": "onnx-community/silero-vad",
+        "outZip": "firered-asr2-ctc-vad.zip",
+        "notes": "FireRedASR2-CTC zh/en + Silero VAD (pure ONNX)",
+    },
+    # ── Batch C: New PC architecture families ──
+    "ram-plus": {
+        "batch": "C",
+        "platform": "pc",
+        "slotId": "scene",
+        "architectureFamily": "ram_tagger_onnx",
+        "repoId": "xinyu1205/recognize-anything-plus-model",
+        "outZip": "ram-plus-swin-large.zip",
+        "notes": "RAM++ Swin-Large 4,585+ bilingual real-world tags (PC only)",
+    },
+    "whisper-large-v3-turbo": {
+        "batch": "C",
+        "platform": "pc",
+        "slotId": "asr",
+        "architectureFamily": "whisper_vad_onnx",
+        "repoId": "csukuangfj/sherpa-onnx-whisper-turbo",
+        "vadRepoId": "onnx-community/silero-vad",
+        "outZip": "whisper-large-v3-turbo-vad.zip",
+        "notes": "Whisper Large-v3-Turbo (128-mel, 99 languages) + Silero VAD via sherpa-onnx",
+    },
+    "metaclip2-worldwide-huge-378": {
+        "batch": "C",
+        "platform": "pc",
+        "slotId": "semantic",
+        "architectureFamily": "clip_dual_encoder_onnx",
+        "repoId": "onnx-community/metaclip-2-worldwide-huge-378-ONNX",
+        "outZip": "metaclip2-worldwide-huge-378.zip",
+        "tokenizerType": "sentencepiece",
+        "bpePrune": True,
+        "notes": "MetaCLIP 2 Worldwide Huge-378 + lossless XLM-V BPE pruned Android companion",
+    },
+}
+
+
+def _cmd_package_recipe(recipe_name: str, args: argparse.Namespace) -> int:
+    recipe = EXPANDED_MODEL_RECIPES[recipe_name]
+    if getattr(args, "describe", False):
+        print(json.dumps({"recipe": recipe_name, **recipe}, indent=2, ensure_ascii=False))
+        return 0
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_zip = out_dir / str(recipe["outZip"])
+    arch = str(recipe["architectureFamily"])
+    slot = str(recipe["slotId"])
+    src_dir = Path(args.src_dir) if getattr(args, "src_dir", None) else None
+
+    # Allow clean packaging from a local exported directory (`--src-dir`) or downloading HF assets
+    if arch in ("paraformer_vad_onnx", "firered_ctc_vad_onnx", "whisper_vad_onnx"):
+        return _package_sherpa_asr_recipe(recipe_name, recipe, out_zip, src_dir=src_dir, download=bool(args.download), vad_onnx=getattr(args, "vad_onnx", None))
+    if arch == "ram_tagger_onnx":
+        return _package_ram_plus_recipe(recipe_name, recipe, out_zip, src_dir=src_dir, download=bool(args.download))
+    if arch == "scrfd_arcface_onnx":
+        return _package_face_recipe(recipe_name, recipe, out_zip, src_dir=src_dir, download=bool(args.download))
+    if arch == "multilabel_tagger_onnx":
+        return cmd_wd_tagger(
+            argparse.Namespace(
+                out_dir=str(out_dir),
+                src_dir=str(src_dir) if src_dir else None,
+                download=bool(args.download),
+                repo_id=recipe["repoId"],
+                zh_csv=getattr(args, "zh_csv", None),
+                general_threshold=0.35,
+                character_threshold=0.85,
+                max_tags=32,
+            )
+        )
+    if src_dir is None:
+        print(
+            json.dumps(
+                {
+                    "recipe": recipe_name,
+                    "status": "needs_export_env",
+                    "hint": "Run on a GPU workstation with torch/transformers/optimum installed and pass --src-dir <exported_dir> (or use `scripts/model_hub.py download` once published to Hugging Face).",
+                    **recipe,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    return _package_generic_dir_recipe(recipe_name, recipe, src_dir, out_zip)
+
+
+def _package_sherpa_asr_recipe(
+    recipe_name: str,
+    recipe: dict[str, Any],
+    out_zip: Path,
+    *,
+    src_dir: Path | None,
+    download: bool,
+    vad_onnx: str | None = None,
+) -> int:
+    work_dir = src_dir
+    if work_dir is None:
+        if not download:
+            raise SystemExit(f"Pass --src-dir or --download for recipe {recipe_name}")
+        from huggingface_hub import snapshot_download  # type: ignore
+
+        work_dir = Path(snapshot_download(repo_id=recipe["repoId"]))
+    arch = str(recipe["architectureFamily"])
+    manifest_files: dict[str, str] = {}
+    payloads: dict[str, Path] = {}
+    contract: dict[str, Any] = {"vadThreshold": 0.5, "minSpeechMs": 250, "minSilenceMs": 350}
+
+    tokens = next(iter(sorted(work_dir.rglob("*tokens.txt"))), None)
+    if tokens is None:
+        raise SystemExit(f"tokens.txt not found in {work_dir}")
+    manifest_files["tokens"] = "tokens.txt"
+    payloads["tokens.txt"] = tokens
+
+    if arch == "whisper_vad_onnx":
+        enc = next(iter(sorted(work_dir.rglob("*encoder*.int8.onnx"))), None) or next(iter(sorted(work_dir.rglob("*encoder*.onnx"))), None)
+        dec = next(iter(sorted(work_dir.rglob("*decoder*.int8.onnx"))), None) or next(iter(sorted(work_dir.rglob("*decoder*.onnx"))), None)
+        if enc is None or dec is None:
+            raise SystemExit(f"Whisper encoder/decoder ONNX not found in {work_dir}")
+        manifest_files["encoderModel"] = "encoder.onnx"
+        manifest_files["decoderModel"] = "decoder.onnx"
+        payloads["encoder.onnx"] = enc
+        payloads["decoder.onnx"] = dec
+        contract["numMels"] = 128
+        contract["language"] = "auto"
+    else:
+        asr_model = next(iter(sorted(work_dir.rglob("*.int8.onnx"))), None) or next(iter(sorted(work_dir.rglob("model.onnx"))), None)
+        if asr_model is None:
+            raise SystemExit(f"ASR ONNX model not found in {work_dir}")
+        manifest_files["asrModel"] = asr_model.name
+        payloads[asr_model.name] = asr_model
+        contract["numMels"] = 80
+        if arch == "paraformer_vad_onnx":
+            contract["lfrM"] = 7
+            contract["lfrN"] = 6
+        else:
+            contract["lfrM"] = 1
+            contract["lfrN"] = 1
+            contract["blankIndex"] = 0
+        mvn = next(iter(sorted(work_dir.rglob("am.mvn"))), None)
+        if mvn is not None:
+            manifest_files["cmvn"] = "am.mvn"
+            payloads["am.mvn"] = mvn
+
+    if vad_onnx:
+        vad_p = Path(vad_onnx)
+        if vad_p.is_file():
+            manifest_files["vadModel"] = "silero_vad.onnx"
+            payloads["silero_vad.onnx"] = vad_p
+    elif download and recipe.get("vadRepoId"):
+        from huggingface_hub import hf_hub_download  # type: ignore
+
+        vad_dl = Path(hf_hub_download(repo_id=str(recipe["vadRepoId"]), filename="onnx/model.onnx"))
+        manifest_files["vadModel"] = "silero_vad.onnx"
+        payloads["silero_vad.onnx"] = vad_dl
+
+    manifest = {
+        "schemaVersion": 1,
+        "slotId": "asr",
+        "architectureFamily": arch,
+        "providerId": f"imported:asr:{recipe_name.replace('-', '_')}",
+        "modelId": recipe_name,
+        "displayName": recipe["notes"][:80],
+        "modelVersion": 1,
+        "runtime": "onnx",
+        "files": manifest_files,
+        "contract": contract,
+        "description": recipe["notes"],
+    }
+    _write_zip_atomic(out_zip, manifest, payloads)
+    print(f"[OK] Wrote {out_zip}")
+    return 0
+
+
+def _package_ram_plus_recipe(
+    recipe_name: str,
+    recipe: dict[str, Any],
+    out_zip: Path,
+    *,
+    src_dir: Path | None,
+    download: bool,
+) -> int:
+    if src_dir is None:
+        raise SystemExit(
+            "ram-plus requires --src-dir containing exported model.onnx, ram_tag_list.txt "
+            "(and optional ram_tag_list_chinese.txt / ram_tag_list_threshold.txt)."
+        )
+    model_p = src_dir / "model.onnx"
+    tags_p = next((p for p in [src_dir / "ram_tag_list.txt", src_dir / "tags.txt"] if p.is_file()), None)
+    if not model_p.is_file() or tags_p is None:
+        raise SystemExit(f"Expected model.onnx and ram_tag_list.txt in {src_dir}")
+    files = {"model": "model.onnx", "tags": "ram_tag_list.txt"}
+    payloads: dict[str, Path] = {"model.onnx": model_p, "ram_tag_list.txt": tags_p}
+    zh_p = src_dir / "ram_tag_list_chinese.txt"
+    if zh_p.is_file():
+        files["tagsZh"] = "ram_tag_list_chinese.txt"
+        payloads["ram_tag_list_chinese.txt"] = zh_p
+    th_p = src_dir / "ram_tag_list_threshold.txt"
+    if th_p.is_file():
+        files["tagThresholds"] = "ram_tag_list_threshold.txt"
+        payloads["ram_tag_list_threshold.txt"] = th_p
+    manifest = {
+        "schemaVersion": 1,
+        "slotId": "scene",
+        "architectureFamily": "ram_tagger_onnx",
+        "providerId": "imported:scene:ram_plus",
+        "modelId": "ram-plus-swin-large",
+        "displayName": "RAM++ Swin-Large (4585 tags)",
+        "modelVersion": 1,
+        "runtime": "onnx",
+        "files": files,
+        "contract": {
+            "imageSize": 384,
+            "colorOrder": "rgb",
+            "mean": [0.485, 0.456, 0.406],
+            "std": [0.229, 0.224, 0.225],
+            "defaultThreshold": 0.68,
+            "maxTags": 32,
+        },
+        "description": recipe["notes"],
+    }
+    _write_zip_atomic(out_zip, manifest, payloads)
+    print(f"[OK] Wrote {out_zip}")
+    return 0
+
+
+def _package_face_recipe(
+    recipe_name: str,
+    recipe: dict[str, Any],
+    out_zip: Path,
+    *,
+    src_dir: Path | None,
+    download: bool,
+) -> int:
+    work_dir = src_dir
+    if work_dir is None:
+        if not download:
+            raise SystemExit(f"Pass --src-dir or --download for face recipe {recipe_name}")
+        from huggingface_hub import snapshot_download  # type: ignore
+
+        work_dir = Path(snapshot_download(repo_id=recipe["repoId"]))
+    det_p = next(iter(sorted(work_dir.rglob("det_*.onnx"))), None)
+    rec_p = next(iter(sorted(work_dir.rglob("*.onnx"))), None)
+    # Prefer recognizer names over detector
+    for cand in sorted(work_dir.rglob("*.onnx")):
+        low = cand.name.lower()
+        if any(k in low for k in ("glintr", "w600k", "adaface", "rec", "auraface")) and "det" not in low:
+            rec_p = cand
+            break
+    if det_p is None and download and recipe.get("detRepoId"):
+        from huggingface_hub import hf_hub_download  # type: ignore
+
+        det_p = Path(hf_hub_download(repo_id=str(recipe["detRepoId"]), filename="scrfd_10g_bnkps.onnx"))
+    if det_p is None or rec_p is None:
+        raise SystemExit(f"Could not locate detector & recognizer ONNX in {work_dir}")
+    contract: dict[str, Any] = {
+        "detInputSize": 640,
+        "recInputSize": 112,
+        "embeddingDim": 512,
+        "supportsFivePointLandmarks": True,
+        "scrfdStrides": [8, 16, 32],
+        "scrfdNumAnchors": 2,
+    }
+    if recipe.get("recColorOrder"):
+        contract["recColorOrder"] = recipe["recColorOrder"]
+    manifest = {
+        "schemaVersion": 1,
+        "slotId": "face",
+        "architectureFamily": "scrfd_arcface_onnx",
+        "providerId": f"imported:face:{recipe_name.replace('-', '_')}",
+        "modelId": recipe_name,
+        "displayName": recipe["notes"][:80],
+        "modelVersion": 1,
+        "runtime": "onnx",
+        "files": {"detectorModel": det_p.name, "recognizerModel": rec_p.name},
+        "contract": contract,
+        "description": recipe["notes"],
+    }
+    _write_zip_atomic(out_zip, manifest, {det_p.name: det_p, rec_p.name: rec_p})
+    print(f"[OK] Wrote {out_zip}")
+    return 0
+
+
+def _package_generic_dir_recipe(
+    recipe_name: str,
+    recipe: dict[str, Any],
+    src_dir: Path,
+    out_zip: Path,
+) -> int:
+    manifest_path = src_dir / "manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        payloads = {rel: src_dir / rel for rel in manifest["files"].values()}
+        _write_zip_atomic(out_zip, manifest, payloads)
+        print(f"[OK] Wrote {out_zip}")
+        return 0
+    if recipe.get("slotId") == "scene" and recipe.get("architectureFamily") == "image_classifier_onnx":
+        model_p = next(iter(sorted(src_dir.rglob("*.onnx"))), None)
+        labels_default = Path(__file__).resolve().parent / "data" / "places365_labels_zh.txt"
+        labels_p = next(iter(sorted(src_dir.rglob("*labels*.txt"))), labels_default)
+        if model_p is None or not labels_p.is_file():
+            raise SystemExit(f"Expected ONNX model and labels file in {src_dir}")
+        num_classes = len([ln for ln in labels_p.read_text(encoding="utf-8").splitlines() if ln.strip()])
+        manifest = {
+            "schemaVersion": 1,
+            "slotId": "scene",
+            "architectureFamily": "image_classifier_onnx",
+            "providerId": f"imported:scene:{recipe_name.replace('-', '_')}",
+            "modelId": recipe_name,
+            "displayName": recipe["notes"][:80],
+            "modelVersion": 1,
+            "runtime": "onnx",
+            "files": {"model": model_p.name, "labels": labels_p.name},
+            "contract": {
+                "inputWidth": 224,
+                "inputHeight": 224,
+                "numClasses": num_classes,
+                "normalizeMean": [0.485, 0.456, 0.406],
+                "normalizeStd": [0.229, 0.224, 0.225],
+                "bgrToRgb": False,
+                "cropToSquare": True,
+                "hasBackgroundClass": False,
+            },
+            "description": recipe["notes"],
+        }
+        _write_zip_atomic(out_zip, manifest, {model_p.name: model_p, labels_p.name: labels_p})
+        print(f"[OK] Wrote {out_zip}")
+        return 0
+    raise SystemExit(f"No manifest.json found in {src_dir} for recipe {recipe_name}")
+
+
+def _write_zip_atomic(out_zip: Path, manifest: dict[str, Any], payloads: dict[str, Path]) -> None:
+    tmp_path = out_zip.with_suffix(".zip.tmp")
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+            for rel, fp in sorted(payloads.items()):
+                zf.write(fp, arcname=rel)
+        os.replace(tmp_path, out_zip)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _register_expanded_model_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    for r_name, meta in EXPANDED_MODEL_RECIPES.items():
+        sp = sub.add_parser(r_name, help=f"[Batch {meta['batch']}] {meta['notes']}")
+        sp.add_argument("--src-dir", default=None, help="Local directory containing exported model files")
+        sp.add_argument("--download", action="store_true", help="Download upstream weights from Hugging Face")
+        sp.add_argument("--vad-onnx", default=None, help="Optional local silero_vad.onnx path (ASR recipes)")
+        sp.add_argument("--zh-csv", default=None, help="Optional EN->ZH tag translation CSV")
+        sp.add_argument("--describe", action="store_true", help="Print recipe JSON metadata and exit")
+        sp.set_defaults(func=lambda ns, _rn=r_name: _cmd_package_recipe(_rn, ns))
+
+
+def cmd_list_recipes(_args: argparse.Namespace) -> int:
+    rows = [{"recipe": k, **v} for k, v in EXPANDED_MODEL_RECIPES.items()]
+    print(json.dumps(rows, indent=2, ensure_ascii=False))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

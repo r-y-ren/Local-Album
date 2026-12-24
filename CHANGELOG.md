@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+### Added
+
+- **Expanded Mobile & PC Model Hub (`renyxin/LocalAlbum-Models`)**: Added Hugging Face Model Hub cataloging & download CLI (`scripts/model_hub.py` with `--hf-mirror` support), build/export helpers (`scripts/build_all_hub_models.py`, `scripts/build_wave2_exports.py`), and Batch A/B/C model support across all slots (`semantic`, `scene`, `face`, `ocr`, `asr`), including `ram_tagger_onnx` (4,585 bilingual tags), `multilabel_tagger_onnx`, `paraformer_vad_onnx`, `firered_ctc_vad_onnx`, `whisper_vad_onnx`, `recColorOrder=bgr`, `squash`, `addBos:false`, XLM-V BPE companion pruning, and v2 model package security/contract validation.
+- **Curated Discovery Recommendation 2.0 & 2D Preference Quadrant (Room v38/v39)**: Added on-device engagement signal tracking (`media_engagement_signals`, `MediaEngagementDao`, `EngagementSignalRecorder`), `DiscoveryRecommendationCoordinator`, `DefaultVectorTasteRetriever`, `MmrDiversityRanker`, redesigned horizontal theme row + 3-column infinite exploration grid, animated draggable `RecommendationQuadrantSheet` (`贴合品味 ↔ 探索冷门 × 多元混搭 ↔ 风格聚焦`), and bidirectional photo/video "Find Similar" and "Show Less" actions with undo.
+- **3-Way Remote Tiered Cache & Zero-Unpack LSM Thumbnail Packfiles (Scheme A)**: Added custom GB total cap & thumbnail cap with linked 3-way ratio sliders (`RemoteCacheBudgetPolicy`, `RemoteCacheManager`, `RemoteVideoCache`, `SeekableStorageDataSource`, `RemoteCachePrewarmer`), offline cached browsing & typed reminders, Android Auto Backup exclusions (`backup_rules.xml`, `data_extraction_rules.xml`) for `remote_cache/`, immutable `.tpack` + `.tidx` zero-unpack `pread` storage (`ThumbPackStore`), native PC packfile writer (`pc_scanner/src/localalbum_scanner/thumb_packs.py`), and OpenWrt 1-pass streaming converter (`scripts/openwrt_pack_thumbs.sh`).
+
+### Changed
+
+- **Remote Cache Prewarm & Media Key Caching**: Prioritized `RemoteCachePrewarmer.scheduleWarmup()` as the first action on external volume mount; propagated `mediaKey` onto `MediaItem`, added batch `MediaDao.getMediaKeysByFilePaths()` + shared 32,768-entry `mediaKey` cache, and coalesced/debounced `AlbumViewModel.requestGridThumbnails()` (separate 150ms debounced dual-backup check).
+
+### Fixed
+
+- **SQLite `qualityScore` Index Hijacking (4.3s → <1ms)**: Fixed `MediaDao.findDualBackedUpPaths`, `getDirectorySummaries`, `getDirectorySummariesForPaths`, and `getFavoriteCount` using SQLite unary-plus index suppression and split `EXISTS` so queries use primary key / targeted composite indexes instead of scanning `index_media_items_isOnline_isTrashed_qualityScore` (zero schema changes from v39).
+- **Thumbnail Packfile Fast-Path & Video Cache Hardening**: Decoupled `PortableMediaCoilFetcher` Step 0 `pread` from `RemoteCacheManager.awaitInitialized()` so cached pack thumbnails never stall on Room initialization; added WebP/JPEG/PNG header validation for packed slices and reactive `packRevision`/`onlineVersion` tile reload (`reloadNonce`) in `MediaGridCell` and `CoverTileImage`; fixed `RemoteVideoCache` AB-BA evictor deadlock, `SeekableStorageDataSource` SMB priority/close blocking, and synthesized missing face avatar `thumbnailPath` from `faceKey` to activate `faces` packs.
+
 ## [0.4.1] - 2026-12-18
 
 ### Added

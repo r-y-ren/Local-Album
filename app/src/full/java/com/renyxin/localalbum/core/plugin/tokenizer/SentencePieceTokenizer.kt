@@ -48,6 +48,8 @@ class SentencePieceTokenizer private constructor(
             modelFile: File,
             lowercase: Boolean = true,
             nfkcNormalize: Boolean = true,
+            addBosOverride: Boolean? = null,
+            padIdOverride: Int? = null,
         ): SentencePieceTokenizer {
             val bytes = modelFile.readBytes()
             if (bytes.isEmpty()) {
@@ -185,15 +187,21 @@ class SentencePieceTokenizer private constructor(
                 padId = pieceMap[padPiece]?.id ?: -1
             }
 
+            val effectiveBosId = when (addBosOverride) {
+                false -> -1
+                true -> bosId
+                null -> bosId
+            }
+            val effectivePadId = if (padIdOverride != null && padIdOverride >= 0) padIdOverride else padId
             return SentencePieceTokenizer(
                 mode = if (modelType == 2) Mode.BPE else Mode.UNIGRAM,
                 vocabPieces = pieceMap,
                 bpeMerges = emptyMap(),
                 byteFallbackIds = byteFallback,
                 unkId = unkId,
-                bosId = bosId,
+                bosId = effectiveBosId,
                 eosId = eosId,
-                padId = padId,
+                padId = effectivePadId,
                 lowercase = lowercase,
                 nfkcNormalize = nfkcNormalize,
             )
@@ -203,6 +211,8 @@ class SentencePieceTokenizer private constructor(
             tokenizerJsonFile: File,
             lowercase: Boolean = true,
             nfkcNormalize: Boolean = true,
+            addBosOverride: Boolean? = null,
+            padIdOverride: Int? = null,
         ): SentencePieceTokenizer {
             val root = JSONObject(tokenizerJsonFile.readText(StandardCharsets.UTF_8))
             val model = root.getJSONObject("model")
@@ -292,9 +302,15 @@ class SentencePieceTokenizer private constructor(
             if (unkId < 0) {
                 unkId = pieceMap["<unk>"]?.id ?: specialTokensByContent["<unk>"] ?: 0
             }
-            val bosId = pieceMap["<s>"]?.id ?: pieceMap["<bos>"]?.id ?: -1
+            val rawBosId = pieceMap["<s>"]?.id ?: pieceMap["<bos>"]?.id ?: -1
+            val bosId = when (addBosOverride) {
+                false -> -1
+                true -> rawBosId
+                null -> rawBosId
+            }
             val eosId = pieceMap["</s>"]?.id ?: pieceMap["<eos>"]?.id ?: -1
-            val padId = pieceMap["<pad>"]?.id ?: -1
+            val rawPadId = pieceMap["<pad>"]?.id ?: -1
+            val padId = if (padIdOverride != null && padIdOverride >= 0) padIdOverride else rawPadId
             val effectiveNfkc = nfkcNormalize || hasNfkcNormalizer(root.optJSONObject("normalizer"))
 
             return SentencePieceTokenizer(

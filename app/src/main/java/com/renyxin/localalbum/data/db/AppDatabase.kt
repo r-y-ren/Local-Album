@@ -29,8 +29,10 @@ import com.renyxin.localalbum.data.db.dao.LibraryPipelineDao
 import com.renyxin.localalbum.data.db.dao.LibraryVolumeDao
 import com.renyxin.localalbum.data.db.dao.MediaChangeDao
 import com.renyxin.localalbum.data.db.dao.MediaDao
+import com.renyxin.localalbum.data.db.dao.MediaEngagementDao
 import com.renyxin.localalbum.data.db.dao.PendingPortableDeltaDao
 import com.renyxin.localalbum.data.db.dao.PluginManifestDao
+import com.renyxin.localalbum.data.db.dao.RemoteCacheDao
 import com.renyxin.localalbum.data.db.dao.ScanRunDao
 import com.renyxin.localalbum.data.db.dao.ScanStagingDao
 import com.renyxin.localalbum.data.db.dao.SemanticDao
@@ -66,12 +68,14 @@ import com.renyxin.localalbum.data.db.entity.LibraryPipelineEntity
 import com.renyxin.localalbum.data.db.entity.LibraryVolumeEntity
 import com.renyxin.localalbum.data.db.entity.MediaChangeEventEntity
 import com.renyxin.localalbum.data.db.entity.MediaEmbedding
+import com.renyxin.localalbum.data.db.entity.MediaEngagementSignalEntity
 import com.renyxin.localalbum.data.db.entity.MediaEntity
 import com.renyxin.localalbum.data.db.entity.MediaStoreReferenceEntity
 import com.renyxin.localalbum.data.db.entity.MediaFts
 import com.renyxin.localalbum.data.db.entity.MediaTagRefEntity
 import com.renyxin.localalbum.data.db.entity.PendingPortableDeltaEntity
 import com.renyxin.localalbum.data.db.entity.PluginManifestEntity
+import com.renyxin.localalbum.data.db.entity.RemoteCacheEntryEntity
 import com.renyxin.localalbum.data.db.entity.SemanticClusterGenerationEntity
 import com.renyxin.localalbum.data.db.entity.SemanticClusterMemberEntity
 import com.renyxin.localalbum.data.db.entity.SemanticClusterMetaEntity
@@ -135,12 +139,14 @@ import com.renyxin.localalbum.data.db.entity.VideoSegmentEmbeddingEntity
         SyncDeviceCursorEntity::class,
         LanUpgradeCheckpointEntity::class,
         PendingPortableDeltaEntity::class,
+        RemoteCacheEntryEntity::class,
+        MediaEngagementSignalEntity::class,
     ],
-    version = 37,
+    version = 39,
     exportSchema = true,
 )
 /**
- * 应用主数据库（Room，schema version 37，exportSchema = true）。
+ * 应用主数据库（Room，schema version 39，exportSchema = true）。
  *
  * 单例入口见 [getDatabase]；全部 DAO 通过 abstract 访问器暴露。
  *
@@ -185,6 +191,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun syncDeviceCursorDao(): SyncDeviceCursorDao
     abstract fun lanUpgradeCheckpointDao(): LanUpgradeCheckpointDao
     abstract fun pendingPortableDeltaDao(): PendingPortableDeltaDao
+    abstract fun remoteCacheDao(): RemoteCacheDao
+    abstract fun mediaEngagementDao(): MediaEngagementDao
 
     companion object {
         @Volatile
@@ -1652,6 +1660,94 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Migration 37 → 38：新增 `remote_cache_entries` 索引表，支撑 `filesDir/remote_cache/`
+         * 分级持久化路组相联缓存（Way 1 `THUMBS` 与 Way 2 `ORIGINALS`）及抗扫描 S3-FIFO/SLRU 淘汰。
+         */
+        val MIGRATION_37_38 = object : Migration(37, 38) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS remote_cache_entries (
+                        cacheKey TEXT NOT NULL PRIMARY KEY,
+                        extPath TEXT NOT NULL,
+                        libraryId TEXT NOT NULL,
+                        way TEXT NOT NULL,
+                        sizeClass TEXT NOT NULL,
+                        relFilePath TEXT NOT NULL,
+                        byteSize INTEGER NOT NULL,
+                        remoteSize INTEGER NOT NULL DEFAULT -1,
+                        remoteModifiedAtMs INTEGER NOT NULL DEFAULT -1,
+                        queueTier INTEGER NOT NULL DEFAULT 0,
+                        hitCount INTEGER NOT NULL DEFAULT 0,
+                        createdAtMs INTEGER NOT NULL,
+                        lastAccessAtMs INTEGER NOT NULL,
+                        lastValidatedAtMs INTEGER NOT NULL,
+                        state TEXT NOT NULL DEFAULT 'READY'
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_remote_cache_way_state_tier_access " +
+                        "ON remote_cache_entries(way, state, queueTier, lastAccessAtMs)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_remote_cache_libraryId " +
+                        "ON remote_cache_entries(libraryId)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_remote_cache_extPath " +
+                        "ON remote_cache_entries(extPath)",
+                )
+            }
+        }
+
+        /**
+         * Migration 38 → 39：新增本机专属 `media_engagement_signals` 互动信号表，
+         * 并在 `media_items` 上增加两条 `qualityScore` 复合索引以支撑 10 万+ 大图库的有界精选发现。
+         */
+        val MIGRATION_38_39 = object : Migration(38, 39) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS media_engagement_signals (
+                        filePath TEXT NOT NULL PRIMARY KEY,
+                        parentPath TEXT NOT NULL,
+                        openCount INTEGER NOT NULL DEFAULT 0,
+                        totalDwellMs INTEGER NOT NULL DEFAULT 0,
+                        maxVideoWatchRatio REAL NOT NULL DEFAULT 0,
+                        zoomCount INTEGER NOT NULL DEFAULT 0,
+                        findSimilarCount INTEGER NOT NULL DEFAULT 0,
+                        lastOpenedAtMs INTEGER NOT NULL DEFAULT 0,
+                        exposureCount INTEGER NOT NULL DEFAULT 0,
+                        lastExposedAtMs INTEGER NOT NULL DEFAULT 0,
+                        dislikedAtMs INTEGER NOT NULL DEFAULT 0
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_engagement_lastOpenedAtMs " +
+                        "ON media_engagement_signals(lastOpenedAtMs)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_engagement_lastExposedAtMs " +
+                        "ON media_engagement_signals(lastExposedAtMs)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_engagement_dislikedAtMs " +
+                        "ON media_engagement_signals(dislikedAtMs)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_engagement_parentPath " +
+                        "ON media_engagement_signals(parentPath)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_items_mediaType_isOnline_isTrashed_qualityScore " +
+                        "ON media_items(mediaType, isOnline, isTrashed, qualityScore)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_items_isOnline_isTrashed_qualityScore " +
+                        "ON media_items(isOnline, isTrashed, qualityScore)",
+                )
+            }
+        }
+
         private fun createNamedExecutor(prefix: String, threads: Int): ExecutorService {
             val nextId = AtomicInteger(1)
             return Executors.newFixedThreadPool(threads) { runnable ->
@@ -1727,6 +1823,8 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_34_35,
                         MIGRATION_35_36,
                         MIGRATION_36_37,
+                        MIGRATION_37_38,
+                        MIGRATION_38_39,
                     )
                     // 1.2: 仅在降级时销毁数据；升级缺失迁移时抛异常而非静默清库
                     .fallbackToDestructiveMigrationOnDowngrade()

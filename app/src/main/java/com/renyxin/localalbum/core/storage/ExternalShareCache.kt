@@ -26,12 +26,14 @@ class ExternalShareCache(
     private val cacheDir: File,
     private val backendRegistry: StorageBackendRegistry,
     private val maxBytes: Long = DEFAULT_MAX_BYTES,
+    private val remoteCacheManager: RemoteCacheManager? = null,
 ) {
     constructor(
         context: Context,
         backendRegistry: StorageBackendRegistry,
         maxBytes: Long = DEFAULT_MAX_BYTES,
-    ) : this(File(context.cacheDir, CACHE_SUBDIR), backendRegistry, maxBytes)
+        remoteCacheManager: RemoteCacheManager? = null,
+    ) : this(File(context.cacheDir, CACHE_SUBDIR), backendRegistry, maxBytes, remoteCacheManager)
 
     private data class CacheEntry(
         val cacheKey: String,
@@ -47,7 +49,17 @@ class ExternalShareCache(
     private var totalBytes: Long = 0L
     private val entries = LinkedHashMap<String, CacheEntry>(16, 0.75f, true)
 
+    /** Zero-network local cache lookup used by offline share/OCR guards and Viewer checks. */
+    fun getCachedIfPresent(extPath: String): File? {
+        remoteCacheManager?.let { return it.getCachedOriginal(extPath, interactive = false) }
+        val key = sha256Hex(extPath)
+        val existing = synchronized(this) { if (initialized) entries[key] else null } ?: return null
+        val file = File(cacheDir, existing.cacheFileName)
+        return if (file.isFile && file.length() == existing.byteSize) file else null
+    }
+
     suspend fun getOrFetch(extPath: String): File? = withContext(Dispatchers.IO) {
+        remoteCacheManager?.let { return@withContext it.getOrFetchOriginal(extPath, interactive = true) }
         val parts = MediaLocator.parseExternalPath(extPath) ?: return@withContext null
         val backend = backendRegistry.getBackend(parts.libraryId) ?: return@withContext null
         val stat = runCatching { backend.stat(parts.relativePath) }.getOrNull()
@@ -147,6 +159,10 @@ class ExternalShareCache(
     }
 
     suspend fun trimToBudget(): Unit = withContext(Dispatchers.IO) {
+        remoteCacheManager?.let {
+            it.applyBudgetAndTrim()
+            return@withContext
+        }
         mutex.withLock {
             ensureInitializedLocked()
             trimToBudgetLocked(preserveKey = null)
@@ -155,6 +171,10 @@ class ExternalShareCache(
     }
 
     suspend fun evictByPrefix(libraryId: String): Unit = withContext(Dispatchers.IO) {
+        remoteCacheManager?.let {
+            it.evictLibrary(libraryId)
+            return@withContext
+        }
         mutex.withLock {
             ensureInitializedLocked()
             val toRemove = entries.values
@@ -168,6 +188,10 @@ class ExternalShareCache(
     }
 
     suspend fun evictAll(): Unit = withContext(Dispatchers.IO) {
+        remoteCacheManager?.let {
+            it.evictWay(RemoteCacheWay.ORIGINALS)
+            return@withContext
+        }
         mutex.withLock {
             entries.clear()
             totalBytes = 0L
@@ -179,6 +203,7 @@ class ExternalShareCache(
     }
 
     suspend fun currentTotalBytes(): Long = withContext(Dispatchers.IO) {
+        remoteCacheManager?.let { return@withContext it.wayUsedBytes(RemoteCacheWay.ORIGINALS) }
         mutex.withLock {
             ensureInitializedLocked()
             totalBytes
@@ -186,6 +211,7 @@ class ExternalShareCache(
     }
 
     suspend fun cachedFileCount(): Int = withContext(Dispatchers.IO) {
+        remoteCacheManager?.let { return@withContext it.wayEntryCount(RemoteCacheWay.ORIGINALS) }
         mutex.withLock {
             ensureInitializedLocked()
             entries.size

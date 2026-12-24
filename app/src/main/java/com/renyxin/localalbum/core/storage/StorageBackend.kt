@@ -4,6 +4,10 @@ import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 enum class StorageChannel {
     LOCAL,
@@ -76,6 +80,9 @@ interface StorageBackend {
 class StorageBackendRegistry {
     private val backendsByLibrary =
         ConcurrentHashMap<String, MutableMap<StorageChannel, StorageBackend>>()
+    private val onlineVersionCounter = AtomicInteger(0)
+    private val _onlineVersion = MutableStateFlow(0)
+    val onlineVersion: StateFlow<Int> = _onlineVersion.asStateFlow()
 
     fun register(backend: StorageBackend) {
         val validLib = MediaLocator.validateLibraryId(backend.libraryId)
@@ -83,19 +90,27 @@ class StorageBackendRegistry {
         synchronized(perLib) {
             perLib[backend.channel] = backend
         }
+        _onlineVersion.value = onlineVersionCounter.incrementAndGet()
     }
 
     fun unregister(libraryId: String, channel: StorageChannel? = null) {
         if (channel == null) {
-            backendsByLibrary.remove(libraryId)
+            val removed = backendsByLibrary.remove(libraryId)
+            if (removed != null) {
+                _onlineVersion.value = onlineVersionCounter.incrementAndGet()
+            }
             return
         }
         val perLib = backendsByLibrary[libraryId] ?: return
+        var removed = false
         synchronized(perLib) {
-            perLib.remove(channel)
+            removed = perLib.remove(channel) != null
             if (perLib.isEmpty()) {
                 backendsByLibrary.remove(libraryId, perLib)
             }
+        }
+        if (removed) {
+            _onlineVersion.value = onlineVersionCounter.incrementAndGet()
         }
     }
 

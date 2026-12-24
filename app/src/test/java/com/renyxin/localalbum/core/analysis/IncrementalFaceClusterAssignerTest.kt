@@ -113,6 +113,15 @@ class IncrementalFaceClusterAssignerTest {
                 .filter { it.taskType == taskType && it.isActive }
                 .maxByOrNull { it.generation }
 
+        override suspend fun generationScopedPrototypesAfter(
+            generation: Long,
+            providerScope: String,
+            modelScope: String,
+            afterClusterId: String,
+            afterPrototypeIndex: Int,
+            limit: Int,
+        ): List<FaceClusterPrototypeEntity> = emptyList()
+
         override suspend fun activePrototypesAfter(
             providerScope: String,
             modelScope: String,

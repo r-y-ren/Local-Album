@@ -103,4 +103,40 @@ class RecommendationSnapshotStoreTest {
         assertEquals(20, snapshot.cursor)
         assertTrue(snapshot.entries.isEmpty())
     }
+
+    @Test
+    fun `discovery snapshot v2 round-trips themes and feedPaths and drops legacy v1`() {
+        val store = store()
+        store.save(cursor = 5, batch = listOf(recommendation(listOf("/legacy.jpg"))))
+        assertNull(store.loadDiscovery())
+
+        val v2 = DiscoverySnapshotV2(
+            x = 0.5f,
+            y = -0.3f,
+            mediaFilter = DiscoveryMediaFilter.VIDEO,
+            hideUtilityMedia = false,
+            refreshEpoch = 7,
+            savedAtMs = 123456L,
+            themes = listOf(
+                DiscoverySnapshotV2.ThemeSnapshotEntry(
+                    id = "t1",
+                    title = "品味挖宝",
+                    subtitle = "sub",
+                    category = RecommendationCategory.TASTE_DISCOVERY,
+                    badgeLabel = "品味挖宝",
+                    paths = listOf("/a/1.mp4", "/a/2.mp4"),
+                ),
+            ),
+            feedPaths = listOf("/b/1.mp4", "/b/2.mp4"),
+        )
+        store.saveDiscovery(v2)
+        val loaded = store.loadDiscovery()!!
+        assertEquals(0.5f, loaded.x, 1e-4f)
+        assertEquals(-0.3f, loaded.y, 1e-4f)
+        assertEquals(DiscoveryMediaFilter.VIDEO, loaded.mediaFilter)
+        assertEquals(false, loaded.hideUtilityMedia)
+        assertEquals(7, loaded.refreshEpoch)
+        assertEquals(1, loaded.themes.size)
+        assertEquals(listOf("/b/1.mp4", "/b/2.mp4"), loaded.feedPaths)
+    }
 }

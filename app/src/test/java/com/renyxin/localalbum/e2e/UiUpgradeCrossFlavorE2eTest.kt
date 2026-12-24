@@ -127,6 +127,15 @@ class UiUpgradeCrossFlavorE2eTest {
 
     private fun clickSwitchNearText(labelText: String) {
         ComposeE2eUtils.scrollVerticalListToText(composeRule, labelText)
+        val listNodes = composeRule.onAllNodes(ComposeE2eUtils.hasVerticalScrollAxis())
+            .fetchSemanticsNodes(atLeastOneRootRequired = false)
+        val initialLabel = ComposeE2eUtils.waitUntilText(composeRule, labelText).fetchSemanticsNode()
+        if (listNodes.isNotEmpty() && initialLabel.boundsInRoot.bottom > listNodes.first().boundsInRoot.bottom - 260f) {
+            composeRule.onAllNodes(ComposeE2eUtils.hasVerticalScrollAxis())[0].performTouchInput {
+                swipeUp(startY = height * 0.62f, endY = height * 0.35f, durationMillis = 350L)
+            }
+            ComposeE2eUtils.pumpAndSettle(composeRule)
+        }
         val labelNode = ComposeE2eUtils.waitUntilText(composeRule, labelText).fetchSemanticsNode()
         val targetY = labelNode.boundsInRoot.center.y
         val switchMatcher = androidx.compose.ui.test.isToggleable() and

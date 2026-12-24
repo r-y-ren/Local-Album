@@ -141,13 +141,19 @@ class SemanticClusterMaintenanceWorker(context: Context, params: WorkerParameter
             return semanticDao.replaceAndPublishClusters(generationRow, emptyList(), emptyList(), now)
         }
 
-        // 批量读取样本的 qualityScore 与 sceneType（按 500 分块，无 N+1）
+        // 批量读取样本的 qualityScore 与 sceneType（按 500 分块，无 N+1），排除实用图簇污染
         val metaByPath = HashMap<String, com.renyxin.localalbum.data.db.entity.MediaEntity>(vectors.size)
         vectors.map { it.first }.chunked(500).forEach { chunk ->
             mediaDao.getEntitiesByPaths(chunk).forEach { entity ->
                 metaByPath[entity.filePath] = entity
             }
         }
+        val contentVectors = vectors.filter { (path, _) ->
+            val entity = metaByPath[path]
+            val scene = entity?.sceneType?.lowercase()
+            val domain = entity?.mediaDomain?.lowercase()
+            scene !in UTILITY_SCENES && domain !in UTILITY_SCENES
+        }.ifEmpty { vectors }
 
         // 获取零样本双域锚点，用于给每个球面聚类质心自动命名
         val sceneProvider = app.container.capabilityRegistry.getProvider<
@@ -158,11 +164,11 @@ class SemanticClusterMaintenanceWorker(context: Context, params: WorkerParameter
         val matchingAnchors = anchorBundle?.takeIf { it.first.spaceId == index.spaceId }?.second
 
         val targetK = com.renyxin.localalbum.core.search.SphericalKMeans.recommendedK(
-            sampleCount = vectors.size,
+            sampleCount = contentVectors.size,
             maxClusters = MAX_CLUSTERS,
         )
         val kMeansClusters = com.renyxin.localalbum.core.search.SphericalKMeans.cluster(
-            items = vectors,
+            items = contentVectors,
             k = targetK,
         )
 
@@ -186,7 +192,7 @@ class SemanticClusterMaintenanceWorker(context: Context, params: WorkerParameter
             val rawTitle = resolveClusterTitle(
                 centroid = cluster.centroid,
                 anchors = matchingAnchors,
-                memberSceneTypes = cluster.members.mapNotNull { metaByPath[it.id]?.sceneType },
+                memberEntities = cluster.members.mapNotNull { metaByPath[it.id] },
                 fallbackIndex = clusterIndex,
             )
             val seenCount = (usedTitleCounts[rawTitle] ?: 0) + 1
@@ -238,7 +244,7 @@ class SemanticClusterMaintenanceWorker(context: Context, params: WorkerParameter
     private fun resolveClusterTitle(
         centroid: FloatArray,
         anchors: Map<String, FloatArray>?,
-        memberSceneTypes: List<String>,
+        memberEntities: List<com.renyxin.localalbum.data.db.entity.MediaEntity>,
         fallbackIndex: Int,
     ): String {
         if (!anchors.isNullOrEmpty()) {
@@ -246,8 +252,8 @@ class SemanticClusterMaintenanceWorker(context: Context, params: WorkerParameter
                 .bestClusterTitle(centroid, anchors, fallbackIndex)
             if (!titled.startsWith("语义主题")) return titled
         }
-        val dominantScene = memberSceneTypes
-            .filter { it.isNotBlank() && it != "unknown" }
+        val dominantScene = memberEntities.mapNotNull { it.sceneType }
+            .filter { it.isNotBlank() && it != "unknown" && it.lowercase() !in UTILITY_SCENES }
             .groupingBy { it.lowercase() }
             .eachCount()
             .maxByOrNull { it.value }
@@ -256,6 +262,28 @@ class SemanticClusterMaintenanceWorker(context: Context, params: WorkerParameter
             val zh = com.renyxin.localalbum.core.plugin.capability.builtin.ClipZeroShotTaxonomy
                 .displayNameZh(dominantScene)
             return "${zh}主题"
+        }
+        val dominantAiLabel = memberEntities.asSequence()
+            .mapNotNull { it.aiLabels }
+            .flatMap { raw -> raw.split(',', ';', '、').asSequence() }
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it.length in 2..12 }
+            .groupingBy { it }
+            .eachCount()
+            .maxByOrNull { it.value }
+            ?.key
+        if (dominantAiLabel != null) {
+            return "${dominantAiLabel}精选"
+        }
+        val dominantDir = memberEntities.asSequence()
+            .map { it.parentPath.substringAfterLast('/').trim() }
+            .filter { it.isNotBlank() && it.lowercase() !in GENERIC_DIR_NAMES }
+            .groupingBy { it }
+            .eachCount()
+            .maxByOrNull { it.value }
+            ?.key
+        if (dominantDir != null) {
+            return "${dominantDir}主题"
         }
         return "语义主题 ${fallbackIndex + 1}"
     }
@@ -281,11 +309,13 @@ class SemanticClusterMaintenanceWorker(context: Context, params: WorkerParameter
     }
 
     companion object {
-        const val SAMPLE_LIMIT = 2_048
+        const val SAMPLE_LIMIT = 4_096
         const val PAGE_SIZE = 256
         const val TOP_N = 20
-        const val MAX_CLUSTERS = 8
+        const val MAX_CLUSTERS = 16
         const val MIN_CLUSTER_SIZE = 5
+        private val UTILITY_SCENES = setOf("screenshot", "document", "whiteboard")
+        private val GENERIC_DIR_NAMES = setOf("dcim", "camera", "pictures", "download", "downloads", "images", "img", "photos")
         private const val WORK_NAME = "semantic_cluster_maintenance"
 
         fun enqueue(context: Context) = WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(

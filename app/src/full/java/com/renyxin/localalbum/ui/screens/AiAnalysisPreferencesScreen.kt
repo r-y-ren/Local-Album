@@ -104,16 +104,12 @@ fun AiAnalysisPreferencesScreen(
                 }
             }
             item {
-                PreferenceCard("精选推荐", "保存后刷新精选推荐即可生效，不会重新运行 AI 模型。") {
-                    ChoiceRow("推荐倾向", RecommendationPreference.entries, draft.recommendationPreference, {
-                        when (it) {
-                            RecommendationPreference.BALANCED -> "均衡"
-                            RecommendationPreference.QUALITY -> "画质"
-                            RecommendationPreference.FAVORITES -> "收藏"
-                            RecommendationPreference.MEMORIES -> "旧时回忆"
-                            RecommendationPreference.RECENT -> "最近照片"
-                        }
-                    }) { draft = draft.copy(recommendationPreference = it) }
+                PreferenceCard("精选推荐", "推荐风格已升级为二维象限图（贴合品味 ↔ 探索冷门 × 多元混搭 ↔ 风格聚焦），可在「精选推荐」页顶部点击象限按钮实时调节。") {
+                    Text(
+                        text = "提示：所有点击、停留与「少推此类」偏好仅保存在本机，可在象限面板中一键清空。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             item {

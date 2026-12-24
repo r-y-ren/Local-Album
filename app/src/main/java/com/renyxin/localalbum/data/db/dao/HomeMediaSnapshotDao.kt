@@ -10,17 +10,28 @@ import com.renyxin.localalbum.data.db.entity.HomeMediaSnapshotEntity
 @Dao
 abstract class HomeMediaSnapshotDao {
     @Query(
-        """SELECT * FROM home_media_snapshot
-           WHERE isOnline = 1
-           ORDER BY capturedAtMs DESC, filePath ASC""",
+        """SELECT * FROM home_media_snapshot h
+           WHERE h.isOnline = 1
+              OR (:includeOfflineExternal = 1 AND h.libraryId IS NOT NULL AND NOT EXISTS (
+                  SELECT 1 FROM library_volumes v
+                  WHERE v.libraryId = h.libraryId AND v.clearThumbsOnDisconnect = 1
+              ))
+           ORDER BY h.capturedAtMs DESC, h.filePath ASC""",
     )
-    abstract fun pagingSource(): PagingSource<Int, HomeMediaSnapshotEntity>
+    abstract fun pagingSource(includeOfflineExternal: Boolean = false): PagingSource<Int, HomeMediaSnapshotEntity>
 
     @Query("SELECT * FROM home_media_snapshot WHERE filePath = :path LIMIT 1")
     abstract suspend fun getByPath(path: String): HomeMediaSnapshotEntity?
 
-    @Query("SELECT COUNT(*) FROM home_media_snapshot WHERE isOnline = 1")
-    abstract suspend fun count(): Int
+    @Query(
+        """SELECT COUNT(*) FROM home_media_snapshot h
+           WHERE h.isOnline = 1
+              OR (:includeOfflineExternal = 1 AND h.libraryId IS NOT NULL AND NOT EXISTS (
+                  SELECT 1 FROM library_volumes v
+                  WHERE v.libraryId = h.libraryId AND v.clearThumbsOnDisconnect = 1
+              ))""",
+    )
+    abstract suspend fun count(includeOfflineExternal: Boolean = false): Int
 
     @Query("SELECT COALESCE(MAX(publishedGeneration), 0) FROM home_media_snapshot WHERE isOnline = 1")
     abstract suspend fun publishedGeneration(): Long

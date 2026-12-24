@@ -56,6 +56,8 @@ class ModelContractAndSmokeValidator(
                 validateSemantic(contentDir, manifest, contract)
             is ImportedSlotContract.SceneClassifierContract ->
                 validateScene(contentDir, manifest, contract)
+            is ImportedSlotContract.SceneMultilabelTaggerContract ->
+                validateMultilabelTaggerScene(contentDir, manifest, contract)
             is ImportedSlotContract.FaceScrfdArcFaceContract ->
                 validateFace(contentDir, manifest, contract)
             is ImportedSlotContract.OcrPpOcrContract ->
@@ -719,6 +721,129 @@ class ModelContractAndSmokeValidator(
                 },
             )
         }
+    }
+
+    // ===================== 2b. Scene Multilabel Tagger =====================
+
+    internal fun parseMultilabelTagCount(file: File): Int {
+        val raw = TextAssetSyntaxValidator.decodeStrictUtf8(file, "tags")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+        val lines = raw.split('\n').filter { it.isNotBlank() }
+        if (lines.isEmpty()) {
+            throw ModelImportException("multilabel_tagger_onnx 标签文件为空")
+        }
+        val firstLower = lines.first().trim().lowercase(java.util.Locale.ROOT)
+        val hasCsvHeader = firstLower.startsWith("tag_id,") || firstLower == "tag_id,name,category,count"
+        val count = if (hasCsvHeader) lines.size - 1 else lines.size
+        if (count <= 0) {
+            throw ModelImportException("multilabel_tagger_onnx 标签文件不包含有效标签行")
+        }
+        return count
+    }
+
+    private suspend fun validateMultilabelTaggerScene(
+        contentDir: File,
+        manifest: ImportedModelManifest,
+        contract: ImportedSlotContract.SceneMultilabelTaggerContract,
+    ) {
+        val modelFile = resolveDeclaredFile(contentDir, manifest, "model")
+        val tagsKey = if (manifest.files.containsKey("tags")) "tags" else "labels"
+        val tagsFile = resolveDeclaredFile(contentDir, manifest, tagsKey)
+        val tagCount = parseMultilabelTagCount(tagsFile)
+        if (manifest.files.containsKey("tagTranslations")) {
+            val transFile = resolveDeclaredFile(contentDir, manifest, "tagTranslations")
+            val transText = TextAssetSyntaxValidator.decodeStrictUtf8(transFile, "tagTranslations")
+            if (transText.isBlank()) {
+                throw ModelImportException("multilabel_tagger_onnx tagTranslations 不能为空")
+            }
+        }
+
+        val graph = OnnxGraphInspector.inspect(modelFile)
+        val sIn = graph.inputs.singleOrNull()
+            ?: throw ModelImportException("multilabel_tagger_onnx 必须仅有 1 个输入，实际=${graph.inputs.size}")
+        if (sIn.elemType != OnnxGraphInspector.OnnxElemType.FLOAT) {
+            throw ModelImportException("multilabel_tagger_onnx 输入类型必须为 FLOAT，实际=${sIn.elemType}")
+        }
+        if (sIn.dims.size != 4) {
+            throw ModelImportException("multilabel_tagger_onnx 输入 rank 必须为 4，实际=${sIn.dims.size}")
+        }
+        val isNhwc = when (contract.layout) {
+            ModelImportSpec.LAYOUT_NHWC -> true
+            ModelImportSpec.LAYOUT_NCHW -> false
+            else -> sIn.dims[3].value == 3L && sIn.dims[1].value != 3L
+        }
+        val imgSz = contract.imageSize.toLong()
+        if (isNhwc) {
+            checkStaticDim(sIn.dims[1], imgSz, "tagger height")
+            checkStaticDim(sIn.dims[2], imgSz, "tagger width")
+            checkStaticDim(sIn.dims[3], 3L, "tagger channel")
+        } else {
+            checkStaticDim(sIn.dims[1], 3L, "tagger channel")
+            checkStaticDim(sIn.dims[2], imgSz, "tagger height")
+            checkStaticDim(sIn.dims[3], imgSz, "tagger width")
+        }
+
+        val sOut = graph.outputs.singleOrNull()
+            ?: throw ModelImportException("multilabel_tagger_onnx 必须仅有 1 个输出，实际=${graph.outputs.size}")
+        if (sOut.elemType != OnnxGraphInspector.OnnxElemType.FLOAT) {
+            throw ModelImportException("multilabel_tagger_onnx 输出类型必须为 FLOAT，实际=${sOut.elemType}")
+        }
+        if (sOut.dims.size != 2) {
+            throw ModelImportException("multilabel_tagger_onnx 输出 rank 必须为 2 [B, numTags]，实际=${sOut.dims.size}")
+        }
+        checkStaticDim(sOut.dims[1], tagCount.toLong(), "tagger numTags")
+
+        val expectedShape = if (isNhwc) {
+            longArrayOf(1L, imgSz, imgSz, 3L)
+        } else {
+            longArrayOf(1L, 3L, imgSz, imgSz)
+        }
+
+        runtimeVerifier.verifyOnnx(
+            modelFile = modelFile,
+            timeoutMs = smokeTimeoutMs,
+            planInputs = { inputs, outputs ->
+                val pIn = inputs.singleOrNull()
+                    ?: throw ModelImportException("multilabel_tagger_onnx 运行时输入数量异常")
+                if (pIn.dataType != TensorDataType.FLOAT32 || pIn.shape.size != 4) {
+                    throw ModelImportException("multilabel_tagger_onnx 运行时输入契约不匹配: ${pIn.dataType} ${pIn.shape.contentToString()}")
+                }
+                val rtNhwc = when (contract.layout) {
+                    ModelImportSpec.LAYOUT_NHWC -> true
+                    ModelImportSpec.LAYOUT_NCHW -> false
+                    else -> pIn.shape[3] == 3L && pIn.shape[1] != 3L
+                }
+                val rtShape = if (rtNhwc) {
+                    checkRuntimeDim(pIn.shape[1], imgSz, "tagger height")
+                    checkRuntimeDim(pIn.shape[2], imgSz, "tagger width")
+                    checkRuntimeDim(pIn.shape[3], 3L, "tagger channel")
+                    longArrayOf(1L, imgSz, imgSz, 3L)
+                } else {
+                    checkRuntimeDim(pIn.shape[1], 3L, "tagger channel")
+                    checkRuntimeDim(pIn.shape[2], imgSz, "tagger height")
+                    checkRuntimeDim(pIn.shape[3], imgSz, "tagger width")
+                    longArrayOf(1L, 3L, imgSz, imgSz)
+                }
+                val pOut = outputs.singleOrNull()
+                    ?: throw ModelImportException("multilabel_tagger_onnx 运行时输出数量异常")
+                if (pOut.dataType != TensorDataType.FLOAT32 || pOut.shape.size != 2) {
+                    throw ModelImportException("multilabel_tagger_onnx 运行时输出契约不匹配: ${pOut.dataType} ${pOut.shape.contentToString()}")
+                }
+                checkRuntimeDim(pOut.shape[1], tagCount.toLong(), "tagger numTags")
+                mapOf(pIn.name to ModelRuntimeVerifier.DummyInputSpec.Float4d(rtShape))
+            },
+            validateOutputs = { outputs ->
+                val out = outputs.singleOrNull()
+                    ?: throw ModelImportException("multilabel_tagger_onnx 哑推理输出数量异常")
+                if (out.shape.size != 2 || out.shape[1] != tagCount.toLong()) {
+                    throw ModelImportException("multilabel_tagger_onnx 哑推理输出形状不匹配: ${out.shape.contentToString()} (期望 [1, $tagCount], input=${expectedShape.contentToString()})")
+                }
+                if ((out.floatValues?.size ?: 0) != tagCount) {
+                    throw ModelImportException("multilabel_tagger_onnx 哑推理输出元素数不匹配")
+                }
+            },
+        )
     }
 
     // ===================== 3. Face =====================

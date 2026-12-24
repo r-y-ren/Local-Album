@@ -68,7 +68,13 @@ object ImportedProviderRegistryHelper {
                 ImportedClipSemanticProvider(context, record)
             }
         }
-        ModelImportSpec.SLOT_SCENE -> ImportedImageClassifierSceneProvider(context, record)
+        ModelImportSpec.SLOT_SCENE -> {
+            if (record.manifest.architectureFamily == ModelImportSpec.ARCH_MULTILABEL_TAGGER_ONNX) {
+                ImportedMultilabelTaggerSceneProvider(context, record)
+            } else {
+                ImportedImageClassifierSceneProvider(context, record)
+            }
+        }
         ModelImportSpec.SLOT_FACE -> ImportedScrfdArcFaceProvider(context, record)
         ModelImportSpec.SLOT_OCR -> ImportedPpOcrDbCtcProvider(context, record)
         else -> null

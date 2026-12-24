@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -218,9 +219,18 @@ fun AlbumDetailScreen(
                 )
             } else {
                 // 普通模式顶栏：统一由单个「显示方式」菜单承载视图模式、列数、筛选与排序
+                val albumContext = LocalContext.current
+                val albumSubtitle = remember(album.directoryPath, album.mediaCount, albumContext) {
+                    val parts = com.renyxin.localalbum.core.storage.MediaLocator.parseExternalPath(album.directoryPath)
+                        ?: com.renyxin.localalbum.core.storage.MediaLocator.parseExternalPath("${album.directoryPath}/_probe")
+                    val appContainer = (albumContext.applicationContext as? com.renyxin.localalbum.LocalAlbumApplication)?.container
+                    val isOffline = parts != null &&
+                        appContainer?.storageBackendRegistry?.getBackend(parts.libraryId) == null
+                    if (isOffline) "${album.mediaCount} 项 · 离线预览" else "${album.mediaCount} 项"
+                }
                 LocalAlbumSubScreenTopBar(
                     title = album.name,
-                    subtitle = "${album.mediaCount} 项",
+                    subtitle = albumSubtitle,
                     onBack = onBack,
                     actions = {
                         DisplayOptionsButton(
@@ -465,7 +475,16 @@ private fun MediaGrid(
             count = items.itemCount,
             key = items.itemKey { it.filePath },
         ) { index ->
-            val item = items[index] ?: return@items
+            val item = items[index]
+            if (item == null) {
+                Box(
+                    modifier = Modifier
+                        .aspectRatio(1f)
+                        .clip(RoundedCornerShape(LocalAlbumRadius.Thumbnail))
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                )
+                return@items
+            }
             MediaGridCell(
                 item = item,
                 isSelected = selectedPaths.containsKey(item.filePath),

@@ -568,6 +568,6 @@ class Tier3SharedPairwiseRequirementsTest {
         harnesses += h2
         assertEquals(editionId, h2.editionFeatures.editionId)
         assertEquals(h1.isFullEdition, h2.isFullEdition)
-        assertTrue(h2.database.openHelper.readableDatabase.version == 37)
+        assertTrue(h2.database.openHelper.readableDatabase.version == 39)
     }
 }

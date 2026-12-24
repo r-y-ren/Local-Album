@@ -56,7 +56,7 @@ from localalbum_scanner.workspace import (
     sweep_orphaned_session_workspaces,
 )
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # transport

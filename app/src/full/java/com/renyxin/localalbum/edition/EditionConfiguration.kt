@@ -15,6 +15,8 @@ import com.renyxin.localalbum.core.plugin.capability.builtin.MlKitOcrProvider
 import com.renyxin.localalbum.core.plugin.capability.builtin.PaddleOCRProvider
 import com.renyxin.localalbum.core.plugin.model.GLMOcrProvider
 import com.renyxin.localalbum.core.plugin.model.ModelManager
+import com.renyxin.localalbum.core.plugin.modelimport.FullSemanticTextTokenizerLoader
+import com.renyxin.localalbum.core.plugin.modelimport.SemanticTextTokenizerLoader
 import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionLookup
 import com.renyxin.localalbum.core.plugin.modelimport.TextCompanionRegistry
 import com.renyxin.localalbum.core.search.KeywordSearchProfile
@@ -125,6 +127,9 @@ object EditionConfiguration {
 
     fun createTextCompanionLookup(appContext: Context): TextCompanionLookup =
         TextCompanionRegistry(appContext)
+
+    fun createSemanticTextTokenizerLoader(): SemanticTextTokenizerLoader =
+        FullSemanticTextTokenizerLoader
 
     fun createMobileFallbackRunner(
         appContext: Context,

@@ -24,14 +24,19 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.BrokenImage
+import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,8 +53,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.renyxin.localalbum.LocalAlbumApplication
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.storage.MediaCoilModel
+import com.renyxin.localalbum.core.storage.MediaLocator
+import com.renyxin.localalbum.core.storage.RemoteMediaOfflineUncachedException
 import com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
 import com.renyxin.localalbum.ui.THUMB_REQUEST_SIZE_GRID
 import com.renyxin.localalbum.ui.theme.LocalAlbumRadius
@@ -88,30 +96,68 @@ fun MediaGridCell(
     thumbnailSizePx: Int = THUMB_REQUEST_SIZE_GRID,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
+    canonicalKey: String = path,
+    mediaKey: String? = null,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val cellShape = RoundedCornerShape(cornerRadius)
     val effectiveFallback = fallbackPath?.takeIf { it.isNotBlank() && it != path }
     var loadStage by remember(path, effectiveFallback) { mutableIntStateOf(0) }
+    var isOfflineUncached by remember(path, effectiveFallback) { mutableStateOf(false) }
+    var retryCount by remember(path, effectiveFallback, loadStage) { mutableIntStateOf(0) }
+    var isRetrying by remember(path, effectiveFallback, loadStage) { mutableStateOf(false) }
+    var hasLoadError by remember(path, effectiveFallback) { mutableStateOf(false) }
+    var reloadNonce by remember(path, effectiveFallback) { mutableIntStateOf(0) }
+    val isExternalPath = MediaLocator.isExternalPath(path)
+    val appContainer = if (isExternalPath) {
+        (context.applicationContext as? LocalAlbumApplication)?.container
+    } else {
+        null
+    }
+    val packRevision by (appContainer?.thumbPackStore?.revision?.collectAsState()
+        ?: remember { mutableIntStateOf(0) })
+    val onlineVersion by (appContainer?.storageBackendRegistry?.onlineVersion?.collectAsState()
+        ?: remember { mutableIntStateOf(0) })
+    LaunchedEffect(packRevision, onlineVersion) {
+        if (isExternalPath && (loadStage == 2 || hasLoadError)) {
+            loadStage = 0
+            isOfflineUncached = false
+            retryCount = 0
+            isRetrying = false
+            hasLoadError = false
+            reloadNonce += 1
+        }
+    }
+    LaunchedEffect(isRetrying, retryCount, loadStage) {
+        if (isRetrying && retryCount < 2) {
+            delay(600L * (retryCount + 1))
+            retryCount += 1
+            isRetrying = false
+        }
+    }
     val activePath = when (loadStage) {
         0 -> path
         1 -> effectiveFallback ?: path
         else -> null
     }
     val cacheKey = if (thumbnailSizePx == THUMB_REQUEST_SIZE_GRID) {
-        "grid:${activePath ?: path}"
+        "grid:$canonicalKey"
     } else {
-        "grid:$thumbnailSizePx:${activePath ?: path}"
+        "grid:$thumbnailSizePx:$canonicalKey"
     }
-    val imageRequest = remember(activePath, thumbnailSizePx, context) {
+    val imageRequest = remember(activePath, thumbnailSizePx, retryCount, reloadNonce, mediaKey, context) {
         activePath?.let { target ->
             ImageRequest.Builder(context)
-                .data(MediaCoilModel.forPath(target, ThumbnailIdentity.SIZE_GRID))
+                .data(MediaCoilModel.forPath(target, ThumbnailIdentity.SIZE_GRID, mediaKey = mediaKey))
                 .size(thumbnailSizePx, thumbnailSizePx)
                 .allowRgb565(true)
                 .crossfade(false)
                 .memoryCacheKey(cacheKey)
+                .apply {
+                    if (retryCount > 0) setParameter("retry", retryCount)
+                    if (reloadNonce > 0) setParameter("reload", reloadNonce)
+                }
                 .build()
         }
     }
@@ -137,8 +183,24 @@ fun MediaGridCell(
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
                 onState = { state ->
-                    if (state is coil.compose.AsyncImagePainter.State.Error) {
-                        loadStage = if (loadStage == 0 && effectiveFallback != null) 1 else 2
+                    when (state) {
+                        is coil.compose.AsyncImagePainter.State.Success -> {
+                            hasLoadError = false
+                        }
+                        is coil.compose.AsyncImagePainter.State.Error -> {
+                            hasLoadError = true
+                            if (isOfflineUncachedError(state.result.throwable)) {
+                                isOfflineUncached = true
+                                isRetrying = false
+                                loadStage = 2
+                            } else if (retryCount < 2) {
+                                isRetrying = true
+                            } else {
+                                isRetrying = false
+                                loadStage = if (loadStage == 0 && effectiveFallback != null) 1 else 2
+                            }
+                        }
+                        else -> Unit
                     }
                 },
                 modifier = Modifier
@@ -153,10 +215,10 @@ fun MediaGridCell(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Outlined.BrokenImage,
-                    contentDescription = contentDescription,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                    modifier = Modifier.size(24.dp),
+                    imageVector = if (isOfflineUncached) Icons.Outlined.CloudOff else Icons.Outlined.BrokenImage,
+                    contentDescription = if (isOfflineUncached) "离线未缓存" else contentDescription,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier.size(22.dp),
                 )
             }
         }
@@ -288,9 +350,12 @@ fun MediaGridCell(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
 ) {
+    val isExternal = MediaLocator.isExternalPath(item.filePath)
     MediaGridCell(
-        path = item.thumbnailPath ?: item.filePath,
-        fallbackPath = item.thumbnailPath?.takeIf { it != item.filePath }?.let { item.filePath },
+        path = if (isExternal) item.filePath else (item.thumbnailPath ?: item.filePath),
+        fallbackPath = if (isExternal) null else item.thumbnailPath?.takeIf { it != item.filePath }?.let { item.filePath },
+        canonicalKey = item.filePath,
+        mediaKey = item.mediaKey,
         contentDescription = item.fileName,
         modifier = modifier,
         isVideo = item.isVideo,
@@ -361,6 +426,17 @@ private fun MediaGridTextBadge(
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+internal fun isOfflineUncachedError(error: Throwable?): Boolean {
+    var cur = error
+    var depth = 0
+    while (cur != null && depth < 8) {
+        if (cur is RemoteMediaOfflineUncachedException) return true
+        cur = cur.cause
+        depth++
+    }
+    return false
 }
 
 internal fun formatMediaDuration(ms: Long): String {

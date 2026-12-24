@@ -4,9 +4,9 @@
 
 The companion runs photo and video AI on your own computer using local ONNX Runtime (CPU, NVIDIA CUDA, Windows DirectML, or Apple CoreML). Inference is 100% offline with zero cloud API calls and zero media retention on the PC.
 
-**Phone client requirement**: **Full `0.4.1` (`versionCode = 10`)** recommended; minimum compatible client is Full `0.4.0-rc.1` (`versionCode = 8`). Earlier Full builds (`0.3.x`) and all Lite builds lack the LAN AI upgrade flow and cannot connect.
+**Phone client requirement**: **Full `0.5.0` (`versionCode = 11`)** recommended; minimum compatible client is Full `0.4.0-rc.1` (`versionCode = 8`). Earlier Full builds (`0.3.x`) and all Lite builds lack the LAN AI upgrade flow and cannot connect.
 
-> Latest stable release: **[v0.4.1](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.1)** (ships both the phone APKs and the PC companion archive — end users do not need to clone the repo). For running from source, see [Appendix: Run from source](#appendix-run-from-source).
+> Latest stable release: **[v0.5.0](https://github.com/r-y-ren/Local-Album/releases/tag/v0.5.0)** (ships both the phone APKs and the PC companion archive — end users do not need to clone the repo). For running from source, see [Appendix: Run from source](#appendix-run-from-source).
 
 | Dashboard & progress | Offline models | Recognition settings | Phone connection |
 | :--: | :--: | :--: | :--: |
@@ -20,23 +20,42 @@ The companion runs photo and video AI on your own computer using local ONNX Runt
 
 ## 1. Download & Choose a PC Model Setup
 
-Download just these two assets from **[v0.4.1 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.4.1)**:
+Download just these two assets from **[v0.5.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.5.0)**:
 
 | File | Where to install | Notes |
 | --- | --- | --- |
 | APK containing `fullRelease` | Phone | Full edition (`liteRelease` cannot connect to the companion) |
-| `LocalAlbum-companion-v0.4.1.zip` | Computer | Unpack to get `LocalAlbum.py` and ready-to-run starter models inside `dist/model_packages/` |
-| [xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.4.1/xlm-roberta-large-vit-h-14_text_package.zip) | Phone (standalone download for Option B) | Standalone text companion package (~783 MiB, with `nfkcNormalize`) when using the high-tier `xlm-roberta-large-vit-h-14` PC model offline or on portable volumes |
+| `LocalAlbum-companion-v0.5.0.zip` | Computer | Unpack to get `LocalAlbum.py` and ready-to-run starter models inside `dist/model_packages/` |
+| [xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip) | Phone (standalone download for Option B) | Standalone text companion package (~783 MiB, with `nfkcNormalize`) when using the high-tier `xlm-roberta-large-vit-h-14` PC model offline or on portable volumes |
 
 ### Choose one PC model setup (no fragmented manual downloads)
 
 | Option | How to prepare | What you get |
 | --- | --- | --- |
-| **Option A: Out-of-the-box default (fastest start)** | Just unpack `LocalAlbum-companion-v0.4.1.zip` and run | Bundled `dist/model_packages/` already includes starter `semantic`, `scene`, `face`, and `ocr` packs |
+| **Option A: Out-of-the-box default (fastest start)** | Just unpack `LocalAlbum-companion-v0.5.0.zip` and run | Bundled `dist/model_packages/` already includes starter `semantic`, `scene`, `face`, and `ocr` packs |
 | **Option B: High-tier 5-model suite (recommended)** | Run **one single command** inside the unpacked folder:<br>`python scripts/export_pc_model_suite.py all` | Downloads & packages all 5 high-tier models in one shot: `xlm-roberta-large-vit-h-14` (multilingual semantic search), `wd-eva02-large-tagger-v3` (photo/anime tags + ZH translations), `antelopev2` (faces), `sensevoice-small-vad` (video speech transcripts), and `ppocr-v6det-v5rec` (aligned OCR) |
 
 - If Hugging Face is slow, append `--hf-endpoint https://hf-mirror.com`.
 - Phone-only optional `.zip` packs are covered in the [Android & models guide](ANDROID_GUIDE.en.md); `xlm-roberta-large-vit-h-14_text_package.zip` can be downloaded directly above, auto-synced on LAN upgrade, or exported from the Web Console (see Section 4 below).
+
+### Expanded Offline Model Packages (Hugging Face Model Hub · All 5 Slots)
+
+Beyond the starter and 5-model suite, `pc_scanner` supports expanded architectures and model choices across all 5 slots via `scripts/model_hub.py` (`--hf-mirror` supported):
+
+```bash
+python3 scripts/model_hub.py list --platform pc --hf-mirror
+python3 scripts/model_hub.py download whisper-large-v3-turbo-vad ram-plus-swin-large --out-dir dist/model_packages --hf-mirror
+```
+
+After downloading, open **离线 AI 模型** in the Web Console and click **保存并热重载模型** to load the new packages (on Windows, use `python` if `python3` is not mapped).
+
+| Slot | Expanded Models | Architecture Family / Notes |
+| --- | --- | --- |
+| `semantic` | `cn-clip-vit-l14-336`, `mobileclip2-s4`, `siglip2-so400m-384`, `fg-clip2-so400m`, `metaclip2-worldwide-huge-378` | `clip_dual_encoder_onnx` (`squash`, `addBos:false`, XLM-V BPE lossless pruned companion) |
+| `scene` | `ram-plus-swin-large`, `wd-swinv2-tagger-v3`, `wd-convnext-tagger-v3`, `places365-resnet50-zh` | `ram_tagger_onnx` (4,585 bilingual photo tags), `multilabel_tagger_onnx`, `image_classifier_onnx` |
+| `face` | `auraface-v1`, `adaface-ir101`, `insightface-buffalo-s`, `insightface-buffalo-m` | `scrfd_arcface_onnx` (`recColorOrder: "bgr"` supported) |
+| `ocr` | `ppocr-v5-server` | `ppocr_db_ctc_onnx` (Server Det + Server Rec) |
+| `asr` | `paraformer-zh-vad`, `firered-asr2-ctc-vad`, `whisper-large-v3-turbo-vad` | `paraformer_vad_onnx`, `firered_ctc_vad_onnx`, `whisper_vad_onnx` (99 languages, 128-mel) |
 
 ---
 
@@ -50,7 +69,7 @@ Download just these two assets from **[v0.4.1 Release](https://github.com/r-y-re
 ### Computer setup & launch
 Requires [Python 3.10+](https://www.python.org/downloads/) (check **Add python.exe to PATH** on Windows). Install `ffmpeg` for video transcripts (Windows: `winget install Gyan.FFmpeg`) and Android Platform-Tools `adb` if using a USB cable (Windows: `winget install Google.PlatformTools`). Wi-Fi photo recognition needs neither.
 
-1. Unpack `LocalAlbum-companion-v0.4.1.zip` to a permanent folder (e.g., `Documents/LocalAlbum`), enter that folder, and install dependencies:
+1. Unpack `LocalAlbum-companion-v0.5.0.zip` to a permanent folder (e.g., `Documents/LocalAlbum`), enter that folder, and install dependencies:
 
    **Windows PowerShell:**
    ```powershell
@@ -113,7 +132,7 @@ Optional CLI flags: `--device auto|cpu|cuda|directml|mps`, `--port`, `--model-di
 - **Why it is required**: PC semantic models (such as `xlm-roberta-large-vit-h-14`) operate in an embedding space separate from the phone's built-in model. **The phone must have the matching `text_package.zip` installed** to encode search queries into the PC model's vector space; without it, PC-upgraded items cannot match natural-language queries on the phone.
 - **Where to get it & install on the phone** (choose whichever fits best — all produce the exact same result):
   1. **Automatic sync during LAN / USB upgrade (easiest)**: tapping **LAN 全量升级** downloads and caches it once (~780 MB+) and skips re-downloading until you switch semantic models or clear app data.
-  2. **Standalone Release download** (handy for Option B's high-tier `xlm-roberta-large-vit-h-14` or portable drives): download **[xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.4.1/xlm-roberta-large-vit-h-14_text_package.zip)** (~783 MiB) directly on the phone.
+  2. **Standalone Release download** (handy for Option B's high-tier `xlm-roberta-large-vit-h-14` or portable drives): download **[xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)** (~783 MiB) directly on the phone.
   3. **Export from Web Console or portable drive**: click **下载文本伴侣包 (.zip)** inside the Web Console's **离线 AI 模型** view (or copy `.localalbum/models/<spaceId>/text_package.zip` from the scanned drive).
   - For options 2 and 3, import the `.zip` without extracting via **设置 → 更多功能 → AI 插件管理 → 本地导入模型包 (.zip)**.
 - **Offline availability**: Manage installed text companion packs under **AI 模型列表 → 文本伴侣**. Once present on the phone, natural-language semantic search over PC-upgraded photos and videos works completely offline with the computer turned off.
@@ -126,7 +145,7 @@ Leave **便携库目录** (Portable library folders) empty when only upgrading p
 
 1. **Register a library**: Under **便携库目录**, click **浏览…** for a USB/mounted folder and click **添加库**, or click **连接 SMB 共享…** to enter a router/NAS URI (e.g., `smb://192.168.8.1/Share`, requires `pc_scanner[smb]`) and browse subfolders directly.
 2. **Scan**: On **概览与进度**, run **全量扫描** first, then **增量扫描** for new files, or **阶段升级** when updating models/rules (automatically reuses unchanged snapshot shards).
-3. **Mount on phone**: Open **设置 → 外置存储与共享卷 → 探测并挂载外置库 / NAS**. Filter between **全部来源 / 仅本机 / 仅外置**, move local files with **迁移本机照片到外置卷（冷归档）**, and fold phone edits back via **压缩快照**.
+3. **Mount on phone**: PC scans automatically emit `.localalbum/thumbs/packs/` (`.tpack + .tidx + manifest.json`) for zero-unpack thumbnail syncing; existing NAS/OpenWrt libraries can pack loose thumbnails locally with `scripts/openwrt_pack_thumbs.sh`. Open **设置 → 外置存储与共享卷 → 探测并挂载外置库 / NAS**. On the same screen, configure **远程缓存与离线预览** (custom GB limit, thumbnail cap, 3-way ratio sliders, and offline cached browsing) for smooth zero-jump remote browsing. Filter between **全部来源 / 仅本机 / 仅外置**, move local files with **迁移本机照片到外置卷（冷归档）**, and fold phone edits back via **压缩快照**.
 4. **Semantic search reminder**: Mounting a portable volume does not auto-import `.localalbum/models/<spaceId>/text_package.zip` — follow **Section 4** above so the matching package is installed under **AI 插件管理 → 文本伴侣**.
 
 ---
@@ -147,7 +166,7 @@ Leave **便携库目录** (Portable library folders) empty when only upgrading p
 
 | Symptom | Resolution |
 | --- | --- |
-| Phone lacks **局域网电脑全量 AI 升级** | Install `fullRelease` (`0.4.1` recommended, min `0.4.0-rc.1`); Lite and `0.3.x` builds cannot connect |
+| Phone lacks **局域网电脑全量 AI 升级** | Install `fullRelease` (`0.5.0` recommended, min `0.4.0-rc.1`); Lite and `0.3.x` builds cannot connect |
 | Semantic search returns nothing after PC upgrade or portable mount | Verify **设置 → 更多功能 → AI 插件管理 → 文本伴侣** contains the matching `text_package.zip`; if missing, click **下载文本伴侣包 (.zip)** in the Web Console and import via **本地导入模型包 (.zip)** |
 | **离线 AI 模型** is empty | Ensure `dist/model_packages/` has model packages (or run `python scripts/export_pc_model_suite.py all`), then click **保存并热重载模型** |
 | Missing `onnxruntime` or `smbprotocol` | Install exactly one ONNX Runtime in `.venv`; direct `smb://` shares require `pip install -e "./pc_scanner[server,imaging,smb]"` |

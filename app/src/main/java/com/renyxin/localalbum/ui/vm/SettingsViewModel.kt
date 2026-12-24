@@ -5,6 +5,12 @@ import androidx.lifecycle.viewModelScope
 import com.renyxin.localalbum.core.analysis.AiAnalysisPreferences
 import com.renyxin.localalbum.core.analysis.AiAnalysisPreferencesRuntime
 import com.renyxin.localalbum.core.concurrent.AnalysisSchedulingMode
+import com.renyxin.localalbum.core.storage.RemoteCacheManager
+import com.renyxin.localalbum.core.storage.RemoteCachePrewarmState
+import com.renyxin.localalbum.core.storage.RemoteCachePrewarmer
+import com.renyxin.localalbum.core.storage.RemoteCacheRatios
+import com.renyxin.localalbum.core.storage.RemoteCacheUsageSnapshot
+import com.renyxin.localalbum.core.storage.RemoteCacheWay
 import com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesSnapshot
 import com.renyxin.localalbum.data.prefs.ExternalVolumePreferencesStore
 import com.renyxin.localalbum.data.repo.SettingsRepository
@@ -18,6 +24,8 @@ import kotlinx.coroutines.launch
 class SettingsViewModel(
     private val repository: SettingsRepository,
     private val externalVolumePreferencesStore: ExternalVolumePreferencesStore? = null,
+    private val remoteCacheManager: RemoteCacheManager? = null,
+    private val remoteCachePrewarmer: RemoteCachePrewarmer? = null,
 ) : ViewModel() {
 
     val state: StateFlow<SettingsState> = repository.state.stateIn(
@@ -44,6 +52,22 @@ class SettingsViewModel(
                 viewModelScope,
                 SharingStarted.Eagerly,
                 ExternalVolumePreferencesSnapshot(),
+            )
+
+    val remoteCacheUsage: StateFlow<RemoteCacheUsageSnapshot> =
+        (remoteCacheManager?.observeUsage() ?: flowOf(RemoteCacheUsageSnapshot()))
+            .stateIn(
+                viewModelScope,
+                SharingStarted.Eagerly,
+                RemoteCacheUsageSnapshot(),
+            )
+
+    val remoteCachePrewarmState: StateFlow<RemoteCachePrewarmState> =
+        (remoteCachePrewarmer?.state ?: flowOf(RemoteCachePrewarmState()))
+            .stateIn(
+                viewModelScope,
+                SharingStarted.Eagerly,
+                RemoteCachePrewarmState(),
             )
 
     fun setThemeMode(mode: Int) = viewModelScope.launch { repository.setThemeMode(mode) }
@@ -105,5 +129,39 @@ class SettingsViewModel(
 
     fun setPcOnlyAiMode(enabled: Boolean) = viewModelScope.launch {
         externalVolumePreferencesStore?.setPcOnlyAiMode(enabled)
+    }
+
+    fun setRemoteCacheMaxBytes(maxBytes: Long) = viewModelScope.launch {
+        externalVolumePreferencesStore?.setRemoteCacheMaxBytes(maxBytes)
+        remoteCacheManager?.applyBudgetAndTrim(onUserBudgetChanged = true)
+        remoteCachePrewarmer?.scheduleWarmupForOnlineVolumes(forceRestart = true)
+    }
+
+    fun setRemoteCacheThumbCapBytes(capBytes: Long) = viewModelScope.launch {
+        externalVolumePreferencesStore?.setRemoteCacheThumbCapBytes(capBytes)
+        remoteCacheManager?.applyBudgetAndTrim(onUserBudgetChanged = true)
+        remoteCachePrewarmer?.scheduleWarmupForOnlineVolumes(forceRestart = true)
+    }
+
+    fun setRemoteCacheRatios(ratios: RemoteCacheRatios) = viewModelScope.launch {
+        externalVolumePreferencesStore?.setRemoteCacheRatios(ratios)
+        remoteCacheManager?.applyBudgetAndTrim(onUserBudgetChanged = true)
+        remoteCachePrewarmer?.scheduleWarmupForOnlineVolumes(forceRestart = true)
+    }
+
+    fun setAllowOfflineCachedBrowse(enabled: Boolean) = viewModelScope.launch {
+        externalVolumePreferencesStore?.setAllowOfflineCachedBrowse(enabled)
+    }
+
+    fun clearRemoteCacheWay(way: RemoteCacheWay) = viewModelScope.launch {
+        remoteCacheManager?.evictWay(way)
+    }
+
+    fun clearAllRemoteCache() = viewModelScope.launch {
+        remoteCacheManager?.evictAll()
+    }
+
+    fun refreshRemoteCacheUsage() = viewModelScope.launch {
+        remoteCacheManager?.applyBudgetAndTrim()
     }
 }

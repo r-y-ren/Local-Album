@@ -34,6 +34,7 @@ interface ImportedOnnxRunResult : AutoCloseable {
 interface ImportedOnnxSessionHandle : AutoCloseable {
     val inputNames: Set<String>
     fun inputDataType(inputName: String): TensorDataType
+    fun inputShape(inputName: String): LongArray? = null
     fun run(inputs: Map<String, ImportedOnnxTensorInput>): ImportedOnnxRunResult
 }
 
@@ -116,6 +117,11 @@ class AndroidImportedOnnxSessionFactory(
                 OnnxJavaType.STRING -> TensorDataType.STRING
                 else -> throw IllegalArgumentException("不支持的 ONNX 输入数据类型: ${info?.type}")
             }
+        }
+
+        override fun inputShape(inputName: String): LongArray? {
+            val info = session.inputInfo[inputName]?.info as? TensorInfo
+            return info?.shape?.copyOf()
         }
 
         override fun run(inputs: Map<String, ImportedOnnxTensorInput>): ImportedOnnxRunResult {

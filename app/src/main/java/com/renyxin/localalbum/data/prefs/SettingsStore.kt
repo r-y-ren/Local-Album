@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -92,6 +93,26 @@ class SettingsStore internal constructor(
     /** 推荐偏好：0..4 枚举索引（由 RecommendationPreference.fromPersistedValue 解码）。默认 0。 */
     val recommendationPreference: Flow<Int> = store.data.map { prefs ->
         prefs[KEY_RECOMMENDATION_PREFERENCE] ?: 0
+    }
+
+    /** 二维象限推荐偏好 X 轴（-1 贴合品味 .. +1 探索冷门）；null 表示尚未显式设置。 */
+    val recommendationTasteExploreX: Flow<Float?> = store.data.map { prefs ->
+        prefs[KEY_RECOMMENDATION_TASTE_EXPLORE_X]
+    }
+
+    /** 二维象限推荐偏好 Y 轴（-1 多元混搭 .. +1 风格聚焦）；null 表示尚未显式设置。 */
+    val recommendationVarietyFocusY: Flow<Float?> = store.data.map { prefs ->
+        prefs[KEY_RECOMMENDATION_VARIETY_FOCUS_Y]
+    }
+
+    /** 精选推荐默认屏蔽截图/文档/白板等实用图。默认 true。 */
+    val recommendationHideUtilityMedia: Flow<Boolean> = store.data.map { prefs ->
+        prefs[KEY_RECOMMENDATION_HIDE_UTILITY_MEDIA] ?: true
+    }
+
+    /** 精选探索媒体类型筛选：0=ALL, 1=PHOTO, 2=VIDEO。默认 0。 */
+    val recommendationMediaFilter: Flow<Int> = store.data.map { prefs ->
+        prefs[KEY_RECOMMENDATION_MEDIA_FILTER] ?: 0
     }
 
     /** 首次引导是否已完成。默认 false（未完成时 OnboardingScreen 接管首屏）。 */
@@ -206,6 +227,27 @@ class SettingsStore internal constructor(
     suspend fun setShowAnalysisProgressUi(show: Boolean) {
         store.edit { prefs ->
             prefs[KEY_SHOW_ANALYSIS_PROGRESS_UI] = show
+        }
+    }
+
+    suspend fun setRecommendationQuadrant(x: Float, y: Float) {
+        val cx = if (x.isFinite()) x.coerceIn(-1f, 1f) else 0f
+        val cy = if (y.isFinite()) y.coerceIn(-1f, 1f) else 0f
+        store.edit { prefs ->
+            prefs[KEY_RECOMMENDATION_TASTE_EXPLORE_X] = cx
+            prefs[KEY_RECOMMENDATION_VARIETY_FOCUS_Y] = cy
+        }
+    }
+
+    suspend fun setRecommendationHideUtilityMedia(hide: Boolean) {
+        store.edit { prefs ->
+            prefs[KEY_RECOMMENDATION_HIDE_UTILITY_MEDIA] = hide
+        }
+    }
+
+    suspend fun setRecommendationMediaFilter(filter: Int) {
+        store.edit { prefs ->
+            prefs[KEY_RECOMMENDATION_MEDIA_FILTER] = filter.coerceIn(0, 2)
         }
     }
 
@@ -395,6 +437,10 @@ class SettingsStore internal constructor(
         private val KEY_SEMANTIC_SEARCH_STRICTNESS = intPreferencesKey("semantic_search_strictness")
         private val KEY_SEMANTIC_SEARCH_RESULT_COUNT = intPreferencesKey("semantic_search_result_count")
         private val KEY_RECOMMENDATION_PREFERENCE = intPreferencesKey("recommendation_preference")
+        private val KEY_RECOMMENDATION_TASTE_EXPLORE_X = floatPreferencesKey("recommendation_taste_explore_x")
+        private val KEY_RECOMMENDATION_VARIETY_FOCUS_Y = floatPreferencesKey("recommendation_variety_focus_y")
+        private val KEY_RECOMMENDATION_HIDE_UTILITY_MEDIA = booleanPreferencesKey("recommendation_hide_utility_media")
+        private val KEY_RECOMMENDATION_MEDIA_FILTER = intPreferencesKey("recommendation_media_filter")
         private val KEY_ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         private val KEY_SHOW_NOMEDIA = booleanPreferencesKey("show_nomedia")
         private val KEY_SHOW_ANALYSIS_PROGRESS_UI = booleanPreferencesKey("show_analysis_progress_ui")

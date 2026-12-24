@@ -14,8 +14,8 @@ import com.hierynomus.smbj.connection.Connection
 import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Semaphore
 import java.io.Closeable
 import java.io.FileNotFoundException
 import java.io.FilterInputStream
@@ -60,12 +60,16 @@ data class SmbPoolConfig(
     val connectTimeoutMs: Long = DEFAULT_CONNECT_TIMEOUT_MS,
     val readTimeoutMs: Long = DEFAULT_READ_TIMEOUT_MS,
     val retryBackoffMs: List<Long> = DEFAULT_RETRY_BACKOFF_MS,
+    val interactiveReservedPermits: Int = PriorityPermitGate.DEFAULT_INTERACTIVE_RESERVED,
+    val prefetchInteractiveHeadroom: Int = PriorityPermitGate.DEFAULT_PREFETCH_HEADROOM,
 ) {
     init {
         require(maxSessionsPerShare >= 1) { "maxSessionsPerShare must be >= 1" }
         require(idleTtlMs > 0L) { "idleTtlMs must be > 0" }
         require(connectTimeoutMs > 0L) { "connectTimeoutMs must be > 0" }
         require(readTimeoutMs > 0L) { "readTimeoutMs must be > 0" }
+        require(interactiveReservedPermits >= 0) { "interactiveReservedPermits must be >= 0" }
+        require(prefetchInteractiveHeadroom >= 0) { "prefetchInteractiveHeadroom must be >= 0" }
     }
 
     companion object {
@@ -76,10 +80,12 @@ data class SmbPoolConfig(
         val DEFAULT_RETRY_BACKOFF_MS = listOf(200L, 500L, 1500L)
 
         fun forMobileRuntime(): SmbPoolConfig = SmbPoolConfig(
-            maxSessionsPerShare = 6,
+            maxSessionsPerShare = 8,
             idleTtlMs = 45_000L,
             connectTimeoutMs = 4_000L,
             readTimeoutMs = 12_000L,
+            interactiveReservedPermits = PriorityPermitGate.DEFAULT_INTERACTIVE_RESERVED,
+            prefetchInteractiveHeadroom = PriorityPermitGate.DEFAULT_PREFETCH_HEADROOM,
         )
     }
 }
@@ -137,8 +143,16 @@ class SmbConnectionPool(
         val lastUsedAtMs: Long,
     )
 
-    internal class SharePool(maxPermits: Int) {
-        val semaphore = Semaphore(maxPermits)
+    internal class SharePool(
+        maxPermits: Int,
+        interactiveReservedPermits: Int,
+        prefetchInteractiveHeadroom: Int,
+    ) {
+        val permitGate = PriorityPermitGate(
+            totalPermits = maxPermits,
+            interactiveReservedPermits = interactiveReservedPermits,
+            prefetchInteractiveHeadroom = prefetchInteractiveHeadroom,
+        )
         val lock = Any()
         val idle = ArrayDeque<IdleEntry>()
         val active = LinkedHashSet<SmbShareSession>()
@@ -152,6 +166,7 @@ class SmbConnectionPool(
         private val acquiredEpoch: Long,
         val session: SmbShareSession,
         val reusedFromIdle: Boolean = false,
+        val priority: SmbIoPriority = SmbIoPriority.INTERACTIVE,
     ) : Closeable {
         @Volatile
         private var released = false
@@ -162,7 +177,7 @@ class SmbConnectionPool(
                 if (released) return
                 released = true
             }
-            pool.releaseLease(key, sharePool, acquiredEpoch, session, invalidate)
+            pool.releaseLease(key, sharePool, acquiredEpoch, session, invalidate, priority)
         }
 
         override fun close() {
@@ -211,14 +226,22 @@ class SmbConnectionPool(
         endpoint: SmbShareKey,
         transientPassword: CharArray? = null,
         allowIdleReuse: Boolean = true,
+        priority: SmbIoPriority? = null,
     ): LeasedSession {
         check(!closed) { "SmbConnectionPool is closed" }
+        val resolvedPriority = priority
+            ?: currentCoroutineContext()[SmbPriorityContext]?.priority
+            ?: SmbIoPriority.INTERACTIVE
         val normKey = endpoint.normalized()
         val sharePool = pools.computeIfAbsent(normKey) {
-            SharePool(config.maxSessionsPerShare)
+            SharePool(
+                maxPermits = config.maxSessionsPerShare,
+                interactiveReservedPermits = config.interactiveReservedPermits,
+                prefetchInteractiveHeadroom = config.prefetchInteractiveHeadroom,
+            )
         }
         evictExpiredInPool(sharePool)
-        sharePool.semaphore.acquire()
+        sharePool.permitGate.acquire(resolvedPriority)
         return try {
             val now = clockMs()
             var candidate: SmbShareSession? = null
@@ -264,9 +287,10 @@ class SmbConnectionPool(
                 acquiredEpoch = epochAtAcquire,
                 session = session,
                 reusedFromIdle = reusedFromIdle,
+                priority = resolvedPriority,
             )
         } catch (t: Throwable) {
-            sharePool.semaphore.release()
+            sharePool.permitGate.release(resolvedPriority)
             throw t
         }
     }
@@ -307,6 +331,7 @@ class SmbConnectionPool(
         acquiredEpoch: Long,
         session: SmbShareSession,
         invalidate: Boolean,
+        priority: SmbIoPriority,
     ) {
         var shouldClose = false
         var forceImmediate = false
@@ -327,7 +352,7 @@ class SmbConnectionPool(
                 }
             }
         } finally {
-            sharePool.semaphore.release()
+            sharePool.permitGate.release(priority)
         }
         if (shouldClose) {
             runCatching {
@@ -390,7 +415,7 @@ class SmbConnectionPool(
 
     fun availablePermits(endpoint: SmbShareKey): Int {
         val sharePool = pools[endpoint.normalized()] ?: return config.maxSessionsPerShare
-        return sharePool.semaphore.availablePermits
+        return (config.maxSessionsPerShare - sharePool.permitGate.activeTotalCount()).coerceAtLeast(0)
     }
 
     override fun close() {

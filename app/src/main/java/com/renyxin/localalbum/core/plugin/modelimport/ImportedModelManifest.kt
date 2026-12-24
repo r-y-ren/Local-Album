@@ -43,6 +43,9 @@ sealed interface ImportedSlotContract {
         val skipEnglishTranslation: Boolean = false,
         val pooling: String = ModelImportSpec.POOLING_EOS,
         val inputBindings: SemanticInputBindings? = null,
+        val resizeMode: String = ModelImportSpec.RESIZE_CENTER_CROP,
+        val addBos: Boolean? = null,
+        val padTokenId: Int? = null,
     ) : ImportedSlotContract {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
@@ -62,7 +65,10 @@ sealed interface ImportedSlotContract {
                 nfkcNormalize == other.nfkcNormalize &&
                 skipEnglishTranslation == other.skipEnglishTranslation &&
                 pooling == other.pooling &&
-                inputBindings == other.inputBindings
+                inputBindings == other.inputBindings &&
+                resizeMode == other.resizeMode &&
+                addBos == other.addBos &&
+                padTokenId == other.padTokenId
         }
 
         override fun hashCode(): Int {
@@ -82,6 +88,9 @@ sealed interface ImportedSlotContract {
             result = 31 * result + skipEnglishTranslation.hashCode()
             result = 31 * result + pooling.hashCode()
             result = 31 * result + (inputBindings?.hashCode() ?: 0)
+            result = 31 * result + resizeMode.hashCode()
+            result = 31 * result + (addBos?.hashCode() ?: 0)
+            result = 31 * result + (padTokenId ?: -1)
             return result
         }
     }
@@ -122,6 +131,51 @@ sealed interface ImportedSlotContract {
         }
     }
 
+    data class SceneMultilabelTaggerContract(
+        val imageSize: Int = 448,
+        val colorOrder: String = ModelImportSpec.COLOR_ORDER_BGR,
+        val scale: Float = 1.0f,
+        val mean: FloatArray? = null,
+        val std: FloatArray? = null,
+        val layout: String = ModelImportSpec.LAYOUT_AUTO,
+        val applySigmoid: Boolean? = null,
+        val generalThreshold: Float = 0.35f,
+        val characterThreshold: Float = 0.85f,
+        val maxTags: Int = 32,
+        val includeRating: Boolean = true,
+    ) : ImportedSlotContract {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is SceneMultilabelTaggerContract) return false
+            return imageSize == other.imageSize &&
+                colorOrder == other.colorOrder &&
+                scale == other.scale &&
+                (if (mean == null || other.mean == null) mean === other.mean else mean.contentEquals(other.mean)) &&
+                (if (std == null || other.std == null) std === other.std else std.contentEquals(other.std)) &&
+                layout == other.layout &&
+                applySigmoid == other.applySigmoid &&
+                generalThreshold == other.generalThreshold &&
+                characterThreshold == other.characterThreshold &&
+                maxTags == other.maxTags &&
+                includeRating == other.includeRating
+        }
+
+        override fun hashCode(): Int {
+            var result = imageSize
+            result = 31 * result + colorOrder.hashCode()
+            result = 31 * result + scale.hashCode()
+            result = 31 * result + (mean?.contentHashCode() ?: 0)
+            result = 31 * result + (std?.contentHashCode() ?: 0)
+            result = 31 * result + layout.hashCode()
+            result = 31 * result + (applySigmoid?.hashCode() ?: 0)
+            result = 31 * result + generalThreshold.hashCode()
+            result = 31 * result + characterThreshold.hashCode()
+            result = 31 * result + maxTags
+            result = 31 * result + includeRating.hashCode()
+            return result
+        }
+    }
+
     data class FaceScrfdArcFaceContract(
         val detInputSize: Int = 640,
         val recInputSize: Int = 112,
@@ -129,6 +183,7 @@ sealed interface ImportedSlotContract {
         val supportsFivePointLandmarks: Boolean = true,
         val scrfdStrides: List<Int> = listOf(8, 16, 32),
         val scrfdNumAnchors: Int = 2,
+        val recColorOrder: String = ModelImportSpec.COLOR_ORDER_RGB,
     ) : ImportedSlotContract
 
     data class OcrPpOcrContract(
@@ -237,9 +292,23 @@ object ModelImportSpec {
 
     val ALLOWED_INPUT_DTYPES: Set<String> = setOf("int64", "int32")
 
+    const val RESIZE_CENTER_CROP = "center_crop"
+    const val RESIZE_SQUASH = "squash"
+    val ALLOWED_RESIZE_MODES: Set<String> = setOf(RESIZE_CENTER_CROP, RESIZE_SQUASH)
+
+    const val COLOR_ORDER_RGB = "rgb"
+    const val COLOR_ORDER_BGR = "bgr"
+    val ALLOWED_COLOR_ORDERS: Set<String> = setOf(COLOR_ORDER_RGB, COLOR_ORDER_BGR)
+
+    const val LAYOUT_AUTO = "auto"
+    const val LAYOUT_NHWC = "nhwc"
+    const val LAYOUT_NCHW = "nchw"
+    val ALLOWED_LAYOUTS: Set<String> = setOf(LAYOUT_AUTO, LAYOUT_NHWC, LAYOUT_NCHW)
+
     const val ARCH_CLIP_DUAL_ENCODER_ONNX = "clip_dual_encoder_onnx"
     const val ARCH_IMAGE_CLASSIFIER_ONNX = "image_classifier_onnx"
     const val ARCH_IMAGE_CLASSIFIER_TFLITE = "image_classifier_tflite"
+    const val ARCH_MULTILABEL_TAGGER_ONNX = "multilabel_tagger_onnx"
     const val ARCH_SCRFD_ARCFACE_ONNX = "scrfd_arcface_onnx"
     const val ARCH_PPOCR_DB_CTC_ONNX = "ppocr_db_ctc_onnx"
 
@@ -253,6 +322,7 @@ object ModelImportSpec {
         SLOT_SEMANTIC to ARCH_CLIP_DUAL_ENCODER_ONNX -> RUNTIME_ONNX
         SLOT_SCENE to ARCH_IMAGE_CLASSIFIER_ONNX -> RUNTIME_ONNX
         SLOT_SCENE to ARCH_IMAGE_CLASSIFIER_TFLITE -> RUNTIME_TFLITE
+        SLOT_SCENE to ARCH_MULTILABEL_TAGGER_ONNX -> RUNTIME_ONNX
         SLOT_FACE to ARCH_SCRFD_ARCFACE_ONNX -> RUNTIME_ONNX
         SLOT_OCR to ARCH_PPOCR_DB_CTC_ONNX -> RUNTIME_ONNX
         else -> null
@@ -305,6 +375,9 @@ object ImportedModelManifestParser {
         "skipEnglishTranslation",
         "pooling",
         "inputBindings",
+        "resizeMode",
+        "addBos",
+        "padTokenId",
     )
     private val INPUT_BINDINGS_ALLOWED_KEYS: Set<String> = setOf(
         "input_ids",
@@ -313,6 +386,7 @@ object ImportedModelManifestParser {
         "dtype",
     )
     private val SCENE_ALLOWED_FILE_KEYS: Set<String> = setOf("model", "labels")
+    private val SCENE_TAGGER_ALLOWED_FILE_KEYS: Set<String> = setOf("model", "tags", "labels", "tagTranslations")
     private val FACE_ALLOWED_FILE_KEYS: Set<String> = setOf("detectorModel", "recognizerModel")
     private val OCR_REQUIRED_FILE_KEYS: Set<String> = setOf("detectorModel", "recognizerModel", "dictionary")
     private val OCR_ALLOWED_FILE_KEYS: Set<String> = OCR_REQUIRED_FILE_KEYS + setOf("detectorConfig", "recognizerConfig")
@@ -443,8 +517,16 @@ object ImportedModelManifestParser {
                 }
             }
             ModelImportSpec.SLOT_SCENE -> {
-                requireFileKeys(files, SCENE_ALLOWED_FILE_KEYS, SCENE_ALLOWED_FILE_KEYS)
-                parseSceneContract(contractObj)
+                if (architectureFamily == ModelImportSpec.ARCH_MULTILABEL_TAGGER_ONNX) {
+                    requireFileKeys(files, setOf("model"), SCENE_TAGGER_ALLOWED_FILE_KEYS)
+                    if (files["tags"].isNullOrBlank() && files["labels"].isNullOrBlank()) {
+                        throw ModelImportException("multilabel_tagger_onnx 必须在 manifest.files 中声明 'tags' 或 'labels'")
+                    }
+                    parseSceneMultilabelTaggerContract(contractObj)
+                } else {
+                    requireFileKeys(files, SCENE_ALLOWED_FILE_KEYS, SCENE_ALLOWED_FILE_KEYS)
+                    parseSceneContract(contractObj)
+                }
             }
             ModelImportSpec.SLOT_FACE -> {
                 requireFileKeys(files, FACE_ALLOWED_FILE_KEYS, FACE_ALLOWED_FILE_KEYS)
@@ -715,6 +797,27 @@ object ImportedModelManifestParser {
         } else {
             null
         }
+        val resizeMode = optNonBlankString(obj, "resizeMode", ModelImportSpec.RESIZE_CENTER_CROP).lowercase(java.util.Locale.ROOT)
+        if (resizeMode !in ModelImportSpec.ALLOWED_RESIZE_MODES) {
+            throw ModelImportException(
+                "contract['resizeMode'] 必须为 ${ModelImportSpec.ALLOWED_RESIZE_MODES.sorted()} 之一，实际为 '$resizeMode'",
+            )
+        }
+        val addBos: Boolean? = if (obj.has("addBos") && !obj.isNull("addBos")) {
+            obj.opt("addBos") as? Boolean
+                ?: throw ModelImportException("contract['addBos'] 必须是布尔值或 null，实际为 ${obj.opt("addBos")}")
+        } else {
+            null
+        }
+        val padTokenId: Int? = if (obj.has("padTokenId") && !obj.isNull("padTokenId")) {
+            val v = parseStrictInt(obj, "padTokenId", scope = "contract")
+            if (v < 0) {
+                throw ModelImportException("contract['padTokenId'] 必须 >= 0，实际为 $v")
+            }
+            v
+        } else {
+            null
+        }
 
         return ImportedSlotContract.SemanticClipContract(
             imageSize = imageSize,
@@ -733,6 +836,9 @@ object ImportedModelManifestParser {
             skipEnglishTranslation = skipEnglishTranslation,
             pooling = pooling,
             inputBindings = inputBindings,
+            resizeMode = resizeMode,
+            addBos = addBos,
+            padTokenId = padTokenId,
         )
     }
 
@@ -830,6 +936,73 @@ object ImportedModelManifestParser {
         )
     }
 
+    private fun parseSceneMultilabelTaggerContract(obj: JSONObject): ImportedSlotContract.SceneMultilabelTaggerContract {
+        val imageSize = optPositiveInt(obj, "imageSize", 448, maxValue = 4096)
+        val colorOrder = optNonBlankString(obj, "colorOrder", ModelImportSpec.COLOR_ORDER_BGR).lowercase(java.util.Locale.ROOT)
+        if (colorOrder !in ModelImportSpec.ALLOWED_COLOR_ORDERS) {
+            throw ModelImportException("multilabel_tagger_onnx contract['colorOrder'] 必须为 rgb/bgr，实际为 '$colorOrder'")
+        }
+        val scale = if (obj.has("scale") && !obj.isNull("scale")) {
+            val raw = obj.opt("scale")
+            val f = (raw as? Number)?.toDouble()?.toFloat()
+                ?: throw ModelImportException("contract['scale'] 必须是数值，实际为 $raw")
+            if (!f.isFinite() || f <= 0f) {
+                throw ModelImportException("contract['scale'] 必须是正有限浮点数，实际为 $f")
+            }
+            f
+        } else {
+            1.0f
+        }
+        val mean = if (obj.has("mean") && !obj.isNull("mean")) {
+            optFloat3(obj, "mean", floatArrayOf(0f, 0f, 0f), positiveOnly = false)
+        } else {
+            null
+        }
+        val std = if (obj.has("std") && !obj.isNull("std")) {
+            optFloat3(obj, "std", floatArrayOf(1f, 1f, 1f), positiveOnly = true)
+        } else {
+            null
+        }
+        val layout = optNonBlankString(obj, "layout", ModelImportSpec.LAYOUT_AUTO).lowercase(java.util.Locale.ROOT)
+        if (layout !in ModelImportSpec.ALLOWED_LAYOUTS) {
+            throw ModelImportException("multilabel_tagger_onnx contract['layout'] 必须为 auto/nhwc/nchw，实际为 '$layout'")
+        }
+        val applySigmoid: Boolean? = if (obj.has("applySigmoid") && !obj.isNull("applySigmoid")) {
+            obj.opt("applySigmoid") as? Boolean
+                ?: throw ModelImportException("contract['applySigmoid'] 必须是布尔值或 null")
+        } else {
+            null
+        }
+        val generalThreshold = optUnitFloat(obj, "generalThreshold", 0.35f)
+        val characterThreshold = optUnitFloat(obj, "characterThreshold", 0.85f)
+        val maxTags = optPositiveInt(obj, "maxTags", 32, maxValue = 1024)
+        val includeRating = optStrictBoolean(obj, "includeRating", true)
+        return ImportedSlotContract.SceneMultilabelTaggerContract(
+            imageSize = imageSize,
+            colorOrder = colorOrder,
+            scale = scale,
+            mean = mean,
+            std = std,
+            layout = layout,
+            applySigmoid = applySigmoid,
+            generalThreshold = generalThreshold,
+            characterThreshold = characterThreshold,
+            maxTags = maxTags,
+            includeRating = includeRating,
+        )
+    }
+
+    private fun optUnitFloat(obj: JSONObject, key: String, defaultValue: Float): Float {
+        if (!obj.has(key) || obj.isNull(key)) return defaultValue
+        val raw = obj.opt(key)
+        val f = (raw as? Number)?.toDouble()?.toFloat()
+            ?: throw ModelImportException("contract['$key'] 必须是数值，实际为 $raw")
+        if (!f.isFinite() || f <= 0f || f >= 1f) {
+            throw ModelImportException("contract['$key'] 必须在 (0, 1) 范围内，实际为 $f")
+        }
+        return f
+    }
+
     private fun parseFaceContract(obj: JSONObject): ImportedSlotContract.FaceScrfdArcFaceContract {
         val detInputSize = optPositiveInt(obj, "detInputSize", 640, maxValue = 4096)
         val recInputSize = optPositiveInt(obj, "recInputSize", 112, maxValue = 1024)
@@ -865,6 +1038,10 @@ object ImportedModelManifestParser {
             throw ModelImportException("detInputSize=$detInputSize 必须能整除所有 scrfdStrides=$strides")
         }
         val numAnchors = optPositiveInt(obj, "scrfdNumAnchors", 2, maxValue = 64)
+        val recColorOrder = optNonBlankString(obj, "recColorOrder", ModelImportSpec.COLOR_ORDER_RGB).lowercase(java.util.Locale.ROOT)
+        if (recColorOrder !in ModelImportSpec.ALLOWED_COLOR_ORDERS) {
+            throw ModelImportException("face contract['recColorOrder'] 必须为 rgb/bgr，实际为 '$recColorOrder'")
+        }
         return ImportedSlotContract.FaceScrfdArcFaceContract(
             detInputSize = detInputSize,
             recInputSize = recInputSize,
@@ -872,6 +1049,7 @@ object ImportedModelManifestParser {
             supportsFivePointLandmarks = supportsFivePointLandmarks,
             scrfdStrides = strides,
             scrfdNumAnchors = numAnchors,
+            recColorOrder = recColorOrder,
         )
     }
 
@@ -916,6 +1094,15 @@ object ImportedModelManifestParser {
                 put("nfkcNormalize", contract.nfkcNormalize)
                 put("skipEnglishTranslation", contract.skipEnglishTranslation)
                 put("pooling", contract.pooling)
+                if (contract.resizeMode != ModelImportSpec.RESIZE_CENTER_CROP) {
+                    put("resizeMode", contract.resizeMode)
+                }
+                if (contract.addBos != null) {
+                    put("addBos", contract.addBos)
+                }
+                if (contract.padTokenId != null) {
+                    put("padTokenId", contract.padTokenId)
+                }
                 if (contract.inputBindings != null) {
                     put(
                         "inputBindings",
@@ -951,6 +1138,19 @@ object ImportedModelManifestParser {
             put("cropToSquare", contract.cropToSquare)
             put("hasBackgroundClass", contract.hasBackgroundClass)
         }
+        is ImportedSlotContract.SceneMultilabelTaggerContract -> JSONObject().apply {
+            put("imageSize", contract.imageSize)
+            put("colorOrder", contract.colorOrder)
+            put("scale", contract.scale.toDouble())
+            contract.mean?.let { put("mean", JSONArray(it.map { v -> v.toDouble() })) }
+            contract.std?.let { put("std", JSONArray(it.map { v -> v.toDouble() })) }
+            put("layout", contract.layout)
+            contract.applySigmoid?.let { put("applySigmoid", it) }
+            put("generalThreshold", contract.generalThreshold.toDouble())
+            put("characterThreshold", contract.characterThreshold.toDouble())
+            put("maxTags", contract.maxTags)
+            put("includeRating", contract.includeRating)
+        }
         is ImportedSlotContract.FaceScrfdArcFaceContract -> JSONObject().apply {
             put("detInputSize", contract.detInputSize)
             put("recInputSize", contract.recInputSize)
@@ -958,6 +1158,9 @@ object ImportedModelManifestParser {
             put("supportsFivePointLandmarks", contract.supportsFivePointLandmarks)
             put("scrfdStrides", JSONArray(contract.scrfdStrides))
             put("scrfdNumAnchors", contract.scrfdNumAnchors)
+            if (contract.recColorOrder != ModelImportSpec.COLOR_ORDER_RGB) {
+                put("recColorOrder", contract.recColorOrder)
+            }
         }
         is ImportedSlotContract.OcrPpOcrContract -> JSONObject().apply {
             put("detMaxSide", contract.detMaxSide)
