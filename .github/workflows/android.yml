@@ -267,33 +267,34 @@ jobs:
       - name: Download edition-scoped release models
         run: ./scripts/download_models.sh
 
-      - name: Assemble Full/Lite Release APK candidates
+      - name: Reclaim unused disk space and log runner resources
+        run: |
+          sudo rm -rf /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          free -h
+          df -h /
+
+      - name: Build Full Release APK and AAB candidates
         run: >-
           ./gradlew
-          "-Dorg.gradle.jvmargs=-Xmx12288m -Dfile.encoding=UTF-8"
+          "-Dorg.gradle.jvmargs=-Xmx6144m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8"
+          "-Dkotlin.daemon.jvmargs=-Xmx2048m"
           --no-daemon
           --max-workers=1
           :app:assembleFullRelease
-          :app:assembleLiteRelease
-          --stacktrace
-
-      - name: Bundle Lite Release candidate
-        run: >-
-          ./gradlew
-          "-Dorg.gradle.jvmargs=-Xmx12288m -Dfile.encoding=UTF-8"
-          --no-daemon
-          --max-workers=1
-          :app:bundleLiteRelease
-          --stacktrace
-
-      - name: Bundle Full Release candidate
-        run: >-
-          ./gradlew
-          "-Dorg.gradle.jvmargs=-Xmx12288m -Dfile.encoding=UTF-8"
-          --no-daemon
-          --max-workers=1
           :app:bundleFullRelease
           --stacktrace
+
+      - name: Build Lite Release APK and AAB candidates
+        run: |
+          free -h && df -h /
+          ./gradlew \
+            "-Dorg.gradle.jvmargs=-Xmx6144m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8" \
+            "-Dkotlin.daemon.jvmargs=-Xmx2048m" \
+            --no-daemon \
+            --max-workers=1 \
+            :app:assembleLiteRelease \
+            :app:bundleLiteRelease \
+            --stacktrace
 
       - name: Guard Room schema export drift
         run: git diff --exit-code -- app/schemas/com.renyxin.localalbum.data.db.AppDatabase/
