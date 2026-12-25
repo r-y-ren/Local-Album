@@ -595,17 +595,24 @@ class PluginViewModelModelManagementTest {
         // Dispatch #1 = VM init refresh; Dispatch #2 = explicit refreshImportedModels() (blocked until released);
         // Dispatch #3 = refresh inside importModelPackage() after import completes.
         val dispatchCount = AtomicInteger(0)
+        val firstRefreshFinished = CompletableDeferred<Unit>()
         val secondRefreshEntered = CompletableDeferred<Unit>()
         val releaseSecondRefresh = CompletableDeferred<Unit>()
         val gatedIoDispatcher = object : CoroutineDispatcher() {
             override fun dispatch(context: CoroutineContext, block: Runnable) {
                 val seq = dispatchCount.incrementAndGet()
                 Dispatchers.IO.dispatch(context) {
-                    if (seq == 2) {
-                        secondRefreshEntered.complete(Unit)
-                        runBlocking { releaseSecondRefresh.await() }
+                    try {
+                        if (seq == 2) {
+                            secondRefreshEntered.complete(Unit)
+                            runBlocking { releaseSecondRefresh.await() }
+                        }
+                        block.run()
+                    } finally {
+                        if (seq == 1) {
+                            firstRefreshFinished.complete(Unit)
+                        }
                     }
-                    block.run()
                 }
             }
         }
@@ -620,6 +627,12 @@ class PluginViewModelModelManagementTest {
             editionFeatures = fullFeatures,
             ioDispatcher = gatedIoDispatcher,
         )
+        withTimeout(10_000L) {
+            while (!firstRefreshFinished.isCompleted) {
+                ShadowLooper.idleMainLooper()
+                delay(10L)
+            }
+        }
         awaitIdle(vm) { dispatchCount.get() >= 1 }
 
         val validSemZip = ModelImportUnitTestFixtures.createValidSemanticZip(tempFolder.newFile("sem_mutex.zip"))
@@ -627,12 +640,18 @@ class PluginViewModelModelManagementTest {
         val semUri = Uri.parse("content://test/sem_mutex.zip")
         cr.registerInputStream(semUri, ByteArrayInputStream(validSemZip.readBytes()))
 
-        // Start refreshImportedModels(), wait until it is inside ioDispatcher holding operationMutex
+        // Start refreshImportedModels(), pump MainLooper so coroutine enters ioDispatcher holding operationMutex
         vm.refreshImportedModels()
-        withTimeout(5_000L) { secondRefreshEntered.await() }
+        withTimeout(10_000L) {
+            while (!secondRefreshEntered.isCompleted) {
+                ShadowLooper.idleMainLooper()
+                delay(10L)
+            }
+        }
 
         // Start importModelPackage() while refreshImportedModels() holds operationMutex
         vm.importModelPackage(semUri)
+        ShadowLooper.idleMainLooper()
         delay(50L)
         // Must still be waiting on operationMutex (neither committed nor failed)
         assertTrue(importer.listImportedModels().isEmpty())

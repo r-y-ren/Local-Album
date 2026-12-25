@@ -60,6 +60,7 @@ data class RemoteCachePrewarmState(
  *   3. Photo originals (`原图` -> Way 2, Wi-Fi/unmetered or USB only)
  *   4. Video headers & trailing `moov` (`视频片头` -> Way 3, Wi-Fi/unmetered or USB only)
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class RemoteCachePrewarmer(
     private val context: Context? = null,
     private val mediaDao: MediaDao,

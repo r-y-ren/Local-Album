@@ -114,6 +114,7 @@ private const val PLUGIN_LOAD_RETRY_DELAY_MS = 1_000L
  *   [loadPlugins]、[maybeResumeAnalysis] 完成启动恢复；
  * - 回到前台（首个 Activity onStart）时由宿主调用 [maybeRescanOnForeground] 触发补偿扫描。
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
 
@@ -171,7 +172,7 @@ class AppContainer(context: Context) {
         ),
         waitForInitialize = true,
     )
-    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @get:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     val remoteVideoCache: com.renyxin.localalbum.core.storage.RemoteVideoCache by lazy {
         com.renyxin.localalbum.core.storage.RemoteVideoCache(
             context = appContext,

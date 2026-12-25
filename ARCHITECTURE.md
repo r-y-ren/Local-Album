@@ -337,7 +337,7 @@ flowchart TD
 
 - 单元测试：`app/src/test` 63 个文件（管线、搜索、聚类、哈希、编解码、备份等纯逻辑）。
 - Instrumentation：`app/src/androidTest` 24 个文件，集中在 Room DAO、迁移（21→32）、FTS 与备份往返。
-- 电脑伴侣测试：`pc_scanner/tests/`（`PYTHONPATH=pc_scanner/src python3 -m pytest pc_scanner/tests -q`，当前 **226** 项单元测试与 Tier 1–5 E2E 用例，覆盖协议、管道晋升、SQ8 编解码、视频微批、ONNX 后端分流与 Web/LAN 服务）。
+- 电脑伴侣测试：`pc_scanner/tests/`（`PYTHONPATH=pc_scanner/src python3 -m pytest pc_scanner/tests -q`，当前 **261** 项单元测试与 Tier 1–5 E2E 用例，覆盖协议、管道晋升、SQ8 编解码、视频微批、ONNX 后端分流、`.tpack/.tidx` 缩略图极速包与 Web/LAN 服务；模型中心与打包校验另有 `scripts/test_model_hub.py` 与 `scripts/test_package_model_zip.py`）。
 - 已知缺口：真机 MediaStore/权限/WorkManager/原生库与进程恢复验证（见审查报告）。
 
 ## 11. 演进记录
@@ -352,7 +352,8 @@ flowchart TD
 | Lite edition   | full/lite flavor + edition 贡献接口 + CI matrix                                                                                                                                                                                                                                                                                                            |
 | Lite phase 7   | 自动增强 fail-closed 策略（policyVersion=2，准入证据哈希绑定）                                                                                                                                                                                                                                                                                             |
 | Lite phase 9   | 宿主 Release 证据链（`plans/evidence/`、CI release-evidence 任务）                                                                                                                                                                                                                                                                                         |
-| Schema v31→v32 | `MediaChangeEventEntity` 持久化变更日志支持 ScanWorker 恢复语义。导出 schema 现为 `app/schemas/` 下的 31–37                                                                                                                                                                                                                                                |
-| 0.3.x          | 电脑伴侣网页控制台、便携库 `.localalbum/` 快照、局域网 / USB 升级、冷归档；Room schema 现为 **v37**。用户路径见 README，不在本节展开                                                                                                                                                                                                                         |
+| Schema v31→v32 | `MediaChangeEventEntity` 持久化变更日志支持 ScanWorker 恢复语义。导出 schema 现为 `app/schemas/` 下的 31–39                                                                                                                                                                                                                                                |
+| 0.3.x          | 电脑伴侣网页控制台、便携库 `.localalbum/` 快照、局域网 / USB 升级、冷归档；Room schema 升至 **v37**。用户路径见 README，不在本节展开                                                                                                                                                                                                                         |
 | 0.4.x          | 伴侣端全套大参数自定义调优（4 档位 / 36 项）、SQ8（`sq8-v1`）端云零转码互通、定期检查点与优雅暂停续扫、视频微批推理 + INT8 ASR CPU 卸载 + 8 GB 显存防溢出子批、FFmpeg `ycgco`/坏音轨容错与跨平台一键启动脚本 |
+| 0.5.x          | Hugging Face 模型中心（`renyxin/LocalAlbum-Models`、`scripts/model_hub.py`）与双端 Batch A/B/C 模型生态扩展；精选推荐 2.0 与可拖拽二维偏好象限（Room v38/v39：`remote_cache_entries`、`media_engagement_signals`）；远程挂载三级大缓存与零解压 LSM `.tpack/.tidx` 缩略图极速包（`ThumbPackStore`、PC `thumb_packs.py`、OpenWrt `scripts/openwrt_pack_thumbs.sh`）；SQLite `qualityScore` 索引劫持修复与流水线并发/重连加固 |
 | 2026-08 治理   | 依赖精简（删 4 条无用依赖 + Version Catalog 化零漂移）、死代码清理（14 文件约 2300 行 + 50 个未引用 string）、`ModelDownloadManagerV2` 单例收敛 + Mutex 加固、`SettingsRepository` combine 类型安全化、`ScanBenchmarkConfig` 拆分、`LocalAlbumApp.kt` 拆分（2838→881 行）、核心链路 KDoc 15 项 + 魔法值常量化 12 组；审计/清单报告见 `plans/phase2~4` 系列 |

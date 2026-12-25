@@ -192,6 +192,7 @@ internal fun computeVisitTelemetry(
 
 @OptIn(ExperimentalLayoutApi::class)
 @androidx.compose.foundation.ExperimentalFoundationApi
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 fun MediaViewerScreen(
     mediaPaging: Flow<PagingData<MediaItem>>,
