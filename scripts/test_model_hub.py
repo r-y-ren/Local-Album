@@ -117,7 +117,14 @@ def test_model_hub_build_catalog_list_and_download_sha256(tmp_path: Path) -> Non
     stage_dir = tmp_path / "hub_stage"
     catalog = hub.build_catalog(dist_dir=dist_dir, out_dir=stage_dir, hf_repo="renyxin/LocalAlbum-Models")
     assert (stage_dir / "catalog.json").is_file()
-    assert (stage_dir / "README.md").is_file()
+    readme_path = stage_dir / "README.md"
+    assert readme_path.is_file()
+    readme_text = readme_path.read_text(encoding="utf-8")
+    assert "Mobile Packs (`mobile/`)" in readme_text
+    assert "PC Companion Packs (`pc/`)" in readme_text
+    assert "Text Companion Packs (`companion_text/`)" in readme_text
+    assert "[HF](https://huggingface.co/renyxin/LocalAlbum-Models/resolve/main/mobile/semantic/eva02-clip-b16-224.zip?download=true)" in readme_text
+    assert "[Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/resolve/main/mobile/semantic/eva02-clip-b16-224.zip?download=true)" in readme_text
     assert (stage_dir / "mobile" / "semantic" / "eva02-clip-b16-224.zip").is_file()
 
     by_id = {m["id"]: m for m in catalog["models"]}

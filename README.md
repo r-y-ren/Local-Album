@@ -9,6 +9,7 @@
   <a href="https://android-arsenal.com/api?level=29"><img src="https://img.shields.io/badge/API-29%2B-brightgreen.svg" alt="API 29+" /></a>
   <a href="https://kotlinlang.org"><img src="https://img.shields.io/badge/Kotlin-2.2-purple.svg" alt="Kotlin 2.2" /></a>
   <a href="https://github.com/r-y-ren/Local-Album/releases/latest"><img src="https://img.shields.io/github/v/release/r-y-ren/Local-Album?label=Download" alt="Latest Release" /></a>
+  <a href="https://huggingface.co/renyxin/LocalAlbum-Models"><img src="https://img.shields.io/badge/Hugging%20Face-Model%20Hub-FFD21E.svg" alt="Hugging Face Model Hub" /></a>
 </p>
 
 <p align="center">
@@ -19,7 +20,7 @@ LocalAlbum 是面向 Android 10 及以上的本地相册。它在手机上索引
 
 LocalAlbum is a photo library for Android 10 and later. It indexes the pictures and videos already on the phone and searches, organizes, and recognizes them there. Heavier models and video speech-to-text can run on a computer you control, over the same Wi-Fi, a USB cable, or a private network such as Tailscale. There is no account, and photos are not uploaded to a public cloud.
 
-[下载正式版 / Download](https://github.com/r-y-ren/Local-Album/releases/latest) · [手机端与模型指南](docs/ANDROID_GUIDE.md) · [Android & models guide](docs/ANDROID_GUIDE.en.md) · [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md) · [PC companion guide](docs/PC_COMPANION_GUIDE.en.md) · [模型包规范](docs/MODEL_PACKAGE_SPEC.zh.md) · [Model spec](docs/MODEL_PACKAGE_SPEC.md) · [架构 / Architecture](ARCHITECTURE.md)
+[下载正式版 / Download](https://github.com/r-y-ren/Local-Album/releases/latest) · [模型下载中心 / Model Hub (HF)](https://huggingface.co/renyxin/LocalAlbum-Models) · [国内镜像 / HF Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models) · [手机端与模型指南](docs/ANDROID_GUIDE.md) · [Android & models guide](docs/ANDROID_GUIDE.en.md) · [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md) · [PC companion guide](docs/PC_COMPANION_GUIDE.en.md) · [模型包规范](docs/MODEL_PACKAGE_SPEC.zh.md) · [Model spec](docs/MODEL_PACKAGE_SPEC.md) · [架构 / Architecture](ARCHITECTURE.md)
 
 当前最新正式版是 **[0.5.0](https://github.com/r-y-ren/Local-Album/releases/tag/v0.5.0)**。界面文案是中文；下面的英文说明会在每个入口旁标出应用里的原文字样。
 
@@ -34,20 +35,36 @@ The latest stable release is **[0.5.0](https://github.com/r-y-ren/Local-Album/re
 | 下载 / 获取内容 | 获取方式与存放说明 | 适用说明 |
 | --- | --- | --- |
 | **手机安装包**（Full / Lite） | 前往 **[v0.5.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.5.0)** 下载 `fullRelease` 或 `liteRelease` APK | 已内置默认端侧模型，安装即用 |
-| **手机离线扩展模型包**（`.zip`，可选） | 基础包见 **[v0.3.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.3.0)**；扩展包（SigLIP 2 / FG-CLIP 2 / Chinese-CLIP / AuraFace / AdaFace / Places365 / WD-ViT-v3 等）托管于 Hugging Face **`renyxin/LocalAlbum-Models`**（镜像 `https://hf-mirror.com`，可用 `python3 scripts/model_hub.py list --hf-mirror` 查看与下载） | **保持 `.zip` 不解压**，在 Full 版 **设置 → 更多功能 → AI 插件管理 → 本地导入模型包 (.zip)** 导入，详见 [手机端与模型指南](docs/ANDROID_GUIDE.md) |
+| **离线模型中心**（**34 个预打包 `.zip`**，可选） | **[Hugging Face 模型仓库 (`renyxin/LocalAlbum-Models`)](https://huggingface.co/renyxin/LocalAlbum-Models)**（[浏览文件](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main) · [国内镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main) · [`catalog.json`](https://hf-mirror.com/renyxin/LocalAlbum-Models/raw/main/catalog.json)）；命令行可运行 `python3 scripts/model_hub.py list --hf-mirror`（自动校验 SHA-256） | 涵盖手机端 `18` 包、电脑端 `12` 包及扩展文本伴侣 `4` 包；**从 HF 下载 `pc/` 预打包 `.zip` 无需安装 PyTorch**，历史基础包备份仍保留在 [v0.3.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.3.0) |
 | **电脑伴侣与基础模型包** | 前往 **[v0.5.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.5.0)** 下载 `LocalAlbum-companion-v0.5.0.zip` | 解压后即可启动，压缩包内的 `dist/model_packages/` 已附带基础离线模型 |
-| **电脑端完整高阶模型套装**（可选） | 在伴侣目录运行**这一条命令**：`python scripts/export_pc_model_suite.py all`（访问 Hugging Face 较慢加 `--hf-endpoint https://hf-mirror.com`） | 一键自动备齐 `xlm-roberta-large-vit-h-14`、`wd-eva02-large-tagger-v3`、`insightface-antelopev2`、`sensevoice-small-vad` 与 `ppocr-v6det-v5rec` 全部 5 个高阶模型，无需单独凑齐。详见 [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md) |
-| **文本伴侣包**（`text_package.zip` · **电脑语义升级必需**） | **高阶模型 `xlm-roberta-large-vit-h-14` 直链下载**：[xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)（约 783 MiB）；其他语义模型可在 LAN 升级自动同步，或在伴侣网页 **离线 AI 模型 → 下载文本伴侣包 (.zip)** 导出 | **电脑端升级后的语义搜索必须搭配对应的文本伴侣包**，手机才能把搜索词编码到电脑语义模型的向量空间中；导入后在 **AI 插件管理 → 文本伴侣** 查看 |
+| **电脑端经典高阶 5 件套导出**（可选） | 在伴侣目录运行：`python scripts/export_pc_model_suite.py all`（访问 Hugging Face 较慢加 `--hf-endpoint https://hf-mirror.com`） | 一键下载并打包 `xlm-roberta-large-vit-h-14`、`wd-eva02-large-tagger-v3`、`insightface-antelopev2`、`sensevoice-small-vad` 与 `ppocr-v6det-v5rec`；若不想本地装 PyTorch，也可直接从上方 HF `pc/` 下载现成 `.zip`。详见 [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md) |
+| **文本伴侣包**（`text_package.zip` · **电脑语义升级必需**） | **经典高阶 `xlm-roberta-large-vit-h-14` 直链**：[xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)（约 783 MiB）；**HF 扩展语义模型伴侣包（4 个）**：[`companion_text/` (HF)](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [国内镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)；也可在 LAN 升级自动同步或从伴侣网页 **离线 AI 模型 → 下载文本伴侣包 (.zip)** 导出 | **电脑端升级后的语义搜索必须搭配对应的文本伴侣包**，手机才能把搜索词编码到电脑语义模型的向量空间中；导入后在 **AI 插件管理 → 文本伴侣** 查看 |
+
+#### Hugging Face 模型中心目录直达（所有 `.zip` 均保持不解压）
+
+| HF 目录 | 数量 | 直达链接 | 存放 / 导入位置 |
+| --- | ---: | --- | --- |
+| `mobile/`（`semantic` / `face` / `scene` / `ocr`） | 18 | [HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/mobile) · [国内镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/mobile) | Full 版手机：**设置 → 更多功能 → AI 插件管理 → 本地导入模型包 (.zip)**（详见 [手机端与模型指南](docs/ANDROID_GUIDE.md)） |
+| `pc/`（`semantic` / `scene` / `ocr` / `asr`） | 12 | [HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/pc) · [国内镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/pc) | 放入电脑伴侣 `dist/model_packages/` → 网页控制台 **离线 AI 模型 → 保存并热重载模型**（详见 [电脑伴侣指南](docs/PC_COMPANION_GUIDE.md)） |
+| `companion_text/`（扩展 PC 语义伴侣包） | 4 | [HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [国内镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text) | 与电脑端 `cn-clip-vit-l14-336` / `siglip2-so400m-384` / `fg-clip2-so400m` / `metaclip2-worldwide-huge-378` 配对，经 Full 版 **AI 插件管理 → 本地导入模型包 (.zip)** 导入 |
 
 ### English Quick Guide
 
 | Item | Where to get & install it | Notes |
 | --- | --- | --- |
 | **Phone APK** (Full / Lite) | Download `fullRelease` or `liteRelease` from **[v0.5.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.5.0)** | Ships with built-in on-device default models ready out of the box |
-| **Phone optional `.zip` models** | Starter packs at **[v0.3.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.3.0)**; expanded packs (SigLIP 2, FG-CLIP 2, Chinese-CLIP, AuraFace, AdaFace, Places365, WD-ViT-v3, etc.) hosted on Hugging Face **`renyxin/LocalAlbum-Models`** (mirror: `https://hf-mirror.com`, CLI: `python3 scripts/model_hub.py list --hf-mirror`) | Keep as `.zip` (do not extract); import in Full under **设置 → 更多功能 → AI 插件管理 → 本地导入模型包 (.zip)**. See [Android & models guide](docs/ANDROID_GUIDE.en.md) |
+| **Offline Model Hub** (**34 pre-packaged `.zip` files**, optional) | **[Hugging Face Model Hub (`renyxin/LocalAlbum-Models`)](https://huggingface.co/renyxin/LocalAlbum-Models)** ([Browse files](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main) · [HF-Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main) · [`catalog.json`](https://hf-mirror.com/renyxin/LocalAlbum-Models/raw/main/catalog.json)); CLI: `python3 scripts/model_hub.py list --hf-mirror` (verifies SHA-256) | Covers `18` mobile, `12` PC, and `4` text-companion packs; **downloading pre-packaged `pc/` `.zip` files requires no PyTorch**. Legacy starter backup remains on [v0.3.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.3.0) |
 | **PC companion & starter models** | Download `LocalAlbum-companion-v0.5.0.zip` from **[v0.5.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.5.0)** | Unpack and run; `dist/model_packages/` inside the archive already bundles starter offline models |
-| **Full high-tier PC model suite** (optional) | Run **one command** inside the companion folder: `python scripts/export_pc_model_suite.py all` (add `--hf-endpoint https://hf-mirror.com` if needed) | Downloads and packages all 5 high-tier PC models (`xlm-roberta-large-vit-h-14`, `wd-eva02-large-tagger-v3`, `insightface-antelopev2`, `sensevoice-small-vad`, and `ppocr-v6det-v5rec`) together. See [PC companion guide](docs/PC_COMPANION_GUIDE.en.md) |
-| **Text companion package** (`text_package.zip` · **Required for PC semantic search**) | **Direct download for high-tier `xlm-roberta-large-vit-h-14`**: [xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip) (~783 MiB); other semantic models auto-sync over LAN/USB or download directly from the Web Console (**离线 AI 模型 → 下载文本伴侣包 (.zip)**) | **Semantic search on PC-upgraded libraries requires the matching `text_package.zip` on the phone** to encode queries into the PC embedding space; import via **AI 插件管理 → 本地导入模型包 (.zip)** and manage under **文本伴侣** |
+| **Classic high-tier PC 5-model export** (optional) | Run inside the companion folder: `python scripts/export_pc_model_suite.py all` (add `--hf-endpoint https://hf-mirror.com` if needed) | Downloads and packages `xlm-roberta-large-vit-h-14`, `wd-eva02-large-tagger-v3`, `insightface-antelopev2`, `sensevoice-small-vad`, and `ppocr-v6det-v5rec`; or grab pre-packaged `.zip` files directly from HF `pc/` without PyTorch. See [PC companion guide](docs/PC_COMPANION_GUIDE.en.md) |
+| **Text companion package** (`text_package.zip` · **Required for PC semantic search**) | **Direct download for `xlm-roberta-large-vit-h-14`**: [xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip) (~783 MiB); **4 expanded HF semantic companions**: [`companion_text/` (HF)](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [HF-Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text); or auto-sync over LAN/USB / Web Console (**离线 AI 模型 → 下载文本伴侣包 (.zip)**) | **Semantic search on PC-upgraded libraries requires the matching `text_package.zip` on the phone** to encode queries into the PC embedding space; import via **AI 插件管理 → 本地导入模型包 (.zip)** and manage under **文本伴侣** |
+
+#### Hugging Face Model Hub Directory Map (keep every `.zip` unextracted)
+
+| HF folder | Count | Direct links | Where to import / place |
+| --- | ---: | --- | --- |
+| `mobile/` (`semantic` / `face` / `scene` / `ocr`) | 18 | [HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/mobile) · [HF-Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/mobile) | Full phone app: **设置 → 更多功能 → AI 插件管理 → 本地导入模型包 (.zip)** (see [Android & models guide](docs/ANDROID_GUIDE.en.md)) |
+| `pc/` (`semantic` / `scene` / `ocr` / `asr`) | 12 | [HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/pc) · [HF-Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/pc) | Place in PC companion `dist/model_packages/` → Web Console **离线 AI 模型 → 保存并热重载模型** (see [PC companion guide](docs/PC_COMPANION_GUIDE.en.md)) |
+| `companion_text/` (expanded PC semantic companions) | 4 | [HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [HF-Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text) | Pair with PC `cn-clip-vit-l14-336`, `siglip2-so400m-384`, `fg-clip2-so400m`, or `metaclip2-worldwide-huge-378`; import via Full **AI 插件管理 → 本地导入模型包 (.zip)** |
 
 ---
 
@@ -130,20 +147,29 @@ Lite 的自动分析计划默认是空的，场景和质量只在你手动触发
 
 ### 从源码构建
 
-需要 JDK 17、Android SDK 35、NDK `27.0.12077973`、CMake `3.22.1`。
+需要 JDK 17、Android SDK 37（`compileSdk 37`，`build-tools 36.0.0`）、NDK `27.0.12077973`、CMake `3.22.1`。
 
 ```bash
 chmod +x scripts/download_models.sh
 ./scripts/download_models.sh
 
-./gradlew assembleFullDebug assembleLiteDebug
-./gradlew testFullDebugUnitTest testLiteDebugUnitTest
+# Full 与 Lite 请分开执行，避免并行 KSP 写入竞态
+./gradlew assembleFullDebug
+./gradlew assembleLiteDebug
+./gradlew testFullDebugUnitTest
+./gradlew testLiteDebugUnitTest
 PYTHONPATH=pc_scanner/src python3 -m pytest pc_scanner/tests -q
 ```
 
 ### 模型文件
 
-端侧模型体积大，不放进 Git。克隆后运行 [`scripts/download_models.sh`](scripts/download_models.sh)，文件会进入 `app/src/main/assets/models/` 及对应 source set。要在开发机上准备电脑伴侣的模型，用 `scripts/export_pc_model_suite.py` 导出到 `dist/model_packages/`。正式发给使用者的模型打在 Release 的网页伴侣包里，不走这条命令。正式签名从根目录 `keystore.properties` 读取，该文件不要提交；没有密钥时仍可编译出未签名 APK。
+端侧模型体积大，不放进 Git，按用途分为三个来源：
+
+1. **随 APK 内置的默认权重**：克隆后运行 [`scripts/download_models.sh`](scripts/download_models.sh)，文件会进入 `app/src/main/assets/models/` 及对应 source set。
+2. **预打包离线 `.zip` 模型包（34 个，手机 + 电脑 + 文本伴侣）**：托管在 [Hugging Face `renyxin/LocalAlbum-Models`](https://huggingface.co/renyxin/LocalAlbum-Models)（[国内镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models)），浏览器直下或运行 `python3 scripts/model_hub.py list --hf-mirror` / `./scripts/download_models.sh --hub --hf-mirror --list`。
+3. **开发机自导出电脑端模型**：使用 [`scripts/export_pc_model_suite.py`](scripts/export_pc_model_suite.py) 导出到 `dist/model_packages/`。
+
+正式签名从根目录 `keystore.properties` 读取，该文件不要提交；没有密钥时仍可编译出未签名 APK。
 
 ### 代码地图
 
@@ -235,20 +261,29 @@ Stable Release [v0.5.0](https://github.com/r-y-ren/Local-Album/releases/tag/v0.5
 
 ### Build from source
 
-JDK 17, Android SDK 35, NDK `27.0.12077973`, and CMake `3.22.1`.
+JDK 17, Android SDK 37 (`compileSdk 37`, `build-tools 36.0.0`), NDK `27.0.12077973`, and CMake `3.22.1`.
 
 ```bash
 chmod +x scripts/download_models.sh
 ./scripts/download_models.sh
 
-./gradlew assembleFullDebug assembleLiteDebug
-./gradlew testFullDebugUnitTest testLiteDebugUnitTest
+# Run Full and Lite separately to avoid KSP race conditions
+./gradlew assembleFullDebug
+./gradlew assembleLiteDebug
+./gradlew testFullDebugUnitTest
+./gradlew testLiteDebugUnitTest
 PYTHONPATH=pc_scanner/src python3 -m pytest pc_scanner/tests -q
 ```
 
 ### Model files
 
-On-device weights are large and are not stored in Git. After cloning, [`scripts/download_models.sh`](scripts/download_models.sh) places them under `app/src/main/assets/models/` and the flavor source sets that need them. Preparing companion models on a development machine uses `scripts/export_pc_model_suite.py` into `dist/model_packages/`. The copy users receive is the companion archive on the Release, not that command. Release signing reads `keystore.properties` in the repo root; do not commit that file. A build without it still produces an unsigned APK.
+On-device weights are large and are not stored in Git; they come from three sources:
+
+1. **Built-in APK default weights**: After cloning, [`scripts/download_models.sh`](scripts/download_models.sh) places them under `app/src/main/assets/models/` and the flavor source sets that need them.
+2. **Pre-packaged offline `.zip` bundles (34 packs: mobile, PC, and text companions)**: Hosted on [Hugging Face `renyxin/LocalAlbum-Models`](https://huggingface.co/renyxin/LocalAlbum-Models) ([HF-Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models)) — download in a browser or via `python3 scripts/model_hub.py list --hf-mirror` / `./scripts/download_models.sh --hub --hf-mirror --list`.
+3. **Custom PC model export**: [`scripts/export_pc_model_suite.py`](scripts/export_pc_model_suite.py) exports and packages PC companion models into `dist/model_packages/`.
+
+Release signing reads `keystore.properties` in the repo root; do not commit that file. A build without it still produces an unsigned APK.
 
 ### Where the code lives
 

@@ -28,34 +28,46 @@ Download just these two assets from **[v0.5.0 Release](https://github.com/r-y-re
 | `LocalAlbum-companion-v0.5.0.zip` | Computer | Unpack to get `LocalAlbum.py` and ready-to-run starter models inside `dist/model_packages/` |
 | [xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip) | Phone (standalone download for Option B) | Standalone text companion package (~783 MiB, with `nfkcNormalize`) when using the high-tier `xlm-roberta-large-vit-h-14` PC model offline or on portable volumes |
 
-### Choose one PC model setup (no fragmented manual downloads)
+### Choose a PC model setup (3 options)
 
-| Option | How to prepare | What you get |
-| --- | --- | --- |
-| **Option A: Out-of-the-box default (fastest start)** | Just unpack `LocalAlbum-companion-v0.5.0.zip` and run | Bundled `dist/model_packages/` already includes starter `semantic`, `scene`, `face`, and `ocr` packs |
-| **Option B: High-tier 5-model suite (recommended)** | Run **one single command** inside the unpacked folder:<br>`python scripts/export_pc_model_suite.py all` | Downloads & packages all 5 high-tier models in one shot: `xlm-roberta-large-vit-h-14` (multilingual semantic search), `wd-eva02-large-tagger-v3` (photo/anime tags + ZH translations), `antelopev2` (faces), `sensevoice-small-vad` (video speech transcripts), and `ppocr-v6det-v5rec` (aligned OCR) |
+| Option | How to prepare | Requires PyTorch? | What you get |
+| --- | --- | :---: | --- |
+| **Option A: Out-of-the-box default (fastest start)** | Just unpack `LocalAlbum-companion-v0.5.0.zip` and run | No | Bundled `dist/model_packages/` already includes starter `semantic`, `scene`, `face`, and `ocr` packs |
+| **Option B: Hugging Face pre-packaged Model Hub (recommended for upgrades)** | Download `.zip` files from **[`renyxin/LocalAlbum-Models` (`pc/`)](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/pc)** ([HF-Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/pc)) into `dist/model_packages/` (browser or `scripts/model_hub.py`) | **No** | **12 pre-packaged** expanded PC models across all 5 slots (RAM++, Whisper Large-v3-Turbo, MetaCLIP 2, SigLIP 2, FG-CLIP 2, Chinese-CLIP, PP-OCRv5 Server, Paraformer, FireRedASR2, etc.) |
+| **Option C: Classic high-tier 5-model suite export** | Run inside the unpacked folder:<br>`python scripts/export_pc_model_suite.py all` | Yes | Downloads & packages `xlm-roberta-large-vit-h-14`, `wd-eva02-large-tagger-v3`, `antelopev2`, `sensevoice-small-vad`, and `ppocr-v6det-v5rec` |
 
-- If Hugging Face is slow, append `--hf-endpoint https://hf-mirror.com`.
-- Phone-only optional `.zip` packs are covered in the [Android & models guide](ANDROID_GUIDE.en.md); `xlm-roberta-large-vit-h-14_text_package.zip` can be downloaded directly above, auto-synced on LAN upgrade, or exported from the Web Console (see Section 4 below).
+- If Hugging Face is slow, append `--hf-endpoint https://hf-mirror.com` to the exporter or `--hf-mirror` to `scripts/model_hub.py`.
+- All 18 phone-only `.zip` packs are listed in the [Android & models guide](ANDROID_GUIDE.en.md); text companion packs (`xlm-roberta-large-vit-h-14` direct link and 4 HF `companion_text/` packs) are covered in Section 4 below.
 
-### Expanded Offline Model Packages (Hugging Face Model Hub · All 5 Slots)
+### Expanded Offline Model Packages (Hugging Face Model Hub · All 12 `pc/` Packs)
 
-Beyond the starter and 5-model suite, `pc_scanner` supports expanded architectures and model choices across all 5 slots via `scripts/model_hub.py` (`--hf-mirror` supported):
+**Two download methods (keep every `.zip` unextracted and place it in `dist/model_packages/`):**
 
-```bash
-python3 scripts/model_hub.py list --platform pc --hf-mirror
-python3 scripts/model_hub.py download whisper-large-v3-turbo-vad ram-plus-swin-large --out-dir dist/model_packages --hf-mirror
-```
+- **Browser direct download (no Python / PyTorch needed)**: Open [`pc/` (HF)](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/pc) or [`pc/` (HF-Mirror)](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/pc) → pick a slot folder (`semantic` / `scene` / `ocr` / `asr`) → save `.zip` into `dist/model_packages/`.
+- **CLI download (auto-verifies SHA-256)**:
+  ```bash
+  python3 scripts/model_hub.py list --platform pc --hf-mirror
+  python3 scripts/model_hub.py download whisper-large-v3-turbo-vad ram-plus-swin-large --out-dir dist/model_packages --hf-mirror
+  ```
 
 After downloading, open **离线 AI 模型** in the Web Console and click **保存并热重载模型** to load the new packages (on Windows, use `python` if `python3` is not mapped).
 
-| Slot | Expanded Models | Architecture Family / Notes |
-| --- | --- | --- |
-| `semantic` | `cn-clip-vit-l14-336`, `mobileclip2-s4`, `siglip2-so400m-384`, `fg-clip2-so400m`, `metaclip2-worldwide-huge-378` | `clip_dual_encoder_onnx` (`squash`, `addBos:false`, XLM-V BPE lossless pruned companion) |
-| `scene` | `ram-plus-swin-large`, `wd-swinv2-tagger-v3`, `wd-convnext-tagger-v3`, `places365-resnet50-zh` | `ram_tagger_onnx` (4,585 bilingual photo tags), `multilabel_tagger_onnx`, `image_classifier_onnx` |
-| `face` | `auraface-v1`, `adaface-ir101`, `insightface-buffalo-s`, `insightface-buffalo-m` | `scrfd_arcface_onnx` (`recColorOrder: "bgr"` supported) |
-| `ocr` | `ppocr-v5-server` | `ppocr_db_ctc_onnx` (Server Det + Server Rec) |
-| `asr` | `paraformer-zh-vad`, `firered-asr2-ctc-vad`, `whisper-large-v3-turbo-vad` | `paraformer_vad_onnx`, `firered_ctc_vad_onnx`, `whisper_vad_onnx` (99 languages, 128-mel) |
+| Slot | Model ID | HF Path (`renyxin/LocalAlbum-Models`) | Size | Paired Text Companion (`companion_text/`) | Architecture Family / Notes | Upstream License |
+| --- | --- | --- | ---: | --- | --- | --- |
+| `semantic` | `mobileclip2-s4` | `pc/semantic/mobileclip2-s4.zip` | 789.6 MB | — (export via companion) | `clip_dual_encoder_onnx`: fast high-accuracy English semantic encoder | Apple AMLR |
+| `semantic` | `cn-clip-vit-l14-336` | `pc/semantic/cn-clip-vit-l14-336.zip` | 719.9 MB | `cn-clip-vit-l14-336-text` | `clip_dual_encoder_onnx`: native Chinese semantic flagship | MIT |
+| `semantic` | `siglip2-so400m-384` | `pc/semantic/siglip2-so400m-384.zip` | 1975.3 MB | `siglip2-so400m-384-text` | `clip_dual_encoder_onnx`: flagship multilingual daily search | Apache-2.0 |
+| `semantic` | `fg-clip2-so400m` | `pc/semantic/fg-clip2-so400m.zip` | 1666.1 MB | `fg-clip2-so400m-text` | `clip_dual_encoder_onnx`: fine-grained bilingual long-text search | Apache-2.0 |
+| `semantic` | `metaclip2-worldwide-huge-378` | `pc/semantic/metaclip2-worldwide-huge-378.zip` | 2005.0 MB | `metaclip2-worldwide-huge-378-text` | `clip_dual_encoder_onnx`: flagship multilingual low-filter (pruned XLM-V companion) | Apache-2.0 |
+| `scene` | `wd-swinv2-tagger-v3` | `pc/scene/wd-swinv2-tagger-v3.zip` | 351.5 MB | — | `multilabel_tagger_onnx`: high-quality anime/illustration tagger | Apache-2.0 |
+| `scene` | `wd-convnext-tagger-v3` | `pc/scene/wd-convnext-tagger-v3.zip` | 351.7 MB | — | `multilabel_tagger_onnx`: fast ConvNeXt multi-label tagger | Apache-2.0 |
+| `scene` | `ram-plus-swin-large` | `pc/scene/ram-plus-swin-large.zip` | 1307.7 MB | — | `ram_tagger_onnx`: 4,585 bilingual real-world photo tags | Apache-2.0 |
+| `ocr` | `ppocr-v5-server` | `pc/ocr/ppocr-v5-server.zip` | 149.2 MB | — | `ppocr_db_ctc_onnx`: highest-accuracy Server Det + Server Rec OCR | Apache-2.0 |
+| `asr` | `paraformer-zh-vad` | `pc/asr/paraformer-zh-vad.zip` | 201.3 MB | — | `paraformer_vad_onnx`: ultra-fast Mandarin video transcripts | Apache-2.0 / ModelScope |
+| `asr` | `firered-asr2-ctc-vad` | `pc/asr/firered-asr2-ctc-vad.zip` | 513.2 MB | — | `firered_ctc_vad_onnx`: high-accuracy Chinese/English mixed speech ASR | Apache-2.0 |
+| `asr` | `whisper-large-v3-turbo-vad` | `pc/asr/whisper-large-v3-turbo-vad.zip` | 621.8 MB | — | `whisper_vad_onnx`: 99-language general video transcription (128-mel) | MIT |
+
+> **Cross-platform packs**: `.zip` bundles under `mobile/{face,scene,ocr}/` (such as `auraface-v1`, `adaface-ir101`, `insightface-buffalo-s/m/l`, `antelopev2-mobile`, `places365-resnet50-zh`, and `ppocr-v6det-v5rec`) also load directly in the PC companion's `dist/model_packages/` folder (see [Android & models guide](ANDROID_GUIDE.en.md)). InsightFace weights (`buffalo_*`, `antelopev2`) are non-commercial research only.
 
 ---
 
@@ -132,7 +144,9 @@ Optional CLI flags: `--device auto|cpu|cuda|directml|mps`, `--port`, `--model-di
 - **Why it is required**: PC semantic models (such as `xlm-roberta-large-vit-h-14`) operate in an embedding space separate from the phone's built-in model. **The phone must have the matching `text_package.zip` installed** to encode search queries into the PC model's vector space; without it, PC-upgraded items cannot match natural-language queries on the phone.
 - **Where to get it & install on the phone** (choose whichever fits best — all produce the exact same result):
   1. **Automatic sync during LAN / USB upgrade (easiest)**: tapping **LAN 全量升级** downloads and caches it once (~780 MB+) and skips re-downloading until you switch semantic models or clear app data.
-  2. **Standalone Release download** (handy for Option B's high-tier `xlm-roberta-large-vit-h-14` or portable drives): download **[xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)** (~783 MiB) directly on the phone.
+  2. **Standalone direct download** (handy for pre-staging text companions or portable drives):
+     - Classic high-tier `xlm-roberta-large-vit-h-14`: download **[xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)** (~783 MiB).
+     - 4 expanded HF semantic companions (`cn-clip-vit-l14-336-text`, `siglip2-so400m-384-text`, `fg-clip2-so400m-text`, `metaclip2-worldwide-huge-378-text`): browse **[`companion_text/` (HF)](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text)** · [HF-Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text) (full pairing & sizes in [Android & models guide](ANDROID_GUIDE.en.md)).
   3. **Export from Web Console or portable drive**: click **下载文本伴侣包 (.zip)** inside the Web Console's **离线 AI 模型** view (or copy `.localalbum/models/<spaceId>/text_package.zip` from the scanned drive).
   - For options 2 and 3, import the `.zip` without extracting via **设置 → 更多功能 → AI 插件管理 → 本地导入模型包 (.zip)**.
 - **Offline availability**: Manage installed text companion packs under **AI 模型列表 → 文本伴侣**. Once present on the phone, natural-language semantic search over PC-upgraded photos and videos works completely offline with the computer turned off.

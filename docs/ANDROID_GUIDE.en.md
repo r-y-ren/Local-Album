@@ -13,7 +13,7 @@ This guide covers daily usage on Android (focused on the **Full** edition, notin
 | Setup | Editions | Where inference runs | Model source | Best for |
 | --- | --- | --- | --- | --- |
 | **Bundled built-in models** | Full / Lite | On phone | Shipped inside the APK | Zero extra setup. Full runs semantic, people, OCR, and scene; Lite runs scene/quality only when requested manually |
-| **Offline `.zip` import on phone** | Full | On phone | Download `.zip` packages from GitHub Releases and import locally | Upgrading or swapping models on-device (for example, `EVA02-CLIP-B/16` for speed or `L/14@336` for precision) |
+| **Offline `.zip` import on phone** | Full | On phone | Download `.zip` packages from [Hugging Face `renyxin/LocalAlbum-Models`](https://huggingface.co/renyxin/LocalAlbum-Models) ([HF-Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models)) and import via SAF | Upgrading or swapping models on-device across **18 `mobile/` packs** (SigLIP 2, Chinese-CLIP, AuraFace, AdaFace, Places365, WD-ViT-v3, etc.) |
 | **PC companion + Text Companion Package (`text_package.zip` required)** | Full `0.5.0`+ (compat `0.4.0-rc.1`+) | On PC + on-device text encoder | Auto-synced on LAN upgrade, downloaded directly ([xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)), or exported from the Web Console (**离线 AI 模型 → 下载文本伴侣包 (.zip)**) | Maximum accuracy and speed with zero phone heat. **PC-upgraded semantic search requires the matching `text_package.zip` on the phone**; once installed, text-to-photo search works offline without the PC. See [PC companion guide](PC_COMPANION_GUIDE.en.md) |
 
 > **Tip**: You can **long-press and drag** the top Quick Access cards (**收藏 / 精选 / 重复照片 / 人物 / 搜索**) on the Photos tab to customize their order; your layout is saved automatically (Lite excludes the **人物** card).
@@ -24,45 +24,70 @@ This guide covers daily usage on Android (focused on the **Full** edition, notin
 
 To preserve strict offline privacy, the phone app **does not include remote in-app model downloads**. All external model packages are imported locally via Android's Storage Access Framework (SAF) and undergo security validation (ZIP-Slip, Zip Bomb, ONNX IR/domain checks) plus a smoke inference check before activation.
 
-### 2.1 Official Downloadable `.zip` Packages
+### 2.1 Official Model Hub Links (Hugging Face & HF-Mirror)
 
-Download these ready-to-import packages from **[v0.3.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.3.0)** into your phone's Downloads folder:
+App APKs and the PC companion archive remain on GitHub Releases. **All 18 mobile `.zip` packs (including the 5 starter packs and updated v2 `ppocr-v6det-v5rec.zip`) plus 4 expanded text companion packs** are hosted on the Hugging Face repository **`renyxin/LocalAlbum-Models`**. Android stays **100% offline** — download externally and import the `.zip` via SAF.
 
-| Package filename | Slot | Notes & recommendation |
+| Resource | Official Hugging Face | China Mirror (`hf-mirror.com`) |
 | --- | --- | --- |
-| `eva02-clip-b16-224.zip` | `semantic` | Fast `224×224` EVA02-CLIP-B/16 — noticeably cooler and faster than L/14@336; **recommended for mid-range phones or large libraries** |
-| `eva02-clip-l14-336.zip` | `semantic` | Higher-precision `336×336` EVA02-CLIP-L/14 for flagship devices |
-| `insightface-buffalo-l.zip` | `face` | InsightFace `buffalo_l` (SCRFD-10G + Glint360K 512-d, compatible with people clustering and face swap) |
-| `mobilenet-v3-large.zip` | `scene` | Lightweight MobileNet V3 Large (ImageNet-1K 1000-class TFLite classifier) |
-| `ppocr-v6det-v5rec.zip` | `ocr` | PaddleOCR v6 Small detector + v5 Mobile recognizer (~21 MB, Chinese/English/digits) |
-| `xlm-roberta-large-vit-h-14_text_package.zip` | `text_only_companion` | Phone query encoder (~783 MiB) required for the high-tier `xlm-roberta-large-vit-h-14` PC semantic model ([v0.5.0 Release download](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)) |
+| Model Hub Home | [huggingface.co/renyxin/LocalAlbum-Models](https://huggingface.co/renyxin/LocalAlbum-Models) | [hf-mirror.com/renyxin/LocalAlbum-Models](https://hf-mirror.com/renyxin/LocalAlbum-Models) |
+| Mobile packs (`mobile/`, 18) | [Browse `mobile/`](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/mobile) | [Browse `mobile/` (Mirror)](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/mobile) |
+| Expanded text companions (`companion_text/`, 4) | [Browse `companion_text/`](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) | [Browse `companion_text/` (Mirror)](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text) |
+| Machine-readable index (with SHA-256) | [`catalog.json`](https://huggingface.co/renyxin/LocalAlbum-Models/raw/main/catalog.json) | [`catalog.json` (Mirror)](https://hf-mirror.com/renyxin/LocalAlbum-Models/raw/main/catalog.json) |
 
-To package your own HuggingFace, OpenCLIP, or custom ONNX/TFLite weights, follow [MODEL_PACKAGE_SPEC.md](MODEL_PACKAGE_SPEC.md) and `scripts/package_model_zip.py`.
+> **Legacy backup**: The original 5 starter packs are also retained on GitHub **[v0.3.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.3.0)**; use Hugging Face for the latest `ppocr-v6det-v5rec.zip` (v2, BGR-aligned) and all 13 expanded packs.
 
-### 2.1b Hugging Face Model Hub & Mirror (Expanded Batch A / B / C Packs)
+#### Two ways to download (keep every `.zip` unextracted)
 
-App APKs and the PC companion archive remain on GitHub Releases. Expanded offline model packs are indexed via the Hugging Face repository **`renyxin/LocalAlbum-Models`** (`catalog.json` with both official HF and `https://hf-mirror.com` URLs). Android stays **100% offline** — download externally and import the `.zip` via SAF.
+- **Method A: Browser direct download (recommended, no Python required)**
+  Open the `mobile/` (or `companion_text/`) link above → pick the slot subfolder (`semantic` / `face` / `scene` / `ocr`) → tap the `.zip` download button and save it to your phone's Downloads folder.
+- **Method B: CLI download (auto-verifies SHA-256)**
+  Run inside the repository or unpacked companion folder:
+  ```bash
+  # List all mobile packages (add --hf-mirror in mainland China)
+  python3 scripts/model_hub.py list --platform mobile --hf-mirror
+  # Download one or more packs with SHA-256 verification
+  python3 scripts/model_hub.py download siglip2-base-224-mobile wd-vit-tagger-v3-mobile-int8 --hf-mirror
+  # Wrapper on macOS / Linux
+  ./scripts/download_models.sh --hub --hf-mirror --list
+  ```
 
-```bash
-python3 scripts/model_hub.py list --platform mobile --hf-mirror
-python3 scripts/model_hub.py download siglip2-base-224-mobile wd-vit-tagger-v3-mobile-int8 --hf-mirror
-```
+#### All 18 Mobile `.zip` Packages
 
-| Slot | Expanded Model ID | Batch | Highlights & Upstream License |
-| --- | --- | --- | --- |
-| `semantic` | `mobileclip2-s2` | A | Fast modern dual encoder (Apple AMLR, non-commercial) |
-| `semantic` | `cn-clip-vit-b16-mobile` | B | Native Chinese semantic search (MIT) |
-| `semantic` | `xlm-roberta-base-vit-b32-mobile` | B | Low-filter multilingual LAION-5B (MIT) |
-| `semantic` | `siglip2-base-224-mobile` | B | Google SigLIP 2 multilingual daily search (Apache-2.0) |
-| `semantic` | `fg-clip2-base-mobile` | B | Fine-grained bilingual understanding (Apache-2.0) |
-| `face` | `antelopev2-mobile` / `insightface-buffalo-s` / `insightface-buffalo-m` | A | InsightFace size tiers (**non-commercial research only**) |
-| `face` | `auraface-v1` | A | Commercial-friendly face recognition (Apache-2.0) |
-| `face` | `adaface-ir101` | B | Low-light/blurry face clustering, `recColorOrder=bgr` (MIT) |
-| `scene` | `places365-resnet50-zh` | A | 365-class real-world scenes with Chinese labels (CC-BY-4.0 / BSD-like) |
-| `scene` | `wd-vit-tagger-v3-mobile-int8` | B | On-device multi-label anime/illustration tagger (Apache-2.0) |
-| `ocr` | `ppocr-mobile-v6det-v5srvrec` | A | Hybrid v6 Small Det + v5 Server Rec OCR (Apache-2.0) |
+| Slot | Model ID | HF Path (`renyxin/LocalAlbum-Models`) | Batch | Size | Highlights & recommendation | Upstream License |
+| --- | --- | --- | :---: | ---: | --- | --- |
+| `semantic` | `eva02-clip-b16-224` | `mobile/semantic/eva02-clip-b16-224.zip` | Starter | 97.6 MB | Fast `224×224`; **recommended starter for mid-range phones & large libraries** | MIT |
+| `semantic` | `eva02-clip-l14-336` | `mobile/semantic/eva02-clip-l14-336.zip` | Starter | 268.6 MB | Higher-precision `336×336` low-filter search for flagships | MIT |
+| `semantic` | `mobileclip2-s2` | `mobile/semantic/mobileclip2-s2.zip` | A | 176.8 MB | Fast modern dual encoder | Apple AMLR |
+| `semantic` | `cn-clip-vit-b16-mobile` | `mobile/semantic/cn-clip-vit-b16-mobile.zip` | B | 333.5 MB | Native Chinese semantic search (no English translation needed) | MIT |
+| `semantic` | `xlm-roberta-base-vit-b32-mobile` | `mobile/semantic/xlm-roberta-base-vit-b32-mobile.zip` | B | 490.9 MB | Low-filter multilingual LAION-5B | MIT |
+| `semantic` | `siglip2-base-224-mobile` | `mobile/semantic/siglip2-base-224-mobile.zip` | B | 642.5 MB | Google SigLIP 2 multilingual daily search | Apache-2.0 |
+| `semantic` | `fg-clip2-base-mobile` | `mobile/semantic/fg-clip2-base-mobile.zip` | B | 544.1 MB | Fine-grained bilingual region/detail understanding | Apache-2.0 |
+| `face` | `insightface-buffalo-l` | `mobile/face/insightface-buffalo-l.zip` | Starter | 167.8 MB | SCRFD-10G + Glint360K 512-d (clustering & face swap compatible) | Non-Commercial Research |
+| `face` | `antelopev2-mobile` | `mobile/face/antelopev2-mobile.zip` | A | 238.3 MB | High-accuracy Glint360K-R100 face clustering | Non-Commercial Research |
+| `face` | `insightface-buffalo-s` | `mobile/face/insightface-buffalo-s.zip` | A | 14.3 MB | Ultra-lightweight clustering for older phones | Non-Commercial Research |
+| `face` | `insightface-buffalo-m` | `mobile/face/insightface-buffalo-m.zip` | A | 156.5 MB | Balanced size/accuracy face clustering | Non-Commercial Research |
+| `face` | `auraface-v1` | `mobile/face/auraface-v1.zip` | A | 246.4 MB | **Commercial-friendly** face recognition (with SCRFD-10G) | Apache-2.0 |
+| `face` | `adaface-ir101` | `mobile/face/adaface-ir101.zip` | B | 247.4 MB | Low-light/blurry/large-pose faces (`recColorOrder=bgr`) | MIT |
+| `scene` | `mobilenet-v3-large` | `mobile/scene/mobilenet-v3-large.zip` | Starter | 19.4 MB | Lightweight ImageNet-1K 1000-class TFLite classifier | Apache-2.0 |
+| `scene` | `places365-resnet50-zh` | `mobile/scene/places365-resnet50-zh.zip` | A | 86.4 MB | 365-class real-world scenes with Chinese labels | CC-BY-4.0 / BSD-like |
+| `scene` | `wd-vit-tagger-v3-mobile-int8` | `mobile/scene/wd-vit-tagger-v3-mobile-int8.zip` | B | 167.6 MB | On-device multi-label anime/illustration tagger | Apache-2.0 |
+| `ocr` | `ppocr-v6det-v5rec` | `mobile/ocr/ppocr-v6det-v5rec.zip` | Starter | 21.2 MB | PaddleOCR v6 Small det + v5 Mobile rec (v2, BGR-aligned) | Apache-2.0 |
+| `ocr` | `ppocr-mobile-v6det-v5srvrec` | `mobile/ocr/ppocr-mobile-v6det-v5srvrec.zip` | A | 80.8 MB | Hybrid v6 Small Det + v5 Server Rec OCR | Apache-2.0 |
+
+#### Text Companion Packages (`text_only_companion`, paired with PC semantic models)
+
+| Package / ID | Paired PC semantic model | Source & path | Size | Notes |
+| --- | --- | --- | ---: | --- |
+| `xlm-roberta-large-vit-h-14_text_package.zip` | `xlm-roberta-large-vit-h-14` | [v0.5.0 Release direct link](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip) | ~783 MiB | Required companion for the classic high-tier 5-model PC suite |
+| `cn-clip-vit-l14-336-text` | `cn-clip-vit-l14-336` | `companion_text/cn-clip-vit-l14-336-text.zip` ([HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)) | 181.0 MB | WordPiece native Chinese text companion (MIT) |
+| `siglip2-so400m-384-text` | `siglip2-so400m-384` | `companion_text/siglip2-so400m-384-text.zip` ([HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)) | 1216.6 MB | Pruned Gemma multilingual text companion (Apache-2.0) |
+| `fg-clip2-so400m-text` | `fg-clip2-so400m` | `companion_text/fg-clip2-so400m-text.zip` ([HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)) | 1028.2 MB | Pruned Gemma fine-grained bilingual companion (Apache-2.0) |
+| `metaclip2-worldwide-huge-378-text` | `metaclip2-worldwide-huge-378` | `companion_text/metaclip2-worldwide-huge-378-text.zip` ([HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)) | 884.3 MB | Losslessly pruned XLM-V multilingual companion (Apache-2.0) |
 
 > **Licensing note**: InsightFace pretrained weights (`buffalo_*`, `antelopev2`) are non-commercial research only. Use `auraface-v1` (Apache-2.0) or `adaface-ir101` (MIT) for commercial-friendly licensing.
+>
+> To package your own HuggingFace, OpenCLIP, or custom ONNX/TFLite weights, follow [MODEL_PACKAGE_SPEC.md](MODEL_PACKAGE_SPEC.md) and `scripts/package_model_zip.py`.
 
 ### 2.2 Import, Switch & Delete Steps
 

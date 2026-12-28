@@ -11,7 +11,7 @@
 | 方案 | 适用版本 | 算力在哪跑 | 模型获取方式 | 特点与适用人群 |
 | --- | --- | --- | --- | --- |
 | **随包内置默认模型** | Full / Lite | 手机本机 | 安装 APK 即带齐，开箱可用 | 无需额外下载；Full 默认支持语义搜图、人物人脸、OCR 与场景；Lite 仅在手动触发时运行场景与画质 |
-| **手机离线导入 `.zip` 模型包** | Full | 手机本机 | 从 Release 下载 `.zip` 后通过系统文件选择器导入 | 在手机端升级/替换为更快或更高精度模型（如 `EVA02-CLIP-B/16` 提速或切换 `L/14@336`） |
+| **手机离线导入 `.zip` 模型包** | Full | 手机本机 | 从 [Hugging Face `renyxin/LocalAlbum-Models`](https://huggingface.co/renyxin/LocalAlbum-Models)（[国内镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models)）下载 `.zip` 后经系统文件选择器导入 | 在手机端升级/替换为更快、更轻量或更高精度模型（共 **18 个** `mobile/` 手机包，如 SigLIP 2、Chinese-CLIP、AuraFace、Places365、WD-ViT-v3 等） |
 | **电脑伴侣 + 文本伴侣包（语义搜索必需）** | Full `0.5.0`+（兼容 `0.4.0-rc.1`+） | 电脑推理 + 手机端文本编码检索 | LAN 升级自动下发，或直接下载高阶伴侣包 [xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip) / 从伴侣网页 **下载文本伴侣包 (.zip)** 导入 | 最强效果与最高速度：手机不发热。**使用电脑升级的语义搜索必须配有对应文本伴侣包**；缓存后离开电脑仍可做自然语言搜图，见 [电脑伴侣指南](PC_COMPANION_GUIDE.md) |
 
 > **小提示**：照片页顶部的快捷入口卡片（**收藏 / 精选 / 重复照片 / 人物 / 搜索**）支持**长按后左右拖拽调整显示顺序**，松手后自动记住位置（Lite 版不含「人物」卡片）。
@@ -22,47 +22,70 @@
 
 出于离线隐私安全考虑，手机端 **不支持在 App 内联网直连下载远程模型**，所有扩展模型均通过本机文件导入，并在启用前自动完成 ZIP 安全校验（路径穿越 / Zip Bomb / 自定义算子拦截）与冒烟推理验证。
 
-### 2.1 官方可下载的标准 `.zip` 模型包
+### 2.1 官方模型下载中心（Hugging Face & 国内镜像）
 
-可在 GitHub Release（当前稳定模型包发布于 **[v0.3.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.3.0)**）直接下载以下标准 `.zip` 包到手机「下载（Download）」目录：
+软件本体 APK 与电脑伴侣 `.zip` 托管在 GitHub Releases；**全部 18 个手机端 `.zip` 扩展包（含 5 个 Starter 基础包与更新后的 v2 `ppocr-v6det-v5rec.zip`）与 4 个扩展文本伴侣包**统一托管在 Hugging Face 模型仓库 **`renyxin/LocalAlbum-Models`**，手机端始终保持 **100% 离线**（外部下载后通过 SAF 导入 `.zip`）。
 
-| 模型包文件名 | 对应槽位 | 说明与选用建议 |
+| 入口 | 官方 Hugging Face | 国内镜像（`hf-mirror.com`） |
 | --- | --- | --- |
-| `eva02-clip-b16-224.zip` | 语义（`semantic`） | 轻量高速 `224×224` EVA02-CLIP-B/16，比 L/14@336 明显更省电更快，**中端机与大相册推荐** |
-| `eva02-clip-l14-336.zip` | 语义（`semantic`） | 高精度 `336×336` EVA02-CLIP-L/14，适合旗舰机追求更高自然语言搜图细粒度 |
-| `insightface-buffalo-l.zip` | 人脸（`face`） | InsightFace `buffalo_l`（SCRFD-10G + Glint360K 512 维特征，兼容人物聚类与换脸） |
-| `mobilenet-v3-large.zip` | 场景（`scene`） | MobileNet V3 Large（ImageNet-1K 1000 类轻量化 TFLite 场景分类） |
-| `ppocr-v6det-v5rec.zip` | 文字（`ocr`） | PaddleOCR v6 Small 检测 + v5 Mobile 识别（约 21 MB，中英文/数字混合识别） |
-| `xlm-roberta-large-vit-h-14_text_package.zip` | 文本伴侣（`text_only_companion`） | 高阶电脑语义模型 `xlm-roberta-large-vit-h-14` 对应的手机端文本伴侣包（约 783 MiB，发布于 **[v0.5.0 Release](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)**；电脑升级/外置库用该模型时必装） |
+| 模型中心主页 | [huggingface.co/renyxin/LocalAlbum-Models](https://huggingface.co/renyxin/LocalAlbum-Models) | [hf-mirror.com/renyxin/LocalAlbum-Models](https://hf-mirror.com/renyxin/LocalAlbum-Models) |
+| 手机端模型目录（`mobile/`，18 个） | [浏览 `mobile/`](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/mobile) | [浏览 `mobile/`（镜像）](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/mobile) |
+| 扩展文本伴侣目录（`companion_text/`，4 个） | [浏览 `companion_text/`](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) | [浏览 `companion_text/`（镜像）](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text) |
+| 机器可读索引（含 SHA-256） | [`catalog.json`](https://huggingface.co/renyxin/LocalAlbum-Models/raw/main/catalog.json) | [`catalog.json`（镜像）](https://hf-mirror.com/renyxin/LocalAlbum-Models/raw/main/catalog.json) |
 
-> 如果你希望自行打包 HuggingFace、OpenCLIP 或自定义训练的 ONNX / TFLite 模型导入手机，请参考 [模型包规范（中文）](MODEL_PACKAGE_SPEC.zh.md) 并使用 `scripts/package_model_zip.py` 打包校验。
+> **历史备份**：5 个早期 Starter 基础包也保留在 GitHub **[v0.3.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.3.0)**；最新 `ppocr-v6det-v5rec.zip`（v2 / BGR 对齐）及全部 13 个扩展包请以 Hugging Face 为准。
 
-### 2.1b Hugging Face 模型中心与国内镜像（Batch A / B / C 扩展包）
+#### 两种下载方式（任选其一，下载后**保持 `.zip` 不解压**）
 
-软件本体 APK 与电脑伴侣 `.zip` 仍托管在 GitHub Releases；扩展离线模型包统一通过 Hugging Face 模型仓库 **`renyxin/LocalAlbum-Models`**（含 `catalog.json` 与国内镜像 `https://hf-mirror.com`）索引与分发，手机端继续保持 **100% 离线**（外部下载后经 SAF 导入 `.zip`）。
+- **方式 A：浏览器直接下载（推荐，无需 Python）**
+  在手机或电脑浏览器打开上方 `mobile/`（或 `companion_text/`）链接 → 进入对应槽位子目录（`semantic` / `face` / `scene` / `ocr`）→ 点击目标 `.zip` 文件下载按钮，保存到手机「下载（Download）」目录。
+- **方式 B：命令行下载（自动校验 SHA-256）**
+  在仓库目录（或电脑伴侣目录）运行：
+  ```bash
+  # 查看全部手机端模型清单（国内推荐加 --hf-mirror）
+  python3 scripts/model_hub.py list --platform mobile --hf-mirror
+  # 按 ID 下载并自动校验 SHA-256（也可多个 ID 一起下载）
+  python3 scripts/model_hub.py download siglip2-base-224-mobile wd-vit-tagger-v3-mobile-int8 --hf-mirror
+  # macOS / Linux 也可用包装脚本
+  ./scripts/download_models.sh --hub --hf-mirror --list
+  ```
 
-```bash
-# 查看可用模型清单（国内推荐加 --hf-mirror）
-python3 scripts/model_hub.py list --platform mobile --hf-mirror
-# 按 ID 下载并校验 SHA-256
-python3 scripts/model_hub.py download siglip2-base-224-mobile wd-vit-tagger-v3-mobile-int8 --hf-mirror
-```
+#### 全部 18 个手机端 `.zip` 模型包清单
 
-| 槽位 | 扩展模型 ID | 批次 | 特点与上游许可 |
-| --- | --- | --- | --- |
-| `semantic` | `mobileclip2-s2` | A | 极速现代双塔语义检索（Apple AMLR，非商用） |
-| `semantic` | `cn-clip-vit-b16-mobile` | B | 原生中文语义检索，无需翻译（MIT） |
-| `semantic` | `xlm-roberta-base-vit-b32-mobile` | B | 多语言低过滤 LAION-5B（MIT） |
-| `semantic` | `siglip2-base-224-mobile` | B | Google SigLIP 2 日常多语言（Apache-2.0） |
-| `semantic` | `fg-clip2-base-mobile` | B | 中英细粒度语义理解（Apache-2.0） |
-| `face` | `antelopev2-mobile` / `insightface-buffalo-s` / `insightface-buffalo-m` | A | InsightFace 全尺寸梯队（**仅限非商业研究**） |
-| `face` | `auraface-v1` | A | 商用友好人脸识别（Apache-2.0） |
-| `face` | `adaface-ir101` | B | 暗光/模糊人脸聚类，`recColorOrder=bgr`（MIT） |
-| `scene` | `places365-resnet50-zh` | A | 365 类真实场景分类，内置中文标签（CC-BY-4.0 / BSD-like） |
-| `scene` | `wd-vit-tagger-v3-mobile-int8` | B | 手机端二次元/插画多标签打标（Apache-2.0） |
-| `ocr` | `ppocr-mobile-v6det-v5srvrec` | A | v6 Small Det + v5 Server Rec 高精度混合 OCR（Apache-2.0） |
+| 槽位 | 模型 ID | HF 路径（`renyxin/LocalAlbum-Models`） | 批次 | 大小 | 特点与选用建议 | 上游许可 |
+| --- | --- | --- | :---: | ---: | --- | --- |
+| `semantic` | `eva02-clip-b16-224` | `mobile/semantic/eva02-clip-b16-224.zip` | Starter | 97.6 MB | 轻量高速 `224×224`，**中端机与大相册推荐入门** | MIT |
+| `semantic` | `eva02-clip-l14-336` | `mobile/semantic/eva02-clip-l14-336.zip` | Starter | 268.6 MB | 高精度 `336×336` 低过滤检索，适合旗舰机 | MIT |
+| `semantic` | `mobileclip2-s2` | `mobile/semantic/mobileclip2-s2.zip` | A | 176.8 MB | 极速现代双塔语义检索 | Apple AMLR |
+| `semantic` | `cn-clip-vit-b16-mobile` | `mobile/semantic/cn-clip-vit-b16-mobile.zip` | B | 333.5 MB | 原生中文语义检索，无需英文翻译 | MIT |
+| `semantic` | `xlm-roberta-base-vit-b32-mobile` | `mobile/semantic/xlm-roberta-base-vit-b32-mobile.zip` | B | 490.9 MB | 多语言低过滤 LAION-5B | MIT |
+| `semantic` | `siglip2-base-224-mobile` | `mobile/semantic/siglip2-base-224-mobile.zip` | B | 642.5 MB | Google SigLIP 2 日常多语言检索 | Apache-2.0 |
+| `semantic` | `fg-clip2-base-mobile` | `mobile/semantic/fg-clip2-base-mobile.zip` | B | 544.1 MB | 中英细粒度区域/细节语义理解 | Apache-2.0 |
+| `face` | `insightface-buffalo-l` | `mobile/face/insightface-buffalo-l.zip` | Starter | 167.8 MB | SCRFD-10G + Glint360K 512 维，兼容聚类与换脸 | 非商用研究 |
+| `face` | `antelopev2-mobile` | `mobile/face/antelopev2-mobile.zip` | A | 238.3 MB | 高精度 Glint360K-R100 人脸聚类 | 非商用研究 |
+| `face` | `insightface-buffalo-s` | `mobile/face/insightface-buffalo-s.zip` | A | 14.3 MB | 极轻量人脸聚类，适合老旧手机 | 非商用研究 |
+| `face` | `insightface-buffalo-m` | `mobile/face/insightface-buffalo-m.zip` | A | 156.5 MB | 体积与精度均衡人脸聚类 | 非商用研究 |
+| `face` | `auraface-v1` | `mobile/face/auraface-v1.zip` | A | 246.4 MB | **商用友好**高精度人脸识别（搭配 SCRFD-10G） | Apache-2.0 |
+| `face` | `adaface-ir101` | `mobile/face/adaface-ir101.zip` | B | 247.4 MB | 暗光/模糊/大姿态人脸高质量聚类（`recColorOrder=bgr`） | MIT |
+| `scene` | `mobilenet-v3-large` | `mobile/scene/mobilenet-v3-large.zip` | Starter | 19.4 MB | 极速轻量 ImageNet-1K 1000 类 TFLite 分类 | Apache-2.0 |
+| `scene` | `places365-resnet50-zh` | `mobile/scene/places365-resnet50-zh.zip` | A | 86.4 MB | 365 类真实场景分类，内置中文双语标签 | CC-BY-4.0 / BSD-like |
+| `scene` | `wd-vit-tagger-v3-mobile-int8` | `mobile/scene/wd-vit-tagger-v3-mobile-int8.zip` | B | 167.6 MB | 手机端离线二次元/插画多标签打标 | Apache-2.0 |
+| `ocr` | `ppocr-v6det-v5rec` | `mobile/ocr/ppocr-v6det-v5rec.zip` | Starter | 21.2 MB | PaddleOCR v6 Small 检测 + v5 Mobile 识别（v2 / BGR 对齐） | Apache-2.0 |
+| `ocr` | `ppocr-mobile-v6det-v5srvrec` | `mobile/ocr/ppocr-mobile-v6det-v5srvrec.zip` | A | 80.8 MB | v6 Small Det + v5 Server Rec 高精度混合 OCR | Apache-2.0 |
+
+#### 文本伴侣包清单（`text_only_companion`，配合电脑端语义模型使用）
+
+| 文本伴侣包 / ID | 配对的电脑语义模型 | 来源与路径 | 大小 | 说明 |
+| --- | --- | --- | ---: | --- |
+| `xlm-roberta-large-vit-h-14_text_package.zip` | `xlm-roberta-large-vit-h-14` | [v0.5.0 Release 直链](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip) | ~783 MiB | 经典高阶 5 件套电脑语义模型必配伴侣包 |
+| `cn-clip-vit-l14-336-text` | `cn-clip-vit-l14-336` | `companion_text/cn-clip-vit-l14-336-text.zip`（[HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)） | 181.0 MB | WordPiece 原生中文文本伴侣包（MIT） |
+| `siglip2-so400m-384-text` | `siglip2-so400m-384` | `companion_text/siglip2-so400m-384-text.zip`（[HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)） | 1216.6 MB | 剪枝 Gemma 多语言文本伴侣包（Apache-2.0） |
+| `fg-clip2-so400m-text` | `fg-clip2-so400m` | `companion_text/fg-clip2-so400m-text.zip`（[HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)） | 1028.2 MB | 剪枝 Gemma 中英细粒度文本伴侣包（Apache-2.0） |
+| `metaclip2-worldwide-huge-378-text` | `metaclip2-worldwide-huge-378` | `companion_text/metaclip2-worldwide-huge-378-text.zip`（[HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)） | 884.3 MB | 无损剪枝 XLM-V 多语言文本伴侣包（Apache-2.0） |
 
 > **许可提示**：InsightFace 预训练权重（`buffalo_*`、`antelopev2`）仅限非商业研究；如需商用友好的人脸识别方案，请优先选择 `auraface-v1`（Apache-2.0）或 `adaface-ir101`（MIT）。
+>
+> 如果你希望自行打包 HuggingFace、OpenCLIP 或自定义训练的 ONNX / TFLite 模型导入手机，请参考 [模型包规范（中文）](MODEL_PACKAGE_SPEC.zh.md) 并使用 `scripts/package_model_zip.py` 打包校验。
 
 ### 2.2 导入、切换与删除步骤
 

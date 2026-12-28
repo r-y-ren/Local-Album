@@ -7,6 +7,7 @@ Cross-platform offline ONNX AI pipeline, Web console, and LAN/USB phone upgrade 
 | Path | Responsibility |
 | --- | --- |
 | [`../LocalAlbum.py`](../LocalAlbum.py) | Native desktop launcher (`--device`, `--port`, `--model-dir`, `--no-browser`) |
+| [`../scripts/model_hub.py`](../scripts/model_hub.py) | Hugging Face Model Hub (`renyxin/LocalAlbum-Models`) catalog builder, SHA-256 downloader (`--hf-mirror`), and Model Card generator |
 | [`../scripts/start_companion.bat`](../scripts/start_companion.bat) | Windows double-click / CMD one-click launcher (UTF-8 + PowerShell wrapper) |
 | [`../scripts/start_companion.ps1`](../scripts/start_companion.ps1) | Windows PowerShell launcher (activates `.venv`, surfaces CUDA & `ffmpeg` paths) |
 | [`../scripts/start_companion.sh`](../scripts/start_companion.sh) | Linux / macOS launcher (activates `.venv`, exports pip `nvidia/*/lib` to `LD_LIBRARY_PATH`) |
@@ -58,6 +59,17 @@ Optional CLI subcommands (installed as `localalbum-scanner` or run via `python -
 - **CPU/GPU Offload & Micro-Batching**: Quantized INT8 `SenseVoice-Small` + 1-thread `Silero VAD` automatically offload to `CPUExecutionProvider` inside background prefetch threads, freeing GPU VRAM while overlapping audio transcription with batched GPU vision stages (`semantic`, `scene`, `face`, `ocr`).
 - **8 GB VRAM Safety & Adaptive GPU Sub-Batching**: Internal per-model sub-batch bounds (`ViT-H/14 <= 8`, `WD-EVA02-Large <= 8` on GPU with automatic halving fallback on OOM, `PP-OCR Det <= 8` on GPU, `ArcFace Rec <= 16`) and capped video micro-batches maximize GPU utilization while preventing Windows WDDM shared-memory thrashing.
 - **Checkpoints & Graceful Pause**: Periodic atomic checkpoints (`checkpointInterval`, default `500` items) and **暂停并保存进度** persist completed photos and videos immediately so the next incremental scan resumes seamlessly.
+
+## Offline Model Packages (Hugging Face Model Hub)
+
+Pre-packaged `.zip` bundles (no PyTorch required) are hosted at **[`renyxin/LocalAlbum-Models`](https://huggingface.co/renyxin/LocalAlbum-Models)** ([`pc/` on HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/pc) · [HF-Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/pc)). Drop downloaded `.zip` files directly into `dist/model_packages/` (do not extract) or fetch via CLI:
+
+```bash
+python3 scripts/model_hub.py list --platform pc --hf-mirror
+python3 scripts/model_hub.py download whisper-large-v3-turbo-vad ram-plus-swin-large --out-dir dist/model_packages --hf-mirror
+```
+
+Then open **离线 AI 模型 → 保存并热重载模型** in the Web Console. See [PC Companion Guide](../docs/PC_COMPANION_GUIDE.en.md) for the full 12-pack matrix and cross-platform `mobile/{face,scene,ocr}/` compatibility.
 
 ## Testing
 

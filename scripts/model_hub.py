@@ -475,6 +475,25 @@ def _read_manifest_from_zip(zip_path: Path) -> dict[str, Any]:
 
 
 def render_model_card(hf_repo: str, catalog: dict[str, Any]) -> str:
+    models = catalog.get("models", [])
+    groups = [
+        (
+            "mobile",
+            "## 1. Android 手机端模型包 / Mobile Packs (`mobile/`)",
+            "保持 `.zip` 不解压，在 Full 版手机 **设置 → 更多功能 → AI 插件管理 → 本地导入模型包 (.zip)** 导入（跨端模型 `mobile/{face,scene,ocr}/` 也可直接放入电脑伴侣 `dist/model_packages/`）。",
+        ),
+        (
+            "pc",
+            "## 2. 电脑伴侣模型包 / PC Companion Packs (`pc/`)",
+            "保持 `.zip` 不解压，放入电脑伴侣目录 `dist/model_packages/`，然后打开网页控制台 **离线 AI 模型 → 保存并热重载模型**（**无需安装 PyTorch**）。",
+        ),
+        (
+            "companion_text",
+            "## 3. 手机端文本伴侣包 / Text Companion Packs (`companion_text/`)",
+            "配合电脑端扩展语义模型使用；保持 `.zip` 不解压，经 Full 版手机 **设置 → 更多功能 → AI 插件管理 → 本地导入模型包 (.zip)** 导入。经典高阶 `xlm-roberta-large-vit-h-14_text_package.zip` 位于 [GitHub Release v0.5.0](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)。",
+        ),
+    ]
+
     lines = [
         "---",
         "license: other",
@@ -485,37 +504,81 @@ def render_model_card(hf_repo: str, catalog: dict[str, Any]) -> str:
         "- photo-library",
         "---",
         "",
-        f"# LocalAlbum Offline Model Packages (`{hf_repo}`)",
+        f"# LocalAlbum 离线模型下载中心 / Offline Model Hub (`{hf_repo}`)",
         "",
+        "LocalAlbum Android（`full` 版）与电脑伴侣（`pc_scanner`）的预打包离线 AI 模型仓库。",
         "Pre-packaged offline AI model bundles for **LocalAlbum** Android (`full` edition) and PC Companion (`pc_scanner`).",
         "",
-        "> **Privacy & Offline Guarantee**: The Android app never downloads models directly. Download `.zip` files externally using a browser or `scripts/model_hub.py`, then import them via the app's **SAF local ZIP picker**.",
+        f"- **GitHub 仓库 / Repository**: [r-y-ren/Local-Album](https://github.com/r-y-ren/Local-Album) · [v0.5.0 Release](https://github.com/r-y-ren/Local-Album/releases/tag/v0.5.0)",
+        "- **使用指南 / Guides**: [手机端与模型指南](https://github.com/r-y-ren/Local-Album/blob/main/docs/ANDROID_GUIDE.md) · [Android Guide (EN)](https://github.com/r-y-ren/Local-Album/blob/main/docs/ANDROID_GUIDE.en.md) · [电脑伴侣指南](https://github.com/r-y-ren/Local-Album/blob/main/docs/PC_COMPANION_GUIDE.md) · [PC Companion Guide (EN)](https://github.com/r-y-ren/Local-Album/blob/main/docs/PC_COMPANION_GUIDE.en.md)",
+        f"- **国内镜像 / China Mirror**: [{HF_MIRROR_ENDPOINT}/{hf_repo}]({HF_MIRROR_ENDPOINT}/{hf_repo}) · [`catalog.json`]({HF_MIRROR_ENDPOINT}/{hf_repo}/raw/main/catalog.json)",
         "",
-        "## Domestic Mirror (China Mainland)",
+        "> **隐私与离线说明 / Privacy & Offline Guarantee**: 手机端 App 永不联网直下模型。请用浏览器点击下方直链或运行 `scripts/model_hub.py` 在外部下载 `.zip`（**保持不解压**），再通过 **SAF 本地文件选择器**导入。",
         "",
-        "Every entry in `catalog.json` provides both official Hugging Face and `hf-mirror.com` URLs:",
+        "## 快速目录与存放指引 / Quick Directory Guide",
+        "",
+        "| 目录 / Folder | 适用端 / Target | 直达链接 / Links | 存放或导入位置 / Where to use |",
+        "| --- | --- | --- | --- |",
+        f"| `mobile/` | Android Full（可跨端至 PC `face`/`scene`/`ocr`） | [HF](https://huggingface.co/{hf_repo}/tree/main/mobile) · [Mirror]({HF_MIRROR_ENDPOINT}/{hf_repo}/tree/main/mobile) | **AI 插件管理 → 本地导入模型包 (.zip)** |",
+        f"| `pc/` | PC Companion (`pc_scanner`) | [HF](https://huggingface.co/{hf_repo}/tree/main/pc) · [Mirror]({HF_MIRROR_ENDPOINT}/{hf_repo}/tree/main/pc) | 放入 `dist/model_packages/` → **保存并热重载模型** |",
+        f"| `companion_text/` | Android Full（配对 PC 语义模型） | [HF](https://huggingface.co/{hf_repo}/tree/main/companion_text) · [Mirror]({HF_MIRROR_ENDPOINT}/{hf_repo}/tree/main/companion_text) | **AI 插件管理 → 本地导入模型包 (.zip)** |",
+        "",
+        "## 命令行下载与国内镜像 / CLI Download (China Mirror)",
+        "",
+        "Every entry in `catalog.json` provides both official Hugging Face and `hf-mirror.com` URLs with SHA-256 verification:",
         "",
         "```bash",
         "python3 scripts/model_hub.py list --hf-mirror",
         "python3 scripts/model_hub.py download <model_id> --out-dir dist/model_packages --hf-mirror",
         "```",
         "",
-        "## Available Models",
-        "",
-        "| ID | Platform | Slot | Arch | Batch | Size (MB) | Upstream License | Notes |",
-        "| --- | --- | --- | --- | --- | ---: | --- | --- |",
     ]
-    for item in catalog.get("models", []):
-        size_mb = item.get("sizeBytes", 0) / (1024 * 1024)
-        size_str = f"{size_mb:.1f}" if size_mb > 0 else "TBD"
-        lines.append(
-            f"| `{item['id']}` | `{item['platform']}` | `{item['slotId']}` | `{item['architectureFamily']}` "
-            f"| {item['batch']} | {size_str} | {item['license']} | {item.get('recommendedFor', '')} |"
+
+    grouped: dict[str, list[dict[str, Any]]] = {key: [] for key, _, _ in groups}
+    extras: list[dict[str, Any]] = []
+    for item in models:
+        plat = str(item.get("platform", ""))
+        if plat in grouped:
+            grouped[plat].append(item)
+        else:
+            extras.append(item)
+
+    def _append_table(items: list[dict[str, Any]]) -> None:
+        lines.extend(
+            [
+                "| ID | Slot | Arch | Batch | Size (MB) | Download | Upstream License | Notes |",
+                "| --- | --- | --- | --- | ---: | --- | --- | --- |",
+            ]
         )
+        for item in items:
+            size_mb = item.get("sizeBytes", 0) / (1024 * 1024)
+            size_str = f"{size_mb:.1f}" if size_mb > 0 else "TBD"
+            urls = item.get("urls") or _make_download_urls(hf_repo, str(item.get("repoPath", "")))
+            dl_cell = f"[HF]({urls['hf']}) · [Mirror]({urls['hfMirror']})"
+            lines.append(
+                f"| `{item['id']}` | `{item['slotId']}` | `{item['architectureFamily']}` "
+                f"| {item['batch']} | {size_str} | {dl_cell} | {item['license']} | {item.get('recommendedFor', '')} |"
+            )
+        lines.append("")
+
+    for key, heading, desc in groups:
+        items = grouped[key]
+        if not items:
+            continue
+        lines.append(heading)
+        lines.append("")
+        lines.append(desc)
+        lines.append("")
+        _append_table(items)
+
+    if extras:
+        lines.append("## 其他模型包 / Other Packages")
+        lines.append("")
+        _append_table(extras)
+
     lines.extend(
         [
-            "",
-            "## Licensing Notice",
+            "## Licensing Notice / 许可说明",
             "",
             "This repository redistributes or indexes converted weights strictly under each upstream project's license.",
             "In particular, InsightFace pretrained weights (`buffalo_*`, `antelopev2`) are **non-commercial research only**;",

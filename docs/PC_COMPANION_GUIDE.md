@@ -28,34 +28,46 @@
 | `LocalAlbum-companion-v0.5.0.zip` | 电脑 | 解压后即见 `LocalAlbum.py`，**`dist/model_packages/` 里已附带开箱即用的离线模型** |
 | [xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip) | 手机（高阶模型可选直下） | 若电脑采用方案 B 的高阶语义模型，且想直接拷贝/离线导入手机（约 783 MiB，含 `nfkcNormalize`），可直接在此下载 |
 
-### 电脑端模型怎么选（二选一，不再零散下载）
+### 电脑端模型怎么选（三种方案按需选择）
 
-| 方案 | 怎么获取 | 包含能力 |
-| --- | --- | --- |
-| **方案 A：开箱默认（最快上手）** | 解压 `LocalAlbum-companion-v0.5.0.zip` **直接使用**，无需额外下载 | `dist/model_packages/` 已自带轻量化 `semantic`、`scene`、`face`、`ocr` 模型，装好依赖就能跑 |
-| **方案 B：进阶高阶 5 件套（推荐）** | 在解压目录执行**同一条命令**，一次性自动下载并打包全部 5 个高阶模型：<br>`python scripts/export_pc_model_suite.py all` | 自动备齐 `xlm-roberta-large-vit-h-14`（中英日自然语言搜图）、`wd-eva02-large-tagger-v3`（真人/动漫多标签 + 中文对照）、`antelopev2`（人脸）、`sensevoice-small-vad`（视频语音转写）及 `ppocr-v6det-v5rec`（已对齐版 OCR） |
+| 方案 | 怎么获取 | 是否需要 PyTorch | 包含能力 |
+| --- | --- | :---: | --- |
+| **方案 A：开箱默认（最快上手）** | 解压 `LocalAlbum-companion-v0.5.0.zip` **直接使用**，无需额外下载 | 否 | `dist/model_packages/` 已自带轻量化 `semantic`、`scene`、`face`、`ocr` 模型，装好依赖就能跑 |
+| **方案 B：Hugging Face 预打包模型中心（推荐扩展）** | 从 **[`renyxin/LocalAlbum-Models` (`pc/`)](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/pc)**（[国内镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/pc)）直接下载 `.zip` 放入 `dist/model_packages/`（浏览器直下或运行 `scripts/model_hub.py`） | **否** | **12 个**预打包电脑端扩展模型覆盖全部 5 个槽位（含 RAM++、Whisper Large-v3-Turbo、MetaCLIP 2、SigLIP 2、FG-CLIP 2、Chinese-CLIP、PP-OCRv5 Server、Paraformer、FireRedASR2 等） |
+| **方案 C：经典高阶 5 件套一键导出** | 在解压目录执行：<br>`python scripts/export_pc_model_suite.py all` | 是 | 一键下载并打包 `xlm-roberta-large-vit-h-14`、`wd-eva02-large-tagger-v3`、`antelopev2`、`sensevoice-small-vad` 与 `ppocr-v6det-v5rec` |
 
-- 访问 Hugging Face 较慢时，在上述命令后加 `--hf-endpoint https://hf-mirror.com`。
-- 手机端单独切换端侧模型用的可选 `.zip` 包见 [手机端使用与模型导入指南](ANDROID_GUIDE.md)；高阶语义模型手机文本伴侣包直链已在上方列出，也可由电脑伴侣自动下发或控制台一键下载，详见第 4 节。
+- 访问 Hugging Face 较慢时，导出命令加 `--hf-endpoint https://hf-mirror.com`，模型中心 CLI 加 `--hf-mirror`。
+- 手机端单独切换端侧模型用的 18 个 `.zip` 包见 [手机端使用与模型导入指南](ANDROID_GUIDE.md)；文本伴侣包（`xlm-roberta-large-vit-h-14` 直链及 4 个 HF `companion_text/` 包）详见第 4 节。
 
-### 扩展离线模型包（Hugging Face Model Hub · 5 槽位全覆盖）
+### 扩展离线模型包（Hugging Face Model Hub · 12 个 `pc/` 包全覆盖）
 
-除上述默认与 5 件套外，电脑伴侣现已解锁更多架构族与模型选择，可通过 `scripts/model_hub.py` 列出/下载（支持 `--hf-mirror`）：
+**两种下载方式（下载后均保持 `.zip` 不解压，直接放入伴侣目录的 `dist/model_packages/`）：**
 
-```bash
-python3 scripts/model_hub.py list --platform pc --hf-mirror
-python3 scripts/model_hub.py download whisper-large-v3-turbo-vad ram-plus-swin-large --out-dir dist/model_packages --hf-mirror
-```
+- **浏览器直接下载（无需 Python / PyTorch）**：打开 [`pc/` (HF)](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/pc) 或 [`pc/` (国内镜像)](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/pc) → 进入对应槽位子目录（`semantic` / `scene` / `ocr` / `asr`）→ 下载 `.zip` 到 `dist/model_packages/`。
+- **命令行下载（自动校验 SHA-256）**：
+  ```bash
+  python3 scripts/model_hub.py list --platform pc --hf-mirror
+  python3 scripts/model_hub.py download whisper-large-v3-turbo-vad ram-plus-swin-large --out-dir dist/model_packages --hf-mirror
+  ```
 
 下载完成后，在网页控制台进入 **离线 AI 模型 → 保存并热重载模型** 即可识别并启用（Windows 终端如只有 `python` 命令，将上方 `python3` 替换为 `python` 即可）。
 
-| 槽位 | 扩展模型 | 架构族 / 说明 |
-| --- | --- | --- |
-| `semantic` | `cn-clip-vit-l14-336`、`mobileclip2-s4`、`siglip2-so400m-384`、`fg-clip2-so400m`、`metaclip2-worldwide-huge-378` | `clip_dual_encoder_onnx`（支持 `squash` / `addBos:false` / XLM-V BPE 无损剪枝伴侣） |
-| `scene` | `ram-plus-swin-large`、`wd-swinv2-tagger-v3`、`wd-convnext-tagger-v3`、`places365-resnet50-zh` | `ram_tagger_onnx`（4,585 类双语写实标签）、`multilabel_tagger_onnx`、`image_classifier_onnx` |
-| `face` | `auraface-v1`、`adaface-ir101`、`insightface-buffalo-s`、`insightface-buffalo-m` | `scrfd_arcface_onnx`（支持 `recColorOrder: "bgr"`） |
-| `ocr` | `ppocr-v5-server` | `ppocr_db_ctc_onnx`（Server Det + Server Rec 高精度） |
-| `asr` | `paraformer-zh-vad`、`firered-asr2-ctc-vad`、`whisper-large-v3-turbo-vad` | `paraformer_vad_onnx`、`firered_ctc_vad_onnx`、`whisper_vad_onnx`（99 语言，128-mel） |
+| 槽位 | 模型 ID | HF 路径（`renyxin/LocalAlbum-Models`） | 大小 | 配对文本伴侣（`companion_text/`） | 架构族 / 说明 | 上游许可 |
+| --- | --- | --- | ---: | --- | --- | --- |
+| `semantic` | `mobileclip2-s4` | `pc/semantic/mobileclip2-s4.zip` | 789.6 MB | —（按需由伴侣导出） | `clip_dual_encoder_onnx`：高速高准确度英文语义编码器 | Apple AMLR |
+| `semantic` | `cn-clip-vit-l14-336` | `pc/semantic/cn-clip-vit-l14-336.zip` | 719.9 MB | `cn-clip-vit-l14-336-text` | `clip_dual_encoder_onnx`：原生中文语义检索主力模型 | MIT |
+| `semantic` | `siglip2-so400m-384` | `pc/semantic/siglip2-so400m-384.zip` | 1975.3 MB | `siglip2-so400m-384-text` | `clip_dual_encoder_onnx`：旗舰级日常多语言图文检索 | Apache-2.0 |
+| `semantic` | `fg-clip2-so400m` | `pc/semantic/fg-clip2-so400m.zip` | 1666.1 MB | `fg-clip2-so400m-text` | `clip_dual_encoder_onnx`：中英细粒度长文本语义检索 | Apache-2.0 |
+| `semantic` | `metaclip2-worldwide-huge-378` | `pc/semantic/metaclip2-worldwide-huge-378.zip` | 2005.0 MB | `metaclip2-worldwide-huge-378-text` | `clip_dual_encoder_onnx`：旗舰多语言低过滤检索（无损剪枝 XLM-V 伴侣） | Apache-2.0 |
+| `scene` | `wd-swinv2-tagger-v3` | `pc/scene/wd-swinv2-tagger-v3.zip` | 351.5 MB | — | `multilabel_tagger_onnx`：高质量二次元/插画多标签打标 | Apache-2.0 |
+| `scene` | `wd-convnext-tagger-v3` | `pc/scene/wd-convnext-tagger-v3.zip` | 351.7 MB | — | `multilabel_tagger_onnx`：高速卷积架构多标签打标 | Apache-2.0 |
+| `scene` | `ram-plus-swin-large` | `pc/scene/ram-plus-swin-large.zip` | 1307.7 MB | — | `ram_tagger_onnx`：4,585 类写实照片中英双语打标 | Apache-2.0 |
+| `ocr` | `ppocr-v5-server` | `pc/ocr/ppocr-v5-server.zip` | 149.2 MB | — | `ppocr_db_ctc_onnx`：最高精度文档/截图 OCR（Server Det+Rec） | Apache-2.0 |
+| `asr` | `paraformer-zh-vad` | `pc/asr/paraformer-zh-vad.zip` | 201.3 MB | — | `paraformer_vad_onnx`：超快纯中文视频字幕转写 | Apache-2.0 / ModelScope |
+| `asr` | `firered-asr2-ctc-vad` | `pc/asr/firered-asr2-ctc-vad.zip` | 513.2 MB | — | `firered_ctc_vad_onnx`：高准确度中英混说视频语音转写 | Apache-2.0 |
+| `asr` | `whisper-large-v3-turbo-vad` | `pc/asr/whisper-large-v3-turbo-vad.zip` | 621.8 MB | — | `whisper_vad_onnx`：99 语言通用视频转写（128-mel） | MIT |
+
+> **跨端通用说明**：HF 仓库 `mobile/{face,scene,ocr}/` 下的 `.zip` 模型包（例如 `auraface-v1`、`adaface-ir101`、`insightface-buffalo-s/m/l`、`antelopev2-mobile`、`places365-resnet50-zh`、`ppocr-v6det-v5rec`）同样可以直接放入电脑伴侣的 `dist/model_packages/` 加载使用（详见 [手机端与模型指南](ANDROID_GUIDE.md)）。其中 InsightFace 权重（`buffalo_*`、`antelopev2`）仅限非商业研究。
 
 ---
 
@@ -132,7 +144,9 @@ python3 scripts/model_hub.py download whisper-large-v3-turbo-vad ram-plus-swin-l
 - **为什么必须要有文本伴侣包**：电脑语义模型（如 `xlm-roberta-large-vit-h-14`）生成的向量与手机内置模型属于不同向量空间。**手机端必须安装同一语义模型对应的 `text_package.zip`**，才能把你输入的自然语言搜索词编码到电脑向量空间里；缺少它时，手机无法对电脑升级或电脑扫描出的结果执行语义搜图。
 - **来源与放到手机上的方法**（三种途径任选其一，最终结果完全相同）：
   1. **LAN / USB 升级自动下发（最省事）**：手机点 **LAN 全量升级** 时自动从电脑下载并缓存（约 780 MB+），只要不更换语义模型或清除 App 数据，后续不再重复下载。
-  2. **Release 直链单独下载（适合提前备好高阶语义伴侣包 / 外置库直接导入）**：如果你在电脑上使用 `xlm-roberta-large-vit-h-14` 高阶语义模型，可以直接用手机下载 **[xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)**（约 783 MiB）。
+  2. **官方直链单独下载（适合提前备好文本伴侣包 / 外置库直接导入）**：
+     - 经典高阶 `xlm-roberta-large-vit-h-14`：直接下载 **[xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)**（约 783 MiB）。
+     - 4 个 HF 扩展语义模型伴侣包（`cn-clip-vit-l14-336-text` / `siglip2-so400m-384-text` / `fg-clip2-so400m-text` / `metaclip2-worldwide-huge-378-text`）：前往 **[`companion_text/` (HF)](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text)** · [国内镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)（完整对照与体积见 [手机端与模型指南](ANDROID_GUIDE.md)）。
   3. **从伴侣网页或外置盘导出**：在电脑网页控制台打开 **离线 AI 模型**，点击语义模型卡片下的 **下载文本伴侣包 (.zip)**（或拷取外置盘 `.localalbum/models/<spaceId>/text_package.zip`）传到手机。
   - 若走第 2 或第 3 种方式拿到 `.zip`，在手机进入 **设置 → 更多功能 → AI 插件管理 → 本地导入模型包 (.zip)** 直接选择该 `.zip`（不要解压）即可。
 - **查看与离线使用**：导入后可在 **AI 插件管理 → AI 模型列表 → 文本伴侣** 查看维度、体积或删除。文本伴侣包留在手机上后，**关闭电脑或断网依然可以直接语义搜图**。
