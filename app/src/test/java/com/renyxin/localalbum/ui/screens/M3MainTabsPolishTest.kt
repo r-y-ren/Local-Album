@@ -19,12 +19,14 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
@@ -513,10 +515,13 @@ class M3MainTabsPolishTest {
             ComposeE2eUtils.waitUntilText(composeRule, "换脸").assertIsDisplayed()
         }
 
-        ComposeE2eUtils.scrollVerticalListToText(composeRule, "导入 / 恢复")
+        val bottomCardTag = "section_progress_ui_card"
+        ComposeE2eUtils.waitUntilExists(composeRule, ComposeE2eUtils.hasVerticalScrollAxis())
+            .performScrollToKey("section-progress-ui")
+        ComposeE2eUtils.pumpAndSettle(composeRule)
         var previousBottom = Float.MAX_VALUE
         repeat(4) {
-            val currentBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入 / 恢复")
+            val currentBottom = ComposeE2eUtils.waitUntilExists(composeRule, hasTestTag(bottomCardTag))
                 .fetchSemanticsNode().boundsInRoot.bottom
             if (kotlin.math.abs(previousBottom - currentBottom) < 1f) return@repeat
             previousBottom = currentBottom
@@ -530,11 +535,11 @@ class M3MainTabsPolishTest {
             composeRule,
             hasText("正在整理媒体库") and hasClickAction(),
         ).fetchSemanticsNode().boundsInRoot.top
-        val importBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入 / 恢复")
+        val bottomCardBottom = ComposeE2eUtils.waitUntilExists(composeRule, hasTestTag(bottomCardTag))
             .fetchSemanticsNode().boundsInRoot.bottom
         assertTrue(
-            "Settings bottom button (bottom=$importBottom) must scroll completely clear above GlobalProgressIndicator (top=$progressCardTop)",
-            importBottom <= progressCardTop,
+            "Settings bottom card (bottom=$bottomCardBottom) must scroll completely clear above GlobalProgressIndicator (top=$progressCardTop)",
+            bottomCardBottom <= progressCardTop,
         )
     }
 
@@ -559,10 +564,13 @@ class M3MainTabsPolishTest {
         h.mountPhoneApp(composeRule)
 
         ComposeE2eUtils.selectMainTab(composeRule, "设置")
-        ComposeE2eUtils.scrollVerticalListToText(composeRule, "导入 / 恢复")
+        val bottomCardTag = "section_progress_ui_card"
+        ComposeE2eUtils.waitUntilExists(composeRule, ComposeE2eUtils.hasVerticalScrollAxis())
+            .performScrollToKey("section-progress-ui")
+        ComposeE2eUtils.pumpAndSettle(composeRule)
         var previousBottom = Float.MAX_VALUE
         repeat(4) {
-            val currentBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入 / 恢复")
+            val currentBottom = ComposeE2eUtils.waitUntilExists(composeRule, hasTestTag(bottomCardTag))
                 .fetchSemanticsNode().boundsInRoot.bottom
             if (kotlin.math.abs(previousBottom - currentBottom) < 1f) return@repeat
             previousBottom = currentBottom
@@ -575,11 +583,11 @@ class M3MainTabsPolishTest {
         val scanTitleTop = ComposeE2eUtils.waitUntilText(composeRule, "正在扫描媒体库")
             .fetchSemanticsNode().boundsInRoot.top
         val scanCardInnerTop = scanTitleTop - with(composeRule.density) { 10.dp.toPx() }
-        val importBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入 / 恢复")
+        val bottomCardBottom = ComposeE2eUtils.waitUntilExists(composeRule, hasTestTag(bottomCardTag))
             .fetchSemanticsNode().boundsInRoot.bottom
         assertTrue(
-            "Settings bottom button (bottom=$importBottom) must clear ScanProgressCard inner top ($scanCardInnerTop)",
-            importBottom <= scanCardInnerTop,
+            "Settings bottom card (bottom=$bottomCardBottom) must clear ScanProgressCard inner top ($scanCardInnerTop)",
+            bottomCardBottom <= scanCardInnerTop,
         )
     }
 

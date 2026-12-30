@@ -939,6 +939,54 @@ class LanMediaUpgradeClientTest {
         assertNotNull(successor)
     }
 
+    @Test
+    fun `upgradePendingBatch pauses cleanly on shouldStop without failing in-flight item and resumes from remaining`() = runBlocking {
+        val f1 = tempFolder.newFile("pause_1.jpg").apply { writeBytes(ByteArray(128) { 1 }) }
+        val f2 = tempFolder.newFile("pause_2.jpg").apply { writeBytes(ByteArray(128) { 2 }) }
+        val f3 = tempFolder.newFile("pause_3.jpg").apply { writeBytes(ByteArray(128) { 3 }) }
+        val m1 = insertLocalMedia(f1, MediaType.IMAGE)
+        val m2 = insertLocalMedia(f2, MediaType.IMAGE)
+        val m3 = insertLocalMedia(f3, MediaType.IMAGE)
+
+        val client = LanMediaUpgradeClient(
+            context = context,
+            database = db,
+            textCompanionRegistry = companionRegistry,
+        )
+        var stopRequested = false
+        val firstRun = client.upgradePendingBatch(
+            serverBaseUrl = server.baseUrl,
+            maxItems = 10,
+            runVlm = false,
+            shouldStop = { stopRequested },
+            onItemProgress = { _, _, upgraded, _, _ ->
+                if (upgraded >= 1) stopRequested = true
+            },
+        )
+        assertEquals(1, firstRun.upgradedCount)
+        assertEquals(0, firstRun.failedCount)
+        assertTrue(firstRun.hasMorePending)
+        assertEquals("PC_HIGH", db.mediaDao().getByFilePathLight(m1.filePath)!!.syncTier)
+        assertEquals("LOCAL", db.mediaDao().getByFilePathLight(m2.filePath)!!.syncTier)
+        assertEquals("LOCAL", db.mediaDao().getByFilePathLight(m3.filePath)!!.syncTier)
+        assertNull(db.lanUpgradeCheckpointDao().get(m2.filePath))
+
+        val uploadsAfterPause = server.recordedRequests.count { it.path == "/api/lan/v1/upgrade/image" }
+        assertEquals(1, uploadsAfterPause)
+
+        val resumed = client.upgradePendingBatch(
+            serverBaseUrl = server.baseUrl,
+            maxItems = 10,
+            runVlm = false,
+        )
+        assertEquals(2, resumed.upgradedCount)
+        assertEquals(0, resumed.failedCount)
+        assertFalse(resumed.hasMorePending)
+        assertEquals(3, server.recordedRequests.count { it.path == "/api/lan/v1/upgrade/image" })
+        assertEquals("PC_HIGH", db.mediaDao().getByFilePathLight(m2.filePath)!!.syncTier)
+        assertEquals("PC_HIGH", db.mediaDao().getByFilePathLight(m3.filePath)!!.syncTier)
+    }
+
     private suspend fun insertLocalMedia(file: File, mediaType: MediaType): MediaEntity {
         val entity = MediaEntity(
             filePath = file.absolutePath,

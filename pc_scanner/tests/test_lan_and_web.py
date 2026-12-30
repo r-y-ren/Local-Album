@@ -1264,6 +1264,133 @@ def test_build_serve_server_graceful_http_shutdown_no_deadlock(tmp_path: Path) -
         urllib.request.urlopen(f"{srv.base_url}/api/console/progress", timeout=1.0)
 
 
+def test_lan_http_server_closes_http11_keepalive_connection(tmp_path: Path) -> None:
+    import socket
+
+    srv = build_serve_server(
+        host="127.0.0.1",
+        port=0,
+        config_path=tmp_path / "console_ka.json",
+        base_tmp=tmp_path / "ws_ka",
+        backends=_build_full_backends(),
+    )
+    srv.start()
+    try:
+        sock = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+        try:
+            sock.settimeout(2.0)
+            sock.sendall(
+                f"GET /api/console/progress HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{srv.port}\r\n"
+                f"Connection: keep-alive\r\n\r\n".encode("ascii")
+            )
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            raw = b"".join(chunks)
+            assert b"HTTP/1.1 200 OK" in raw
+            assert b"connection: close" in raw.lower()
+        finally:
+            sock.close()
+    finally:
+        srv.stop()
+
+
+def test_shutdown_marks_lan_upgrade_503_and_supports_force_immediate_exit(tmp_path: Path) -> None:
+    from localalbum_scanner.web_app import create_combined_router
+
+    scan_started = threading.Event()
+    release_scan = threading.Event()
+    shutdown_called = threading.Event()
+
+    def _blocking_scan(job_req: dict[str, Any], update_cb: Any) -> dict[str, Any]:
+        update_cb(0.2, 1, 10, "images", {})
+        scan_started.set()
+        release_scan.wait(timeout=10.0)
+        return {"processedCount": 1, "totalCount": 10}
+
+    lan_svc = LanUpgradeService(
+        config=LanServerConfig(base_tmp=tmp_path / "ws_force"),
+        backends=_build_full_backends(),
+    )
+    console_svc = WebConsoleService(
+        WebConsoleConfig(run_scans_inline=False),
+        scan_runner=_blocking_scan,
+        on_shutdown_request=shutdown_called.set,
+    )
+    router = create_combined_router(lan_svc, console_svc)
+    try:
+        with LocalTestClient(router) as client:
+            assert client.post("/api/console/scans", json={"mode": "incremental"}).status_code == 200
+            assert scan_started.wait(timeout=3.0)
+
+            r_shut = client.post("/api/console/shutdown", json={"delaySeconds": 0.05})
+            assert r_shut.status_code == 200
+            assert r_shut.json()["waitingForScanSave"] is True
+            assert lan_svc.shutting_down is True
+
+            # New LAN upgrade requests must immediately fail with 503 during shutdown
+            r_img = client.post(
+                "/api/lan/v1/upgrade/image",
+                files={"file": ("a.jpg", b"\xff\xd8\xff\xe0" + b"0" * 32, "image/jpeg")},
+            )
+            assert r_img.status_code == 503
+
+            # Force shutdown breaks out of blocked scan wait promptly
+            t0 = time.monotonic()
+            r_force = client.post(
+                "/api/console/shutdown",
+                json={"force": True, "delaySeconds": 0.02},
+            )
+            assert r_force.status_code == 200
+            assert r_force.json()["forced"] is True
+            assert shutdown_called.wait(timeout=1.5)
+            assert (time.monotonic() - t0) < 1.5
+    finally:
+        release_scan.set()
+
+
+def test_is_port_available_detects_active_listener(tmp_path: Path) -> None:
+    import importlib.util
+
+    from localalbum_scanner.lan_server import LanHttpServer, ServiceRouter
+
+    launcher_path = Path(__file__).resolve().parents[2] / "LocalAlbum.py"
+    spec = importlib.util.spec_from_file_location("localalbum_launcher_port_test", launcher_path)
+    assert spec is not None and spec.loader is not None
+    lmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lmod)
+
+    srv = LanHttpServer(ServiceRouter(), host="127.0.0.1", port=0)
+    srv.start()
+    try:
+        assert lmod._is_port_available("127.0.0.1", srv.port) is False
+        assert lmod._is_port_available("0.0.0.0", srv.port) is False
+        shifted = lmod.choose_port("127.0.0.1", srv.port, explicit=False)
+        assert shifted != srv.port
+    finally:
+        srv.stop()
+
+
+def test_console_static_and_progress_cache_control_headers() -> None:
+    svc = WebConsoleService()
+    with LocalTestClient(create_console_router(svc)) as client:
+        r_idx = client.get("/")
+        assert r_idx.status_code == 200
+        assert "no-cache" in r_idx.headers.get("cache-control", "").lower()
+
+        r_js = client.get("/static/app.js")
+        assert r_js.status_code == 200
+        assert "no-cache" in r_js.headers.get("cache-control", "").lower()
+
+        r_prog = client.get("/api/console/progress")
+        assert r_prog.status_code == 200
+        assert "no-store" in r_prog.headers.get("cache-control", "").lower()
+
+
 def test_lan_concurrent_offset_chunk_writes_and_null_session_id_400(tmp_path: Path) -> None:
     ws_tmp = tmp_path / "ws_concurrent"
     ws_tmp.mkdir()

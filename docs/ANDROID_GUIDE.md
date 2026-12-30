@@ -12,7 +12,7 @@
 | --- | --- | --- | --- | --- |
 | **随包内置默认模型** | Full / Lite | 手机本机 | 安装 APK 即带齐，开箱可用 | 无需额外下载；Full 默认支持语义搜图、人物人脸、OCR 与场景；Lite 仅在手动触发时运行场景与画质 |
 | **手机离线导入 `.zip` 模型包** | Full | 手机本机 | 从 [Hugging Face `renyxin/LocalAlbum-Models`](https://huggingface.co/renyxin/LocalAlbum-Models)（[国内镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models)）下载 `.zip` 后经系统文件选择器导入 | 在手机端升级/替换为更快、更轻量或更高精度模型（共 **18 个** `mobile/` 手机包，如 SigLIP 2、Chinese-CLIP、AuraFace、Places365、WD-ViT-v3 等） |
-| **电脑伴侣 + 文本伴侣包（语义搜索必需）** | Full `0.5.0`+（兼容 `0.4.0-rc.1`+） | 电脑推理 + 手机端文本编码检索 | LAN 升级自动下发，或直接下载高阶伴侣包 [xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip) / 从伴侣网页 **下载文本伴侣包 (.zip)** 导入 | 最强效果与最高速度：手机不发热。**使用电脑升级的语义搜索必须配有对应文本伴侣包**；缓存后离开电脑仍可做自然语言搜图，见 [电脑伴侣指南](PC_COMPANION_GUIDE.md) |
+| **电脑伴侣 + 文本伴侣包（语义搜索必需）** | Full `0.5.1`+（兼容 `0.4.0-rc.1`+） | 电脑推理 + 手机端文本编码检索 | LAN 升级自动下发，或直接下载高阶伴侣包 [xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.1/xlm-roberta-large-vit-h-14_text_package.zip) / 从伴侣网页 **下载文本伴侣包 (.zip)** 导入 | 最强效果与最高速度：手机不发热。**使用电脑升级的语义搜索必须配有对应文本伴侣包**；缓存后离开电脑仍可做自然语言搜图，见 [电脑伴侣指南](PC_COMPANION_GUIDE.md) |
 
 > **小提示**：照片页顶部的快捷入口卡片（**收藏 / 精选 / 重复照片 / 人物 / 搜索**）支持**长按后左右拖拽调整显示顺序**，松手后自动记住位置（Lite 版不含「人物」卡片）。
 
@@ -77,7 +77,7 @@
 
 | 文本伴侣包 / ID | 配对的电脑语义模型 | 来源与路径 | 大小 | 说明 |
 | --- | --- | --- | ---: | --- |
-| `xlm-roberta-large-vit-h-14_text_package.zip` | `xlm-roberta-large-vit-h-14` | [v0.5.0 Release 直链](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip) | ~783 MiB | 经典高阶 5 件套电脑语义模型必配伴侣包 |
+| `xlm-roberta-large-vit-h-14_text_package.zip` | `xlm-roberta-large-vit-h-14` | [v0.5.1 Release 直链](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.1/xlm-roberta-large-vit-h-14_text_package.zip) | ~783 MiB | 经典高阶 5 件套电脑语义模型必配伴侣包 |
 | `cn-clip-vit-l14-336-text` | `cn-clip-vit-l14-336` | `companion_text/cn-clip-vit-l14-336-text.zip`（[HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)） | 181.0 MB | WordPiece 原生中文文本伴侣包（MIT） |
 | `siglip2-so400m-384-text` | `siglip2-so400m-384` | `companion_text/siglip2-so400m-384-text.zip`（[HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)） | 1216.6 MB | 剪枝 Gemma 多语言文本伴侣包（Apache-2.0） |
 | `fg-clip2-so400m-text` | `fg-clip2-so400m` | `companion_text/fg-clip2-so400m-text.zip`（[HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [镜像](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)） | 1028.2 MB | 剪枝 Gemma 中英细粒度文本伴侣包（Apache-2.0） |
@@ -160,7 +160,7 @@
 
 ## 6. 远程挂载三级大缓存与离线预览
 
-入口：**设置 → 存储与图库 → 外置存储与共享卷 → 远程缓存与离线预览**。针对 SMB / NAS 等远程共享卷，提供大容量三级磁盘缓存与平滑加载机制：
+入口：**设置 → 图库与存储 → 远程缓存与离线预览**。针对 SMB / NAS 等远程共享卷，提供大容量三级磁盘缓存与平滑加载机制（手机本地缩略图准备进度仅统计本机媒体，不计入远程挂载库；`v0.5.1` 起已恢复短边采样以提升本地缩略图清晰度）：
 
 - **自定义容量上限（不设固定档位）**：
   - 直接输入 **总缓存上限 (GB)**（需 `>= 1 GB`，例如 `40`）和 **缩略图上限 (GB)**（需 `>= 0.25 GB`），点击 **应用** 生效；
@@ -185,7 +185,7 @@
 
 ## 7. 数据迁移、备份恢复与冷归档
 
-### 7.1 备份与恢复（**设置 → 数据迁移与备份**）
+### 7.1 备份与恢复（**设置 → 图库与存储 → 数据迁移与备份**）
 
 点击 **导出备份** 可选择两种格式：
 
@@ -196,7 +196,7 @@
 2. **整库快照（覆盖恢复）**：
    - 导出完整的数据库索引、FTS、人脸聚类与语义向量；恢复时通过 Staging 暂存区校验并在单事务中原子提交（失败不破坏现有库）。
 
-### 7.2 冷归档与外置盘（**设置 → 存储与图库 → 外置存储与共享卷**）
+### 7.2 冷归档与外置盘（**设置 → 图库与存储 → 外置存储与共享卷**）
 
 - 把旧照片迁移到手机外接 U 盘 / 移动硬盘或 NAS 时，使用 **迁移本机照片到外置卷（冷归档）**（或在照片页长按多选 → **归档**）。
 - 原图会移出手机内部存储释放空间，**但已经识别好的标签、人物归类、OCR 文字与语义向量完整保留**；拔下硬盘后外置照片自动隐藏，再次接回或挂载后即时恢复浏览与搜图。
@@ -208,9 +208,9 @@
 | 现象 | 原因与处理 |
 | --- | --- |
 | 扫描完根目录后照片已有缩略图，但人物/搜图一直不动 | 默认开启了 **仅充电时自动运行 AI 分析**。接上充电器，或在 **设置 → 扫描与分析性能** 点 **立即在后台分析（忽略本次充电限制）**；若开启了 **仅由电脑执行 AI 识别**，则由电脑伴侣接管计算 |
-| 切换了新模型后，旧照片搜索结果或人物没有变化 | 需在 **AI 插件管理** 顶部点 **前往按阶段重建**（或从 **扫描控制 → 分析重建**），对对应阶段点 **重新执行** |
+| 切换了新模型后，旧照片搜索结果或人物没有变化 | 需在 **AI 插件管理** 顶部点 **前往按阶段重建**（或从 **设置 → 图库与存储 → 本地目录与扫描 → 扫描控制 → 分析重建**），对对应阶段点 **重新执行** |
 | 导入 `.zip` 模型包失败并提示被拒绝 | 检查是否满足规范：根目录包含 `manifest.json`、未解压体积 `<= 2 GiB`、ONNX IR 版本 `1..10`、仅使用标准算子域且无外部权重分片。详见 [MODEL_PACKAGE_SPEC.zh.md](MODEL_PACKAGE_SPEC.zh.md) |
 | 二次元截图/漫展图没有识别出人脸，或风景照没有自动提取字 | 属于默认省电精确策略：可在 **设置 → AI 识别与结果偏好** 把 OCR 改为 **所有媒体**，或关闭 **非真人图画过滤** |
-| 远程存储断开后点击图片或视频提示「尚未缓存到本地」 | 说明已开启 **离线时允许浏览已缓存远程媒体**，但该文件原图或对应视频片段尚未进入本机三级缓存。重新连接共享卷后打开即可自动缓存；若需更大缓存空间，可在 **远程缓存与离线预览** 调高上限或调整三路比例 |
+| 远程存储断开后点击图片或视频提示「尚未缓存到本地」 | 说明已开启 **离线时允许浏览已缓存远程媒体**，但该文件原图或对应视频片段尚未进入本机三级缓存。重新连接共享卷后打开即可自动缓存；若需更大缓存空间，可在 **设置 → 图库与存储 → 远程缓存与离线预览** 调高上限或调整三路比例 |
 | 精选推荐总是偏向相近风格，或想重置推荐历史 | 在 **精选推荐** 页打开 **推荐偏好象限**，将圆点向 **探索冷门** 或 **多元混搭** 方向拖动（或双击归位中心）；如需重新开始偏好学习，点击 **清空浏览与偏好记录** |
-| 想看哪些文件识别或生成缩略图失败 | 在 **设置 → 扫描控制** 打开 **失败任务** 查看具体失败原因（权限、解码、超时等）并重试 |
+| 想看哪些文件识别或生成缩略图失败 | 在 **设置 → 图库与存储 → 本地目录与扫描 → 扫描控制** 打开 **失败任务** 查看具体失败原因（权限、解码、超时等）并重试 |

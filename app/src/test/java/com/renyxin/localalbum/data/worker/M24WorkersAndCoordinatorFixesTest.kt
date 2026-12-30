@@ -50,6 +50,10 @@ class M24WorkersAndCoordinatorFixesTest {
 
     @After
     fun tearDown() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        AnalysisResumePrefs.setPcOnlyAiMode(context, false)
+        AnalysisResumePrefs.setUserPaused(context, false)
+        CoreScanPausePrefs.setRequested(context, false)
         db.close()
     }
 
@@ -441,5 +445,164 @@ class M24WorkersAndCoordinatorFixesTest {
         assertEquals(1, db.analysisTaskDao().countActiveForScan("scan-1")) // only RUNNING remains
         assertEquals(1, db.analysisTaskDao().countActiveForScan("scan-2"))
         assertEquals(1, db.analysisTaskDao().countActiveUserTasks())
+    }
+
+    @Test
+    fun pcOnlyAiMode_skipsAnalysisSeedingAndConvergesToReady() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        val now = 1_700_000_000_000L
+        db.mediaDao().insertAll(
+            listOf(
+                MediaEntity(
+                    filePath = "/DCIM/pc_only_1.jpg",
+                    fileName = "pc_only_1.jpg",
+                    mediaType = MediaType.IMAGE,
+                    capturedAtMs = now,
+                    modifiedAtMs = now,
+                    parentPath = "/DCIM",
+                    fileSize = 1000L,
+                ),
+            ),
+        )
+        db.scanRunDao().insert(
+            com.renyxin.localalbum.data.db.entity.ScanRunEntity(
+                scanId = "scan-pc-only",
+                generation = 10L,
+                scanType = com.renyxin.localalbum.data.db.entity.ScanRunEntity.TYPE_RECONCILIATION,
+                startedAt = now,
+                coreScanState = com.renyxin.localalbum.data.db.entity.CoreScanState.COMPLETED.name,
+                enhancementState = com.renyxin.localalbum.data.db.entity.EnhancementState.QUEUED.name,
+            ),
+        )
+        db.libraryPipelineDao().ensureInitialized(
+            hasCanonicalMedia = true,
+            hasPublishedSnapshot = true,
+            publishedGeneration = 1L,
+            now = now,
+        )
+        db.libraryPipelineDao().transition(
+            from = setOf(LibraryPipelineStage.READY),
+            to = LibraryPipelineStage.REBUILD_ANALYSIS,
+            activeRunId = "scan-pc-only",
+            candidateGeneration = 10L,
+            now = now,
+        )
+        val pipeline = com.renyxin.localalbum.core.pipeline.PluginAnalysisPipeline(
+            stages = listOf(
+                object : AnalysisStage {
+                    override val stageId: String = AnalysisStage.STAGE_SEMANTIC
+                    override val stageType: com.renyxin.localalbum.core.pipeline.StageType =
+                        com.renyxin.localalbum.core.pipeline.StageType.BUILTIN
+                    override val displayName: String = "语义"
+                    override val dependencies: List<String> = emptyList()
+                    override val modelVersion: Int = 1
+                    override suspend fun execute(
+                        filePaths: List<String>,
+                        progressCallback: suspend (Int, Int) -> Unit,
+                    ): com.renyxin.localalbum.core.pipeline.StageResult =
+                        com.renyxin.localalbum.core.pipeline.StageResult(filePaths.size, 0)
+                },
+            ),
+        )
+        val indexer = com.renyxin.localalbum.core.index.HybridIndexer(
+            context = context,
+            profileId = "test-profile",
+            mediaDao = db.mediaDao(),
+            mediaSource = com.renyxin.localalbum.data.source.MediaSource(context),
+            scanRunDao = db.scanRunDao(),
+            scanStagingDao = db.scanStagingDao(),
+            mediaChangeDao = db.mediaChangeDao(),
+            enhancementOutboxDao = db.enhancementOutboxDao(),
+            pluginPipeline = pipeline,
+        )
+        val coordinator = com.renyxin.localalbum.data.repo.LibraryPipelineCoordinator(
+            context = context,
+            database = db,
+            indexer = indexer,
+            analysisPipeline = { pipeline },
+        )
+
+        AnalysisResumePrefs.setPcOnlyAiMode(context, true)
+        coordinator.startOrFinishAnalysis("scan-pc-only")
+
+        val state = db.libraryPipelineDao().get()!!
+        val run = db.scanRunDao().getById("scan-pc-only")!!
+        assertEquals(
+            com.renyxin.localalbum.data.db.entity.EnhancementState.COMPLETED.name,
+            run.enhancementState,
+        )
+        assertFalse(LibraryPipelineStage.fromPersisted(state.stage).isAnalysis)
+        assertEquals(0, db.analysisTaskDao().countActiveForScan("scan-pc-only"))
+        assertTrue(state.activeRunId != "scan-pc-only")
+    }
+
+    @Test
+    fun onPcOnlyAiModeEnabled_convergesActiveAnalysisStageWithPendingTasks() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        val now = 1_700_000_000_000L
+        db.scanRunDao().insert(
+            com.renyxin.localalbum.data.db.entity.ScanRunEntity(
+                scanId = "scan-active",
+                generation = 12L,
+                scanType = com.renyxin.localalbum.data.db.entity.ScanRunEntity.TYPE_FULL,
+                startedAt = now,
+                coreScanState = com.renyxin.localalbum.data.db.entity.CoreScanState.COMPLETED.name,
+                enhancementState = com.renyxin.localalbum.data.db.entity.EnhancementState.QUEUED.name,
+            ),
+        )
+        val scope = "pipeline:v1|stage-task:v1=core:semantic@1"
+        db.analysisTaskDao().enqueueAllForScan(
+            listOf(
+                AnalysisTaskEntity(
+                    filePath = "/DCIM/pending.jpg",
+                    sourceVersion = "1:100",
+                    pipelineScope = scope,
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+            ),
+            scanId = "scan-active",
+        )
+        db.libraryPipelineDao().ensureInitialized(
+            hasCanonicalMedia = false,
+            hasPublishedSnapshot = false,
+            publishedGeneration = 0L,
+            now = now,
+        )
+        db.libraryPipelineDao().transition(
+            from = setOf(LibraryPipelineStage.UNINITIALIZED),
+            to = LibraryPipelineStage.INITIAL_ANALYSIS,
+            activeRunId = "scan-active",
+            candidateGeneration = 12L,
+            now = now,
+        )
+        val pipeline = com.renyxin.localalbum.core.pipeline.PluginAnalysisPipeline(stages = emptyList())
+        val indexer = com.renyxin.localalbum.core.index.HybridIndexer(
+            context = context,
+            profileId = "test-profile",
+            mediaDao = db.mediaDao(),
+            mediaSource = com.renyxin.localalbum.data.source.MediaSource(context),
+            scanRunDao = db.scanRunDao(),
+            scanStagingDao = db.scanStagingDao(),
+            mediaChangeDao = db.mediaChangeDao(),
+            enhancementOutboxDao = db.enhancementOutboxDao(),
+            pluginPipeline = pipeline,
+        )
+        val coordinator = com.renyxin.localalbum.data.repo.LibraryPipelineCoordinator(
+            context = context,
+            database = db,
+            indexer = indexer,
+            analysisPipeline = { pipeline },
+        )
+
+        AnalysisResumePrefs.setPcOnlyAiMode(context, true)
+        coordinator.onPcOnlyAiModeEnabled()
+
+        val state = db.libraryPipelineDao().get()!!
+        assertEquals(LibraryPipelineStage.READY.name, state.stage)
+        assertEquals(null, state.activeRunId)
+        assertEquals(0, db.analysisTaskDao().countActiveForScan("scan-active"))
     }
 }

@@ -93,10 +93,10 @@ internal const val VIDEO_BADGE_PLAY_TEXT = "▶"
 internal const val THUMB_REQUEST_SIZE_GRID = 256
 
 /** Coil 缩略图请求像素尺寸：推荐卡片 2×2 网格半格。 */
-internal const val THUMB_REQUEST_SIZE_CARD = 128
+internal const val THUMB_REQUEST_SIZE_CARD = 256
 
 /** Coil 缩略图请求像素尺寸：相册封面小格。 */
-internal const val THUMB_REQUEST_SIZE_COVER = 64
+internal const val THUMB_REQUEST_SIZE_COVER = 192
 
 /** 子页面统一顶栏：标准左对齐 M3 TopAppBar，支持可选副标题与操作区。 */
 @OptIn(ExperimentalMaterial3Api::class)

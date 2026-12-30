@@ -293,6 +293,7 @@ fun MediaViewerScreen(
     var ocrLoading by remember { mutableStateOf(false) }
     var ocrLiveText by remember { mutableStateOf<String?>(null) }
     var showSimilarDialog by remember { mutableStateOf(false) }
+    var similarTargetPath by remember { mutableStateOf<String?>(null) }
     var similarLoading by remember { mutableStateOf(false) }
     var similarItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var sharingPath by remember { mutableStateOf<String?>(null) }
@@ -308,7 +309,15 @@ fun MediaViewerScreen(
     val dismissThreshold = screenHeight * 0.2f
     val bgAlpha = (1f - (abs(dismissOffset.value) / dismissThreshold)).coerceIn(0f, 1f)
 
-    val safeCurrentPage = pagerState.currentPage.coerceIn(0, (mediaItems.itemCount - 1).coerceAtLeast(0))
+    val pendingInitialAbsoluteIndex = if (!positionedOnFullSnapshot) {
+        snapshot.items.indexOfFirst { it.filePath == initialPath }
+            .takeIf { it >= 0 }
+            ?.let { snapshot.placeholdersBefore + it }
+    } else {
+        null
+    }
+    val safeCurrentPage = (pendingInitialAbsoluteIndex ?: pagerState.currentPage)
+        .coerceIn(0, (mediaItems.itemCount - 1).coerceAtLeast(0))
     val currentItem = mediaItems[safeCurrentPage]
     val latestCurrentPath = rememberUpdatedState(currentItem?.filePath)
 
@@ -1162,13 +1171,14 @@ fun MediaViewerScreen(
                     // 找相似（以图/视频搜相似）按钮
                     if ((currentItem.type == MediaType.IMAGE || currentItem.type == MediaType.VIDEO) && onFindSimilar != null) {
                         IconButton(onClick = {
+                            val targetPath = currentItem.filePath
+                            similarTargetPath = targetPath
                             showSimilarDialog = true
                             similarItems = emptyList()
                             similarLoading = true
-                            val targetPath = currentItem.filePath
                             coroutineScope.launch {
                                 val found = runCatching { onFindSimilar(targetPath) }.getOrDefault(emptyList())
-                                if (latestCurrentPath.value == targetPath) {
+                                if (showSimilarDialog && similarTargetPath == targetPath) {
                                     similarItems = found
                                     similarLoading = false
                                 }

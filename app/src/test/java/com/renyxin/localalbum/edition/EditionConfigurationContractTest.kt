@@ -83,7 +83,7 @@ class EditionConfigurationContractTest {
             }
         }
 
-        listOf("people-albums", "analysis-preferences").forEach { destinationId ->
+        listOf("people-albums", "analysis-preferences", "lan-companion").forEach { destinationId ->
             val target = Screen.Edition(destinationId)
             val resolved = resolveEditionScreen(target, features)
             if (features.editionId == "lite") {

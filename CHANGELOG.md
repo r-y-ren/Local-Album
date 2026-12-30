@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-30
+
+### Added
+
+- **Settings Subpage Navigation (`SettingsTabScreen`, `SettingsSubpages`, `EditionUiContribution`, `LocalAlbumApp`)**: Refactored the long Settings screen into a compact hub (**更多功能** + **图库与存储** with 5 live-summary subpages: **本地目录与扫描**、**外置存储与共享卷**、**远程缓存与离线预览**、Full-only **电脑伴侣（局域网 AI 升级）**、**数据迁移与备份** + **外观与显示**).
+- **Resumable LAN Media Upgrade (`LanMediaUpgradeClient`, `LanUpgradeWorker`, `EditionUiContribution`)**: Added instant pause with saved checkpoint state during LAN PC AI upgrades so subsequent runs resume seamlessly and skip already-completed items.
+
+### Changed
+
+- **Restored Mobile Thumbnail Sharpness (`RobustImageDecode`, `MediaSource`, `RemoteThumbExtractor`, `UiCommon`, `ThumbnailIdentity`, `HomeMediaSnapshotDao`)**: Restored shortest-side-at-least-target cover sampling (`powerOfTwoSampleForCover`, `decodeFileWithExifForCover`, aspect-ratio video frame calibration), raised `RemoteThumbExtractor.MIN_EXIF_THUMB_DIM_PX` (`96 -> 240`), tuned card/cover request sizes (`256 / 192`), and bumped `ThumbnailIdentity.CURRENT_FORMAT_VERSION` (`5 -> 6`) to refresh local thumbnails cleanly with zero Room schema changes.
+
+### Fixed
+
+- **Local-Only Thumbnail Preparation Progress & Legacy Cleanup (`ThumbnailTaskDao`, `ThumbnailWorker`, `ThumbnailScheduler`, `EnhancementHandoffWorker`)**: Restricted `thumbnailGateSnapshotVersioned` (full/repair and incremental outbox branches), `countVisibleGridMedia`, and lane/claim/count/failure queries strictly to local media (`libraryId IS NULL` / non-`ext://`) so online remote mounts are never counted in phone thumbnail preparation progress or allowed to block publish gates. Added `supersedeExternalTasks` inside `recoverThumbnailProcessBoundary` to auto-clear stale legacy `ext://` rows on startup.
+- **PC-Only AI Mode & Instant Stop-Analysis Status Hiding (`AnalysisResumePrefs`, `LibraryPipelineCoordinator`, `AnalysisWorker`, `EnhancementHandoffWorker`, `CoreScanPausePrefs`, `GlobalProgressIndicator`, `AlbumViewModel`, `AlbumRepository`, `ParallelFileProcessor`)**: Fixed incremental/rebuild scans entering phone AI analysis after thumbnail generation even when **仅由电脑执行 AI 识别** is enabled, and ensured stopping analysis immediately hides the bottom **AI 识别进行中** status bar.
+- **PC Companion Reliable Shutdown (`LocalAlbum.py`, `cli.py`, `lan_server.py`, `web_app.py`, `app.js`)**: Fixed Windows `SO_REUSEADDR` double-bind (`SO_EXCLUSIVEADDRUSE` and `allow_reuse_address = os.name != "nt"`), HTTP keep-alive connection stalls, shutdown gating returning HTTP `503` on `/api/lan/v1/*`, two-stage hard-exit watchdogs, and frontend polling/force-shutdown confirmation so **关闭服务** cleanly stops the process and releases port `8765`.
+
 ## [0.5.0] - 2026-12-25
 
 ### Added

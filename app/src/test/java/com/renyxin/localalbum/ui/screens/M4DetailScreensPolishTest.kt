@@ -198,7 +198,8 @@ class M4DetailScreensPolishTest {
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "取消选择").performClick()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "返回").performClick()
 
-        // FailedTasksScreen
+        // FailedTasksScreen (inside 本地目录与扫描)
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "本地目录与扫描").performClick()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "查看失败任务", substring = true).performClick()
         ComposeE2eUtils.waitUntilText(composeRule, "全选").assertIsDisplayed()
         ComposeE2eUtils.waitUntilText(composeRule, broken.fileName).performTouchInput { longClick() }

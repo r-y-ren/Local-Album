@@ -37,7 +37,7 @@ data class ThumbnailIdentity(
         const val MEDIA_VIDEO = "VIDEO"
         const val SIZE_GRID = "grid"
         const val SIZE_PREVIEW = "preview"
-        const val CURRENT_FORMAT_VERSION = 5
+        const val CURRENT_FORMAT_VERSION = 6
 
         /** 全缩略图子系统唯一允许的路径规范化入口。 */
         fun canonicalizePath(path: String): String {

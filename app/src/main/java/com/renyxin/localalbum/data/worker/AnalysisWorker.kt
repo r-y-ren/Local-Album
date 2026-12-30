@@ -72,7 +72,16 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
         val libraryState = database.libraryPipelineDao().get()
         val libraryStage = com.renyxin.localalbum.data.db.entity.LibraryPipelineStage
             .fromPersisted(libraryState?.stage.orEmpty())
-        val admittedScanId = libraryState?.activeRunId?.takeIf { libraryStage.isAnalysis }
+        val rawAdmittedScanId = libraryState?.activeRunId?.takeIf { libraryStage.isAnalysis }
+        val userPausedAtStart = AnalysisResumePrefs.isUserPaused(applicationContext)
+        val pcOnlyAi = AnalysisResumePrefs.isPcOnlyAiMode(applicationContext)
+        if (userPausedAtStart) {
+            return Result.success()
+        }
+        if (pcOnlyAi && rawAdmittedScanId != null) {
+            libraryPipelineCoordinator.startOrFinishAnalysis(rawAdmittedScanId)
+        }
+        val admittedScanId = rawAdmittedScanId.takeUnless { pcOnlyAi }
         val requestedMode = AnalysisSchedulingMode.fromPersistedValue(
             settingsStore.analysisSchedulingMode.first(),
         )
@@ -270,7 +279,11 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                             }
                             val notification = launch(start = CoroutineStart.UNDISPATCHED) {
                                 pipeline.progressManager.progress.collect { progress ->
-                                    if (!progress.isCompleted && progress.processedFiles > 0) {
+                                    if (!isStopped &&
+                                        !AnalysisResumePrefs.isUserPaused(applicationContext) &&
+                                        !progress.isCompleted &&
+                                        progress.processedFiles > 0
+                                    ) {
                                         val text = applicationContext.getString(
                                             R.string.scan_notif_stage,
                                             progress.currentStageName.ifEmpty { "正在分析" },
@@ -283,6 +296,14 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                             }
                             try {
                                 leasedGroups.forEach { group ->
+                                    if (isStopped || AnalysisResumePrefs.isUserPaused(applicationContext)) {
+                                        throw CancellationException("Analysis paused by user")
+                                    }
+                                    if (AnalysisResumePrefs.isPcOnlyAiMode(applicationContext) &&
+                                        group.tasks.any { it.scanId != null }
+                                    ) {
+                                        throw CancellationException("PC-only AI mode enabled")
+                                    }
                                     EnhancementResourceGate.checkAutomaticPreemption()
                                     val taskScope = group.tasks.first().pipelineScope
                                     check(group.tasks.all { it.pipelineScope == taskScope }) {
@@ -368,7 +389,11 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                                 dao.countActiveUserTasks() > 0,
                         )
                     }
-                    val decision = continuationDecision(activeTasks = active, claimableTasks = claimable)
+                    val decision = if (AnalysisResumePrefs.isUserPaused(applicationContext)) {
+                        ContinuationDecision.COMPLETE
+                    } else {
+                        continuationDecision(activeTasks = active, claimableTasks = claimable)
+                    }
                     Log.i(
                         TAG,
                         "analysis diagnostic: leasedGroups=${leasedGroups.size} " +
@@ -426,6 +451,9 @@ class AnalysisWorker(context: Context, params: WorkerParameters) : CoroutineWork
                             )
                         }
                         lastExecutedScope?.let { pipeline.releaseStagesForScope(it) }
+                        if (rawAdmittedScanId != null && AnalysisResumePrefs.isPcOnlyAiMode(applicationContext)) {
+                            runCatching { libraryPipelineCoordinator.onPcOnlyAiModeEnabled() }
+                        }
                     }
                     throw cancelled
                 } catch (error: Throwable) {

@@ -1,6 +1,11 @@
 package com.renyxin.localalbum.data.worker
 
 import android.content.Context
+import android.content.SharedPreferences
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 /**
  * Explicit user/import analysis admission and crash-resume marker.
@@ -35,11 +40,14 @@ object AnalysisResumePrefs {
         preferences(context)
             .edit()
             .putBoolean(KEY_USER_PAUSED, paused)
-            .apply()
+            .commit()
     }
 
     fun isUserPaused(context: Context): Boolean =
         preferences(context).getBoolean(KEY_USER_PAUSED, false)
+
+    fun observeUserPaused(context: Context): Flow<Boolean> =
+        observeBoolean(context, KEY_USER_PAUSED, defaultValue = false)
 
     /** 同步写入“仅充电时自动分析”开关，供 WorkManager 入队同步读取（默认 true）。 */
     fun setAnalyzeOnlyWhenCharging(context: Context, chargingOnly: Boolean) {
@@ -57,11 +65,30 @@ object AnalysisResumePrefs {
         preferences(context)
             .edit()
             .putBoolean(KEY_PC_ONLY_AI_MODE, enabled)
-            .apply()
+            .commit()
     }
 
     fun isPcOnlyAiMode(context: Context): Boolean =
         preferences(context).getBoolean(KEY_PC_ONLY_AI_MODE, false)
+
+    fun observePcOnlyAiMode(context: Context): Flow<Boolean> =
+        observeBoolean(context, KEY_PC_ONLY_AI_MODE, defaultValue = false)
+
+    private fun observeBoolean(
+        context: Context,
+        key: String,
+        defaultValue: Boolean,
+    ): Flow<Boolean> = callbackFlow {
+        val prefs = preferences(context)
+        trySend(prefs.getBoolean(key, defaultValue))
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { sp, changedKey ->
+            if (changedKey == key || changedKey == null) {
+                trySend(sp.getBoolean(key, defaultValue))
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.distinctUntilChanged()
 
     /** 用户手动要求立即分析时，允许在 [durationMs] 内跳过充电约束。 */
     fun grantUnpluggedRunOverride(

@@ -40,6 +40,10 @@ object EditionUiContribution {
     @Suppress("UNUSED_PARAMETER")
     fun settingsFeatureEntries(onNavigate: (String) -> Unit) = Unit
 
+    @Composable
+    @Suppress("UNUSED_PARAMETER")
+    fun storageCompanionEntry(onNavigate: (String) -> Unit) = Unit
+
     @Suppress("UNUSED_PARAMETER")
     suspend fun loadVideoMarkers(
         albumViewModel: AlbumViewModel,

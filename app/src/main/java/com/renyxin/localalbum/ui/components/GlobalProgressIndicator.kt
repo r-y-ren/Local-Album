@@ -106,6 +106,7 @@ fun GlobalProgressIndicator(
     progressManager: ProgressManager,
     pipelineState: LibraryPipelineState = LibraryPipelineState(),
     automaticAnalysisEnabled: Boolean = true,
+    isUserPaused: Boolean = false,
     onCancel: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     scanMessage: String? = null,
@@ -116,6 +117,7 @@ fun GlobalProgressIndicator(
         pipelineState = pipelineState,
         analysisRunning = analysisVisible,
         automaticAnalysisEnabled = automaticAnalysisEnabled,
+        isUserPaused = isUserPaused,
     )
     val isVisible = overlayMode != ProgressOverlayMode.HIDDEN
 
@@ -202,12 +204,14 @@ enum class ProgressOverlayMode {
     HIDDEN,
 }
 
-/** 浮层模式纯函数：持久自动核心阶段优先，其他阶段保留真实用户分析进度。 */
+/** 浮层模式纯函数：持久自动核心阶段优先，用户暂停立即隐藏，其他阶段保留真实用户分析进度。 */
 internal fun resolveProgressOverlayMode(
     pipelineState: LibraryPipelineState,
     analysisRunning: Boolean,
     automaticAnalysisEnabled: Boolean = true,
+    isUserPaused: Boolean = false,
 ): ProgressOverlayMode = when {
+    isUserPaused -> ProgressOverlayMode.HIDDEN
     (pipelineState.stage.isThumbnail || pipelineState.stage.isPublish) &&
         pipelineState.activeRunId != null -> ProgressOverlayMode.THUMBNAILS
     pipelineState.hasStartedOrRequestedScan -> ProgressOverlayMode.SCAN

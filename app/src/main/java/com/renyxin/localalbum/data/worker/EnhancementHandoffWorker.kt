@@ -38,6 +38,15 @@ class EnhancementHandoffWorker(
             .fromPersisted(pipelineState.stage)
         if (!pipelineStage.isAnalysis) return Result.success()
         val admittedScanId = pipelineState.activeRunId ?: return Result.success()
+        if (AnalysisResumePrefs.isPcOnlyAiMode(applicationContext)) {
+            container.libraryPipelineCoordinator.startOrFinishAnalysis(admittedScanId)
+            return Result.success()
+        }
+        if (AnalysisResumePrefs.isUserPaused(applicationContext) ||
+            CoreScanPausePrefs.isRequested(applicationContext)
+        ) {
+            return Result.success()
+        }
         var seededAnalysis = false
         var interruptedLeasesRecovered = false
 
@@ -75,6 +84,7 @@ class EnhancementHandoffWorker(
                             leaseToken = leaseToken,
                             now = now,
                             includeThumbnails = false,
+                            allowAnalysis = !AnalysisResumePrefs.isPcOnlyAiMode(applicationContext),
                         )
                         seededAnalysis = seededAnalysis || seeded.analysis
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -191,6 +201,7 @@ class EnhancementHandoffWorker(
             leaseToken: String,
             now: Long,
             includeThumbnails: Boolean = true,
+            allowAnalysis: Boolean = true,
         ): SeedOutcome {
             var analysisSeeded = false
             var thumbnailsSeeded = false
@@ -198,7 +209,7 @@ class EnhancementHandoffWorker(
                 entries.groupBy { it.scanId }.forEach { (scanId, scanEntries) ->
                     val analysis = scanEntries
                         .filter {
-                            it.enqueueAnalysis && (
+                            allowAnalysis && it.enqueueAnalysis && (
                                 it.mediaType == MediaType.IMAGE.name || it.mediaType == MediaType.VIDEO.name
                             )
                         }
@@ -231,7 +242,10 @@ class EnhancementHandoffWorker(
 
                     val thumbnails = if (includeThumbnails) {
                         scanEntries
-                            .filter { it.enqueueThumbnail }
+                            .filter {
+                                it.enqueueThumbnail &&
+                                    !com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(it.filePath)
+                            }
                             .map { entry ->
                                 ThumbnailTaskEntity(
                                     filePath = entry.filePath,

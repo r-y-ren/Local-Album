@@ -444,10 +444,155 @@ class OnlineVisibilityAndTrashExclusionDaoTest {
             db.thumbnailTaskDao().getByIdentityExact(extPath, MediaType.IMAGE.name, extSv, ThumbnailIdentity.SIZE_GRID, ThumbnailIdentity.CURRENT_FORMAT_VERSION)!!.status,
         )
 
-        // Re-mount lib-t7: now only extPath remains FAILED, so count == 1 and visible list shows extPath
+        // Re-mount lib-t7: online external media MUST remain excluded from local thumbnail queue, counts, and failures
         db.mediaDao().setVolumeOnlineState("lib-t7", true)
-        assertEquals(1, db.thumbnailTaskDao().observeFailedCount().first())
-        assertEquals(listOf(extPath), db.thumbnailTaskDao().observeVisibleFailures(50).first().map { it.filePath })
+        assertEquals(1, db.thumbnailTaskDao().countVisibleGridMedia())
+        assertEquals(0, db.thumbnailTaskDao().countCurrentGridGaps())
+        assertEquals(1, db.thumbnailTaskDao().seedAllGrid(scanId = scanId, priority = 0, now = 8000L))
+        assertEquals(1, db.thumbnailTaskDao().thumbnailGateSnapshot(scanId).total)
+        val onlineExtInteractive = db.thumbnailTaskDao().enqueueInteractive(
+            listOf(
+                ThumbnailTaskEntity(
+                    filePath = extPath,
+                    sizeClass = ThumbnailIdentity.SIZE_GRID,
+                    sourceVersion = extSv,
+                    mediaType = MediaType.IMAGE.name,
+                    scanId = null,
+                    createdAt = 8100L,
+                    updatedAt = 8100L,
+                ),
+            ),
+        )
+        assertEquals(0, onlineExtInteractive.accepted)
+        assertFalse(onlineExtInteractive.shouldWake)
+        assertEquals(0, db.thumbnailTaskDao().countFailed())
+        assertEquals(0, db.thumbnailTaskDao().observeFailedCount().first())
+        assertTrue(db.thumbnailTaskDao().observeVisibleFailures(50).first().isEmpty())
+    }
+
+    @Test
+    fun `thumbnailTaskDao_excludesOnlineExternalMediaFromGateOutboxAndRecoversStaleExtTasks`() = runTest {
+        val localImg = "/storage/emulated/0/DCIM/local_only.jpg"
+        val extOnlineImg = "ext://lib-online/remote.jpg"
+        val localSv = SourceVersionCodec.encode(2000L, 1024L, null)
+        val extSv = SourceVersionCodec.encode(3000L, 1024L, null)
+
+        db.mediaDao().insertAll(
+            listOf(
+                makeMedia(localImg, capturedAtMs = 2000L, libraryId = null, isOnline = true),
+                makeMedia(
+                    extOnlineImg,
+                    parentPath = "ext://lib-online",
+                    capturedAtMs = 3000L,
+                    libraryId = "lib-online",
+                    relativePath = "remote.jpg",
+                    mediaKey = "mk-on-ext",
+                    isOnline = true,
+                ),
+            ),
+        )
+
+        // 1. THUMBNAIL_REPAIR / FULL / RECONCILIATION gate counts only local media
+        val repairScanId = "scan-repair-local-only"
+        db.scanRunDao().insert(ScanRunEntity(scanId = repairScanId, generation = 1L, scanType = ScanRunEntity.TYPE_THUMBNAIL_REPAIR))
+        assertEquals(1, db.thumbnailTaskDao().countVisibleGridMedia())
+        assertEquals(1, db.thumbnailTaskDao().seedAllGrid(scanId = repairScanId, priority = 0, now = 5000L))
+        val fullScanId = "scan-full-local-only"
+        db.scanRunDao().insert(ScanRunEntity(scanId = fullScanId, generation = 2L, scanType = ScanRunEntity.TYPE_FULL))
+        assertEquals(1, db.thumbnailTaskDao().thumbnailGateSnapshot(fullScanId).total)
+        val repairGateBefore = db.thumbnailTaskDao().thumbnailGateSnapshot(repairScanId)
+        assertEquals(1, repairGateBefore.total)
+        assertEquals(0, repairGateBefore.terminal)
+        assertEquals(0, repairGateBefore.repairable)
+
+        // Completing the single local task converges the gate completely despite online external media
+        db.libraryPipelineDao().ensureInitialized(hasCanonicalMedia = true, hasPublishedSnapshot = false, publishedGeneration = 0L, now = 5000L)
+        db.libraryPipelineDao().transition(
+            from = setOf(com.renyxin.localalbum.data.db.entity.LibraryPipelineStage.UNINITIALIZED),
+            to = com.renyxin.localalbum.data.db.entity.LibraryPipelineStage.REBUILD_THUMBNAILS,
+            activeRunId = repairScanId,
+            candidateGeneration = 1L,
+            now = 5000L,
+        )
+        val claimed = db.thumbnailTaskDao().claimAutomaticBatch(now = 5100L, limit = 10, leaseToken = "process:t|l1", leaseDurationMs = 60_000L, scanId = repairScanId)
+        assertEquals(listOf(localImg), claimed.map { it.filePath })
+        assertEquals(1, db.thumbnailTaskDao().markDone(claimed.single().taskId, "process:t|l1", now = 5200L))
+        val repairGateAfter = db.thumbnailTaskDao().thumbnailGateSnapshot(repairScanId)
+        assertEquals(1, repairGateAfter.total)
+        assertEquals(1, repairGateAfter.terminal)
+        assertEquals(0, repairGateAfter.remaining)
+        assertEquals(0, repairGateAfter.repairable)
+
+        // 2. INCREMENTAL outbox seeding and gate ignore online external media
+        val incScanId = "scan-inc-local-only"
+        db.scanRunDao().insert(ScanRunEntity(scanId = incScanId, generation = 3L, scanType = ScanRunEntity.TYPE_INCREMENTAL))
+        db.enhancementOutboxDao().enqueueAll(
+            listOf(
+                com.renyxin.localalbum.data.db.entity.EnhancementOutboxEntity(
+                    scanId = incScanId,
+                    profileId = "default",
+                    filePath = localImg,
+                    sourceVersion = localSv,
+                    mediaType = MediaType.IMAGE.name,
+                    pipelineScope = "scope",
+                    enqueueThumbnail = true,
+                    enqueueAnalysis = false,
+                    parentPath = "/storage/emulated/0/DCIM",
+                    createdAt = 5300L,
+                    updatedAt = 5300L,
+                ),
+                com.renyxin.localalbum.data.db.entity.EnhancementOutboxEntity(
+                    scanId = incScanId,
+                    profileId = "default",
+                    filePath = extOnlineImg,
+                    sourceVersion = extSv,
+                    mediaType = MediaType.IMAGE.name,
+                    pipelineScope = "scope",
+                    enqueueThumbnail = true,
+                    enqueueAnalysis = false,
+                    parentPath = "ext://lib-online",
+                    createdAt = 5300L,
+                    updatedAt = 5300L,
+                ),
+            ),
+        )
+        assertEquals(1, db.thumbnailTaskDao().seedGridFromOutbox(scanId = incScanId, priority = 0, now = 5400L))
+        val incGate = db.thumbnailTaskDao().thumbnailGateSnapshot(incScanId)
+        assertEquals(1, incGate.total)
+        assertEquals(1, incGate.terminal)
+        assertEquals(0, incGate.remaining)
+        assertEquals(0, incGate.repairable)
+        assertNull(
+            db.thumbnailTaskDao().getByIdentityExact(
+                filePath = extOnlineImg,
+                mediaType = MediaType.IMAGE.name,
+                sourceVersion = extSv,
+                sizeClass = ThumbnailIdentity.SIZE_GRID,
+                formatVersion = ThumbnailIdentity.CURRENT_FORMAT_VERSION,
+            ),
+        )
+
+        // 3. recoverThumbnailProcessBoundary supersedes legacy PENDING/RUNNING/FAILED ext:// rows
+        val extPending = "ext://lib-online/legacy_pending.jpg"
+        val extFailed = "ext://lib-online/legacy_failed.jpg"
+        db.openHelper.writableDatabase.execSQL(
+            """INSERT OR REPLACE INTO thumbnail_tasks(
+                filePath, sizeClass, sourceVersion, mediaType, formatVersion, priority, status,
+                attemptCount, nextRetryAt, leaseUntil, leaseToken, lastError, createdAt, updatedAt, scanId
+            ) VALUES
+            ('$extPending', 'grid', '$extSv', 'IMAGE', ${ThumbnailIdentity.CURRENT_FORMAT_VERSION}, 0, 'PENDING', 0, 0, 0, NULL, NULL, 6000, 6000, NULL),
+            ('$extFailed', 'grid', '$extSv', 'IMAGE', ${ThumbnailIdentity.CURRENT_FORMAT_VERSION}, 0, 'FAILED', 3, 0, 0, NULL, 'err', 6100, 6100, NULL)""",
+        )
+        val recovered = db.thumbnailTaskDao().recoverThumbnailProcessBoundary(processEpoch = "epoch-new", now = 7000L)
+        assertTrue("Expected recovered count >= 2, got $recovered", recovered >= 2)
+        assertEquals(
+            ThumbnailTaskEntity.STATUS_SUPERSEDED,
+            db.thumbnailTaskDao().getByIdentityExact(extPending, MediaType.IMAGE.name, extSv, ThumbnailIdentity.SIZE_GRID, ThumbnailIdentity.CURRENT_FORMAT_VERSION)!!.status,
+        )
+        assertEquals(
+            ThumbnailTaskEntity.STATUS_SUPERSEDED,
+            db.thumbnailTaskDao().getByIdentityExact(extFailed, MediaType.IMAGE.name, extSv, ThumbnailIdentity.SIZE_GRID, ThumbnailIdentity.CURRENT_FORMAT_VERSION)!!.status,
+        )
     }
 
     @Test

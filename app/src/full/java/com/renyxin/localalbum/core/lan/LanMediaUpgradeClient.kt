@@ -26,7 +26,12 @@ import com.renyxin.localalbum.data.db.entity.VideoSegmentEmbeddingEntity
 import com.renyxin.localalbum.data.db.entity.indexedMediaFtsOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -129,6 +134,49 @@ class LanMediaUpgradeClient(
     )
 
     private val faceClusterer = FaceClusterer()
+    private val activeConnections = ConcurrentHashMap.newKeySet<HttpURLConnection>()
+
+    /** Immediately disconnects every in-flight HTTP connection so pause/cancel stops without waiting for socket timeout. */
+    fun abortActiveRequests() {
+        val snapshot = activeConnections.toList()
+        activeConnections.clear()
+        snapshot.forEach { conn ->
+            runCatching { conn.disconnect() }
+        }
+    }
+
+    private suspend fun <T> executeCancellable(
+        conn: HttpURLConnection,
+        shouldStop: () -> Boolean,
+        block: (HttpURLConnection) -> T,
+    ): T {
+        val ctx = currentCoroutineContext()
+        ctx.ensureActive()
+        if (shouldStop()) {
+            runCatching { conn.disconnect() }
+            throw CancellationException("LAN upgrade paused")
+        }
+        activeConnections.add(conn)
+        val completionHandle = ctx[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { conn.disconnect() }
+            }
+        }
+        return try {
+            block(conn)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (io: IOException) {
+            if (shouldStop() || !ctx.isActive) {
+                throw CancellationException("LAN upgrade interrupted").apply { initCause(io) }
+            }
+            throw io
+        } finally {
+            completionHandle?.dispose()
+            activeConnections.remove(conn)
+            runCatching { conn.disconnect() }
+        }
+    }
 
     suspend fun fetchCapabilities(serverBaseUrl: String): CapabilitiesResponse = withContext(Dispatchers.IO) {
         val normalizedBase = normalizeBaseUrl(serverBaseUrl)
@@ -197,6 +245,7 @@ class LanMediaUpgradeClient(
         capabilities: CapabilitiesResponse,
         forceRefresh: Boolean = false,
         skipSpaces: Set<String> = emptySet(),
+        shouldStop: () -> Boolean = { false },
         onDownloadProgress: ((spaceId: String, bytesRead: Long, totalBytes: Long) -> Unit)? = null,
         onAlreadyCached: ((spaceId: String) -> Unit)? = null,
         onRegisterError: ((spaceId: String, errorMessage: String) -> Unit)? = null,
@@ -207,6 +256,8 @@ class LanMediaUpgradeClient(
         val failed = ArrayList<String>()
 
         for (space in capabilities.spaces) {
+            currentCoroutineContext().ensureActive()
+            if (shouldStop()) throw CancellationException("LAN upgrade paused during companion sync")
             if (!space.textPackageAvailable) continue
             if (!forceRefresh && space.spaceId in skipSpaces) continue
             if (!forceRefresh && registry.hasSpace(space.spaceId)) {
@@ -222,7 +273,11 @@ class LanMediaUpgradeClient(
             val tempZip = File(tempCacheDir, "text_pkg_${UUID.randomUUID()}.zip")
             try {
                 val endpoint = resolveSpacePackageUrl(normalizedBase, space)
-                downloadToFile(endpoint, tempZip) { bytesRead, totalBytes ->
+                downloadToFile(
+                    url = endpoint,
+                    targetFile = tempZip,
+                    shouldStop = shouldStop,
+                ) { bytesRead, totalBytes ->
                     onDownloadProgress?.invoke(space.spaceId, bytesRead, totalBytes)
                 }
                 val result = registry.registerFromZip(tempZip)
@@ -374,6 +429,7 @@ class LanMediaUpgradeClient(
             capabilities = capabilities,
             forceRefresh = forceRefreshCompanions,
             skipSpaces = skipCompanionSpaces,
+            shouldStop = shouldStop,
             onDownloadProgress = onCompanionProgress,
             onAlreadyCached = onCompanionAlreadyCached,
             onRegisterError = { _, msg -> lastCompanionError = msg },
@@ -474,6 +530,7 @@ class LanMediaUpgradeClient(
                     existingCheckpoint = cp,
                     capabilities = capabilities,
                     runVlm = runVlm,
+                    shouldStop = shouldStop,
                     clientTotalHint = clientTotalHint,
                     clientCompletedHint = completedOffset + upgraded + skippedMissing,
                     clientImagesTotalHint = clientImagesTotalHint,
@@ -489,6 +546,9 @@ class LanMediaUpgradeClient(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (io: IOException) {
+                if (shouldStop() || !currentCoroutineContext().isActive) {
+                    throw CancellationException("LAN upgrade interrupted").apply { initCause(io) }
+                }
                 failed++
                 lastError = io.message ?: io.javaClass.simpleName
                 val currentCp = checkpointDao.get(item.filePath)
@@ -534,6 +594,7 @@ class LanMediaUpgradeClient(
         existingCheckpoint: LanUpgradeCheckpointEntity?,
         capabilities: CapabilitiesResponse,
         runVlm: Boolean,
+        shouldStop: () -> Boolean = { false },
         clientTotalHint: Int = 0,
         clientCompletedHint: Int = 0,
         clientImagesTotalHint: Int = 0,
@@ -558,6 +619,7 @@ class LanMediaUpgradeClient(
                     file = file,
                     mediaKey = resolvedMediaKey,
                     runVlm = runVlm,
+                    shouldStop = shouldStop,
                     clientTotalHint = clientTotalHint,
                     clientCompletedHint = clientCompletedHint,
                     clientImagesTotalHint = clientImagesTotalHint,
@@ -580,6 +642,7 @@ class LanMediaUpgradeClient(
                     file = file,
                     existingCheckpoint = existingCheckpoint,
                     mediaKey = resolvedMediaKey,
+                    shouldStop = shouldStop,
                 )
                 commitVideoUpgrade(
                     media = media,
@@ -597,6 +660,7 @@ class LanMediaUpgradeClient(
         file: File,
         mediaKey: String,
         runVlm: Boolean,
+        shouldStop: () -> Boolean = { false },
         clientTotalHint: Int = 0,
         clientCompletedHint: Int = 0,
         clientImagesTotalHint: Int = 0,
@@ -608,8 +672,8 @@ class LanMediaUpgradeClient(
             doOutput = true
             setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
         }
-        try {
-            conn.outputStream.use { rawOut ->
+        return executeCancellable(conn, shouldStop) { activeConn ->
+            activeConn.outputStream.use { rawOut ->
                 writeFormField(rawOut, boundary, "mediaKey", mediaKey)
                 writeFormField(rawOut, boundary, "runVlm", if (runVlm) "true" else "false")
                 if (clientTotalHint > 0) {
@@ -625,14 +689,11 @@ class LanMediaUpgradeClient(
                 if (!deviceName.isNullOrBlank()) {
                     writeFormField(rawOut, boundary, "deviceName", deviceName.trim())
                 }
-                writeFileField(rawOut, boundary, "file", file)
+                writeFileField(rawOut, boundary, "file", file, shouldStop)
                 rawOut.write("--$boundary--\r\n".toByteArray(StandardCharsets.UTF_8))
                 rawOut.flush()
             }
-            val body = readResponseOrThrow(conn)
-            return JSONObject(body)
-        } finally {
-            conn.disconnect()
+            JSONObject(readResponseOrThrow(activeConn))
         }
     }
 
@@ -642,6 +703,7 @@ class LanMediaUpgradeClient(
         file: File,
         existingCheckpoint: LanUpgradeCheckpointEntity?,
         mediaKey: String,
+        shouldStop: () -> Boolean = { false },
     ): JSONObject {
         val checkpointDao = database.lanUpgradeCheckpointDao()
         if (existingCheckpoint?.status == STATUS_UPLOADED && !existingCheckpoint.sessionId.isNullOrBlank()) {
@@ -650,6 +712,7 @@ class LanMediaUpgradeClient(
                     normalizedBaseUrl = normalizedBaseUrl,
                     sessionId = existingCheckpoint.sessionId,
                     mediaKey = mediaKey,
+                    shouldStop = shouldStop,
                 )
             } catch (e: HttpStatusException) {
                 if (e.statusCode != 404) throw e
@@ -676,11 +739,13 @@ class LanMediaUpgradeClient(
                     normalizedBaseUrl = normalizedBaseUrl,
                     media = media,
                     file = file,
+                    shouldStop = shouldStop,
                 )
                 return processVideoSession(
                     normalizedBaseUrl = normalizedBaseUrl,
                     sessionId = sid,
                     mediaKey = mediaKey,
+                    shouldStop = shouldStop,
                 )
             } catch (e: HttpStatusException) {
                 if (e.statusCode == 404 && attempt == 1) {
@@ -705,6 +770,7 @@ class LanMediaUpgradeClient(
         normalizedBaseUrl: String,
         media: MediaEntity,
         file: File,
+        shouldStop: () -> Boolean = { false },
     ): String {
         val checkpointDao = database.lanUpgradeCheckpointDao()
         val fileLength = file.length()
@@ -716,6 +782,8 @@ class LanMediaUpgradeClient(
 
         FileInputStream(file).use { fis ->
             while (true) {
+                currentCoroutineContext().ensureActive()
+                if (shouldStop()) throw CancellationException("LAN video upload paused")
                 val bytesRead = readFullyUpTo(fis, buffer)
                 if (bytesRead <= 0) break
                 val isLast = (offset + bytesRead >= fileLength)
@@ -734,14 +802,12 @@ class LanMediaUpgradeClient(
                     setFixedLengthStreamingMode(bytesRead)
                     setRequestProperty("Content-Type", "application/octet-stream")
                 }
-                val respJson = try {
-                    conn.outputStream.use { out ->
+                val respJson = executeCancellable(conn, shouldStop) { activeConn ->
+                    activeConn.outputStream.use { out ->
                         out.write(buffer, 0, bytesRead)
                         out.flush()
                     }
-                    JSONObject(readResponseOrThrow(conn))
-                } finally {
-                    conn.disconnect()
+                    JSONObject(readResponseOrThrow(activeConn))
                 }
 
                 val returnedSid = respJson.optString("sessionId", "").trim()
@@ -767,10 +833,11 @@ class LanMediaUpgradeClient(
             ?: throw IOException("Server did not return sessionId for video upload: ${media.filePath}")
     }
 
-    private fun processVideoSession(
+    private suspend fun processVideoSession(
         normalizedBaseUrl: String,
         sessionId: String,
         mediaKey: String,
+        shouldStop: () -> Boolean = { false },
     ): JSONObject {
         val payload = JSONObject().apply {
             put("sessionId", sessionId)
@@ -782,14 +849,12 @@ class LanMediaUpgradeClient(
             setFixedLengthStreamingMode(payload.size)
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
         }
-        return try {
-            conn.outputStream.use { out ->
+        return executeCancellable(conn, shouldStop) { activeConn ->
+            activeConn.outputStream.use { out ->
                 out.write(payload)
                 out.flush()
             }
-            JSONObject(readResponseOrThrow(conn))
-        } finally {
-            conn.disconnect()
+            JSONObject(readResponseOrThrow(activeConn))
         }
     }
 
@@ -1360,36 +1425,38 @@ class LanMediaUpgradeClient(
             useCaches = false
         }
 
-    private fun httpGetString(url: String): String {
+    private suspend fun httpGetString(url: String): String {
         val conn = openConnection(url, "GET")
-        return try {
-            readResponseOrThrow(conn)
-        } finally {
-            conn.disconnect()
+        return executeCancellable(conn, shouldStop = { false }) { activeConn ->
+            readResponseOrThrow(activeConn)
         }
     }
 
-    private fun downloadToFile(
+    private suspend fun downloadToFile(
         url: String,
         targetFile: File,
+        shouldStop: () -> Boolean = { false },
         onProgress: ((bytesRead: Long, totalBytes: Long) -> Unit)? = null,
     ) {
         val conn = openConnection(url, "GET")
-        try {
-            val code = conn.responseCode
+        executeCancellable(conn, shouldStop) { activeConn ->
+            val code = activeConn.responseCode
             if (code !in 200..299) {
-                val err = runCatching { conn.errorStream?.readBytes()?.toString(StandardCharsets.UTF_8) }.getOrNull()
-                throw HttpStatusException(code, err ?: conn.responseMessage ?: "HTTP $code")
+                val err = runCatching { activeConn.errorStream?.readBytes()?.toString(StandardCharsets.UTF_8) }.getOrNull()
+                throw HttpStatusException(code, err ?: activeConn.responseMessage ?: "HTTP $code")
             }
-            val totalBytes = conn.contentLengthLong.coerceAtLeast(0L)
+            val totalBytes = activeConn.contentLengthLong.coerceAtLeast(0L)
             onProgress?.invoke(0L, totalBytes)
-            conn.inputStream.use { input ->
+            activeConn.inputStream.use { input ->
                 FileOutputStream(targetFile).use { output ->
                     val buffer = ByteArray(32 * 1024)
                     var readSoFar = 0L
                     var lastEmitBytes = 0L
                     var lastEmitMs = clockMs()
                     while (true) {
+                        if (shouldStop()) {
+                            throw CancellationException("LAN companion download paused")
+                        }
                         val n = input.read(buffer)
                         if (n < 0) break
                         if (n > 0) {
@@ -1409,8 +1476,6 @@ class LanMediaUpgradeClient(
                     onProgress?.invoke(readSoFar, if (totalBytes > 0L) totalBytes else readSoFar)
                 }
             }
-        } finally {
-            conn.disconnect()
         }
     }
 
@@ -1431,7 +1496,13 @@ class LanMediaUpgradeClient(
         out.write("\r\n".toByteArray(StandardCharsets.UTF_8))
     }
 
-    private fun writeFileField(out: OutputStream, boundary: String, name: String, file: File) {
+    private fun writeFileField(
+        out: OutputStream,
+        boundary: String,
+        name: String,
+        file: File,
+        shouldStop: () -> Boolean = { false },
+    ) {
         val safeName = file.name.replace("\"", "_")
         val header = "--$boundary\r\n" +
             "Content-Disposition: form-data; name=\"$name\"; filename=\"$safeName\"\r\n" +
@@ -1440,6 +1511,7 @@ class LanMediaUpgradeClient(
         BufferedInputStream(FileInputStream(file)).use { input ->
             val buf = ByteArray(16 * 1024)
             while (true) {
+                if (shouldStop()) throw CancellationException("LAN image upload paused")
                 val n = input.read(buf)
                 if (n < 0) break
                 if (n > 0) out.write(buf, 0, n)

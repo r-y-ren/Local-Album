@@ -360,7 +360,9 @@ class ThumbnailWorker(context: Context, params: WorkerParameters) : CoroutineWor
             return PreparedOutcome.Failed(task, TaskFailure("invalid_identity", isPermanent = true))
         }
         val media = database.mediaDao().getByFilePathLight(task.filePath)
-        if (media == null || media.isTrashed || !media.isOnline || media.mediaType.name != task.mediaType) {
+        if (media == null || media.isTrashed || !media.isOnline || media.libraryId != null ||
+            MediaLocator.isExternalPath(identity.canonicalPath) || media.mediaType.name != task.mediaType
+        ) {
             database.thumbnailTaskDao().supersedeClaimedTask(task.taskId,leaseToken)
             logTaskTiming(laneId, task, taskStartedAt, decodeMs, encodeMs, installMs, 0L, "superseded")
             return PreparedOutcome.Superseded

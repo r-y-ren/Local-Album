@@ -14,7 +14,7 @@ This guide covers daily usage on Android (focused on the **Full** edition, notin
 | --- | --- | --- | --- | --- |
 | **Bundled built-in models** | Full / Lite | On phone | Shipped inside the APK | Zero extra setup. Full runs semantic, people, OCR, and scene; Lite runs scene/quality only when requested manually |
 | **Offline `.zip` import on phone** | Full | On phone | Download `.zip` packages from [Hugging Face `renyxin/LocalAlbum-Models`](https://huggingface.co/renyxin/LocalAlbum-Models) ([HF-Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models)) and import via SAF | Upgrading or swapping models on-device across **18 `mobile/` packs** (SigLIP 2, Chinese-CLIP, AuraFace, AdaFace, Places365, WD-ViT-v3, etc.) |
-| **PC companion + Text Companion Package (`text_package.zip` required)** | Full `0.5.0`+ (compat `0.4.0-rc.1`+) | On PC + on-device text encoder | Auto-synced on LAN upgrade, downloaded directly ([xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip)), or exported from the Web Console (**离线 AI 模型 → 下载文本伴侣包 (.zip)**) | Maximum accuracy and speed with zero phone heat. **PC-upgraded semantic search requires the matching `text_package.zip` on the phone**; once installed, text-to-photo search works offline without the PC. See [PC companion guide](PC_COMPANION_GUIDE.en.md) |
+| **PC companion + Text Companion Package (`text_package.zip` required)** | Full `0.5.1`+ (compat `0.4.0-rc.1`+) | On PC + on-device text encoder | Auto-synced on LAN upgrade, downloaded directly ([xlm-roberta-large-vit-h-14_text_package.zip](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.1/xlm-roberta-large-vit-h-14_text_package.zip)), or exported from the Web Console (**离线 AI 模型 → 下载文本伴侣包 (.zip)**) | Maximum accuracy and speed with zero phone heat. **PC-upgraded semantic search requires the matching `text_package.zip` on the phone**; once installed, text-to-photo search works offline without the PC. See [PC companion guide](PC_COMPANION_GUIDE.en.md) |
 
 > **Tip**: You can **long-press and drag** the top Quick Access cards (**收藏 / 精选 / 重复照片 / 人物 / 搜索**) on the Photos tab to customize their order; your layout is saved automatically (Lite excludes the **人物** card).
 
@@ -79,7 +79,7 @@ App APKs and the PC companion archive remain on GitHub Releases. **All 18 mobile
 
 | Package / ID | Paired PC semantic model | Source & path | Size | Notes |
 | --- | --- | --- | ---: | --- |
-| `xlm-roberta-large-vit-h-14_text_package.zip` | `xlm-roberta-large-vit-h-14` | [v0.5.0 Release direct link](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.0/xlm-roberta-large-vit-h-14_text_package.zip) | ~783 MiB | Required companion for the classic high-tier 5-model PC suite |
+| `xlm-roberta-large-vit-h-14_text_package.zip` | `xlm-roberta-large-vit-h-14` | [v0.5.1 Release direct link](https://github.com/r-y-ren/Local-Album/releases/download/v0.5.1/xlm-roberta-large-vit-h-14_text_package.zip) | ~783 MiB | Required companion for the classic high-tier 5-model PC suite |
 | `cn-clip-vit-l14-336-text` | `cn-clip-vit-l14-336` | `companion_text/cn-clip-vit-l14-336-text.zip` ([HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)) | 181.0 MB | WordPiece native Chinese text companion (MIT) |
 | `siglip2-so400m-384-text` | `siglip2-so400m-384` | `companion_text/siglip2-so400m-384-text.zip` ([HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)) | 1216.6 MB | Pruned Gemma multilingual text companion (Apache-2.0) |
 | `fg-clip2-so400m-text` | `fg-clip2-so400m` | `companion_text/fg-clip2-so400m-text.zip` ([HF](https://huggingface.co/renyxin/LocalAlbum-Models/tree/main/companion_text) · [Mirror](https://hf-mirror.com/renyxin/LocalAlbum-Models/tree/main/companion_text)) | 1028.2 MB | Pruned Gemma fine-grained bilingual companion (Apache-2.0) |
@@ -162,7 +162,7 @@ Open the **精选** (Featured) quick-access card on the Photos tab to browse the
 
 ## 6. Remote Mount Tiered Cache & Offline Preview
 
-Open **设置 → 存储与图库 → 外置存储与共享卷 → 远程缓存与离线预览** (Remote cache & offline preview) to configure large tiered disk caching for SMB / NAS shared volumes:
+Open **设置 → 图库与存储 → 远程缓存与离线预览** (Settings → Library & Storage → Remote cache & offline preview) to configure large tiered disk caching for SMB / NAS shared volumes. Local thumbnail preparation progress counts only on-device media (excluding online remote mounts), and `v0.5.1` restores shortest-side sampling for sharper local thumbnails:
 
 - **Custom GB caps (no rigid preset tiers)**:
   - Enter **总缓存上限 (GB)** (Total cache limit, `>= 1 GB`, e.g., `40`) and **缩略图上限 (GB)** (Thumbnail cap, `>= 0.25 GB`), then tap **应用** (Apply).
@@ -187,7 +187,7 @@ Open **设置 → 存储与图库 → 外置存储与共享卷 → 远程缓存�
 
 ## 7. Backup, Migration & Cold Archive
 
-### 7.1 Backup & Restore (**设置 → 数据迁移与备份**)
+### 7.1 Backup & Restore (**设置 → 图库与存储 → 数据迁移与备份**)
 
 Tap **导出备份** (Export backup) and choose between:
 
@@ -197,7 +197,7 @@ Tap **导出备份** (Export backup) and choose between:
 2. **Full database snapshot**:
    - Exports all media, FTS4, face clusters, and embeddings; restores atomically via staging in a single Room transaction.
 
-### 7.2 Cold Archive (**设置 → 存储与图库 → 外置存储与共享卷**)
+### 7.2 Cold Archive (**设置 → 图库与存储 → 外置存储与共享卷**)
 
 - Use **迁移本机照片到外置卷（冷归档）** (or long-press select on Photos → **归档**) to move originals onto a USB drive or NAS while **keeping all tags, face clusters, OCR text, and semantic embeddings searchable**. Unplugging the drive hides portable media; reconnecting brings them back immediately.
 
@@ -211,6 +211,6 @@ Tap **导出备份** (Export backup) and choose between:
 | Switching to a new `.zip` model didn't update older photos | Tap **前往按阶段重建** in the **AI 插件管理** banner (or open **分析重建**) and tap **重新执行** on the affected stage |
 | `.zip` import fails validation | Ensure `manifest.json` is at the archive root, uncompressed payload `<= 2 GiB`, ONNX IR `<= 10`, only standard ONNX domains (`""`, `"ai.onnx"`, `"ai.onnx.ml"`), and no external weight files. See [MODEL_PACKAGE_SPEC.md](MODEL_PACKAGE_SPEC.md) |
 | Illustrations or scenic photos skipped face / OCR detection | Check **AI 识别与结果偏好**: change OCR scope to **所有媒体** or set non-photo face filtering to **全部检测** |
-| Offline remote item shows `尚未缓存到本地` when tapped | **离线时允许浏览已缓存远程媒体** is active, but that item's original or video chunk has not been cached locally yet. Reconnect to the share to cache it automatically, or raise limits/adjust ratios under **远程缓存与离线预览** |
+| Offline remote item shows `尚未缓存到本地` when tapped | **离线时允许浏览已缓存远程媒体** is active, but that item's original or video chunk has not been cached locally yet. Reconnect to the share to cache it automatically, or raise limits/adjust ratios under **设置 → 图库与存储 → 远程缓存与离线预览** |
 | Featured feed repeats similar styles or you want to reset taste learning | Open **推荐偏好象限** on the **精选推荐** screen and drag toward **探索冷门** or **多元混搭** (or double-tap to center); tap **清空浏览与偏好记录** to reset local engagement history |
-| Inspecting failed thumbnails or analysis tasks | Open **失败任务** under **设置 → 扫描控制** to inspect decoded/permission/timeout errors and retry |
+| Inspecting failed thumbnails or analysis tasks | Open **失败任务** under **设置 → 图库与存储 → 本地目录与扫描 → 扫描控制** to inspect decoded/permission/timeout errors and retry |

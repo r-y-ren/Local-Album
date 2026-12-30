@@ -29,13 +29,17 @@ import com.renyxin.localalbum.data.repo.AlbumRepository.TrashOperationResult
 import com.renyxin.localalbum.data.repo.SemanticSearchResult
 import com.renyxin.localalbum.data.repo.SemanticSearchState
 import com.renyxin.localalbum.data.repo.SemanticStats
+import com.renyxin.localalbum.data.worker.AnalysisResumePrefs
 import com.renyxin.localalbum.data.worker.AnalysisWorker
+import com.renyxin.localalbum.data.worker.CoreScanPausePrefs
+import com.renyxin.localalbum.data.worker.ScanServiceController
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -313,40 +317,70 @@ class AlbumViewModel(
         ?: MutableStateFlow(StageFileProgress.EMPTY).asStateFlow()
 
 
+    /** 响应式用户暂停状态：点击「停止本次分析/暂停扫描」后立即为 true，无需重进页面。 */
+    val isPipelinePaused: StateFlow<Boolean> = combine(
+        AnalysisResumePrefs.observeUserPaused(application),
+        CoreScanPausePrefs.observeRequested(application),
+    ) { analysisPaused, corePaused ->
+        analysisPaused || corePaused
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        AnalysisResumePrefs.isUserPaused(application) || CoreScanPausePrefs.isRequested(application),
+    )
+
     /**
      * 取消当前正在执行的扫描任务。
      *
-     * 取消后触发 Job 取消 → 协程内 `isActive` 检测 → 管道提前终止。
-     * 适用于用户手动中断长时间的 AI 分析管道。
+     * 同步落盘暂停标记、清空通知与进度浮层并立即取消所有后台 Worker，
+     * 避免异步协程排队期间界面仍停留「AI 识别进行中」或状态栏通知延迟消失。
      */
     fun cancelTask() {
         scanJob?.cancel()
         scanJob = null
-        // Persist the user pause before cancelling workers so a process restart cannot interpret
-        // this action as core preemption and silently resume it.
-        viewModelScope.launch {
-            // 核心扫描同样可暂停：运行标记 PAUSED + 持久标记 + 取消扫描与泵链，
-            // 消除"停止本次分析"对核心车道是空操作的不一致。
-            repository.pausePipelineByUser()
-            com.renyxin.localalbum.data.worker.ScanWorker.cancelByUser(application)
-            com.renyxin.localalbum.data.worker.LibraryPipelineWorker
-                .resetPoisonedChain(application)
-            AnalysisWorker.cancel(application)
-            com.renyxin.localalbum.data.worker.ThumbnailWorker.cancelBackground(application)
-            com.renyxin.localalbum.data.worker.EnhancementHandoffWorker.cancel(application)
-            com.renyxin.localalbum.data.worker.RecommendationRefreshWorker.cancel(application)
-        }
+        _corePauseRequested.value = true
+        AnalysisResumePrefs.setUserPaused(application, true)
+        AnalysisResumePrefs.setPending(application, false)
+        CoreScanPausePrefs.setRequested(application, true)
+        ScanServiceController.clearEnhancementProgress(application)
         progressManager?.reset()
+        com.renyxin.localalbum.data.worker.ScanWorker.cancelByUser(application)
+        com.renyxin.localalbum.data.worker.LibraryPipelineWorker.resetPoisonedChain(application)
+        AnalysisWorker.cancel(application)
+        com.renyxin.localalbum.data.worker.ThumbnailWorker.cancelBackground(application)
+        com.renyxin.localalbum.data.worker.EnhancementHandoffWorker.cancel(application)
+        com.renyxin.localalbum.data.worker.RecommendationRefreshWorker.cancel(application)
+        // Persist the user pause in Room as well so a process restart cannot interpret this
+        // action as core preemption and silently resume it.
+        viewModelScope.launch {
+            repository.pausePipelineByUser()
+            // 清理在途单文件回调可能尾随写回的进度与通知
+            progressManager?.reset()
+            ScanServiceController.clearEnhancementProgress(application)
+        }
     }
 
     /** 用户恢复被暂停的流水线（核心扫描 + 后台分析）。 */
     fun resumePipeline() {
         _corePauseRequested.value = false
+        CoreScanPausePrefs.setRequested(application, false)
+        AnalysisResumePrefs.setUserPaused(application, false)
         viewModelScope.launch { repository.resumePipelineByUser() }
     }
 
-    private val _corePauseRequested = MutableStateFlow(false)
-    val corePauseRequested: StateFlow<Boolean> = _corePauseRequested.asStateFlow()
+    private val _corePauseRequested = MutableStateFlow(
+        AnalysisResumePrefs.isUserPaused(application) || CoreScanPausePrefs.isRequested(application),
+    )
+    val corePauseRequested: StateFlow<Boolean> = combine(
+        _corePauseRequested,
+        isPipelinePaused,
+    ) { localRequested, persistedPaused ->
+        localRequested || persistedPaused
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        AnalysisResumePrefs.isUserPaused(application) || CoreScanPausePrefs.isRequested(application),
+    )
 
     /** 进入设置页时刷新持久暂停标记（无活动运行行时"继续扫描"按钮的唯一依据）。 */
     fun refreshCorePauseRequested() {
@@ -364,6 +398,9 @@ class AlbumViewModel(
 
     fun rescan() {
         android.util.Log.i("AlbumViewModel", "rescan: 用户触发扫描检查")
+        _corePauseRequested.value = false
+        CoreScanPausePrefs.setRequested(application, false)
+        AnalysisResumePrefs.setUserPaused(application, false)
         // 首次点击会持久授权初始遍历；已有 baseline 后仍只唤醒持久 journal。
         scanJob?.cancel()
         scanJob = viewModelScope.launch {
@@ -377,6 +414,9 @@ class AlbumViewModel(
      */
     fun requestFullRebuild() {
         android.util.Log.i("AlbumViewModel", "requestFullRebuild: 用户确认完整重建")
+        _corePauseRequested.value = false
+        CoreScanPausePrefs.setRequested(application, false)
+        AnalysisResumePrefs.setUserPaused(application, false)
         viewModelScope.launch {
             repository.requestFullRebuild()
         }

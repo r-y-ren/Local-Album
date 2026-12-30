@@ -56,7 +56,7 @@ class ThumbnailSchedulerTest {
                     filePath=identity.canonicalPath,mediaType=identity.mediaType,
                     sourceVersion=identity.sourceVersion,sizeClass=identity.sizeClass,
                     formatVersion=identity.formatVersion,
-                    path="/cache/${identity.sha256()}_grid_v5.webp",byteSize=10,lastAccessAt=1,createdAt=1,
+                    path="/cache/${identity.sha256()}_grid_v${ThumbnailIdentity.CURRENT_FORMAT_VERSION}.webp",byteSize=10,lastAccessAt=1,createdAt=1,
                 )
             },
             touchReady = { _,_,_,_,_,_,_ -> touches++ },
@@ -66,7 +66,7 @@ class ThumbnailSchedulerTest {
             now = { 10_000 },
         )
         assertEquals(
-            "/cache/${identity.sha256()}_grid_v5.webp",
+            "/cache/${identity.sha256()}_grid_v${ThumbnailIdentity.CURRENT_FORMAT_VERSION}.webp",
             scheduler.request(item,ThumbnailSpec.SIZE_GRID,100),
         )
         assertEquals(0,enqueueCount)
@@ -153,7 +153,7 @@ class ThumbnailSchedulerTest {
                 assertEquals(identity.sourceVersion,version)
                 assertEquals(identity.sizeClass,size)
                 assertEquals(identity.formatVersion,format)
-                assertEquals("/cache/evicted_preview_v5.webp",badPath)
+                assertEquals("/cache/evicted_preview_v${ThumbnailIdentity.CURRENT_FORMAT_VERSION}.webp",badPath)
                 repairs++
                 InteractiveThumbnailEnqueueResult(1,false)
             },
@@ -162,7 +162,7 @@ class ThumbnailSchedulerTest {
                     filePath=identity.canonicalPath,
                     sizeClass=identity.sizeClass,
                     sourceVersion=identity.sourceVersion,
-                    path="/cache/evicted_preview_v5.webp",
+                    path="/cache/evicted_preview_v${ThumbnailIdentity.CURRENT_FORMAT_VERSION}.webp",
                     byteSize=0,
                     lastAccessAt=1,
                     createdAt=1,

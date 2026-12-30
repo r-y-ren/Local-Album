@@ -2,13 +2,16 @@ package com.renyxin.localalbum.edition
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -24,6 +27,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -35,7 +39,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -46,8 +52,10 @@ import com.renyxin.localalbum.core.media.VideoTimelineMarker
 import com.renyxin.localalbum.core.model.MediaItem
 import com.renyxin.localalbum.core.model.MediaQueryContext
 import com.renyxin.localalbum.data.repo.ScanState
+import com.renyxin.localalbum.ui.LocalAlbumSubScreenTopBar
 import com.renyxin.localalbum.ui.screens.QuickAccessCard
 import com.renyxin.localalbum.ui.screens.settings.MoreFeatureListItem
+import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import com.renyxin.localalbum.ui.screens.AiAnalysisPreferencesScreen
 import com.renyxin.localalbum.ui.screens.FacesScreen
 import com.renyxin.localalbum.ui.vm.AlbumViewModel
@@ -108,6 +116,34 @@ object EditionUiContribution {
             true
         }
 
+        LAN_COMPANION_DESTINATION -> {
+            val externalPrefs by settingsViewModel.externalVolumePreferences.collectAsStateWithLifecycle()
+            Scaffold(
+                topBar = {
+                    LocalAlbumSubScreenTopBar(
+                        title = "电脑伴侣（局域网 AI 升级）",
+                        onBack = onBack,
+                    )
+                },
+            ) { padding ->
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding),
+                    contentPadding = PaddingValues(LocalAlbumSpacing.Standard),
+                    verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Medium),
+                ) {
+                    item(key = "section-lan-companion") {
+                        ExternalVolumesCompanionSection(
+                            externalPrefs = externalPrefs,
+                            settingsViewModel = settingsViewModel,
+                        )
+                    }
+                }
+            }
+            true
+        }
+
         else -> false
     }
 
@@ -139,6 +175,66 @@ object EditionUiContribution {
         )
         HorizontalDivider(
             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+        )
+    }
+
+    @Composable
+    fun storageCompanionEntry(onNavigate: (String) -> Unit) {
+        val context = LocalContext.current
+        val savedServerUrl = remember(context) {
+            com.renyxin.localalbum.data.worker.LanUpgradeWorker.loadSavedServerUrl(context).orEmpty()
+        }
+        val workInfosFlow = remember(context) {
+            runCatching {
+                androidx.work.WorkManager.getInstance(context.applicationContext)
+                    .getWorkInfosForUniqueWorkFlow(
+                        com.renyxin.localalbum.data.worker.LanUpgradeWorker.UNIQUE_WORK_NAME,
+                    )
+            }.getOrElse { kotlinx.coroutines.flow.flowOf(emptyList()) }
+        }
+        val workInfos by workInfosFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+        val latestWorkInfo = remember(workInfos) {
+            workInfos.firstOrNull {
+                it.state == androidx.work.WorkInfo.State.RUNNING ||
+                    it.state == androidx.work.WorkInfo.State.ENQUEUED ||
+                    it.state == androidx.work.WorkInfo.State.BLOCKED
+            } ?: workInfos.lastOrNull()
+        }
+        val subtitle = remember(latestWorkInfo, savedServerUrl) {
+            when (latestWorkInfo?.state) {
+                androidx.work.WorkInfo.State.RUNNING -> {
+                    val pct = latestWorkInfo.progress.getInt(
+                        com.renyxin.localalbum.data.worker.LanUpgradeWorker.KEY_PROGRESS_PERCENT,
+                        0,
+                    ).coerceIn(0, 100)
+                    val total = latestWorkInfo.progress.getInt(
+                        com.renyxin.localalbum.data.worker.LanUpgradeWorker.KEY_TOTAL_ITEMS,
+                        0,
+                    )
+                    if (total > 0 || pct > 0) "正在升级 $pct%" else "正在通过局域网升级本机索引…"
+                }
+                androidx.work.WorkInfo.State.ENQUEUED,
+                androidx.work.WorkInfo.State.BLOCKED,
+                -> "已加入队列，等待 Wi-Fi…"
+                androidx.work.WorkInfo.State.CANCELLED -> "已暂停 · 可随时断点续扫"
+                androidx.work.WorkInfo.State.SUCCEEDED -> "已完成升级 · 点击查看或再次运行"
+                androidx.work.WorkInfo.State.FAILED -> "上次升级失败 · 点击排查或重试"
+                null -> if (savedServerUrl.isNotBlank()) {
+                    "已配置电脑伴侣 · 局域网离线升级"
+                } else {
+                    "未配置 · 借助电脑端模型离线升级本机索引"
+                }
+            }
+        }
+        HorizontalDivider(
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+        )
+        MoreFeatureListItem(
+            title = "电脑伴侣（局域网 AI 升级）",
+            description = subtitle,
+            imageVector = Icons.Default.Computer,
+            iconTint = MaterialTheme.colorScheme.primary,
+            onClick = { onNavigate(LAN_COMPANION_DESTINATION) },
         )
     }
 
@@ -242,7 +338,7 @@ object EditionUiContribution {
                     )
                     (errMsg ?: "局域网 AI 升级失败，请检查电脑伴侣地址与 Wi-Fi") to true
                 }
-                androidx.work.WorkInfo.State.CANCELLED -> ("升级任务已取消") to false
+                androidx.work.WorkInfo.State.CANCELLED -> ("已暂停升级（已保存已完成断点，可随时点击继续）") to false
                 null -> statusMessage?.let { it to false }
             }
         }
@@ -279,7 +375,7 @@ object EditionUiContribution {
                     )
                 }
                 Text(
-                    text = "仅限本地局域网离线通信：借助电脑端本地 ONNX 模型升级本机照片与视频索引，照片不上传公网。",
+                    text = "仅限本地局域网离线通信：借助电脑端本地 ONNX 模型升级本机照片与视频索引，照片不上传公网。每完成一项即时落盘，可随时暂停并在下次点击时自动断点续扫。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -370,18 +466,24 @@ object EditionUiContribution {
                             .weight(1f)
                             .testTag("trigger_lan_upgrade_button"),
                     ) {
-                        Text(if (isRunning) "正在升级…" else "LAN 全量升级")
+                        Text(
+                            when {
+                                isRunning -> "正在升级…"
+                                latestWorkInfo?.state == androidx.work.WorkInfo.State.CANCELLED -> "继续 LAN 升级"
+                                else -> "LAN 全量升级"
+                            },
+                        )
                     }
                     if (isPending) {
                         OutlinedButton(
                             onClick = {
                                 com.renyxin.localalbum.data.worker.LanUpgradeWorker.cancel(context)
-                                statusMessage = "正在取消升级…"
+                                statusMessage = "正在暂停升级（已保存断点）…"
                             },
                             shape = RoundedCornerShape(com.renyxin.localalbum.ui.theme.LocalAlbumRadius.Button),
                             modifier = Modifier.testTag("cancel_lan_upgrade_button"),
                         ) {
-                            Text("取消")
+                            Text("暂停")
                         }
                     }
                 }
@@ -527,7 +629,7 @@ object EditionUiContribution {
                     TextButton(
                         onClick = { com.renyxin.localalbum.data.worker.LanUpgradeWorker.cancel(context) },
                     ) {
-                        Text("取消")
+                        Text("暂停")
                     }
                 }
                 if (pct == 0 && total == 0) {
@@ -556,6 +658,7 @@ object EditionUiContribution {
         settingsViewModel: SettingsViewModel,
     ) {
         val context = LocalContext.current.applicationContext
+        val scope = rememberCoroutineScope()
         androidx.compose.runtime.LaunchedEffect(externalPrefs.pcOnlyAiMode) {
             com.renyxin.localalbum.data.worker.AnalysisResumePrefs.setPcOnlyAiMode(
                 context,
@@ -592,8 +695,18 @@ object EditionUiContribution {
                     settingsViewModel.setPcOnlyAiMode(enabled)
                     if (enabled) {
                         runCatching {
+                            com.renyxin.localalbum.data.worker.EnhancementHandoffWorker.cancel(context)
                             com.renyxin.localalbum.data.worker.AnalysisWorker
                                 .cancelForCorePreemption(context)
+                            com.renyxin.localalbum.data.worker.ScanServiceController
+                                .clearEnhancementProgress(context)
+                            val container = (context as? com.renyxin.localalbum.LocalAlbumApplication)?.container
+                            container?.pluginAnalysisPipeline?.progressManager?.reset()
+                            if (container != null) {
+                                scope.launch {
+                                    container.libraryPipelineCoordinator.onPcOnlyAiModeEnabled()
+                                }
+                            }
                         }
                     }
                 },
@@ -604,8 +717,10 @@ object EditionUiContribution {
 
     private const val PEOPLE_DESTINATION = "people-albums"
     private const val ANALYSIS_PREFERENCES_DESTINATION = "analysis-preferences"
+    private const val LAN_COMPANION_DESTINATION = "lan-companion"
     private val destinationIds = setOf(
         PEOPLE_DESTINATION,
         ANALYSIS_PREFERENCES_DESTINATION,
+        LAN_COMPANION_DESTINATION,
     )
 }

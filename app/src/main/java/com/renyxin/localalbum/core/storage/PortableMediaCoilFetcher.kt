@@ -481,7 +481,13 @@ class PortableMediaCoilFetcher(
             }
             if (!ok) return null
             // Decode thumb first, then promote original temp file into Way 2 only if below 85% watermark.
-            val decoded = runCatching { RobustImageDecode.decodeFileWithExif(tmp, targetPx) }.getOrNull()
+            val decoded = runCatching {
+                if (data.sizeClass == ThumbnailIdentity.SIZE_GRID) {
+                    RobustImageDecode.decodeFileWithExifForCover(tmp, targetPx)
+                } else {
+                    RobustImageDecode.decodeFileWithExif(tmp, targetPx)
+                }
+            }.getOrNull()
             runCatching {
                 remoteCache.promoteOriginalFile(
                     extPath = data.filePath,
@@ -511,7 +517,13 @@ class PortableMediaCoilFetcher(
             )
         }
 
-        val decoded = runCatching { RobustImageDecode.decodeFileWithExif(sourceFile, targetPx) }.getOrNull()
+        val decoded = runCatching {
+            if (data.sizeClass == ThumbnailIdentity.SIZE_GRID) {
+                RobustImageDecode.decodeFileWithExifForCover(sourceFile, targetPx)
+            } else {
+                RobustImageDecode.decodeFileWithExif(sourceFile, targetPx)
+            }
+        }.getOrNull()
             ?: return null
         val scaled = RemoteThumbExtractor.scaleBitmapToTarget(decoded, targetPx, cropSquare = data.sizeClass == ThumbnailIdentity.SIZE_GRID)
         val bytes = try {

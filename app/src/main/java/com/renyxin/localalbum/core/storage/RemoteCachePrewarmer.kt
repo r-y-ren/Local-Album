@@ -629,7 +629,7 @@ class RemoteCachePrewarmer(
         val cachedOrig = remoteCacheManager.getCachedOriginal(item.filePath, interactive = false)
         if (cachedOrig != null && cachedOrig.isFile && cachedOrig.length() > 0L) {
             val localWebp = runCatching {
-                val decoded = RobustImageDecode.decodeFileWithExif(cachedOrig, ThumbnailSpec.GRID_PX)
+                val decoded = RobustImageDecode.decodeFileWithExifForCover(cachedOrig, ThumbnailSpec.GRID_PX)
                     ?: return@runCatching null
                 val scaled = RemoteThumbExtractor.scaleBitmapToTarget(decoded, ThumbnailSpec.GRID_PX, cropSquare = true)
                 try {
@@ -687,7 +687,7 @@ class RemoteCachePrewarmer(
                 return false
             }
             val decoded = runCatching {
-                RobustImageDecode.decodeFileWithExif(tmp, ThumbnailSpec.GRID_PX)
+                RobustImageDecode.decodeFileWithExifForCover(tmp, ThumbnailSpec.GRID_PX)
             }.getOrNull()
             // Promote to Way 2 only when unmetered/USB and strictly under the 85% watermark.
             if (backend.channel != StorageChannel.SMB || isUnmeteredNetwork()) {

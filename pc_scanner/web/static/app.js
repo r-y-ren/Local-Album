@@ -88,6 +88,8 @@ const state = {
   pollTimer: null,
   serviceShuttingDown: false,
   serviceStopped: false,
+  shutdownForceTimer: null,
+  shutdownCanForce: false,
   fsModal: {
     targetId: "",
     mode: "dir",
@@ -153,8 +155,9 @@ function formatDeviceShort(dev) {
 
 async function apiJson(url, options = {}) {
   const resp = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    cache: "no-store",
     ...options,
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
@@ -1157,7 +1160,11 @@ function syncProgressUi(data) {
   fill.className = "progress-fill";
   if (miniFill) miniFill.className = "progress-fill";
 
-  if (activeRunning) {
+  if (data.shuttingDown || state.serviceShuttingDown) {
+    badge.classList.add("badge-idle");
+    badge.textContent = "正在关闭…";
+    navProg.hidden = true;
+  } else if (activeRunning) {
     badge.classList.add("badge-running");
     badge.textContent = source === "lan" ? `手机升级 ${activePct}%` : `扫描中 ${activePct}%`;
     navProg.hidden = false;
@@ -1427,15 +1434,24 @@ function renderProgress(data) {
 
 function scheduleNextPoll(fast) {
   if (state.pollTimer) clearTimeout(state.pollTimer);
-  const delay = fast ? 700 : 2400;
+  const delay = state.serviceShuttingDown ? 400 : fast ? 700 : 2400;
   state.pollTimer = setTimeout(pollProgress, delay);
 }
 
 async function pollProgress() {
   if (state.serviceStopped) return;
   const dot = el("sse-indicator");
+  let controller = null;
+  let timeoutId = null;
   try {
-    const data = await apiJson("/api/console/progress");
+    const fetchOpts = {};
+    if (state.serviceShuttingDown && typeof AbortController === "function") {
+      controller = new AbortController();
+      fetchOpts.signal = controller.signal;
+      timeoutId = setTimeout(() => controller.abort(), 2500);
+    }
+    const data = await apiJson("/api/console/progress", fetchOpts);
+    if (timeoutId) clearTimeout(timeoutId);
     if (state.serviceStopped) return;
     if (dot) {
       dot.textContent = data.shuttingDown ? "正在关闭…" : "服务在线";
@@ -1450,6 +1466,7 @@ async function pollProgress() {
     }
     renderProgress(data);
   } catch (_) {
+    if (timeoutId) clearTimeout(timeoutId);
     if (state.serviceShuttingDown) {
       markServiceStopped();
       return;
@@ -1506,8 +1523,13 @@ function openShutdownModal() {
   if (confirmFoot) confirmFoot.hidden = false;
   if (doneFoot) doneFoot.hidden = true;
   if (confirmBtn) {
-    confirmBtn.disabled = Boolean(state.serviceShuttingDown);
-    confirmBtn.textContent = state.serviceShuttingDown ? "正在关闭…" : "确认关闭服务";
+    if (state.serviceShuttingDown && state.shutdownCanForce) {
+      confirmBtn.disabled = false;
+      confirmBtn.textContent = "强制立即关闭";
+    } else {
+      confirmBtn.disabled = Boolean(state.serviceShuttingDown);
+      confirmBtn.textContent = state.serviceShuttingDown ? "正在关闭…" : "确认关闭服务";
+    }
   }
   modal.hidden = false;
 }
@@ -1521,9 +1543,14 @@ function closeShutdownModal() {
 function markServiceStopped() {
   state.serviceStopped = true;
   state.serviceShuttingDown = false;
+  state.shutdownCanForce = false;
   if (state.pollTimer) {
     clearTimeout(state.pollTimer);
     state.pollTimer = null;
+  }
+  if (state.shutdownForceTimer) {
+    clearTimeout(state.shutdownForceTimer);
+    state.shutdownForceTimer = null;
   }
 
   const dot = el("sse-indicator");
@@ -1573,14 +1600,29 @@ async function confirmShutdownService() {
   const shutBtn = el("shutdown-service-btn");
   const shutLbl = el("shutdown-btn-label");
   const msgEl = el("shutdown-modal-msg");
+  const force = Boolean(state.serviceShuttingDown && state.shutdownCanForce);
   if (confirmBtn) {
     confirmBtn.disabled = true;
-    confirmBtn.textContent = "正在关闭…";
+    confirmBtn.textContent = force ? "正在强制关闭…" : "正在关闭…";
   }
   if (cancelBtn) cancelBtn.disabled = true;
 
   try {
-    const res = await apiJson("/api/console/shutdown", { method: "POST", body: "{}" });
+    const res = await apiJson("/api/console/shutdown", {
+      method: "POST",
+      body: JSON.stringify(force ? { force: true, delaySeconds: 0.05 } : {}),
+    });
+    if (res && res.handlerConfigured === false) {
+      if (confirmBtn) {
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = "确认关闭服务";
+      }
+      if (cancelBtn) cancelBtn.disabled = false;
+      const warnMsg = "当前运行模式未挂载关闭回调，请在启动终端按 Ctrl+C 停止服务。";
+      if (msgEl) msgEl.textContent = warnMsg;
+      showToast(warnMsg, true);
+      return;
+    }
     state.serviceShuttingDown = true;
     if (cancelBtn) cancelBtn.disabled = false;
     if (shutBtn) shutBtn.disabled = true;
@@ -1590,22 +1632,43 @@ async function confirmShutdownService() {
       badge.className = "badge badge-idle";
       badge.textContent = "正在关闭…";
     }
-    if (res.waitingForScanSave) {
+    if (force) {
+      if (msgEl) msgEl.textContent = "已发送强制关闭指令，正在立即退出进程…";
+      showToast("正在强制关闭电脑伴侣服务…");
+    } else if (res.waitingForScanSave) {
       if (msgEl) msgEl.textContent = "已请求关闭，正在等待当前扫描保存快照并安全退出，请稍候…";
       showToast("已请求关闭，正在暂停扫描并保存快照…");
     } else {
       if (msgEl) msgEl.textContent = "正在安全退出服务并释放端口…";
       showToast("正在安全关闭电脑伴侣服务…");
     }
+    if (state.shutdownForceTimer) {
+      clearTimeout(state.shutdownForceTimer);
+      state.shutdownForceTimer = null;
+    }
+    if (!force) {
+      state.shutdownCanForce = false;
+      state.shutdownForceTimer = setTimeout(() => {
+        if (state.serviceStopped || !state.serviceShuttingDown) return;
+        state.shutdownCanForce = true;
+        if (confirmBtn) {
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = "强制立即关闭";
+        }
+        if (msgEl) {
+          msgEl.textContent = "关闭耗时较长（可能仍在等待任务保存或释放资源），可继续等待或点击「强制立即关闭」。";
+        }
+      }, 4000);
+    }
     if (state.pollTimer) {
       clearTimeout(state.pollTimer);
       state.pollTimer = null;
     }
-    state.pollTimer = setTimeout(pollProgress, 450);
+    state.pollTimer = setTimeout(pollProgress, 350);
   } catch (err) {
     if (confirmBtn) {
       confirmBtn.disabled = false;
-      confirmBtn.textContent = "确认关闭服务";
+      confirmBtn.textContent = force ? "强制立即关闭" : "确认关闭服务";
     }
     if (cancelBtn) cancelBtn.disabled = false;
     showToast(err.message, true);

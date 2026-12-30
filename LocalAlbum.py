@@ -20,6 +20,7 @@ import site
 import socket
 import sys
 import threading
+import time
 import webbrowser
 from pathlib import Path
 from typing import Any, Sequence
@@ -165,16 +166,49 @@ def _load_saved_console_config(config_path: Path) -> dict[str, Any]:
 
 
 def _is_port_available(host: str, port: int) -> bool:
+    if port <= 0:
+        return True
+    if host in ("", "0.0.0.0", "127.0.0.1", "localhost"):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.settimeout(0.05)
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                return False
+        except OSError:
+            pass
+        finally:
+            probe.close()
+
     bind_host = "0.0.0.0" if host in ("", "0.0.0.0") else host
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        elif os.name != "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((bind_host, port))
         return True
     except OSError:
         return False
     finally:
         sock.close()
+
+
+def _arm_hard_exit_watchdog(timeout_seconds: float, exit_code: int = 0) -> None:
+    def _force_exit() -> None:
+        time.sleep(max(0.05, float(timeout_seconds)))
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        os._exit(exit_code)
+
+    threading.Thread(
+        target=_force_exit,
+        name="localalbum-hard-exit-watchdog",
+        daemon=True,
+    ).start()
 
 
 def choose_port(host: str, preferred_port: int, *, explicit: bool) -> int:
@@ -417,7 +451,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n  已停止 LocalAlbum 电脑伴侣。", flush=True)
     finally:
+        _arm_hard_exit_watchdog(10.0, exit_code=0)
         server.stop()
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        logging.shutdown()
+        _arm_hard_exit_watchdog(2.0, exit_code=0)
     return 0
 
 

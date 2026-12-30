@@ -177,18 +177,49 @@ object RobustImageDecode {
     }
 
     /**
+     * 方形封面裁剪专用的方向感知解码（缩略图生成 / 远程兜底）：
+     * 按最短边 ≥ targetPx 采样（保留 pixel-budget 安全保护），避免竖图/截图/长图
+     * 被过采样到远低于 targetPx 后再被居中裁剪强行放大发糊。
+     */
+    fun decodeFileWithExifForCover(file: File, targetPx: Int): Bitmap? {
+        if (!file.isFile) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = powerOfTwoSampleForCover(bounds.outWidth, bounds.outHeight, targetPx)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bitmap = BitmapFactory.decodeFile(file.absolutePath, opts)
+            if (bitmap != null) {
+                return applyExifOrientation(bitmap, file)
+            }
+        }
+        return decodeViaImageDecoder(ImageDecoder.createSource(file), targetPx, cropSquare = true)
+    }
+
+    /**
      * 已校验 fd 解码（缩略图生成）：BitmapFactory 主链沿用单 fd 语义（每次解码前 seek(0)），
      * 并按 EXIF Orientation 转正；ImageDecoder 没有 FileDescriptor 重载，bounds 或解码失败时
      * 兜底按 [canonicalPath] 打开并自动应用 EXIF 方向。
      * 调用方（generateThumbnailSync）在解码后仍做 before/after/path 三重签名校验，
      * 兜底期间文件被替换的情况依旧会被拒绝发布。
      */
-    fun decodeFd(source: RandomAccessFile, canonicalPath: String, targetPx: Int): Bitmap? {
+    fun decodeFd(
+        source: RandomAccessFile,
+        canonicalPath: String,
+        targetPx: Int,
+        cropSquare: Boolean = false,
+    ): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         decodeFdWithDup(source, bounds)
         if (bounds.outWidth > 0 && bounds.outHeight > 0) {
             val opts = BitmapFactory.Options().apply {
-                inSampleSize = powerOfTwoSample(bounds.outWidth, bounds.outHeight, targetPx)
+                inSampleSize = if (cropSquare) {
+                    powerOfTwoSampleForCover(bounds.outWidth, bounds.outHeight, targetPx)
+                } else {
+                    powerOfTwoSample(bounds.outWidth, bounds.outHeight, targetPx)
+                }
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             decodeFdWithDup(source, opts)?.let { decoded ->
@@ -196,7 +227,11 @@ object RobustImageDecode {
             }
         }
         val decoded = runCatching {
-            decodeViaImageDecoder(ImageDecoder.createSource(File(canonicalPath)), targetPx)
+            decodeViaImageDecoder(
+                ImageDecoder.createSource(File(canonicalPath)),
+                targetPx,
+                cropSquare = cropSquare,
+            )
         }.getOrNull()
         source.seek(0L)
         return decoded
@@ -213,12 +248,20 @@ object RobustImageDecode {
     }
 
     /** 16-bit PNG / AVIF / 10-bit HEIC 等编码：BitmapFactory 拒绝，ImageDecoder 兜底。 */
-    private fun decodeViaImageDecoder(imageSource: ImageDecoder.Source, maxDim: Int): Bitmap? =
+    private fun decodeViaImageDecoder(
+        imageSource: ImageDecoder.Source,
+        maxDim: Int,
+        cropSquare: Boolean = false,
+    ): Bitmap? =
         runCatching {
             val decoded = ImageDecoder.decodeBitmap(imageSource) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 decoder.setTargetSampleSize(
-                    powerOfTwoSample(info.size.width, info.size.height, maxDim),
+                    if (cropSquare) {
+                        powerOfTwoSampleForCover(info.size.width, info.size.height, maxDim)
+                    } else {
+                        powerOfTwoSample(info.size.width, info.size.height, maxDim)
+                    },
                 )
             }
             decoded.asArgb8888()
@@ -229,6 +272,25 @@ object RobustImageDecode {
         val converted = copy(Bitmap.Config.ARGB_8888, false) ?: return this
         if (converted !== this && !isRecycled) recycle()
         return converted
+    }
+
+    internal fun powerOfTwoSampleForCover(
+        width: Int,
+        height: Int,
+        targetPx: Int,
+        maxDecodedPixels: Long = 4_000_000L,
+    ): Int {
+        if (width <= 0 || height <= 0 || targetPx <= 0) return 1
+        val minSide = minOf(width, height)
+        var sample = 1
+        while (minSide / (sample * 2) >= targetPx) {
+            sample *= 2
+        }
+        // Pixel-budget safety guard for extreme strips (e.g. 1080×80000 long screenshots)
+        while ((width.toLong() / sample) * (height.toLong() / sample) > maxDecodedPixels && sample < 64) {
+            sample *= 2
+        }
+        return sample
     }
 
     private fun powerOfTwoSample(width: Int, height: Int, maxDim: Int): Int {

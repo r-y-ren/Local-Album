@@ -11,6 +11,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -83,6 +85,7 @@ object ParallelFileProcessor {
             val results = ArrayList<FileResult<T>>(total)
             var index = 0
             while (index < total) {
+                currentCoroutineContext().ensureActive()
                 EnhancementResourceGate.checkAutomaticPreemption()
                 val decision = ThermalGuard.checkAndApplyBeforeWave()
                 val effectiveWaveSize = ThermalGuard
@@ -93,6 +96,7 @@ object ParallelFileProcessor {
                 val waveResults = pathsInWave.map { path ->
                     async(dispatcher) {
                         semaphore.withPermit {
+                            currentCoroutineContext().ensureActive()
                             // 文件存在性预检（IO 轻操作，不占推理配额意义不大但避免无谓推理）
                             if (!File(path).exists()) {
                                 val done = processed.incrementAndGet()
@@ -107,6 +111,7 @@ object ParallelFileProcessor {
                                     ) {
                                         process(path)
                                     }
+                                    currentCoroutineContext().ensureActive()
                                     val done = processed.incrementAndGet()
                                     enhancedCallback(done, total, path, FileProcessingStatus.COMPLETED)
                                     FileResult(path, success = true, value = value)

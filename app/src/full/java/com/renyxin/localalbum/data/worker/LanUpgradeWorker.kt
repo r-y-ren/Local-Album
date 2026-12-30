@@ -328,7 +328,7 @@ class LanUpgradeWorker(
                         else -> "completed"
                     }
                     val endLabel = when {
-                        isStopped -> "手机端已取消升级（已完成 $finalDone/$finalTotal）"
+                        isStopped -> "手机端已暂停升级（已完成 $finalDone/$finalTotal，已保存断点）"
                         summary.totalAttempted == 0 && completedOffset == 0 ->
                             "本机暂无待升级的媒体文件$compWarn"
                         else -> "手机端 AI 升级已完成（$finalDone/$finalTotal）$compWarn"
@@ -394,7 +394,7 @@ class LanUpgradeWorker(
                             put("phase", "cancelled")
                             put("status", "cancelled")
                             put("deviceName", deviceName)
-                            put("phaseLabel", "手机端已取消升级")
+                            put("phaseLabel", "手机端已暂停升级（已保存断点）")
                         },
                     )
                 }
@@ -473,7 +473,12 @@ class LanUpgradeWorker(
         }
 
         fun cancel(context: Context) {
-            WorkManager.getInstance(context.applicationContext).cancelUniqueWork(UNIQUE_WORK_NAME)
+            val app = context.applicationContext
+            runCatching {
+                ((app as? LocalAlbumApplication)?.container?.editionMediaUpgradeSupport as? LanMediaUpgradeClient)
+                    ?.abortActiveRequests()
+            }
+            WorkManager.getInstance(app).cancelUniqueWork(UNIQUE_WORK_NAME)
         }
         private const val MAX_RETRY_ATTEMPTS = 3
         private const val PREFS_NAME = "lan_upgrade_prefs"

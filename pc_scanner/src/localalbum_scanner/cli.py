@@ -2761,7 +2761,8 @@ def main(
                 from localalbum_scanner.tray import SystemTrayController, TrayConfig
 
                 tray_ctrl = SystemTrayController(
-                    TrayConfig(console_url=server.base_url + "/")
+                    TrayConfig(console_url=server.base_url + "/"),
+                    on_quit=stop_event.set,
                 )
                 tray_ref.append(tray_ctrl)
                 tray_ctrl.run()
@@ -2771,9 +2772,28 @@ def main(
         except KeyboardInterrupt:
             pass
         finally:
+            def _cli_hard_exit(delay: float) -> None:
+                def _run() -> None:
+                    time.sleep(delay)
+                    for stream in (sys.stdout, sys.stderr):
+                        try:
+                            stream.flush()
+                        except Exception:
+                            pass
+                    os._exit(0)
+
+                threading.Thread(
+                    target=_run,
+                    name="localalbum-cli-hard-exit",
+                    daemon=True,
+                ).start()
+
+            _cli_hard_exit(10.0)
             if tray_ctrl is not None:
                 tray_ctrl.stop()
             server.stop()
+            logging.shutdown()
+            _cli_hard_exit(2.0)
         return 0
 
     if args.command == "adb-reverse":

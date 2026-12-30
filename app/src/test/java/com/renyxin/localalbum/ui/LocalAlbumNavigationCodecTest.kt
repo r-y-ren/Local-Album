@@ -32,4 +32,21 @@ class LocalAlbumNavigationCodecTest {
         assertEquals("tag-detail:42", navigationStateKey(Screen.TagDetail(42L, "旅行")))
         assertEquals("smart-tag-detail:AIGC", navigationStateKey(Screen.SmartTagDetail("AIGC")))
     }
+
+    @Test
+    fun encodeAndDecode_settingsSubpages_roundTrip_andUniqueKeys() {
+        val destinations = listOf(
+            Screen.SettingsLocalLibrary to "settings-local-library",
+            Screen.SettingsExternalStorage to "settings-external-storage",
+            Screen.SettingsRemoteCache to "settings-remote-cache",
+            Screen.SettingsBackupRestore to "settings-backup-restore",
+            Screen.Edition("lan-companion") to "edition:lan-companion",
+        )
+        destinations.forEach { (screen, expectedKey) ->
+            val encoded = encodeScreen(screen)
+            assertNotNull("Expected non-null encoding for $screen", encoded)
+            assertEquals(screen, decodeScreen(encoded!!))
+            assertEquals(expectedKey, navigationStateKey(screen))
+        }
+    }
 }

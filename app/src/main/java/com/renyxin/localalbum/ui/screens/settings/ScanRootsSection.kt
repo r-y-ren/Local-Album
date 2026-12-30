@@ -671,19 +671,12 @@ internal fun ExternalVolumesSection(
                 onCheckedChange = settingsViewModel::setClearThumbsOnDisconnectDefault,
             )
         }
-
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-        RemoteCacheSettingsCard(
-            externalPrefs = externalPrefs,
-            settingsViewModel = settingsViewModel,
-        )
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RemoteCacheSettingsCard(
+internal fun RemoteCacheSettingsSection(
     externalPrefs: ExternalVolumePreferencesSnapshot,
     settingsViewModel: SettingsViewModel,
 ) {
@@ -704,20 +697,14 @@ private fun RemoteCacheSettingsCard(
         settingsViewModel.refreshRemoteCacheUsage()
     }
 
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = RoundedCornerShape(LocalAlbumRadius.Card),
-        modifier = Modifier.fillMaxWidth(),
+    SectionCard(
+        verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
     ) {
-        Column(
-            modifier = Modifier.padding(LocalAlbumSpacing.Medium),
-            verticalArrangement = Arrangement.spacedBy(LocalAlbumSpacing.Small),
-        ) {
-            Text(
-                text = "远程缓存与离线预览",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-            )
+        Text(
+            text = "远程缓存与离线预览",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+        )
             Text(
                 text = "已用 ${formatCacheBytes(usage.totalUsedBytes)} / 有效上限 ${formatCacheBytes(budget.effectiveTotalBytes)}" +
                     "（设定 ${formatCacheBytes(budget.userMaxBytes)}）",
@@ -1008,7 +995,6 @@ private fun RemoteCacheSettingsCard(
             }
         }
     }
-}
 
 private fun formatPrewarmByteRate(bytesPerSec: Long): String = when {
     bytesPerSec >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
@@ -1052,7 +1038,7 @@ private fun formatGibInput(bytes: Long): String {
     else String.format(Locale.US, "%.2f", gb).trimEnd('0').trimEnd('.')
 }
 
-private fun formatCacheBytes(bytes: Long): String {
+internal fun formatCacheBytes(bytes: Long): String {
     val safe = bytes.coerceAtLeast(0L)
     val mib = safe.toDouble() / (1024.0 * 1024.0)
     val gib = mib / 1024.0

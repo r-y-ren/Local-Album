@@ -579,6 +579,17 @@ class AppContainer(context: Context) {
         startScanProgressNotification()
         // Phase 1: 订阅管道整体状态，维护「中断待续跑」标志
         startAnalysisResumeFlagTracking()
+        // 启动时同步 DataStore 中的「仅由电脑执行 AI 识别」开关到 SharedPreferences，
+        // 确保冷启动自动扫描/重建也能立即读取到最新值。
+        startPcOnlyAiModeSync()
+    }
+
+    private fun startPcOnlyAiModeSync() {
+        appScope.launch {
+            externalVolumePreferencesStore.pcOnlyAiMode.collect { enabled ->
+                AnalysisResumePrefs.setPcOnlyAiMode(appContext, enabled)
+            }
+        }
     }
 
     /**

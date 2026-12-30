@@ -1,6 +1,11 @@
 package com.renyxin.localalbum.data.worker
 
 import android.content.Context
+import android.content.SharedPreferences
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 /**
  * 核心扫描的用户暂停标记。
@@ -19,11 +24,23 @@ object CoreScanPausePrefs {
         preferences(context)
             .edit()
             .putBoolean(KEY_REQUESTED, requested)
-            .apply()
+            .commit()
     }
 
     fun isRequested(context: Context): Boolean =
         preferences(context).getBoolean(KEY_REQUESTED, false)
+
+    fun observeRequested(context: Context): Flow<Boolean> = callbackFlow {
+        val prefs = preferences(context)
+        trySend(prefs.getBoolean(KEY_REQUESTED, false))
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { sp, changedKey ->
+            if (changedKey == KEY_REQUESTED || changedKey == null) {
+                trySend(sp.getBoolean(KEY_REQUESTED, false))
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.distinctUntilChanged()
 
     private fun preferences(context: Context) = context.applicationContext
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

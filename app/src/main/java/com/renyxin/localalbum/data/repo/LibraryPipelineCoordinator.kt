@@ -1020,6 +1020,27 @@ class LibraryPipelineCoordinator(
         val analysisDao = database.analysisTaskDao()
         val outboxDao = database.enhancementOutboxDao()
 
+        if (AnalysisResumePrefs.isPcOnlyAiMode(context)) {
+            val now = System.currentTimeMillis()
+            database.withTransaction {
+                outboxDao.completeForScan(scanId, now)
+                analysisDao.supersedeUnclaimableForScan(
+                    scanId = scanId,
+                    claimableScopes = emptyList(),
+                    reason = PC_ONLY_AI_SKIPPED_REASON,
+                    now = now,
+                )
+            }
+            finishAnalysisIfIdleLocked(scanId)
+            return
+        }
+
+        if (AnalysisResumePrefs.isUserPaused(context) ||
+            com.renyxin.localalbum.data.worker.CoreScanPausePrefs.isRequested(context)
+        ) {
+            return
+        }
+
         if (stage == LibraryPipelineStage.INITIAL_ANALYSIS ||
             stage == LibraryPipelineStage.REBUILD_ANALYSIS
         ) {
@@ -1095,12 +1116,24 @@ class LibraryPipelineCoordinator(
         if (scanId != expectedScanId) return
         val analysisDao = database.analysisTaskDao()
         val outboxDao = database.enhancementOutboxDao()
-        if (outboxDao.countActiveForScan(scanId) > 0) {
+        val pcOnlyAi = AnalysisResumePrefs.isPcOnlyAiMode(context)
+        if (pcOnlyAi) {
+            val now = System.currentTimeMillis()
+            database.withTransaction {
+                outboxDao.completeForScan(scanId, now)
+                analysisDao.supersedeUnclaimableForScan(
+                    scanId = scanId,
+                    claimableScopes = emptyList(),
+                    reason = PC_ONLY_AI_SKIPPED_REASON,
+                    now = now,
+                )
+            }
+        } else if (outboxDao.countActiveForScan(scanId) > 0) {
             recordWakePlanLocked(PipelineWakePlan(handoffWorker = true))
             return
         }
-        val superseded = convergeUnclaimableScanTasksLocked(scanId)
-        if (superseded > 0) {
+        val superseded = if (pcOnlyAi) 0 else convergeUnclaimableScanTasksLocked(scanId)
+        if (superseded > 0 || pcOnlyAi) {
             updateAnalysisProgressLocked(scanId, state.candidateGeneration, stage)
         }
         if (analysisDao.countActiveForScan(scanId) > 0) return
@@ -1119,8 +1152,8 @@ class LibraryPipelineCoordinator(
             dao.finishAnalysis(scanId, state.candidateGeneration, failures) == 1
         }
         if (finished) {
-            // 语义索引与场景分析完成后自动排队刷新语义主题聚类（Lite 下为 no-op）
-            if (com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_SEMANTIC in analysisPipeline().requiredStageIds) {
+            // 语义索引与场景分析完成后自动排队刷新语义主题聚类（Lite 或仅电脑 AI 模式下跳过）
+            if (!pcOnlyAi && com.renyxin.localalbum.core.pipeline.AnalysisStage.STAGE_SEMANTIC in analysisPipeline().requiredStageIds) {
                 recordWakePlanLocked(PipelineWakePlan(semanticClusterMaintenance = true))
             }
             val pipelineAdvanced = startQueuedWorkIfIdleLocked()
@@ -1156,6 +1189,28 @@ class LibraryPipelineCoordinator(
     }
 
     /**
+     * When the user enables "仅由电脑执行 AI 识别" while an automatic analysis stage is active,
+     * drain its outbox/pending scan tasks and converge straight to READY so the phone stops local AI.
+     */
+    suspend fun onPcOnlyAiModeEnabled() = withLockAndDispatch {
+        val state = dao.get() ?: return@withLockAndDispatch
+        val stage = LibraryPipelineStage.fromPersisted(state.stage)
+        val scanId = state.activeRunId ?: return@withLockAndDispatch
+        if (!stage.isAnalysis) return@withLockAndDispatch
+        val now = System.currentTimeMillis()
+        database.withTransaction {
+            database.enhancementOutboxDao().completeForScan(scanId, now)
+            database.analysisTaskDao().supersedeUnclaimableForScan(
+                scanId = scanId,
+                claimableScopes = emptyList(),
+                reason = PC_ONLY_AI_SKIPPED_REASON,
+                now = now,
+            )
+        }
+        finishAnalysisIfIdleLocked(scanId)
+    }
+
+    /**
      * Reconciles any active automatic analysis run after a runtime provider switch or fallback.
      * Idle pipeline stages remain an explicit no-op so switching models never starts a scan or
      * auto-enqueues user rebuild work (R3).
@@ -1165,6 +1220,11 @@ class LibraryPipelineCoordinator(
         val stage = LibraryPipelineStage.fromPersisted(state.stage)
         val scanId = state.activeRunId ?: return@withLockAndDispatch
         if (!stage.isAnalysis) return@withLockAndDispatch
+
+        if (AnalysisResumePrefs.isPcOnlyAiMode(context)) {
+            startOrFinishAnalysisLocked(scanId)
+            return@withLockAndDispatch
+        }
 
         val superseded = convergeUnclaimableScanTasksLocked(scanId)
         if (superseded > 0) {
@@ -1378,6 +1438,7 @@ class LibraryPipelineCoordinator(
     companion object {
         private const val TAG = "LibraryPipeline"
         private const val RETIRED_SCAN_SCOPE_REASON = "retired_scan_scope"
+        private const val PC_ONLY_AI_SKIPPED_REASON = "pc_only_ai_mode"
         // FAILED 与 NEEDS_REBUILD 同为可再启动的空闲终态：扫描重试耗尽后，用户手动扫描/
         // 显式重建/journal 事件仍能重新准入，避免流水线永久卡死（审计 F-P1-1）。
         private val IDLE_ADMISSION_STAGES = setOf(

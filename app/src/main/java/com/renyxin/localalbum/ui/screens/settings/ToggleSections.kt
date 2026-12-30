@@ -15,6 +15,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import com.renyxin.localalbum.ui.SectionCard
 import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
@@ -58,7 +59,9 @@ internal fun ProgressUiToggleSection(
     viewModel: SettingsViewModel,
     showPeopleAlbums: Boolean = true,
 ) {
-    SectionCard {
+    SectionCard(
+        modifier = Modifier.testTag("section_progress_ui_card"),
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,

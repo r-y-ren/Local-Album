@@ -391,6 +391,9 @@ class WebConsoleService:
         self._lan_activity_provider = lan_activity_provider
         self._on_lan_stats_reset = on_lan_stats_reset
         self._on_shutdown_request = on_shutdown_request
+        self._pre_shutdown_hooks: list[Callable[[], None]] = []
+        self._force_shutdown = threading.Event()
+        self._handler_invoked = threading.Event()
         self._shutdown_requested: bool = False
         self._now_ms_fn = now_ms_fn or (lambda: int(time.time() * 1000))
         self._lock = threading.RLock()
@@ -1366,6 +1369,10 @@ class WebConsoleService:
         with self._lock:
             self._on_shutdown_request = on_shutdown_request
 
+    def add_pre_shutdown_hook(self, hook: Callable[[], None]) -> None:
+        with self._lock:
+            self._pre_shutdown_hooks.append(hook)
+
     def reset_lan_stats(self) -> dict[str, Any]:
         with self._lock:
             cb = self._on_lan_stats_reset
@@ -1659,41 +1666,76 @@ class WebConsoleService:
         worker.start()
         return initial_snapshot
 
-    def request_shutdown(self, *, delay_seconds: float = 0.25) -> dict[str, Any]:
+    def request_shutdown(
+        self,
+        *,
+        delay_seconds: float = 0.25,
+        force: bool = False,
+        scan_wait_seconds: float = 15.0,
+    ) -> dict[str, Any]:
         """Gracefully pause any active scan, flush HTTP response, and invoke server shutdown."""
         now_ms = self._now_ms()
         eff_delay = max(0.0, min(5.0, float(delay_seconds)))
+        eff_scan_wait = max(0.0, float(scan_wait_seconds))
         with self._lock:
             already_requested = self._shutdown_requested
             self._shutdown_requested = True
-            waiting_for_scan = bool(self._progress.running)
+            waiting_for_scan = bool(self._progress.running) and not force
             handler = self._on_shutdown_request
+            pre_hooks = list(self._pre_shutdown_hooks)
             scan_threads = [t for t in self._scan_threads if t.is_alive()]
-            if waiting_for_scan and self._cancel_event is not None and not self._cancel_event.is_set():
+            if (self._progress.running or force) and self._cancel_event is not None and not self._cancel_event.is_set():
                 self._cancel_event.set()
-                self._progress.pause_requested = True
-                self._progress.recent_events.append(
-                    {
-                        "atMs": now_ms,
-                        "stage": self._progress.current_stage or "scan",
-                        "text": "已请求关闭服务，正在安全保存已扫描进度并退出…",
-                    }
-                )
-                if len(self._progress.recent_events) > 24:
-                    del self._progress.recent_events[:-24]
-                self._progress.updated_at_ms = now_ms
+                if self._progress.running:
+                    self._progress.pause_requested = True
+                    self._progress.recent_events.append(
+                        {
+                            "atMs": now_ms,
+                            "stage": self._progress.current_stage or "scan",
+                            "text": (
+                                "已请求强制立即关闭服务，正在退出…"
+                                if force
+                                else "已请求关闭服务，正在安全保存已扫描进度并退出…"
+                            ),
+                        }
+                    )
+                    if len(self._progress.recent_events) > 24:
+                        del self._progress.recent_events[:-24]
+                    self._progress.updated_at_ms = now_ms
+
+        if force:
+            self._force_shutdown.set()
+
+        for hook in pre_hooks:
+            try:
+                hook()
+            except Exception:
+                logger.exception("Web console pre-shutdown hook raised an error")
+
+        def _invoke_handler_once() -> None:
+            if handler is None or self._handler_invoked.is_set():
+                return
+            self._handler_invoked.set()
+            try:
+                handler()
+            except Exception:
+                logger.exception("Web console shutdown callback raised an error")
 
         if not already_requested and handler is not None:
 
             def _deferred_shutdown() -> None:
                 if eff_delay > 0.0:
-                    time.sleep(eff_delay)
+                    self._force_shutdown.wait(timeout=eff_delay)
+                deadline = time.monotonic() + eff_scan_wait
                 for t in scan_threads:
-                    t.join(timeout=60.0)
-                try:
-                    handler()
-                except Exception:
-                    logger.exception("Web console shutdown callback raised an error")
+                    while t.is_alive() and not self._force_shutdown.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            break
+                        t.join(timeout=min(0.1, remaining))
+                    if self._force_shutdown.is_set():
+                        break
+                _invoke_handler_once()
 
             stopper = threading.Thread(
                 target=_deferred_shutdown,
@@ -1701,6 +1743,17 @@ class WebConsoleService:
                 daemon=True,
             )
             stopper.start()
+        elif already_requested and force and handler is not None and not self._handler_invoked.is_set():
+
+            def _force_stopper() -> None:
+                time.sleep(min(eff_delay, 0.1))
+                _invoke_handler_once()
+
+            threading.Thread(
+                target=_force_stopper,
+                name="localalbum-console-force-shutdown",
+                daemon=True,
+            ).start()
 
         return {
             "ok": True,
@@ -1708,10 +1761,15 @@ class WebConsoleService:
             "alreadyRequested": already_requested,
             "waitingForScanSave": waiting_for_scan,
             "handlerConfigured": handler is not None,
+            "forced": bool(force),
             "message": (
-                "正在安全保存已扫描进度并关闭服务…"
-                if waiting_for_scan
-                else "正在安全关闭电脑伴侣服务…"
+                "正在强制立即关闭电脑伴侣服务…"
+                if force
+                else (
+                    "正在安全保存已扫描进度并关闭服务…"
+                    if waiting_for_scan
+                    else "正在安全关闭电脑伴侣服务…"
+                )
             ),
         }
 
@@ -1786,12 +1844,20 @@ def register_console_routes(router: ServiceRouter, service: WebConsoleService) -
 
     def handle_index(_: ServiceRequest) -> ServiceResponse:
         data, mime = service.read_static_file("index.html")
-        return ServiceResponse.bytes_response(data, content_type=mime)
+        return ServiceResponse.bytes_response(
+            data,
+            content_type=mime,
+            headers={"cache-control": "no-cache, must-revalidate"},
+        )
 
     def handle_static(req: ServiceRequest) -> ServiceResponse:
         filename = req.path_params.get("filename", "")
         data, mime = service.read_static_file(filename)
-        return ServiceResponse.bytes_response(data, content_type=mime)
+        return ServiceResponse.bytes_response(
+            data,
+            content_type=mime,
+            headers={"cache-control": "no-cache, must-revalidate"},
+        )
 
     def handle_get_libraries(_: ServiceRequest) -> ServiceResponse:
         return ServiceResponse.json_response(service.list_libraries())
@@ -1887,12 +1953,21 @@ def register_console_routes(router: ServiceRouter, service: WebConsoleService) -
     def handle_post_shutdown(req: ServiceRequest) -> ServiceResponse:
         body = req.json() if req.body else {}
         delay = 0.25
-        if isinstance(body, Mapping) and body.get("delaySeconds") is not None:
-            delay = max(0.0, min(5.0, float(body["delaySeconds"])))
-        return ServiceResponse.json_response(service.request_shutdown(delay_seconds=delay))
+        force = False
+        if isinstance(body, Mapping):
+            if body.get("delaySeconds") is not None:
+                delay = max(0.0, min(5.0, float(body["delaySeconds"])))
+            force = bool(body.get("force", False))
+        return ServiceResponse.json_response(
+            service.request_shutdown(delay_seconds=delay, force=force),
+            headers={"cache-control": "no-store"},
+        )
 
     def handle_get_progress(_: ServiceRequest) -> ServiceResponse:
-        return ServiceResponse.json_response(service.get_progress())
+        return ServiceResponse.json_response(
+            service.get_progress(),
+            headers={"cache-control": "no-store"},
+        )
 
     def handle_get_events(_: ServiceRequest) -> ServiceResponse:
         payload = json.dumps(service.get_progress(), ensure_ascii=False)
@@ -1959,6 +2034,7 @@ def create_combined_router(
         provider=lan_svc.get_activity_snapshot,
         on_reset=lan_svc.reset_activity_stats,
     )
+    console_svc.add_pre_shutdown_hook(lan_svc.mark_shutting_down)
     router = ServiceRouter()
     register_lan_routes(router, lan_svc)
     register_console_routes(router, console_svc)
@@ -2167,15 +2243,18 @@ def register_console_fastapi_routes(app: Any, service: WebConsoleService) -> Non
     @app.post("/api/console/shutdown")
     async def post_shutdown(request: Request) -> dict[str, Any]:
         delay = 0.25
+        force = False
         raw_body = await request.body()
         if raw_body:
             try:
                 body = json.loads(raw_body.decode("utf-8"))
-                if isinstance(body, Mapping) and body.get("delaySeconds") is not None:
-                    delay = max(0.0, min(5.0, float(body["delaySeconds"])))
+                if isinstance(body, Mapping):
+                    if body.get("delaySeconds") is not None:
+                        delay = max(0.0, min(5.0, float(body["delaySeconds"])))
+                    force = bool(body.get("force", False))
             except Exception:
                 pass
-        return service.request_shutdown(delay_seconds=delay)
+        return service.request_shutdown(delay_seconds=delay, force=force)
 
     @app.get("/api/console/network")
     async def get_network(request: Request) -> dict[str, Any]:
@@ -2247,6 +2326,7 @@ def create_combined_fastapi_app(
         provider=lan_svc.get_activity_snapshot,
         on_reset=lan_svc.reset_activity_stats,
     )
+    console_svc.add_pre_shutdown_hook(lan_svc.mark_shutting_down)
 
     @asynccontextmanager
     async def _lifespan(_: Any):

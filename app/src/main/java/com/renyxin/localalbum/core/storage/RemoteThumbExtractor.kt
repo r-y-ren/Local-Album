@@ -18,7 +18,7 @@ import kotlinx.coroutines.CancellationException
  */
 object RemoteThumbExtractor {
     private const val EXIF_HEAD_BYTES = 128 * 1024
-    private const val MIN_EXIF_THUMB_DIM_PX = 96
+    private const val MIN_EXIF_THUMB_DIM_PX = 240
     private const val WEBP_QUALITY = 80
     private val JPEG_EXTS = setOf("jpg", "jpeg", "jpe")
 

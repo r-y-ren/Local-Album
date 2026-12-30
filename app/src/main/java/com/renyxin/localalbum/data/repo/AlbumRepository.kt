@@ -1137,7 +1137,9 @@ class AlbumRepository(
         // 用户显式发起扫描等同解除暂停（"继续扫描"的主路径之外的第二入口）
         appContext?.let { context ->
             com.renyxin.localalbum.data.worker.CoreScanPausePrefs.setRequested(context, false)
+            AnalysisResumePrefs.setUserPaused(context, false)
         }
+        database?.scanRunDao()?.resumeUserPausedEnhancements()
         val coordinator = libraryPipelineCoordinator ?: return@withContext false
         val pipeline = coordinator.ensureState()
         if (!pipeline.hasPublishedBaseline) {
@@ -1192,7 +1194,17 @@ class AlbumRepository(
 
     /** Only this explicit action is allowed to request a complete root traversal. */
     suspend fun requestFullRebuild() = withContext(Dispatchers.IO) {
+        appContext?.let { context ->
+            com.renyxin.localalbum.data.worker.CoreScanPausePrefs.setRequested(context, false)
+            AnalysisResumePrefs.setUserPaused(context, false)
+        }
+        database?.scanRunDao()?.resumeUserPausedEnhancements()
         libraryPipelineCoordinator?.requestExplicitRebuild()
+    }
+
+    /** 切换为「仅由电脑执行 AI 识别」时立即收敛在途手机端自动分析阶段。 */
+    suspend fun onPcOnlyAiModeEnabled() = withContext(Dispatchers.IO) {
+        libraryPipelineCoordinator?.onPcOnlyAiModeEnabled()
     }
 
     suspend fun retryFailedThumbnails(): FailedTaskRetryResult = withContext(Dispatchers.IO) {
@@ -1520,6 +1532,7 @@ class AlbumRepository(
             com.renyxin.localalbum.data.worker.CoreScanPausePrefs.setRequested(context, false)
             AnalysisResumePrefs.resumeUserWork(context)
         }
+        database?.scanRunDao()?.resumeUserPausedEnhancements()
         libraryPipelineCoordinator?.wake()
     }
 

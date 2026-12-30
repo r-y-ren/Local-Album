@@ -4,6 +4,7 @@ import androidx.paging.PagingSource
 import androidx.room.Dao
 import androidx.room.Query
 import androidx.room.Transaction
+import com.renyxin.localalbum.core.thumbnail.ThumbnailIdentity
 import com.renyxin.localalbum.data.db.entity.HomeMediaSnapshotEntity
 
 /** Publication boundary for the stable home timeline. */
@@ -66,7 +67,7 @@ abstract class HomeMediaSnapshotDao {
              ON cache.filePath = media.filePath
             AND cache.mediaType = media.mediaType
             AND cache.sizeClass = 'grid'
-            AND cache.formatVersion = 5
+            AND cache.formatVersion = ${ThumbnailIdentity.CURRENT_FORMAT_VERSION}
             AND cache.sourceVersion = 'sv1|m=' || media.modifiedAtMs || '|s=' ||
                 media.fileSize || '|f=' || COALESCE(LOWER(media.fingerprintHead),'-')
             AND cache.path = media.thumbnailPath
@@ -117,7 +118,7 @@ abstract class HomeMediaSnapshotDao {
              ON cache.filePath = media.filePath
             AND cache.mediaType = media.mediaType
             AND cache.sizeClass = 'grid'
-            AND cache.formatVersion = 5
+            AND cache.formatVersion = ${ThumbnailIdentity.CURRENT_FORMAT_VERSION}
             AND cache.sourceVersion = 'sv1|m=' || media.modifiedAtMs || '|s=' ||
                 media.fileSize || '|f=' || COALESCE(LOWER(media.fingerprintHead),'-')
             AND cache.path = media.thumbnailPath
@@ -153,7 +154,7 @@ abstract class HomeMediaSnapshotDao {
              ON cache.filePath = media.filePath
             AND cache.mediaType = media.mediaType
             AND cache.sizeClass = 'grid'
-            AND cache.formatVersion = 5
+            AND cache.formatVersion = ${ThumbnailIdentity.CURRENT_FORMAT_VERSION}
             AND cache.sourceVersion = 'sv1|m=' || media.modifiedAtMs || '|s=' ||
                 media.fileSize || '|f=' || COALESCE(LOWER(media.fingerprintHead),'-')
             AND cache.path = media.thumbnailPath
@@ -191,7 +192,7 @@ abstract class HomeMediaSnapshotDao {
              ON cache.filePath = media.filePath
             AND cache.mediaType = media.mediaType
             AND cache.sizeClass = 'grid'
-            AND cache.formatVersion = 5
+            AND cache.formatVersion = ${ThumbnailIdentity.CURRENT_FORMAT_VERSION}
             AND cache.sourceVersion = 'sv1|m=' || media.modifiedAtMs || '|s=' ||
                 media.fileSize || '|f=' || COALESCE(LOWER(media.fingerprintHead),'-')
             AND cache.path = media.thumbnailPath
@@ -213,7 +214,7 @@ abstract class HomeMediaSnapshotDao {
            WHERE h.isOnline = 1 AND h.thumbnailState = 'READY' AND NOT EXISTS(
                SELECT 1 FROM thumbnail_cache_entries c
                WHERE c.filePath = h.filePath AND c.mediaType = h.mediaType
-                 AND c.sizeClass = 'grid' AND c.formatVersion = 5
+                 AND c.sizeClass = 'grid' AND c.formatVersion = ${ThumbnailIdentity.CURRENT_FORMAT_VERSION}
                  AND c.path = h.thumbnailPath AND c.state = 'READY'
            )""",
     )

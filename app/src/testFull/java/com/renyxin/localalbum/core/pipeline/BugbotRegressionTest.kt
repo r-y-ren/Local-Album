@@ -150,7 +150,7 @@ class BugbotRegressionTest {
                     mediaType = ThumbnailIdentity.MEDIA_IMAGE,
                     sourceVersion = sourceVersion,
                     sizeClass = ThumbnailIdentity.SIZE_GRID,
-                    formatVersion = 5,
+                    formatVersion = ThumbnailIdentity.CURRENT_FORMAT_VERSION,
                     path = gridThumb.absolutePath,
                     byteSize = 4L,
                     lastAccessAt = 1L,

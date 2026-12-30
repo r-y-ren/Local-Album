@@ -10,7 +10,9 @@ import http.server
 import io
 import json
 import logging
+import os
 import re
+import socket
 import socketserver
 import threading
 import time
@@ -69,6 +71,10 @@ class ResourceNotFoundError(KeyError):
 
 class SessionNotFoundError(ResourceNotFoundError):
     """Maps to HTTP 404 when an upload session is unknown or expired."""
+
+
+class ServiceUnavailableError(RuntimeError):
+    """Maps to HTTP 503 when the service is shutting down."""
 
 
 def _safe_suffix(filename: str | None, default: str = ".bin") -> str:
@@ -305,12 +311,20 @@ class ServiceResponse:
             raise RuntimeError(f"HTTP {self.status_code}: {self.text}")
 
     @classmethod
-    def json_response(cls, payload: Any, status_code: int = 200) -> ServiceResponse:
+    def json_response(
+        cls,
+        payload: Any,
+        status_code: int = 200,
+        headers: Mapping[str, str] | None = None,
+    ) -> ServiceResponse:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        merged = {"content-type": "application/json; charset=utf-8"}
+        if headers:
+            merged.update({str(k).lower(): str(v) for k, v in headers.items()})
         return cls(
             status_code=status_code,
             body=raw,
-            headers={"content-type": "application/json; charset=utf-8"},
+            headers=merged,
         )
 
     @classmethod
@@ -410,6 +424,10 @@ class ServiceRouter:
             except ResourceNotFoundError as exc:
                 return ServiceResponse.json_response(
                     {"detail": sanitize_text(str(exc))}, status_code=404
+                )
+            except ServiceUnavailableError as exc:
+                return ServiceResponse.json_response(
+                    {"detail": sanitize_text(str(exc))}, status_code=503
                 )
             except BadRequestError as exc:
                 return ServiceResponse.json_response(
@@ -527,7 +545,43 @@ class LocalTestClient:
 
 class _ThreadingHttpServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
+
+    def __init__(self, server_address: Any, request_handler_class: Any) -> None:
+        self._sockets_lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
+        super().__init__(server_address, request_handler_class)
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        with self._sockets_lock:
+            self._active_sockets.add(request)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._sockets_lock:
+                self._active_sockets.discard(request)
+
+    def close_active_connections(self) -> None:
+        with self._sockets_lock:
+            sockets = list(self._active_sockets)
+            self._active_sockets.clear()
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 class LanHttpServer:
@@ -548,6 +602,8 @@ class LanHttpServer:
         self._reaper_interval = max(0.05, float(reaper_interval_seconds))
         self._max_request_body_bytes = max(1, int(max_request_body_bytes))
         self._stop_event = threading.Event()
+        self._stopped_lock = threading.Lock()
+        self._stopped = False
         self._server = _ThreadingHttpServer((host, port), self._make_handler())
         self._serve_thread: threading.Thread | None = None
         self._reap_thread: threading.Thread | None = None
@@ -573,25 +629,37 @@ class LanHttpServer:
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 60.0
 
             def log_message(self, format: str, *args: object) -> None:
                 logger.info("http %s", format % args)
 
             def _write_service_response(self, resp: ServiceResponse) -> None:
-                self.send_response(resp.status_code)
-                sent_len = False
-                for k, v in resp.headers.items():
-                    if k.lower() == "content-length":
-                        sent_len = True
-                    self.send_header(k, v)
-                if not sent_len:
-                    self.send_header("Content-Length", str(len(resp.body)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                if resp.body:
-                    self.wfile.write(resp.body)
+                self.close_connection = True
+                try:
+                    self.send_response(resp.status_code)
+                    sent_len = False
+                    for k, v in resp.headers.items():
+                        if k.lower() == "content-length":
+                            sent_len = True
+                        self.send_header(k, v)
+                    if not sent_len:
+                        self.send_header("Content-Length", str(len(resp.body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if resp.body:
+                        self.wfile.write(resp.body)
+                except (
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                    TimeoutError,
+                    OSError,
+                ):
+                    return
 
             def _dispatch(self, method: str) -> None:
+                self.close_connection = True
                 parsed = urllib.parse.urlsplit(self.path)
                 query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
                 len_headers = self.headers.get_all("Content-Length") or []
@@ -635,7 +703,17 @@ class LanHttpServer:
                         return
                 else:
                     content_length = 0
-                body = self.rfile.read(content_length) if content_length > 0 else b""
+                try:
+                    body = self.rfile.read(content_length) if content_length > 0 else b""
+                except (
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                    TimeoutError,
+                    OSError,
+                ):
+                    self.close_connection = True
+                    return
                 headers = {k.lower(): v for k, v in self.headers.items()}
                 resp = router.handle(
                     method,
@@ -687,9 +765,20 @@ class LanHttpServer:
         return self
 
     def stop(self) -> None:
+        with self._stopped_lock:
+            if self._stopped:
+                return
+            self._stopped = True
         self._stop_event.set()
-        self._server.shutdown()
-        self._server.server_close()
+        try:
+            self._server.shutdown()
+        except Exception:
+            pass
+        try:
+            self._server.server_close()
+        except Exception:
+            pass
+        self._server.close_active_connections()
         if self._serve_thread is not None:
             self._serve_thread.join(timeout=5.0)
             self._serve_thread = None
@@ -765,7 +854,15 @@ class LanUpgradeService:
             for space_id, pkg in text_packages.items():
                 self.register_text_package(space_id, pkg)
         self._upload_meta: dict[str, _UploadSessionMeta] = {}
+        self._shutting_down = threading.Event()
         self._activity: dict[str, Any] = self._new_activity_state()
+
+    def mark_shutting_down(self) -> None:
+        self._shutting_down.set()
+
+    @property
+    def shutting_down(self) -> bool:
+        return self._shutting_down.is_set()
 
     @staticmethod
     def _new_activity_state() -> dict[str, Any]:
@@ -1404,6 +1501,8 @@ class LanUpgradeService:
         media_key: str | None = None,
         run_vlm: bool = False,
     ) -> dict[str, Any]:
+        if self._shutting_down.is_set():
+            raise ServiceUnavailableError("PC companion service is shutting down")
         if not image_bytes:
             raise BadRequestError("Uploaded image payload is empty")
 
@@ -1612,6 +1711,8 @@ class LanUpgradeService:
         is_last: bool = False,
         filename: str | None = None,
     ) -> dict[str, Any]:
+        if self._shutting_down.is_set():
+            raise ServiceUnavailableError("PC companion service is shutting down")
         if isinstance(chunk_index, bool) or chunk_index < 0:
             raise BadRequestError(f"chunkIndex must be >= 0, got {chunk_index!r}")
         if offset is not None and (isinstance(offset, bool) or offset < 0):
@@ -1689,6 +1790,8 @@ class LanUpgradeService:
         *,
         media_key: str | None = None,
     ) -> dict[str, Any]:
+        if self._shutting_down.is_set():
+            raise ServiceUnavailableError("PC companion service is shutting down")
         try:
             sid = _validate_session_id(session_id)
         except ValueError as exc:
@@ -2024,6 +2127,8 @@ def register_lan_fastapi_routes(app: Any, service: LanUpgradeService) -> None:
             )
         except ResourceNotFoundError as exc:
             raise HTTPException(status_code=404, detail=sanitize_text(str(exc))) from exc
+        except ServiceUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=sanitize_text(str(exc))) from exc
         except (BadRequestError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=sanitize_text(str(exc))) from exc
 
@@ -2074,6 +2179,8 @@ def register_lan_fastapi_routes(app: Any, service: LanUpgradeService) -> None:
             )
         except ResourceNotFoundError as exc:
             raise HTTPException(status_code=404, detail=sanitize_text(str(exc))) from exc
+        except ServiceUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=sanitize_text(str(exc))) from exc
         except (BadRequestError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=sanitize_text(str(exc))) from exc
 
@@ -2126,6 +2233,8 @@ def register_lan_fastapi_routes(app: Any, service: LanUpgradeService) -> None:
             return service.process_video_session(session_id, media_key=media_key)
         except ResourceNotFoundError as exc:
             raise HTTPException(status_code=404, detail=sanitize_text(str(exc))) from exc
+        except ServiceUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=sanitize_text(str(exc))) from exc
         except (BadRequestError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=sanitize_text(str(exc))) from exc
 

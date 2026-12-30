@@ -221,11 +221,13 @@ class DiscoveryRecommendationCoordinatorTest {
                 entity("/p/2.jpg", quality = 0.7f),
             ),
         )
+        val firstEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
         val firstGate = kotlinx.coroutines.CompletableDeferred<Unit>()
         val callCount = java.util.concurrent.atomic.AtomicInteger(0)
         val slowRetriever = object : VectorTasteRetriever {
             override suspend fun retrieve(request: VectorTasteRequest): VectorTasteResponse {
                 if (callCount.incrementAndGet() == 1) {
+                    firstEntered.complete(Unit)
                     firstGate.await()
                 }
                 return VectorTasteResponse()
@@ -242,12 +244,8 @@ class DiscoveryRecommendationCoordinatorTest {
         val staleJob = launch(kotlinx.coroutines.Dispatchers.Default) {
             coord.refresh(DiscoveryConfig(x = -1f, y = 1f, enableSemanticSearch = true))
         }
-        // Wait until first retrieve enters gate
-        var waited = 0
-        while (callCount.get() < 1 && waited < 100) {
-            kotlinx.coroutines.delay(10L)
-            waited++
-        }
+        // Wait deterministically until first retrieve enters gate (virtual delay in runTest races Dispatchers.Default)
+        firstEntered.await()
         val newerState = coord.refresh(DiscoveryConfig(x = 1f, y = -1f, enableSemanticSearch = true), incrementEpoch = true)
         assertEquals(QuadrantMood.LIBRARY_ROAM, newerState.moodParams.mood)
 

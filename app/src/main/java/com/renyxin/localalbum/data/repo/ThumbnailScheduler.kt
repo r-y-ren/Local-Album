@@ -64,6 +64,9 @@ class ThumbnailScheduler internal constructor(
 
         requests.forEachIndexed { index, request ->
             val item = request.item
+            if (com.renyxin.localalbum.core.storage.MediaLocator.isExternalPath(item.filePath)) {
+                return@forEachIndexed
+            }
             val provisional = ThumbnailIdentity.create(
                 path = item.filePath,
                 mediaType = item.type.name,

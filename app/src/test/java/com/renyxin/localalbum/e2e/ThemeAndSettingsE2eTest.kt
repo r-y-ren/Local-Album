@@ -10,6 +10,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -125,7 +126,8 @@ class ThemeAndSettingsE2eTest {
         composeRule.onNodeWithContentDescription("返回").performClick()
         ComposeE2eUtils.waitUntilText(composeRule, "更多功能").assertIsDisplayed()
 
-        // 2. Add & remove ignore regex rule
+        // 2. Add & remove ignore regex rule inside 本地目录与扫描 subpage
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "本地目录与扫描").performClick()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "忽略规则（正则）").assertIsDisplayed()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "添加规则").assertIsDisplayed()
         ComposeE2eUtils.waitUntilExists(composeRule, hasSetTextAction()).performTextInput("^\\.cache")
@@ -138,6 +140,8 @@ class ThemeAndSettingsE2eTest {
         ComposeE2eUtils.waitUntilCondition(composeRule, description = "ignoreDirNames removes ^\\.cache") {
             "^\\.cache" !in h.readSettingsState().ignoreDirNames
         }
+        composeRule.onNodeWithContentDescription("返回").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "图库与存储").assertIsDisplayed()
 
         // 3. Verify Lite vs Full copy in ProgressUiToggleSection (H16)
         ComposeE2eUtils.waitUntilExists(composeRule, ComposeE2eUtils.hasVerticalScrollAxis())
@@ -167,7 +171,8 @@ class ThemeAndSettingsE2eTest {
         }
         ComposeE2eUtils.selectMainTab(composeRule, "设置")
 
-        // 5. Open AnalysisMaintenanceScreen (H20) and return
+        // 5. Open AnalysisMaintenanceScreen (H20) via 本地目录与扫描 and return
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "本地目录与扫描").performClick()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "分析重建（按阶段重跑）").performClick()
         ComposeE2eUtils.waitUntilText(composeRule, "分析重建").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("返回").performClick()
@@ -196,5 +201,53 @@ class ThemeAndSettingsE2eTest {
         val updated = runBlocking { h.database.mediaDao().getByFilePathLight(broken.filePath) }
         assertTrue("Ignored failed task file must be marked isCorrupted=true", updated?.isCorrupted == true)
         assertFalse("Ignored file must not be trashed", updated?.isTrashed == true)
+    }
+
+    @Test
+    fun settingsHub_opensAndReturnsFromAllSubpages_respectingFlavorIsolation() {
+        val h = createHarness()
+        h.mountPhoneApp(composeRule)
+        ComposeE2eUtils.selectMainTab(composeRule, "设置")
+
+        ComposeE2eUtils.waitUntilText(composeRule, "图库与存储").assertIsDisplayed()
+
+        // 1. 本地目录与扫描
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "本地目录与扫描").performClick()
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "扫描文件夹根目录").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("返回").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "图库与存储").assertIsDisplayed()
+
+        // 2. 外置存储与共享卷
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "外置存储与共享卷").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "探测并挂载外置库 / NAS").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("返回").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "图库与存储").assertIsDisplayed()
+
+        // 3. 远程缓存与离线预览
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "远程缓存与离线预览").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "总缓存上限 (GB)").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("返回").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "图库与存储").assertIsDisplayed()
+
+        // 4. 电脑伴侣 (Full-only)
+        if (h.isFullEdition) {
+            ComposeE2eUtils.scrollVerticalListToText(composeRule, "电脑伴侣（局域网 AI 升级）").performClick()
+            ComposeE2eUtils.waitUntilText(composeRule, "局域网电脑全量 AI 升级").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("返回").performClick()
+            ComposeE2eUtils.waitUntilText(composeRule, "图库与存储").assertIsDisplayed()
+        } else {
+            assertTrue(
+                "Lite must hide 电脑伴侣 entry in Settings hub",
+                composeRule.onAllNodesWithText("电脑伴侣", substring = true)
+                    .fetchSemanticsNodes(atLeastOneRootRequired = false)
+                    .isEmpty(),
+            )
+        }
+
+        // 5. 数据迁移与备份
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "数据迁移与备份").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "备份与恢复").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("返回").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "图库与存储").assertIsDisplayed()
     }
 }

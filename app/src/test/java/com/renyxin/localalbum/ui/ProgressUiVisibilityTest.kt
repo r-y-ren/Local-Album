@@ -253,6 +253,54 @@ class ProgressUiVisibilityTest {
         }
     }
 
+    @Test
+    fun `user pause hides waiting and active analysis overlays immediately`() {
+        val analysisStages = listOf(
+            LibraryPipelineStage.INITIAL_ANALYSIS,
+            LibraryPipelineStage.INCREMENTAL_ANALYSIS,
+            LibraryPipelineStage.REBUILD_ANALYSIS,
+        )
+        analysisStages.forEach { stage ->
+            assertEquals(
+                stage.name,
+                ProgressOverlayMode.HIDDEN,
+                resolveProgressOverlayMode(
+                    pipelineState = pipeline(stage = stage, hasBaseline = true, activeRunId = "run-1"),
+                    analysisRunning = false,
+                    automaticAnalysisEnabled = true,
+                    isUserPaused = true,
+                ),
+            )
+            assertEquals(
+                "${stage.name}-running",
+                ProgressOverlayMode.HIDDEN,
+                resolveProgressOverlayMode(
+                    pipelineState = pipeline(stage = stage, hasBaseline = true, activeRunId = "run-1"),
+                    analysisRunning = true,
+                    automaticAnalysisEnabled = true,
+                    isUserPaused = true,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `pc only ai mode hides waiting card during analysis stage`() {
+        assertEquals(
+            ProgressOverlayMode.HIDDEN,
+            resolveProgressOverlayMode(
+                pipelineState = pipeline(
+                    stage = LibraryPipelineStage.REBUILD_ANALYSIS,
+                    hasBaseline = true,
+                    activeRunId = "run-pc-only",
+                ),
+                analysisRunning = false,
+                automaticAnalysisEnabled = false,
+                isUserPaused = false,
+            ),
+        )
+    }
+
     private fun pipeline(
         stage: LibraryPipelineStage,
         hasBaseline: Boolean,

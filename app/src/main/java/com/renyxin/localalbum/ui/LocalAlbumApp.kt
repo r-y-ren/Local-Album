@@ -99,6 +99,10 @@ import com.renyxin.localalbum.ui.screens.SortMode
 import com.renyxin.localalbum.ui.screens.TagDetailScreen
 import com.renyxin.localalbum.ui.screens.TrashScreen
 import com.renyxin.localalbum.ui.screens.ViewMode
+import com.renyxin.localalbum.ui.screens.settings.BackupRestoreSettingsScreen
+import com.renyxin.localalbum.ui.screens.settings.ExternalStorageSettingsScreen
+import com.renyxin.localalbum.ui.screens.settings.LocalLibrarySettingsScreen
+import com.renyxin.localalbum.ui.screens.settings.RemoteCacheSettingsScreen
 import com.renyxin.localalbum.ui.screens.settings.SettingsTab
 import com.renyxin.localalbum.ui.theme.LocalAlbumSpacing
 import com.renyxin.localalbum.ui.theme.LocalAlbumTheme
@@ -148,6 +152,10 @@ sealed interface Screen {
     data object Recommendations : Screen
     data object PluginManager : Screen
     data object AnalysisPerformance : Screen
+    data object SettingsLocalLibrary : Screen
+    data object SettingsExternalStorage : Screen
+    data object SettingsRemoteCache : Screen
+    data object SettingsBackupRestore : Screen
     data object FaceSwap : Screen
     data class Edition(val destinationId: String) : Screen
     data class RecommendationDetail(val recommendation: Recommendation) : Screen
@@ -210,6 +218,10 @@ internal fun encodeScreen(screen: Screen): List<String>? = when (screen) {
     Screen.Recommendations -> listOf("recommendations")
     Screen.PluginManager -> listOf("plugins")
     Screen.AnalysisPerformance -> listOf("analysis-performance")
+    Screen.SettingsLocalLibrary -> listOf("settings-local-library")
+    Screen.SettingsExternalStorage -> listOf("settings-external-storage")
+    Screen.SettingsRemoteCache -> listOf("settings-remote-cache")
+    Screen.SettingsBackupRestore -> listOf("settings-backup-restore")
     Screen.FaceSwap -> listOf("face-swap")
     is Screen.Edition -> listOf("edition", screen.destinationId)
     is Screen.RecommendationDetail -> null
@@ -271,6 +283,10 @@ internal fun decodeScreen(tokens: List<String>): Screen? {
         "recommendations" -> Screen.Recommendations
         "plugins" -> Screen.PluginManager
         "analysis-performance" -> Screen.AnalysisPerformance
+        "settings-local-library" -> Screen.SettingsLocalLibrary
+        "settings-external-storage" -> Screen.SettingsExternalStorage
+        "settings-remote-cache" -> Screen.SettingsRemoteCache
+        "settings-backup-restore" -> Screen.SettingsBackupRestore
         "face-swap" -> Screen.FaceSwap
         "edition" -> tokens.getOrNull(1)?.let { Screen.Edition(it) }
         else -> null
@@ -510,6 +526,8 @@ fun LocalAlbumApp(
     val appScope = rememberCoroutineScope()
     val scanState by albumViewModel.scanState.collectAsStateWithLifecycle()
     val pipelineState by albumViewModel.libraryPipelineState.collectAsStateWithLifecycle()
+    val isPipelinePaused by albumViewModel.isPipelinePaused.collectAsStateWithLifecycle()
+    val externalVolumePrefs by settingsViewModel.externalVolumePreferences.collectAsStateWithLifecycle()
     val albumTree by albumViewModel.albumTree.collectAsStateWithLifecycle()
     val userTags by albumViewModel.userTags.collectAsStateWithLifecycle()
     val customAlbumTree by albumViewModel.customAlbumTree.collectAsStateWithLifecycle()
@@ -1119,6 +1137,39 @@ fun LocalAlbumApp(
             )
         }
 
+        is Screen.SettingsLocalLibrary -> {
+            LocalLibrarySettingsScreen(
+                viewModel = settingsViewModel,
+                albumViewModel = albumViewModel,
+                onNavigateToFailedTasks = { navigateTo(Screen.FailedTasks) },
+                onNavigateToAnalysisMaintenance = { navigateTo(Screen.AnalysisMaintenance) },
+                onBack = { goBack() },
+            )
+        }
+
+        is Screen.SettingsExternalStorage -> {
+            ExternalStorageSettingsScreen(
+                viewModel = settingsViewModel,
+                albumViewModel = albumViewModel,
+                onBack = { goBack() },
+            )
+        }
+
+        is Screen.SettingsRemoteCache -> {
+            RemoteCacheSettingsScreen(
+                viewModel = settingsViewModel,
+                onBack = { goBack() },
+            )
+        }
+
+        is Screen.SettingsBackupRestore -> {
+            BackupRestoreSettingsScreen(
+                viewModel = settingsViewModel,
+                albumViewModel = albumViewModel,
+                onBack = { goBack() },
+            )
+        }
+
         is Screen.FaceSwap -> {
             FaceSwapScreen(
                 viewModel = faceSwapViewModel,
@@ -1234,6 +1285,8 @@ fun LocalAlbumApp(
                             showAnalysisProgressUi = settingsState.showAnalysisProgressUi,
                             progressManager = progressManager,
                             pipelineState = pipelineState,
+                            isPipelinePaused = isPipelinePaused,
+                            pcOnlyAiMode = externalVolumePrefs.pcOnlyAiMode,
                             progressScanMessage = progressScanMessage,
                         )
                     }
@@ -1261,6 +1314,8 @@ fun LocalAlbumApp(
                         showAnalysisProgressUi = settingsState.showAnalysisProgressUi,
                         progressManager = progressManager,
                         pipelineState = pipelineState,
+                        isPipelinePaused = isPipelinePaused,
+                        pcOnlyAiMode = externalVolumePrefs.pcOnlyAiMode,
                         progressScanMessage = progressScanMessage,
                     )
                 }
@@ -1345,6 +1400,10 @@ internal fun navigationStateKey(screen: Screen): String = when (screen) {
     Screen.Recommendations -> "recommendations"
     Screen.PluginManager -> "plugins"
     Screen.AnalysisPerformance -> "analysis-performance"
+    Screen.SettingsLocalLibrary -> "settings-local-library"
+    Screen.SettingsExternalStorage -> "settings-external-storage"
+    Screen.SettingsRemoteCache -> "settings-remote-cache"
+    Screen.SettingsBackupRestore -> "settings-backup-restore"
     Screen.FaceSwap -> "face-swap"
     is Screen.Edition -> "edition:${screen.destinationId}"
     is Screen.RecommendationDetail ->
@@ -1405,6 +1464,8 @@ private fun MainTabScaffoldBody(
     showAnalysisProgressUi: Boolean,
     progressManager: ProgressManager?,
     pipelineState: com.renyxin.localalbum.data.db.entity.LibraryPipelineState,
+    isPipelinePaused: Boolean = false,
+    pcOnlyAiMode: Boolean = false,
     progressScanMessage: String?,
 ) {
     Box(modifier = modifier) {
@@ -1439,7 +1500,8 @@ private fun MainTabScaffoldBody(
                     pipelineState = pipelineState,
                     automaticAnalysisEnabled = editionFeatures.scanFeaturePolicy
                         .stageIds(com.renyxin.localalbum.core.pipeline.AnalysisPlanType.ENHANCEMENT)
-                        .isNotEmpty(),
+                        .isNotEmpty() && !pcOnlyAiMode,
+                    isUserPaused = isPipelinePaused,
                     onCancel = albumViewModel::cancelTask,
                     scanMessage = progressScanMessage,
                 )
@@ -1570,7 +1632,7 @@ private fun currentTabContent(
             onSelectionModeChanged = onSelectionModeChanged,
         )
 
-        // Tab 3: 设置（含回收站入口）
+        // Tab 3: 设置（含回收站与子页面入口）
         MainTabIndex.SETTINGS -> SettingsTab(
             viewModel = settingsViewModel,
             albumViewModel = albumViewModel,
@@ -1581,6 +1643,10 @@ private fun currentTabContent(
             onNavigateToPluginManager = { navigateTo(Screen.PluginManager) },
             onNavigateToFaceSwap = { navigateTo(Screen.FaceSwap) },
             onNavigateToAnalysisPerformance = { navigateTo(Screen.AnalysisPerformance) },
+            onNavigateToLocalLibrary = { navigateTo(Screen.SettingsLocalLibrary) },
+            onNavigateToExternalStorage = { navigateTo(Screen.SettingsExternalStorage) },
+            onNavigateToRemoteCache = { navigateTo(Screen.SettingsRemoteCache) },
+            onNavigateToBackupRestore = { navigateTo(Screen.SettingsBackupRestore) },
             onNavigateToEditionDestination = { destinationId ->
                 navigateTo(Screen.Edition(destinationId))
             },

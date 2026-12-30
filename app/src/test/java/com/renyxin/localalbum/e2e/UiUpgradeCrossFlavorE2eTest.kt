@@ -11,6 +11,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
@@ -202,25 +204,39 @@ class UiUpgradeCrossFlavorE2eTest {
         ComposeE2eUtils.waitUntilText(composeRule, "管理全部标签").assertIsDisplayed()
         ComposeE2eUtils.pressBack(composeRule)
 
-        // 4. Settings sections & sub-screen round-trips (Performance, Maintenance, Duplicates, FaceSwap)
+        // 4. Settings hub, subpages & sub-screen round-trips (LocalLibrary, Backup, Performance, Maintenance, Duplicates, FaceSwap)
         ComposeE2eUtils.selectMainTab(composeRule, "设置")
         ComposeE2eUtils.waitUntilText(composeRule, "更多功能").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilText(composeRule, "图库与存储").assertIsDisplayed()
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "本地目录与扫描").assertIsDisplayed()
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "外置存储与共享卷").assertIsDisplayed()
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "远程缓存与离线预览").assertIsDisplayed()
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "数据迁移与备份").assertIsDisplayed()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "外观主题").assertIsDisplayed()
+
+        // LocalLibrarySettingsScreen + AnalysisMaintenanceScreen
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "本地目录与扫描").performClick()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "扫描文件夹根目录").assertIsDisplayed()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "忽略规则（正则）").assertIsDisplayed()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "显示 .nomedia 目录").assertIsDisplayed()
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "分析重建（按阶段重跑）").performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "分析重建").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilExists(composeRule, resilientBackMatcher()).performClick()
+        ComposeE2eUtils.waitUntilText(composeRule, "分析重建（按阶段重跑）").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilExists(composeRule, resilientBackMatcher()).performClick()
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "图库与存储").assertIsDisplayed()
+
+        // BackupRestoreSettingsScreen
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "数据迁移与备份").performClick()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "备份与恢复").assertIsDisplayed()
+        ComposeE2eUtils.waitUntilExists(composeRule, resilientBackMatcher()).performClick()
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "图库与存储").assertIsDisplayed()
 
         // AnalysisPerformanceScreen
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "扫描与分析性能").performClick()
         ComposeE2eUtils.waitUntilText(composeRule, "仅充电时自动运行 AI 分析").assertIsDisplayed()
         ComposeE2eUtils.waitUntilExists(composeRule, resilientBackMatcher()).performClick()
-        ComposeE2eUtils.waitUntilText(composeRule, "更多功能").assertIsDisplayed()
-
-        // AnalysisMaintenanceScreen
-        ComposeE2eUtils.scrollVerticalListToText(composeRule, "分析重建（按阶段重跑）").performClick()
-        ComposeE2eUtils.waitUntilText(composeRule, "分析重建").assertIsDisplayed()
-        ComposeE2eUtils.waitUntilExists(composeRule, resilientBackMatcher()).performClick()
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "更多功能").assertIsDisplayed()
 
         // FaceSwapScreen (direct from Settings in lite, or via PluginManager in full)
         if (!h.isFullEdition) {
@@ -415,7 +431,8 @@ class UiUpgradeCrossFlavorE2eTest {
         ComposeE2eUtils.waitUntilText(composeRule, "回收站为空").assertIsDisplayed()
         ComposeE2eUtils.waitUntilExists(composeRule, resilientBackMatcher()).performClick()
 
-        // 2. FailedTasksScreen
+        // 2. FailedTasksScreen (inside 本地目录与扫描)
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "本地目录与扫描").performClick()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "查看失败任务", substring = true).performClick()
         ComposeE2eUtils.waitUntilText(composeRule, broken.fileName).assertIsDisplayed()
         composeRule.onNodeWithText(broken.fileName).performTouchInput { longClick() }
@@ -523,8 +540,9 @@ class UiUpgradeCrossFlavorE2eTest {
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "回收站").performClick()
         ComposeE2eUtils.waitUntilText(composeRule, "回收站为空").assertIsDisplayed()
         ComposeE2eUtils.waitUntilExists(composeRule, resilientBackMatcher()).performClick()
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "本地目录与扫描").performClick()
         assertTrue(
-            "Settings must hide 查看失败任务 when 0 failed tasks exist",
+            "LocalLibrary settings must hide 查看失败任务 when 0 failed tasks exist",
             composeRule.onAllNodesWithText("查看失败任务", substring = true).fetchSemanticsNodes(false).isEmpty(),
         )
     }
@@ -863,12 +881,15 @@ class UiUpgradeCrossFlavorE2eTest {
         pm.beginPipeline(10, listOf("core:face"))
         pm.onStageStart("core:face", "人脸识别", 10)
         ComposeE2eUtils.selectMainTab(composeRule, "设置")
-        ComposeE2eUtils.scrollVerticalListToText(composeRule, "导入 / 恢复")
+        val bottomCardTag = "section_progress_ui_card"
+        ComposeE2eUtils.waitUntilExists(composeRule, ComposeE2eUtils.hasVerticalScrollAxis())
+            .performScrollToKey("section-progress-ui")
+        ComposeE2eUtils.pumpAndSettle(composeRule)
 
-        // Scroll past performScrollToNode to the very bottom of Settings LazyColumn's 96dp contentPadding
+        // Scroll past performScrollToKey to the very bottom of Settings LazyColumn's clearance padding
         var previousBottom = Float.MAX_VALUE
         repeat(4) {
-            val currentBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入 / 恢复")
+            val currentBottom = ComposeE2eUtils.waitUntilExists(composeRule, hasTestTag(bottomCardTag))
                 .fetchSemanticsNode().boundsInRoot.bottom
             if (kotlin.math.abs(previousBottom - currentBottom) < 1f) return@repeat
             previousBottom = currentBottom
@@ -882,11 +903,11 @@ class UiUpgradeCrossFlavorE2eTest {
             composeRule,
             hasText("正在整理媒体库") and hasClickAction(),
         ).fetchSemanticsNode().boundsInRoot.top
-        val importBottom = ComposeE2eUtils.waitUntilText(composeRule, "导入 / 恢复")
+        val bottomCardBottom = ComposeE2eUtils.waitUntilExists(composeRule, hasTestTag(bottomCardTag))
             .fetchSemanticsNode().boundsInRoot.bottom
         assertTrue(
-            "Settings bottom button (bottom=$importBottom) must scroll completely clear above GlobalProgressIndicator card (top=$progressCardTop)",
-            importBottom <= progressCardTop,
+            "Settings bottom card (bottom=$bottomCardBottom) must scroll completely clear above GlobalProgressIndicator card (top=$progressCardTop)",
+            bottomCardBottom <= progressCardTop,
         )
     }
 
@@ -968,10 +989,12 @@ class UiUpgradeCrossFlavorE2eTest {
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "返回").performClick()
 
         // FailedTasksScreen unified MediaSelectionTopBar ("已选 1 项", "取消选择")
+        ComposeE2eUtils.scrollVerticalListToText(composeRule, "本地目录与扫描").performClick()
         ComposeE2eUtils.scrollVerticalListToText(composeRule, "查看失败任务", substring = true).performClick()
         ComposeE2eUtils.waitUntilText(composeRule, broken.fileName).performTouchInput { longClick() }
         ComposeE2eUtils.waitUntilText(composeRule, "已选 1 项").assertIsDisplayed()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "取消选择").performClick()
+        ComposeE2eUtils.waitUntilContentDescription(composeRule, "返回").performClick()
         ComposeE2eUtils.waitUntilContentDescription(composeRule, "返回").performClick()
 
         // FaceSwapScreen ArrowBack IconButton on both flavors (contentDescription = "返回", no Text("返回"))

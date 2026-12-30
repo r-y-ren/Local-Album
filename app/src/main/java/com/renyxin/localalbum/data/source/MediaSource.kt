@@ -928,6 +928,7 @@ class MediaSource(
         val startedAt = SystemClock.elapsedRealtime()
         val canonicalPath = identity.canonicalPath
         val targetPx = ThumbnailSpec.targetPx(identity.sizeClass)
+        val cropSquare = identity.sizeClass == ThumbnailSpec.SIZE_GRID
 
         fun fail(
             code: String,
@@ -982,9 +983,16 @@ class MediaSource(
                 val decodeStartedAt = SystemClock.elapsedRealtime()
                 val bitmap = when (type) {
                     MediaType.IMAGE -> com.renyxin.localalbum.core.image.RobustImageDecode
-                        .decodeFd(raf, canonicalPath, targetPx)
+                        .decodeFd(raf, canonicalPath, targetPx, cropSquare = cropSquare)
                         ?: return fail("decode_failed", isPermanent = true)
-                    MediaType.VIDEO -> when (val videoResult = decodeVideoFrameForTarget(raf, canonicalPath, targetPx)) {
+                    MediaType.VIDEO -> when (
+                        val videoResult = decodeVideoFrameForTarget(
+                            raf,
+                            canonicalPath,
+                            targetPx,
+                            cropSquare = cropSquare,
+                        )
+                    ) {
                         is VideoFrameDecodeResult.Decoded -> videoResult.bitmap
                         VideoFrameDecodeResult.TimedOut -> return fail("video_decode_timeout", isPermanent = false)
                         is VideoFrameDecodeResult.Failed -> return fail(
@@ -1047,6 +1055,7 @@ class MediaSource(
         )
         val startedAt = SystemClock.elapsedRealtime()
         val targetPx = ThumbnailSpec.targetPx(identity.sizeClass)
+        val cropSquare = identity.sizeClass == ThumbnailSpec.SIZE_GRID
 
         fun fail(
             code: String,
@@ -1115,8 +1124,13 @@ class MediaSource(
                         backend.openInputStream(relPath).use { input ->
                             FileOutputStream(tmpSrc).use { output -> input.copyTo(output) }
                         }
-                        val decoded = com.renyxin.localalbum.core.image.RobustImageDecode
-                            .decodeFileWithExif(tmpSrc, targetPx)
+                        val decoded = if (cropSquare) {
+                            com.renyxin.localalbum.core.image.RobustImageDecode
+                                .decodeFileWithExifForCover(tmpSrc, targetPx)
+                        } else {
+                            com.renyxin.localalbum.core.image.RobustImageDecode
+                                .decodeFileWithExif(tmpSrc, targetPx)
+                        }
                             ?: return fail("decode_failed", isPermanent = true)
                         runCatching {
                             onDownloadedOriginal?.invoke(tmpSrc, sig.fileSize, sig.modifiedAtMs)
@@ -1132,7 +1146,12 @@ class MediaSource(
                         val retriever = MediaMetadataRetriever()
                         try {
                             retriever.setDataSource(ds)
-                            extractBestVideoFrame(retriever, canonicalPath = null, targetPx = targetPx)
+                            extractBestVideoFrame(
+                                retriever,
+                                canonicalPath = null,
+                                targetPx = targetPx,
+                                cropSquare = cropSquare,
+                            )
                                 ?: return fail("video_decode_failed", isPermanent = true)
                         } finally {
                             runCatching { retriever.release() }
@@ -1175,8 +1194,14 @@ class MediaSource(
     ): ThumbnailGenerationResult.Success? {
         val currentPath = physicalSourceSignature(File(canonicalPath), type) ?: return null
         if (!sourceMatchesIdentity(currentPath, identity)) return null
+        val cropSquare = identity.sizeClass == ThumbnailSpec.SIZE_GRID
         val decodeStartedAt = SystemClock.elapsedRealtime()
-        val bitmap = decodeViaContentResolver(Uri.parse(contentUri), type, targetPx) ?: return null
+        val bitmap = decodeViaContentResolver(
+            Uri.parse(contentUri),
+            type,
+            targetPx,
+            cropSquare = cropSquare,
+        ) ?: return null
         val decodeMs = SystemClock.elapsedRealtime() - decodeStartedAt
         val encodeStartedAt = SystemClock.elapsedRealtime()
         encodeThumbnail(bitmap, staged, identity.sizeClass)
@@ -1201,7 +1226,12 @@ class MediaSource(
         )
     }
 
-    private fun decodeViaContentResolver(uri: Uri, type: MediaType, targetPx: Int): Bitmap? {
+    private fun decodeViaContentResolver(
+        uri: Uri,
+        type: MediaType,
+        targetPx: Int,
+        cropSquare: Boolean = false,
+    ): Bitmap? {
         val resolver = context?.contentResolver ?: return null
         val decoded = when (type) {
             MediaType.IMAGE -> runCatching {
@@ -1211,8 +1241,14 @@ class MediaSource(
                     val w = info.size.width
                     val h = info.size.height
                     if (w > 0 && h > 0) {
-                        var sample = 1
-                        while (w / sample > targetPx || h / sample > targetPx) sample *= 2
+                        val sample = if (cropSquare) {
+                            com.renyxin.localalbum.core.image.RobustImageDecode
+                                .powerOfTwoSampleForCover(w, h, targetPx)
+                        } else {
+                            var s = 1
+                            while (w / s > targetPx || h / s > targetPx) s *= 2
+                            s
+                        }
                         decoder.setTargetSampleSize(sample)
                     }
                 }.let(::ensureSoftwareArgb8888)
@@ -1221,8 +1257,14 @@ class MediaSource(
                     val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     android.graphics.BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, bounds)
                     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@use null
-                    var sample = 1
-                    while (bounds.outWidth / sample > targetPx || bounds.outHeight / sample > targetPx) sample *= 2
+                    val sample = if (cropSquare) {
+                        com.renyxin.localalbum.core.image.RobustImageDecode
+                            .powerOfTwoSampleForCover(bounds.outWidth, bounds.outHeight, targetPx)
+                    } else {
+                        var s = 1
+                        while (bounds.outWidth / s > targetPx || bounds.outHeight / s > targetPx) s *= 2
+                        s
+                    }
                     val opts = android.graphics.BitmapFactory.Options().apply {
                         inSampleSize = sample
                         inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -1235,7 +1277,12 @@ class MediaSource(
                     val retriever = MediaMetadataRetriever()
                     try {
                         retriever.setDataSource(pfd.fileDescriptor)
-                        extractBestVideoFrame(retriever, canonicalPath = null, targetPx = targetPx)
+                        extractBestVideoFrame(
+                            retriever,
+                            canonicalPath = null,
+                            targetPx = targetPx,
+                            cropSquare = cropSquare,
+                        )
                     } finally {
                         runCatching { retriever.release() }
                     }
@@ -1243,8 +1290,9 @@ class MediaSource(
             }.getOrNull()
         }
         if (decoded != null) return ensureSoftwareArgb8888(decoded)
+        val loadDim = if (cropSquare) targetPx * 2 else targetPx
         return runCatching {
-            resolver.loadThumbnail(uri, Size(targetPx, targetPx), null)?.let(::ensureSoftwareArgb8888)
+            resolver.loadThumbnail(uri, Size(loadDim, loadDim), null)?.let(::ensureSoftwareArgb8888)
         }.getOrNull()
     }
 
@@ -1295,6 +1343,7 @@ class MediaSource(
         source: RandomAccessFile,
         canonicalPath: String,
         targetPx: Int,
+        cropSquare: Boolean = false,
     ): VideoFrameDecodeResult {
         try {
             videoDecodeSemaphore.acquire()
@@ -1312,7 +1361,12 @@ class MediaSource(
                         } catch (_: RuntimeException) {
                             retriever.setDataSource(canonicalPath)
                         }
-                        extractBestVideoFrame(retriever, canonicalPath, targetPx)
+                        extractBestVideoFrame(
+                            retriever,
+                            canonicalPath,
+                            targetPx,
+                            cropSquare = cropSquare,
+                        )
                     } finally {
                         runCatching { retriever.release() }
                     }
@@ -1338,11 +1392,32 @@ class MediaSource(
         }
     }
 
+    private fun resolveVideoFrameRequestDim(
+        retriever: MediaMetadataRetriever,
+        targetPx: Int,
+        cropSquare: Boolean,
+    ): Int {
+        if (!cropSquare) return targetPx
+        val vw = runCatching {
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+        }.getOrNull() ?: 0
+        val vh = runCatching {
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+        }.getOrNull() ?: 0
+        if (vw > 0 && vh > 0) {
+            val aspect = (maxOf(vw, vh).toFloat() / minOf(vw, vh).toFloat()).coerceIn(1f, 4f)
+            return kotlin.math.ceil(targetPx * aspect).toInt().coerceAtLeast(targetPx)
+        }
+        return targetPx * 2
+    }
+
     private fun extractBestVideoFrame(
         retriever: MediaMetadataRetriever,
         canonicalPath: String?,
         targetPx: Int,
+        cropSquare: Boolean = false,
     ): Bitmap? {
+        val requestDim = resolveVideoFrameRequestDim(retriever, targetPx, cropSquare)
         val startedAt = SystemClock.elapsedRealtime()
         fun canContinueFallback(): Boolean =
             !Thread.currentThread().isInterrupted &&
@@ -1352,8 +1427,8 @@ class MediaSource(
             retriever.getScaledFrameAtTime(
                 0L,
                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                targetPx,
-                targetPx,
+                requestDim,
+                requestDim,
             )
         }.getOrNull()
         if (raw == null && canContinueFallback()) {
@@ -1374,8 +1449,8 @@ class MediaSource(
                     retriever.getScaledFrameAtTime(
                         frameTimeUs,
                         MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        targetPx,
-                        targetPx,
+                        requestDim,
+                        requestDim,
                     )
                 }.getOrNull()
             }
@@ -1384,7 +1459,7 @@ class MediaSource(
             raw = runCatching {
                 ThumbnailUtils.createVideoThumbnail(
                     File(canonicalPath),
-                    Size(targetPx, targetPx),
+                    Size(requestDim, requestDim),
                     null,
                 )
             }.getOrNull()
@@ -1485,15 +1560,6 @@ class MediaSource(
         )
         val publicationSuffix = publicationId?.let { "_$it" }.orEmpty()
         return "${identityHash}${publicationSuffix}_${sizeClass}_v${formatVersion}.webp"
-    }
-
-    private fun calculateInSampleSize(width: Int, height: Int, targetSize: Int): Int {
-        if (width <= 0 || height <= 0) return 1
-        var sample = 1
-        while (width / (sample * 2) >= targetSize && height / (sample * 2) >= targetSize) {
-            sample *= 2
-        }
-        return sample
     }
 
     // ---- 工具方法 ----
